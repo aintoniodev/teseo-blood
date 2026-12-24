@@ -1,0 +1,261 @@
+/// CIDFont sin programa que leer (sin incrustar o dañado): cada código se pasa a carácter y se dibuja con la fuente
+/// incluida o, si no lo tiene, con una del sistema, ajustado a la anchura que dice el PDF. Sin ninguna, queda el hueco.
+/// Portado de `src/fonts/fallback.rs`.
+namespace pdffonts
+
+/// Parejas distintas de carácter y anchura por fuente.
+priv const MAX_GLYPHS: u64 = 65536
+/// Huecos de la tabla que busca una pareja.
+priv const INDEX: u64 = 131072
+
+priv fn empty_path() -> scene.PathData { scene.PathData { verbs: Vec.new(), points: Vec.new() } }
+
+/// El carácter en la fuente incluida, si lo tiene.
+priv fn included(shared: Shared, unicode: u32) -> Option<Drawn> needs { mem.Mem } {
+    let loaded = try shared.standard()
+    let .Ok(fonts) = loaded else { return .None }
+    let .Some(c) = font.character(fonts, unicode) else { return .None }
+    let font.Character { path, advance } = move c
+    .Some(Drawn { path, advance })
+}
+
+/// El carácter en la fuente incluida o, si no está, en una del sistema.
+priv fn anywhere(shared: Shared, unicode: u32) -> Option<Drawn> needs { pdffonts.Io } {
+    if included(shared, unicode) is .Some(found) { return .Some(found) }
+    shared.system_glyph(unicode)
+}
+
+/// `f64::clamp` de Rust: un NaN se queda.
+priv fn squeeze(x: f64) -> f64 {
+    if x < font.SQUEEZE_MIN { font.SQUEEZE_MIN } else if x > font.SQUEEZE_MAX { font.SQUEEZE_MAX } else { x }
+}
+
+/// Estrecha o ensancha un glifo y le da negrita y cursiva sintéticas.
+priv fn fit(move glyph: Drawn, width: f64, bold: bool, italic: bool) -> scene.PathData needs { libm.Libm } {
+    let Drawn { path, advance } = move glyph
+    let natural = advance
+    let target = if width > 0.0 { width } else { natural }
+    let scale = if natural > 0.0 { squeeze(target / natural) } else { 1.0 }
+    if bold { font.embolden(mut path) }
+    font.place(mut path, scale, 0.0, italic)
+    path
+}
+
+/// Contorno de un carácter en una anchura de `width` em.
+priv fn character(shared: Shared, unicode: u32, width: f64, bold: bool, italic: bool) -> scene.PathData needs { pdffonts.Io } {
+    match anywhere(shared, unicode) {
+        .Some(found) => fit(move found, width, bold, italic)
+        .None => empty_path()
+    }
+}
+
+/// De dónde sale el carácter de cada código.
+@derive(Copy) pub struct Characters {
+    pub to_unicode: Option<font.ToUnicode>
+    /// `ToUnicode /Identity-H`: el código es el carácter.
+    pub identity: bool
+    /// Los CID son de Adobe-Japan1.
+    pub japan1: bool
+    /// El programa incrustado elige el glifo por CID cuando se conoce.
+    pub by_cid: bool
+}
+
+pub fn Characters.known(c: Characters) -> bool { c.to_unicode is .Some(_) || c.identity || c.japan1 }
+
+/// Letras que un código puede dibujar.
+priv const MAX_LETTERS: u64 = 8
+
+priv fn scalar(u: u32) -> bool { u < 0xd800 || u > 0xdfff && u <= 0x10ffff }
+
+priv fn push_utf8(mut out: Vec<u8>, u: u32) {
+    if u < 0x80 {
+        out.push(u.to_u8())
+    } else if u < 0x800 {
+        out.push((0xc0 | (u >> 6)).to_u8())
+        out.push((0x80 | (u & 0x3f)).to_u8())
+    } else if u < 0x10000 {
+        out.push((0xe0 | (u >> 12)).to_u8())
+        out.push((0x80 | ((u >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (u & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | (u >> 18)).to_u8())
+        out.push((0x80 | ((u >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((u >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (u & 0x3f)).to_u8())
+    }
+}
+
+/// Lo que dice `ToUnicode`, recortado a `MAX_LETTERS` letras; vacío si no dice nada.
+priv fn Characters.listed(c: Characters, code: u32, mut out: Vec<u8>) -> bool {
+    out.truncate(0)
+    let .Some(map) = c.to_unicode else { return false }
+    let .Some(text) = map.get(code) else { return false }
+    let letters: u64 = 0
+    for u in text.chars() {
+        if letters == MAX_LETTERS { break }
+        push_utf8(mut out, u)
+        letters += 1
+    }
+    out.len() > 0
+}
+
+priv fn push_char(mut out: Vec<u8>, u: Option<u32>) -> bool {
+    let .Some(c) = u else { return false }
+    if !scalar(c) { return false }
+    push_utf8(mut out, c)
+    true
+}
+
+/// El texto de un código, en UTF-8, que puede ser de varias letras. `predefined` es lo que dice el CMap predefinido, si
+/// lo hay.
+pub fn Characters.text(c: Characters, shared: Shared, code: u32, cid: u32, predefined: Option<u32>, mut out: Vec<u8>) -> bool
+    needs { mem.Mem }
+{
+    if c.listed(code, mut out) { return true }
+    if push_char(mut out, predefined) { return true }
+    if c.identity && push_char(mut out, .Some(code)) { return true }
+    c.japan1 && push_char(mut out, shared.japan1_unicode(cid))
+}
+
+priv fn ligature(text: [u8]) -> Option<u32> {
+    if text == b"ff" { .Some(0xfb00) }
+    else if text == b"fi" { .Some(0xfb01) }
+    else if text == b"fl" { .Some(0xfb02) }
+    else if text == b"ffi" { .Some(0xfb03) }
+    else if text == b"ffl" { .Some(0xfb04) }
+    else { .None }
+}
+
+priv fn letters(text: [u8], mut out: Vec<u32>) {
+    let s = std.text.from_utf8_lossy(text)
+    for u: u32 in s.chars() { out.push(u) }
+}
+
+/// El carácter con que elegir glifo en un programa incrustado: manda el CMap, que es de donde sale el CID (ISO 32000,
+/// 9.7.4.2), y de varias letras solo vale una ligadura que exista como carácter.
+pub fn Characters.embedded(c: Characters, code: u32, predefined: Option<u32>) -> Option<u32> {
+    if predefined is .Some(u) { return .Some(u) }
+    let text: Vec<u8> = Vec.new()
+    if !c.listed(code, mut text) { return .None }
+    let units: Vec<u32> = Vec.new()
+    letters(text.view_of(), mut units)
+    if units.len() == 1 { return .Some(units[0]) }
+    ligature(text.view_of())
+}
+
+/// Contorno de un texto en `width` em: la ligadura si la fuente incluida la tiene y, si no, las letras seguidas y
+/// repartidas en la anchura.
+priv fn word(shared: Shared, text: [u8], width: f64, bold: bool, italic: bool) -> scene.PathData needs { pdffonts.Io } {
+    let units: Vec<u32> = Vec.new()
+    letters(text, mut units)
+    if units.len() == 1 { return character(shared, units[0], width, bold, italic) }
+    if ligature(text) is .Some(l) {
+        if included(shared, l) is .Some(found) { return fit(move found, width, bold, italic) }
+    }
+    let glyphs: Vec<Drawn> = []
+    for i in 0..units.len() {
+        // Con una letra que no está, mejor el hueco que media palabra.
+        match anywhere(shared, units[i]) {
+            .Some(found) => glyphs.push(move found)
+            .None => return empty_path()
+        }
+    }
+    let natural: f64 = 0.0
+    for i in 0..glyphs.len() { natural += glyphs[i].advance }
+    let scale = if natural > 0.0 && width > 0.0 { squeeze(width / natural) } else { 1.0 }
+    let out = empty_path()
+    let at: f64 = 0.0
+    for i in 0..glyphs.len() {
+        let advance = glyphs[i].advance
+        let path = scene.PathData { verbs: std.mem.replace(mut glyphs[i].path.verbs, Vec.new()),
+            points: std.mem.replace(mut glyphs[i].path.points, Vec.new()) }
+        if bold { font.embolden(mut path) }
+        font.place(mut path, scale, at, italic)
+        out.verbs.push_bytes(path.verbs.view_of())
+        for p in path.points { out.points.push(p) }
+        at += advance * scale
+    }
+    out
+}
+
+/// Una pareja de texto y anchura ya vista.
+@derive(Copy) priv struct Seen { text: mem.Held<u8>, len: u64, width: f64 }
+
+/// Programa de una CIDFont sustituida: sus glifos se numeran según se piden. Un cerrojo protege el alta, así que dos
+/// hilos ven la misma numeración; el orden entre hilos es el de llegada, como con el `Mutex` de Rust.
+@derive(Copy) pub struct Fallback {
+    priv a: mem.Arena
+    priv lock: mem.Lock
+    priv count: [Atomic<u64>]
+    /// Por glifo.
+    priv glyphs: Sparse<Seen>
+    /// Tabla de sondeo: el glifo más uno de cada pareja.
+    priv index: Sparse<u32>
+    priv seed: u64
+    priv bold: bool
+    priv italic: bool
+}
+
+fn Fallback.new(a: mem.Arena, bold: bool, italic: bool) -> Fallback from {} needs { mem.Mem } {
+    let count: [Atomic<u64>] = a.zeroed(1)
+    // La dirección cambia en cada ejecución: un PDF no puede preparar choques.
+    let seed = mem.address(a, count)
+    Fallback { a, lock: a.lock(), count, glyphs: Sparse.new(a, 256), index: Sparse.new(a, 512), seed, bold, italic }
+}
+
+@overflow(wrap)
+priv fn hash(seed: u64, text: [u8], bits: u64) -> u64 {
+    let h = seed
+    for b in text { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    mix(h ^ mix(bits))
+}
+
+/// El número del glifo de un texto y una anchura, nuevo si no se había pedido.
+pub fn Fallback.glyph(f: Fallback, text: [u8], width: f64) -> Option<u32> needs { mem.Mem } {
+    f.lock.acquire()
+    defer f.lock.release()
+    let bits = width.to_bits()
+    let at = hash(f.seed, text, bits) % INDEX
+    loop {
+        let .Some(gid) = f.index.get(at) else { break }
+        if f.glyphs.get(gid.to_u64()) is .Some(seen) && seen.width.to_bits() == bits && seen.len == text.len() && seen.text.get() == text { return .Some(gid) }
+        at = (at + 1) % INDEX
+    }
+    let next = f.count[0].load(.Acquire)
+    if next >= MAX_GLYPHS { return .None }
+    let gid = next.to_u32()
+    f.glyphs.put(f.a, next, Seen { text: f.a.hold(f.a.dup(text)), len: text.len(), width })
+    f.index.put(f.a, at, gid)
+    f.count[0].store(next + 1, .Release)
+    .Some(gid)
+}
+
+priv fn Fallback.entry(f: Fallback, gid: u64) -> Option<Seen> from {} needs { mem.Mem } {
+    if gid >= f.count[0].load(.Acquire) { return .None }
+    f.glyphs.get(gid)
+}
+
+priv fn is_blank(u: u32) -> bool {
+    // `char::is_whitespace` o `char::is_control`.
+    u <= 0x20 || u >= 0x7f && u <= 0xa0 || u == 0x1680 || u >= 0x2000 && u <= 0x200a || u == 0x2028 || u == 0x2029
+        || u == 0x202f || u == 0x205f || u == 0x3000
+}
+
+/// Si el glifo debería verse: no es un espacio.
+pub fn Fallback.is_visible(f: Fallback, gid: u64) -> bool needs { mem.Mem } {
+    let .Some(seen) = f.entry(gid) else { return false }
+    let units: Vec<u32> = Vec.new()
+    letters(seen.text.get(), mut units)
+    for u in units { if !is_blank(u) { return true } }
+    false
+}
+
+pub fn Fallback.advance(f: Fallback, gid: u64) -> f64 needs { mem.Mem } {
+    let .Some(seen) = f.entry(gid) else { return 0.0 }
+    seen.width
+}
+
+fn Fallback.outline(f: Fallback, shared: Shared, gid: u64) -> scene.PathData needs { pdffonts.Io } fails { error.Error } {
+    let .Some(seen) = f.entry(gid) else { fail .Invalid("glifo sustituto desconocido") }
+    word(shared, seen.text.get(), seen.width, f.bold, f.italic)
+}

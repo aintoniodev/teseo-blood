@@ -1,0 +1,384 @@
+/// `CCITTFaxDecode`: T.4 en una y dos dimensiones y T.6 (ISO 32000-1, 7.4.6). Portado de `src/filters/ccitt.rs`.
+///
+/// Una fila es la lista de sus elementos de cambio: las columnas donde el color pasa de blanco a negro (posiciones
+/// pares) o de negro a blanco (impares).
+namespace ccitt
+
+/// Anchura máxima de una fila.
+priv const MAX_COLUMNS: u64 = 1048576
+
+/// Entero de `/DecodeParms`, o `default` si falta. Es el de `filters.rs`, que también usa el predictor.
+pub fn integer(parms: syntax.Dict, key: [u8], default: i64) -> i64 fails { error.Error } {
+    match parms.get(key) {
+        .None | .Some(.Null) => default
+        .Some(.Int(n)) => n
+        _ => fail .Invalid("parámetro de filtro no entero")
+    }
+}
+
+/// Parámetros de la tabla 11 de ISO 32000-1.
+@derive(Copy, Eq) pub struct Params {
+    pub k: i64
+    pub columns: u64
+    /// Cero si no se conoce.
+    pub rows: u64
+    pub black_is_1: bool
+    pub byte_align: bool
+    pub end_of_line: bool
+    pub end_of_block: bool
+}
+
+priv fn flag(parms: syntax.Dict, key: [u8], default: bool) -> bool {
+    if parms.get(key) is .Some(.Bool(b)) { b } else { default }
+}
+
+pub fn Params.parse(parms: syntax.Dict) -> Params fails { error.Error } {
+    let columns = integer(parms, b"Columns", 1728)?
+    if columns <= 0 || columns > 1048576 { fail .Invalid("CCITTFaxDecode: /Columns fuera de rango") }
+    let k = integer(parms, b"K", 0)?
+    let rows = integer(parms, b"Rows", 0)?
+    Params {
+        k,
+        columns: columns.to_u64(),
+        rows: if rows < 0 { 0 } else { rows.to_u64() },
+        black_is_1: flag(parms, b"BlackIs1", false),
+        byte_align: flag(parms, b"EncodedByteAlign", false),
+        end_of_line: flag(parms, b"EndOfLine", false),
+        end_of_block: flag(parms, b"EndOfBlock", true),
+    }
+}
+
+/// Cómo ha ido una fila. `End`: se acabaron los datos y valen las filas ya leídas.
+@derive(Copy, Eq) priv enum Status {
+    Ok
+    End
+    Bad
+}
+
+/// La posición en bits. Los datos van aparte: un `struct` que se pasa como `mut` no guarda el trozo.
+struct Bits { pos: u64 }
+
+/// Los `n` ≤ 24 bits siguientes, con ceros tras el final.
+@overflow(wrap)
+priv fn Bits.peek(b: Bits, data: [u8], n: u32) -> u32 {
+    let at = b.pos / 8
+    let len = data.len()
+    let word: u32 = 0
+    if at + 4 <= len {
+        word = std.bytes.load_u32_le(data, at).swap_bytes()
+    } else {
+        for i in 0..4u64 {
+            let next: u32 = if at + i < len { data[at + i].to_u32() } else { 0 }
+            word = (word << 8) | next
+        }
+    }
+    (word << (b.pos % 8).to_u32()) >> (32u32 - n)
+}
+
+/// Avanza `n` bits; falso si con eso se pasa del final.
+@inline
+priv fn Bits.take(mut b: Bits, data: [u8], n: u32) -> bool {
+    b.pos += n.to_u64()
+    b.pos <= data.len() * 8
+}
+
+priv fn Bits.done(b: Bits, data: [u8]) -> bool { b.pos >= data.len() * 8 }
+
+priv fn Bits.align(mut b: Bits) { b.pos = (b.pos + 7) / 8 * 8 }
+
+/// Salta un `EOL` con sus ceros de relleno si es lo que viene. Con `on_byte` solo vale el que acaba en frontera de
+/// byte, que es como lo rellena un codificador con filas alineadas.
+priv fn Bits.eol(mut b: Bits, data: [u8], on_byte: bool) -> bool {
+    if b.peek(data, 11) != 0 { return false }
+    let at = b.pos + 11
+    let end = data.len() * 8
+    while at < end {
+        let one = data[at / 8] & (0x80u8 >> (at % 8).to_u8()) != 0
+        at += 1
+        if one {
+            if on_byte && at % 8 != 0 { return false }
+            b.pos = at
+            return true
+        }
+    }
+    false
+}
+
+/// `EOL` de una fila alineada a byte. Sin `EOL`, la fila empieza en la frontera siguiente aunque nada lo anuncie; con
+/// `EOL`, o empieza en una frontera o acaba en ella.
+priv fn Bits.eol_aligned(mut b: Bits, data: [u8], required: bool) -> bool {
+    let start = b.pos
+    b.align()
+    if b.eol(data, false) { return true }
+    // Sin `/EndOfLine` no se admite un `EOL` que empiece fuera de la frontera: el relleno y un código largo de ceros lo
+    // imitarían.
+    b.pos = start
+    if required && b.eol(data, true) { return true }
+    b.align()
+    false
+}
+
+@derive(Copy) priv enum Run {
+    Len(u64)
+    End
+    Bad
+}
+
+/// Una longitud: códigos de relleno y un código final menor de 64.
+priv fn Bits.run(mut b: Bits, data: [u8], black: bool) -> Run {
+    let total: u64 = 0
+    loop {
+        let index = b.peek(data, LUT_BITS)
+        let entry = if black { BLACK[index] } else { WHITE[index] }
+        let len = entry & 15
+        let run = (entry >> 4).to_u64()
+        if len == 0 {
+            return if index == 0 { .End } else { .Bad }
+        }
+        if !b.take(data, len.to_u32()) { return .End }
+        total += run
+        if run < 64 { return .Len(total) }
+        if total > MAX_COLUMNS { return .Bad }
+    }
+}
+
+/// Anota un elemento de cambio. Dos cambios en la misma columna (una carrera de longitud cero) se anulan: `b1` y `b2`
+/// se definen sobre los píxeles de la línea, no sobre las carreras, y la paridad de la lista debe seguir siendo el
+/// color.
+@inline
+priv fn push_change(mut out: Vec<u64>, at: u64) {
+    let n = out.len()
+    if n != 0 && out[n - 1] == at {
+        out.truncate(n - 1)
+    } else {
+        out.push(at)
+    }
+}
+
+/// Fila en una dimensión: longitudes alternas, empezando por las blancas.
+priv fn row_1d(mut bits: Bits, data: [u8], columns: u64, mut out: Vec<u64>) -> Status {
+    let at: u64 = 0
+    let black = false
+    while at < columns {
+        match bits.run(data, black) {
+            .Len(n) => at += n
+            .End => return .End
+            .Bad => return .Bad
+        }
+        black = !black
+        if at > columns { return .Bad }
+        if at < columns { push_change(mut out, at) }
+    }
+    .Ok
+}
+
+/// Modos de una fila en dos dimensiones (T.6, tabla 1).
+@derive(Copy) priv enum Mode {
+    Pass
+    Horizontal
+    Vertical(i64)
+    End
+    Bad
+}
+
+priv fn mode(mut bits: Bits, data: [u8]) -> Mode {
+    let word = bits.peek(data, 7)
+    let len: u32 = 1
+    let mode: Mode = .Vertical(0)
+    if word >= 64 { len = 1 }
+    else if word >= 48 { len = 3; mode = .Vertical(1) }
+    else if word >= 32 { len = 3; mode = .Vertical(-1) }
+    else if word >= 16 { len = 3; mode = .Horizontal }
+    else if word >= 8 { len = 4; mode = .Pass }
+    else if word >= 6 { len = 6; mode = .Vertical(2) }
+    else if word >= 4 { len = 6; mode = .Vertical(-2) }
+    else if word == 3 { len = 7; mode = .Vertical(3) }
+    else if word == 2 { len = 7; mode = .Vertical(-3) }
+    // 0000001 es la extensión sin comprimir, que no se admite.
+    else if word == 1 { return .Bad }
+    else { return .End }
+    if !bits.take(data, len) { return .End }
+    mode
+}
+
+/// Fila en dos dimensiones respecto a `reference`.
+priv fn row_2d(mut bits: Bits, data: [u8], columns: u64, reference: [u64], mut out: Vec<u64>) -> Status {
+    // `a0` sin empezar es `has_a0` falso.
+    let a0: u64 = 0
+    let has_a0 = false
+    let black = false
+    // Primer cambio de la referencia a la derecha de `a0`.
+    let next: u64 = 0
+    let n = reference.len()
+    while !has_a0 || a0 < columns {
+        while next < n && has_a0 && reference[next] <= a0 { next += 1 }
+        // Tras un V negativo puede haber que volver atrás.
+        while next > 0 && (!has_a0 || reference[next - 1] > a0) { next -= 1 }
+        // `b1` cambia al color contrario al de `a0`: índice par si es blanco.
+        let b1 = next + if (next % 2 == 1) != black { 1u64 } else { 0 }
+        match mode(mut bits, data) {
+            .Pass => {
+                let at = b1 + 1
+                a0 = if at < n { reference[at] } else { columns }
+                has_a0 = true
+            }
+            .Horizontal => {
+                let first = if has_a0 { a0 } else { 0 }
+                match bits.run(data, black) {
+                    .Len(x) => first += x
+                    .End => return .End
+                    .Bad => return .Bad
+                }
+                let second = first
+                match bits.run(data, !black) {
+                    .Len(x) => second += x
+                    .End => return .End
+                    .Bad => return .Bad
+                }
+                if second > columns { return .Bad }
+                if first < columns { push_change(mut out, first) }
+                if second < columns { push_change(mut out, second) }
+                a0 = second
+                has_a0 = true
+            }
+            .Vertical(offset) => {
+                let at = if b1 < n { reference[b1] } else { columns }
+                let target = at.to_i64() + offset
+                if target < 0 { return .Bad }
+                let a1 = target.to_u64()
+                if a1 > columns || (has_a0 && a1 < a0) { return .Bad }
+                if a1 < columns { push_change(mut out, a1) }
+                a0 = a1
+                has_a0 = true
+                black = !black
+            }
+            .End => return .End
+            .Bad => return .Bad
+        }
+        if out.len() > columns + 1 { return .Bad }
+    }
+    .Ok
+}
+
+/// Invierte los píxeles `start..end` de una fila empaquetada.
+priv fn flip(mut row: [u8], start: u64, end: u64) {
+    if start >= end { return }
+    let first = start / 8
+    let last = (end - 1) / 8
+    let head = 0xFFu8 >> (start % 8).to_u8()
+    let tail = 0xFFu8 << (7 - (end - 1) % 8).to_u8()
+    if first == last {
+        row[first] ^= head & tail
+        return
+    }
+    row[first] ^= head
+    for i in first + 1..last { row[i] ^= 0xFF }
+    row[last] ^= tail
+}
+
+/// Añade la fila empaquetada, un bit por píxel, el de mayor peso primero.
+priv fn pack(changes: [u64], params: Params, mut out: Vec<u8>) {
+    let start = out.len()
+    let white: u8 = if params.black_is_1 { 0x00 } else { 0xff }
+    let width = (params.columns + 7) / 8
+    out.resize_u8(start + width, white)
+    let row = out.slice_mut(start, start + width)
+    let n = changes.len()
+    let i: u64 = 0
+    while i < n {
+        let end = if i + 1 < n { changes[i + 1] } else { params.columns }
+        flip(mut row, changes[i], std.num.min<u64>(end, params.columns))
+        i += 2
+    }
+}
+
+/// Lo que precede a una fila.
+@derive(Copy) priv enum Header {
+    /// Fin de los datos.
+    End
+    OneDimension
+    TwoDimensions
+}
+
+/// Relleno, `EOL` y, con `K > 0`, el bit que dice la dimensión de la fila.
+priv fn row_header(mut bits: Bits, data: [u8], params: Params) -> Header {
+    if params.byte_align && params.k < 0 { bits.align() }
+    if params.k < 0 {
+        // Fin de bloque de T.6: dos `EOL` seguidos.
+        let eofb = params.end_of_block && bits.peek(data, 24) == 0x001001
+        return if !eofb && !bits.done(data) { .TwoDimensions } else { .End }
+    }
+    let had_eol = if params.byte_align { bits.eol_aligned(data, params.end_of_line) } else { bits.eol(data, false) }
+    let two_dimensions = false
+    if params.k > 0 {
+        two_dimensions = bits.peek(data, 1) == 0
+        if !bits.take(data, 1) { return .End }
+    }
+    // Otro `EOL` pegado es el retorno a control (RTC).
+    let rtc = had_eol && params.end_of_block && bits.peek(data, 12) == 1
+    if rtc || bits.done(data) { return .End }
+    if two_dimensions { .TwoDimensions } else { .OneDimension }
+}
+
+/// Lo que devuelve `decode_mmr`: las filas empaquetadas y los bytes gastados de la entrada.
+pub struct Mmr {
+    pub pixels: Vec<u8>
+    pub used: u64
+}
+
+/// Un bloque T.6 de `rows` filas de `columns` píxeles, con el negro a 1, para JBIG2: devuelve las filas empaquetadas y
+/// los bytes gastados, contando el fin de bloque si lo lleva. Las filas que no se puedan leer quedan en blanco.
+pub fn decode_mmr(input: [u8], columns: u64, rows: u64) -> Mmr fails { error.Error } {
+    if columns == 0 || columns > MAX_COLUMNS { fail .Invalid("JBIG2Decode: anchura MMR no válida") }
+    let params = Params { k: -1, columns, rows, black_is_1: true, byte_align: false, end_of_line: false, end_of_block: true }
+    let bits = Bits { pos: 0 }
+    let total = std.u64.saturating_mul(rows, (columns + 7) / 8)
+    let out: Vec<u8> = []
+    let reference: Vec<u64> = []
+    let current: Vec<u64> = []
+    for _row in 0..rows {
+        current.clear()
+        if row_2d(mut bits, input, columns, reference[0..reference.len()], mut current) != .Ok { break }
+        pack(current[0..current.len()], params, mut out)
+        std.mem.swap(mut reference, mut current)
+    }
+    if bits.peek(input, 24) == 0x001001 { bits.pos += 24 }
+    out.resize_u8(total, 0)
+    Mmr { pixels: out, used: std.num.min<u64>((bits.pos + 7) / 8, input.len()) }
+}
+
+/// Decodifica hasta `rows` filas, el fin de bloque o el fin de los datos, sin pasar de una fila más allá de `limit`
+/// bytes. Con `/Rows` conocido, las filas que falten quedan en blanco.
+pub fn decode(input: [u8], params: Params, limit: u64) -> Vec<u8> fails { error.Error } {
+    let bits = Bits { pos: 0 }
+    let row_bytes = (params.columns + 7) / 8
+    let max_rows = if params.rows > 0 { params.rows } else { std.u64.MAX }
+    let out: Vec<u8> = []
+    let reference: Vec<u64> = []
+    let current: Vec<u64> = []
+    let rows: u64 = 0
+    while rows < max_rows && out.len() <= limit {
+        let header = row_header(mut bits, input, params)
+        if header is .End { break }
+        current.clear()
+        let read = if header is .TwoDimensions {
+            row_2d(mut bits, input, params.columns, reference[0..reference.len()], mut current)
+        } else {
+            row_1d(mut bits, input, params.columns, mut current)
+        }
+        if read == .End { break }
+        if read == .Bad {
+            if rows > 0 { break }
+            fail .Invalid("CCITTFaxDecode: código no válido")
+        }
+        pack(current[0..current.len()], params, mut out)
+        std.mem.swap(mut reference, mut current)
+        rows += 1
+    }
+    if rows == 0 && !input.is_empty() { fail .Invalid("CCITTFaxDecode: ninguna fila legible") }
+    if params.rows > 0 {
+        let total = std.num.min<u64>(std.u64.saturating_mul(params.rows, row_bytes), limit)
+        if out.len() < total { out.resize_u8(total, if params.black_is_1 { 0x00 } else { 0xff }) }
+    }
+    out
+}

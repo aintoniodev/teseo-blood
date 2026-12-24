@@ -1,0 +1,313 @@
+/// Las rondas enteras de `sys` para las funciones PostScript en bloque. Los carriles van en arreglos fijos que LLVM
+/// vectoriza (con `smull` + `rshrn`, que hace de `SQRDMULH`).
+namespace kernels
+
+/// Carriles de 32 bits que `modular_rounds` lleva a la vez.
+pub const ROUND_LANES: u64 = 48
+
+// Blood no tiene alias de tipo: `MaskRound` de Rust es `[u16; 8]` y `GeneralRound`, `[i32; 8]`.
+
+/// `vqrdmulhq_s32` de un carril: `(a·inv + 2^30) >> 31`. Solo se sale de `i32` con los dos en `i32.MIN`, y allí
+/// satura (`saturate`).
+@inline(always) @overflow(wrap)
+priv fn rounded_high(a: i32, inverse: i64, saturate: bool) -> i32 {
+    let q = (a.to_i64() * inverse + (1i64 << 30)) >> 31
+    if saturate && q > 0x7fff_ffff { 0x7fff_ffff } else { q.to_i32() }
+}
+
+/// Una ronda modular sobre los 48 carriles: el valor nuevo queda en `target`.
+@inline(always) @overflow(wrap)
+priv fn modular_step(entry: [i32; 4], inverse: i32, canonical: bool, factor: bool, constant: bool, saturate: bool, mut target: [i32; 48], source: [i32; 48]) {
+    let k = entry[0]
+    let c = entry[1]
+    let square = entry[2]
+    let m = entry[3]
+    let inv = inverse.to_i64()
+    for i in 0..48u64 {
+        let y = source[i]
+        // `a y + c`, el otro factor de `y`.
+        let other = if factor { c + y * square } else { y }
+        let base = if constant { target[i] + k } else { target[i] }
+        let sum = base + y * other
+        let r = sum - rounded_high(sum, inv, saturate) * m
+        target[i] = if canonical { r + ((r >> 31) & m) } else { r }
+    }
+}
+
+/// Las rondas van de dos en dos y en el sitio: la primera escribe sobre `x` y la segunda sobre `y`. Sin `factor` es
+/// `y² + k` y sin `constant`, `k = 0`.
+@inline(always) @overflow(wrap)
+priv fn modular_block(table: [[i32; 4]], inverses: [i32], canonical: bool, factor: bool, constant: bool, mut xs: [i32], mut ys: [i32]) {
+    let x: [i32; 48] = [0i32; 48]
+    let y: [i32; 48] = [0i32; 48]
+    let from_x = xs[0..48]
+    let from_y = ys[0..48]
+    for i in 0..48u64 {
+        x[i] = from_x[i]
+        y[i] = from_y[i]
+    }
+    let n = table.len()
+    let j: u64 = 0
+    while j + 1 < n {
+        let first = inverses[j]
+        let second = inverses[j + 1]
+        if first == std.i32.MIN || second == std.i32.MIN {
+            modular_step(table[j], first, canonical, factor, constant, true, mut x, y)
+            modular_step(table[j + 1], second, canonical, factor, constant, true, mut y, x)
+        } else {
+            modular_step(table[j], first, canonical, factor, constant, false, mut x, y)
+            modular_step(table[j + 1], second, canonical, factor, constant, false, mut y, x)
+        }
+        j += 2
+    }
+    if j < n {
+        let inverse = inverses[j]
+        modular_step(table[j], inverse, canonical, factor, constant, inverse == std.i32.MIN, mut x, y)
+        let last = x
+        x = y
+        y = last
+    }
+    for i in 0..48u64 {
+        xs[i] = x[i]
+        ys[i] = y[i]
+    }
+}
+
+// Cada forma de tabla tiene su núcleo, sin las operaciones que le sobran.
+@inline(never)
+priv fn squares_block(table: [[i32; 4]], inverses: [i32], mut x: [i32], mut y: [i32]) { modular_block(table, inverses, false, false, true, mut x, mut y) }
+@inline(never)
+priv fn factor_block(table: [[i32; 4]], inverses: [i32], mut x: [i32], mut y: [i32]) { modular_block(table, inverses, false, true, false, mut x, mut y) }
+@inline(never)
+priv fn full_block(table: [[i32; 4]], inverses: [i32], mut x: [i32], mut y: [i32]) { modular_block(table, inverses, false, true, true, mut x, mut y) }
+@inline(never)
+priv fn canonical_squares_block(table: [[i32; 4]], inverses: [i32], mut x: [i32], mut y: [i32]) { modular_block(table, inverses, true, false, true, mut x, mut y) }
+@inline(never)
+priv fn canonical_block(table: [[i32; 4]], inverses: [i32], mut x: [i32], mut y: [i32]) { modular_block(table, inverses, true, true, true, mut x, mut y) }
+
+/// Aplica a cada par `(x[i], y[i])` las rondas de `table`, cada una `[k, c, a, m]` con su `round(2^31 / m)` en
+/// `inverses`: `(x, y) → (y, x + y (a y + c) + k - q m)`, con `q` el cociente redondeado. Sin `canonical` el resto
+/// queda cerca de `[-m/2, m/2]` y solo es congruente con el exacto; con él queda en `[0, m)`.
+///
+/// Quien llama garantiza que las sumas no pasan de 2^24 en valor absoluto. Las longitudes de `x` e `y` son iguales y
+/// múltiplos de `ROUND_LANES`.
+@overflow(wrap)
+pub fn modular_rounds(table: [[i32; 4]], inverses: [i32], canonical: bool, mut x: [i32], mut y: [i32]) {
+    assert_blocks(x, y)
+    // Un inverso por ronda.
+    assert table.len() == inverses.len()
+    let factor = !squares_only(table)
+    let constant = any_constant(table)
+    let at: u64 = 0
+    let n = x.len()
+    while at < n {
+        if !canonical {
+            if !factor { squares_block(table, inverses, mut x[at..at + 48], mut y[at..at + 48]) }
+            else if !constant { factor_block(table, inverses, mut x[at..at + 48], mut y[at..at + 48]) }
+            else { full_block(table, inverses, mut x[at..at + 48], mut y[at..at + 48]) }
+        } else if !factor {
+            canonical_squares_block(table, inverses, mut x[at..at + 48], mut y[at..at + 48])
+        } else {
+            canonical_block(table, inverses, mut x[at..at + 48], mut y[at..at + 48])
+        }
+        at += 48
+    }
+}
+
+/// Si todas las rondas son `y² + k`: su núcleo no multiplica por `a` ni suma `c`.
+pub fn squares_only(table: [[i32; 4]]) -> bool {
+    for r in table { if r[2] != 1 || r[1] != 0 { return false } }
+    true
+}
+
+priv fn any_constant(table: [[i32; 4]]) -> bool {
+    for r in table { if r[0] != 0 { return true } }
+    false
+}
+
+priv fn assert_blocks(x: [i32], y: [i32]) {
+    // Un segundo valor por cada primero, y bloques completos.
+    assert x.len() == y.len()
+    assert x.len() % ROUND_LANES == 0
+}
+
+/// Una ronda con máscara sobre `target`. `sum` se usa bit a bit, como `vbslq_u16`.
+@inline(always) @overflow(wrap)
+priv fn mask_step_wide(entry: [u16; 8], mut target: [u16; 96], source: [u16; 96]) {
+    let k = entry[0]
+    let c = entry[1]
+    let square = entry[2]
+    let sum = entry[3]
+    for i in 0..96u64 {
+        let s = source[i]
+        let value = k + s * (c + s * square)
+        let t = target[i]
+        target[i] = ((t + value) & sum) | ((t ^ value) & ~sum)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn mask_step(entry: [u16; 8], mut target: [u16; 48], source: [u16; 48]) {
+    let k = entry[0]
+    let c = entry[1]
+    let square = entry[2]
+    let sum = entry[3]
+    for i in 0..48u64 {
+        let s = source[i]
+        let value = k + s * (c + s * square)
+        let t = target[i]
+        target[i] = ((t + value) & sum) | ((t ^ value) & ~sum)
+    }
+}
+
+/// Dos bloques a la vez: con uno la latencia de la ronda deja huecos.
+@inline(never) @overflow(wrap)
+priv fn mask_block_wide(table: [[u16; 8]], mut xs: [i32], mut ys: [i32]) {
+    let x: [u16; 96] = [0u16; 96]
+    let y: [u16; 96] = [0u16; 96]
+    let from_x = xs[0..96]
+    let from_y = ys[0..96]
+    for i in 0..96u64 {
+        x[i] = from_x[i].to_u16()
+        y[i] = from_y[i].to_u16()
+    }
+    let n = table.len()
+    let j: u64 = 0
+    while j + 1 < n {
+        mask_step_wide(table[j], mut x, y)
+        mask_step_wide(table[j + 1], mut y, x)
+        j += 2
+    }
+    if j < n {
+        mask_step_wide(table[j], mut x, y)
+        let last = x
+        x = y
+        y = last
+    }
+    let mask: u16 = if n == 0 { std.u16.MAX } else { table[0][4] }
+    for i in 0..96u64 {
+        xs[i] = (x[i] & mask).to_i32()
+        ys[i] = (y[i] & mask).to_i32()
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn mask_block(table: [[u16; 8]], mut xs: [i32], mut ys: [i32]) {
+    let x: [u16; 48] = [0u16; 48]
+    let y: [u16; 48] = [0u16; 48]
+    let from_x = xs[0..48]
+    let from_y = ys[0..48]
+    for i in 0..48u64 {
+        x[i] = from_x[i].to_u16()
+        y[i] = from_y[i].to_u16()
+    }
+    let n = table.len()
+    let j: u64 = 0
+    while j + 1 < n {
+        mask_step(table[j], mut x, y)
+        mask_step(table[j + 1], mut y, x)
+        j += 2
+    }
+    if j < n {
+        mask_step(table[j], mut x, y)
+        let last = x
+        x = y
+        y = last
+    }
+    let mask: u16 = if n == 0 { std.u16.MAX } else { table[0][4] }
+    for i in 0..48u64 {
+        xs[i] = (x[i] & mask).to_i32()
+        ys[i] = (y[i] & mask).to_i32()
+    }
+}
+
+/// Rondas con máscara sobre cada par, de 16 en 16 bits: solo cuentan los bits bajos. Los dos valores salen recortados.
+/// Cada ronda es `[k, c, a, sum, mask, _, _, _]` y aplica `(x, y) → (y, t & mask)` con `s = k + y (a y + c)` y `t` la
+/// suma `x + s` si `sum` es `0xFFFF` o `x ^ s` si es cero. Todas las de una tabla comparten `mask`, así que solo se
+/// recorta al final: los bits de arriba no cambian los de abajo.
+///
+/// Las longitudes son iguales y múltiplos de `ROUND_LANES`.
+@overflow(wrap)
+pub fn mask_rounds(table: [[u16; 8]], mut x: [i32], mut y: [i32]) {
+    assert_blocks(x, y)
+    let n = x.len()
+    let at: u64 = 0
+    while at + 96 <= n {
+        mask_block_wide(table, mut x[at..at + 96], mut y[at..at + 96])
+        at += 96
+    }
+    while at < n {
+        mask_block(table, mut x[at..at + 48], mut y[at..at + 48])
+        at += 48
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn general_step(entry: [i32; 8], saturate: bool, mut target: [i32; 48], source: [i32; 48]) {
+    let k = entry[0]
+    let c = entry[1]
+    let square = entry[2]
+    let weight = entry[3]
+    let m = entry[4]
+    let inverse = entry[5].to_i64()
+    let mask = entry[6]
+    for i in 0..48u64 {
+        let s = source[i]
+        let value = k + s * (c + s * square)
+        let t = target[i]
+        let carried = t & value
+        let mixed = (t ^ value) + carried * weight
+        let r = mixed - rounded_high(mixed, inverse, saturate) * m
+        target[i] = (r + ((r >> 31) & m)) & mask
+    }
+}
+
+@inline(always)
+priv fn general_one(entry: [i32; 8], mut target: [i32; 48], source: [i32; 48]) {
+    if entry[5] == std.i32.MIN { general_step(entry, true, mut target, source) } else { general_step(entry, false, mut target, source) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn general_block(table: [[i32; 8]], mut xs: [i32], mut ys: [i32]) {
+    let x: [i32; 48] = [0i32; 48]
+    let y: [i32; 48] = [0i32; 48]
+    let from_x = xs[0..48]
+    let from_y = ys[0..48]
+    for i in 0..48u64 {
+        x[i] = from_x[i]
+        y[i] = from_y[i]
+    }
+    let n = table.len()
+    let j: u64 = 0
+    while j + 1 < n {
+        general_one(table[j], mut x, y)
+        general_one(table[j + 1], mut y, x)
+        j += 2
+    }
+    if j < n {
+        general_one(table[j], mut x, y)
+        let last = x
+        x = y
+        y = last
+    }
+    for i in 0..48u64 {
+        xs[i] = x[i]
+        ys[i] = y[i]
+    }
+}
+
+/// Rondas generales sobre cada par, cada una `[k, c, a, w, m, inv, mask, _]`, con `s` como en `mask_rounds`, la mezcla
+/// `t = (x ^ s) + w (x & s)` sin truncar y el resultado `(t mod m) & mask`, con `inv = round(2^31 / m)`. Quien llama
+/// garantiza que los valores y las mezclas quedan en `[0, 2^24)`.
+///
+/// Las longitudes son iguales y múltiplos de `ROUND_LANES`.
+@overflow(wrap)
+pub fn general_rounds(table: [[i32; 8]], mut x: [i32], mut y: [i32]) {
+    assert_blocks(x, y)
+    let n = x.len()
+    let at: u64 = 0
+    while at < n {
+        general_block(table, mut x[at..at + 48], mut y[at..at + 48])
+        at += 48
+    }
+}

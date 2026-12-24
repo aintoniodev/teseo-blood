@@ -1,0 +1,199 @@
+/// Los búferes de un hilo: un marco por nivel de nodo y un lienzo por nivel de grupo.
+namespace exactr
+
+/// Sin elemento opaco que tape la muestra.
+pub const NO_OP: u32 = 0xFFFFFFFF
+
+pub struct Worker {
+    /// Su trozo de la arena.
+    pub shard: u64
+    pub scratch: exact.Scratch
+    pub frames: Vec<Frame>
+    pub canvases: Vec<Canvas>
+    /// Copias de las formas de ancho cero de la caché común, para no pasar por el cerrojo en cada tramo.
+    pub hairlines: LocalHairlines
+    /// Cajas que devuelve el índice de un nodo.
+    pub query: Vec<u32>
+    /// Pila de las funciones de los sombreados.
+    pub values: Vec<function.Value>
+}
+
+pub fn Worker.new(a: mem.Arena, shard: u64) -> Worker {
+    Worker {
+        shard
+        scratch: exact.Scratch.new()
+        frames: Vec.new()
+        canvases: Vec.new()
+        hairlines: LocalHairlines.new(a.on(shard))
+        query: Vec.new()
+        values: std.Vec.filled(256, function.Value.Int(0))
+    }
+}
+
+pub struct Frame {
+    pub cover: Vec<exact.Span>
+    pub clip: Vec<exact.Span>
+    pub clip_shape: Vec<exact.Span>
+    pub clip_temp: Vec<exact.Span>
+    pub work: Vec<exact.Span>
+    pub candidates: Vec<u32>
+    pub start_op: Vec<u32>
+    pub mask_values: Vec<f32>
+    pub mesh_colors: Vec<Option<[f32; 3]>>
+    pub clip_chain: Vec<scene.ClipId>
+    pub last_clip: Option<scene.ClipId>
+    pub clip_valid: bool
+    /// Del espacio del nodo al del dispositivo, para los trazos de ancho cero.
+    pub to_pixel: geom.Matrix
+}
+
+pub fn Frame.new() -> Frame {
+    Frame {
+        cover: Vec.new(), clip: Vec.new(), clip_shape: Vec.new(), clip_temp: Vec.new(), work: Vec.new(), candidates: Vec.new()
+        start_op: Vec.new(), mask_values: Vec.new(), mesh_colors: Vec.new(), clip_chain: Vec.new(), last_clip: .None
+        clip_valid: false, to_pixel: geom.Matrix.identity()
+    }
+}
+
+/// Un color por muestra, con su alfa. `own_alpha` solo en los grupos no aislados; `initial`, el fondo de un knockout;
+/// `shape`, las muestras tocadas, si el grupo o quien lo contiene es knockout.
+pub struct Canvas {
+    pub rgba: Vec<[f32; 4]>
+    pub own_alpha: Vec<f32>
+    pub track_own: bool
+    pub initial: Vec<[f32; 4]>
+    pub knockout: bool
+    pub shape: Vec<bool>
+    pub track_shape: bool
+}
+
+pub fn Canvas.new() -> Canvas {
+    Canvas {
+        rgba: Vec.new(), own_alpha: Vec.new(), track_own: false, initial: Vec.new(), knockout: false, shape: Vec.new()
+        track_shape: false
+    }
+}
+
+/// `f32::clamp(0.0, 1.0)` de Rust: un NaN sigue siendo NaN y -0.0 no cambia.
+@inline
+pub fn unit(x: f32) -> f32 { if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x } }
+
+/// `clear` y `resize` de Rust: rellenar de golpe lo ya reservado sale mucho más barato que apilar de uno en uno.
+@inline(always)
+pub fn refill<T: Copy>(mut v: Vec<T>, len: u64, value: T) {
+    v.truncate(len)
+    let had = v.len()
+    std.slice.fill(mut v.slice_mut(0, had), value)
+    v.reserve(len - had)
+    for _i in had..len { v.push(value.clone()) }
+}
+
+/// `clone_from` de Rust, con la misma idea que `refill`.
+@inline(always)
+pub fn recopy<T: Copy>(mut v: Vec<T>, src: [T]) {
+    let len = src.len()
+    v.truncate(len)
+    let had = v.len()
+    let _ = std.slice.copy_from(mut v.slice_mut(0, had), src[0..had])
+    v.reserve(len - had)
+    for i in had..len { v.push(src[i].clone()) }
+}
+
+pub fn Canvas.init_isolated(mut k: Canvas, len: u64) {
+    refill(mut k.rgba, len, [0.0f32; 4])
+    k.own_alpha.truncate(0)
+    k.track_own = false
+    k.knockout = false
+    k.track_shape = false
+}
+
+pub fn Canvas.init_non_isolated(mut k: Canvas, len: u64, parent: Canvas, parent_offset: u64) {
+    recopy(mut k.rgba, parent.rgba.view_of()[parent_offset..parent_offset + len])
+    refill(mut k.own_alpha, len, 0.0f32)
+    k.track_own = true
+    k.knockout = false
+    k.track_shape = false
+}
+
+@inline
+pub fn Canvas.composite(mut k: Canvas, index: u64, source: [f32; 3], alpha: f32, mode: scene.Blend) {
+    let alpha = unit(alpha)
+    if k.track_shape { k.touch(index) }
+    if alpha <= 0.0f32 { return }
+    let cs: [f32; 3] = [unit(source[0]), unit(source[1]), unit(source[2])]
+    let pixel = k.rgba[index]
+    let cb: [f32; 3] = [pixel[0], pixel[1], pixel[2]]
+    let ab = pixel[3]
+    let ar = ab + alpha - ab * alpha
+    if ar <= 0.0f32 {
+        k.rgba[index] = [0.0f32; 4]
+        return
+    }
+    let t = alpha / ar
+    let cr: [f32; 3] = if mode == .Normal {
+        [(1.0f32 - t) * cb[0] + t * cs[0], (1.0f32 - t) * cb[1] + t * cs[1], (1.0f32 - t) * cb[2] + t * cs[2]]
+    } else {
+        let blended = blend.blend(mode, cb, cs)
+        [
+            (1.0f32 - t) * cb[0] + t * ((1.0f32 - ab) * cs[0] + ab * blended[0]),
+            (1.0f32 - t) * cb[1] + t * ((1.0f32 - ab) * cs[1] + ab * blended[1]),
+            (1.0f32 - t) * cb[2] + t * ((1.0f32 - ab) * cs[2] + ab * blended[2]),
+        ]
+    }
+    k.rgba[index] = [unit(cr[0]), unit(cr[1]), unit(cr[2]), unit(ar)]
+    if k.track_own {
+        let old = k.own_alpha[index]
+        k.own_alpha[index] = old + alpha - old * alpha
+    }
+}
+
+/// Las formas de ancho cero que ya usó este hilo.
+pub struct LocalHairlines { priv a: mem.Arena, priv items: mem.List<LocalHairline>, priv slots: Vec<u32> }
+
+@derive(Copy) priv struct LocalHairline { key: exact.HairlineKey, shape: exact.StrokeRef }
+
+pub fn LocalHairlines.new(a: mem.Arena) -> LocalHairlines {
+    LocalHairlines { a, items: mem.List.new(), slots: std.Vec.filled(16, 0u32) }
+}
+
+@overflow(wrap)
+priv fn hair_hash(k: exact.HairlineKey) -> u64 {
+    let h = k.path.id.to_u64() * 0x9E3779B97F4A7C15 + k.style.id.to_u64()
+    for i in 0..4u64 { h = (h ^ k.linear[i]) * 0xBF58476D1CE4E5B9 }
+    h ^ (h >> 31)
+}
+
+priv fn hair_same(a: exact.HairlineKey, b: exact.HairlineKey) -> bool {
+    a.path.id == b.path.id && a.style.id == b.style.id && a.linear[0] == b.linear[0] && a.linear[1] == b.linear[1]
+        && a.linear[2] == b.linear[2] && a.linear[3] == b.linear[3]
+}
+
+pub fn LocalHairlines.find(h: LocalHairlines, key: exact.HairlineKey) -> Option<exact.StrokeRef> from {} needs { mem.Mem } {
+    let mask = h.slots.len() - 1
+    let at = hair_hash(key) & mask
+    loop {
+        let found = h.slots[at]
+        if found == 0 { return .None }
+        let item = h.items.get(found.to_u64() - 1)
+        if hair_same(item.key, key) { return .Some(item.shape) }
+        at = (at + 1) & mask
+    }
+}
+
+pub fn LocalHairlines.add(mut h: LocalHairlines, key: exact.HairlineKey, shape: exact.StrokeRef) needs { mem.Mem } {
+    h.items.push(h.a, LocalHairline { key, shape })
+    let count = h.items.len()
+    if count * 2 > h.slots.len() {
+        h.slots = std.Vec.filled(h.slots.len() * 2, 0u32)
+        for i in 0..count { place_hairline(mut h.slots, h.items.get(i).key, i + 1) }
+    } else {
+        place_hairline(mut h.slots, key, count)
+    }
+}
+
+priv fn place_hairline(mut slots: Vec<u32>, key: exact.HairlineKey, value: u64) {
+    let mask = slots.len() - 1
+    let at = hair_hash(key) & mask
+    while slots[at] != 0 { at = (at + 1) & mask }
+    slots[at] = value.to_u32()
+}

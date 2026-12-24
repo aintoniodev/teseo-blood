@@ -1,0 +1,300 @@
+/// Compilación de la escena reconocida a operaciones en sistemas de nodo (`memo/compile.rs`).
+namespace memo
+
+priv const MAX_DEPTH: u64 = 300
+
+/// Lo que solo se lee al compilar.
+@derive(Copy) pub struct Source { pub a: mem.Arena, pub scene: scene.Scene, pub layout: Layout }
+
+/// Un trazo ya preparado: su trazado y su estilo.
+@derive(Copy) priv struct StrokeKept { path: scene.PathRef, style: scene.StrokeStyle, shape: mem.Held<exact.StrokeRef> }
+@derive(Copy) priv struct FillKept { path: scene.PathRef, shape: mem.Held<exact.FillRef> }
+@derive(Copy) priv struct RectKept { rect: geom.Rect, shape: mem.Held<exact.FillRef> }
+
+@derive(Copy, Eq, Hash) priv struct StrokeKey { path: u32, style: u32 }
+
+/// Lo que se va llenando. Las formas se comparten por contenido: solo ahorra trabajo, no cambia el dibujo.
+pub struct Compiler {
+    priv fills: mem.List<FillKept>
+    /// De trazado a posición en `fills`, y de contenido a la primera con ese resumen.
+    priv fill_of: std.Map<u64, u64>
+    priv fill_like: std.Map<u64, u64>
+    priv strokes: mem.List<StrokeKept>
+    priv stroke_of: std.Map<StrokeKey, u64>
+    priv stroke_like: std.Map<u64, u64>
+    priv rects: mem.List<RectKept>
+    pub masks: mem.List<MaskNode>
+    /// De nodo de la escena a posición en `masks`.
+    priv mask_of: std.Map<u64, u64>
+    /// Máscaras a medio compilar: si se vuelve a ellas, hay un ciclo.
+    priv compiling: std.Set<u64>
+}
+
+pub fn Compiler.new() -> Compiler {
+    Compiler {
+        fills: mem.List.new(), fill_of: std.Map.new(), fill_like: std.Map.new(), strokes: mem.List.new(), stroke_of: std.Map.new()
+        stroke_like: std.Map.new(), rects: mem.List.new(), masks: mem.List.new(), mask_of: std.Map.new(), compiling: std.Set.new()
+    }
+}
+
+@inline @overflow(wrap)
+priv fn stir(h: u64, v: u64) -> u64 { let x = (h ^ v) * 0x9E3779B97F4A7C15; x ^ (x >> 32) }
+
+priv fn path_hash(p: scene.PathRef) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for v in p.verbs { h = stir(h, v.to_u64()) }
+    for q in p.points { h = stir(stir(h, q.x.to_bits()), q.y.to_bits()) }
+    h
+}
+
+/// Mismos segmentos, con la igualdad de los reales: un NaN no es igual a nada.
+pub fn same_path(p: scene.PathRef, q: scene.PathRef) -> bool {
+    if p.verbs.len() != q.verbs.len() || p.points.len() != q.points.len() { return false }
+    for i in 0..p.verbs.len() { if p.verbs[i] != q.verbs[i] { return false } }
+    for i in 0..p.points.len() { if p.points[i].x != q.points[i].x || p.points[i].y != q.points[i].y { return false } }
+    true
+}
+
+priv fn style_hash(st: scene.StrokeStyle, base: u64) -> u64 {
+    let h = stir(stir(stir(base, st.width.to_bits()), st.miter_limit.to_bits()), st.dash_phase.to_bits())
+    for d in st.dash { h = stir(h, d.to_bits()) }
+    h
+}
+
+priv fn Compiler.fill_shape(mut c: Compiler, src: Source, path: scene.PathId) -> Option<mem.Held<exact.FillRef>> needs { mem.Mem, libm.Libm } {
+    if c.fill_of.lookup(path.index()) is .Some(at) { return .Some(c.fills.get(at).shape) }
+    let .Some(data) = src.scene.paths.get(path) else { return .None }
+    let hash = path_hash(data)
+    if c.fill_like.lookup(hash) is .Some(at) {
+        if same_path(c.fills.get(at).path, data) {
+            c.fill_of.insert(path.index(), at)
+            return .Some(c.fills.get(at).shape)
+        }
+    }
+    let shape = src.a.hold(src.a.one(exact.FillShape.new(data.segments()).keep(src.a)))
+    let at = c.fills.len()
+    c.fills.push(src.a, FillKept { path: data, shape })
+    c.fill_of.insert(path.index(), at)
+    c.fill_like.insert(hash, at)
+    .Some(c.fills.get(at).shape)
+}
+
+priv fn Compiler.stroke_shape(mut c: Compiler, src: Source, path: scene.PathId, style: scene.StrokeId) -> Option<mem.Held<exact.StrokeRef>>
+    needs { mem.Mem, libm.Libm }
+{
+    let key = StrokeKey { path: path.id, style: style.id }
+    if c.stroke_of.lookup(key) is .Some(at) { return .Some(c.strokes.get(at).shape) }
+    let .Some(data) = src.scene.paths.get(path) else { return .None }
+    if style.index() >= src.scene.strokes.len() { return .None }
+    let st = src.scene.strokes[style.index()]
+    let hash = style_hash(st, path_hash(data))
+    if c.stroke_like.lookup(hash) is .Some(at) {
+        let kept = c.strokes.get(at)
+        if same_path(kept.path, data) && kept.style == st {
+            c.stroke_of.insert(key, at)
+            return .Some(c.strokes.get(at).shape)
+        }
+    }
+    let diagonal = if data.bbox() is .Some(r) { libm.Libm.hypot(r.width(), r.height()) } else { 0.0 }
+    let .Ok(built) = exact.StrokeShape.new_with_tolerance(data.segments(), st, diagonal * 5e-5) else { return .None }
+    let shape = src.a.hold(src.a.one(built.keep(src.a)))
+    let at = c.strokes.len()
+    c.strokes.push(src.a, StrokeKept { path: data, style: st, shape })
+    c.stroke_of.insert(key, at)
+    c.stroke_like.insert(hash, at)
+    .Some(c.strokes.get(at).shape)
+}
+
+/// La forma de una caja: se compara por bits con las ya hechas, que son pocas.
+priv fn Compiler.rect_shape(mut c: Compiler, a: mem.Arena, r: geom.Rect) -> mem.Held<exact.FillRef> needs { mem.Mem, libm.Libm } {
+    for i in 0..c.rects.len() {
+        let k = c.rects.get(i).rect
+        if k.x0().to_bits() == r.x0().to_bits() && k.y0().to_bits() == r.y0().to_bits() && k.x1().to_bits() == r.x1().to_bits()
+            && k.y1().to_bits() == r.y1().to_bits() { return c.rects.get(i).shape }
+    }
+    let b = scene.PathBuilder.new()
+    b.rect(r)
+    let data = b.finish()
+    c.rects.push(a, RectKept { rect: r, shape: a.hold(a.one(exact.FillShape.new(data.segments()).keep(a))) })
+    c.rects.get(c.rects.len() - 1).shape
+}
+
+/// Añade a `out` la cadena de recortes desde `clip`, llevada por `lift`. `false` si no se puede.
+priv fn Compiler.append_clips(mut c: Compiler, src: Source, clip: Option<scene.ClipId>, lift: geom.Matrix, mut out: mem.List<ClipData>) -> bool
+    needs { mem.Mem, libm.Libm }
+{
+    let current = clip
+    let steps: u64 = 0
+    while current is .Some(id) {
+        if id.index() >= src.scene.clips.len() { return false }
+        let link = src.scene.clips[id.index()]
+        let .Some(shape) = c.fill_shape(src, link.path) else { return false }
+        let .Some(inv) = link.to_node.then(lift).invert() else { return false }
+        out.push(src.a, ClipData { shape: shape.get(), fast: [], rule: link.rule, inv })
+        current = link.parent
+        steps += 1
+        if steps > src.scene.clips.len() { return false }
+    }
+    true
+}
+
+priv fn starting(a: mem.Arena, outer: [ClipData]) -> mem.List<ClipData> needs { mem.Mem } {
+    let out: mem.List<ClipData> = mem.List.new()
+    for x in outer { out.push(a, x) }
+    out
+}
+
+priv fn Compiler.compile_state(mut c: Compiler, src: Source, id: scene.StateId, stroke: bool, lift: geom.Matrix, outer: [ClipData]) -> Option<CompiledState>
+    from {} needs { mem.Mem, libm.Libm }
+{
+    if id.index() >= src.scene.states.len() { return .None }
+    let st = src.scene.states[id.index()]
+    let clips = starting(src.a, outer)
+    if !c.append_clips(src, st.clip, lift, mut clips) { return .None }
+    let mask: Option<MaskUse> = .None
+    if st.soft_mask is .Some(m) {
+        if m.params is .Some(_) { return .None }
+        let .Some(at) = c.get_mask(src, m.node.index()) else { return .None }
+        let .Some(inv) = m.to_node.then(lift).invert() else { return .None }
+        mask = .Some(MaskUse { mask: at, inv })
+    }
+    .Some(CompiledState { clips: clips.view(src.a), blend: st.blend, alpha: if stroke { st.stroke_alpha } else { st.fill_alpha }, mask })
+}
+
+pub fn shade_eval(s: scene.Scene, id: scene.ShadingId, to_node: geom.Matrix, lift: geom.Matrix) -> Option<ShadeEval> {
+    if id.index() >= s.shadings.len() { return .None }
+    let sh = s.shadings[id.index()]
+    let .Some(to_shade) = to_node.then(lift).invert() else { return .None }
+    let to_domain = to_shade
+    match sh.kind {
+        .FunctionBased { matrix, .. } => {
+            let .Some(inv) = matrix.invert() else { return .None }
+            to_domain = to_shade.then(inv)
+        }
+        .LatticeMesh { .. } => return .None
+        _ => {}
+    }
+    .Some(ShadeEval { shading: id.index(), to_shade, to_domain, bbox: sh.bbox })
+}
+
+/// Añade las operaciones de un hijo que no es un grupo, dentro de los recortes `outer`, de su estado y de su caja.
+priv fn Compiler.nested_child(
+    mut c: Compiler, src: Source, child: scene.NodeId, to_node: geom.Matrix, state: scene.StateId, lift: geom.Matrix, outer: [ClipData], depth: u64,
+    mut out: mem.List<CompiledOp>,
+) -> bool needs { mem.Mem, libm.Libm } {
+    let s = src.scene
+    if depth > MAX_DEPTH || state.index() >= s.states.len() { return false }
+    let st = s.states[state.index()]
+    if st.blend != .Normal || st.fill_alpha != 1.0f32 || st.stroke_alpha != 1.0f32 || !(st.soft_mask is .None) { return false }
+    let clips = starting(src.a, outer)
+    if !c.append_clips(src, st.clip, lift, mut clips) { return false }
+    let inner = to_node.then(lift)
+    if child.index() >= s.nodes.len() { return false }
+    if s.nodes[child.index()].bbox is .Some(bbox) {
+        let shape = c.rect_shape(src.a, bbox)
+        let .Some(inv) = inner.invert() else { return false }
+        clips.push(src.a, ClipData { shape: shape.get(), fast: [], rule: .NonZero, inv })
+    }
+    c.compile_ops(src, s.nodes[child.index()].ops, inner, clips.view(src.a), false, depth + 1, mut out)
+}
+
+/// Compila `ops` llevadas por `lift` y las añade a `out`. Los grupos solo se admiten con `allow_group` y sin mover.
+pub fn Compiler.compile_ops(
+    mut c: Compiler, src: Source, ops: [scene.Op], lift: geom.Matrix, outer: [ClipData], allow_group: bool, depth: u64, mut out: mem.List<CompiledOp>,
+) -> bool needs { mem.Mem, libm.Libm } {
+    if depth > MAX_DEPTH { return false }
+    for op in ops { if !c.compile_op(src, op, lift, outer, allow_group, depth, mut out) { return false } }
+    true
+}
+
+pub fn same_matrix(m: geom.Matrix, n: geom.Matrix) -> bool { m.a == n.a && m.b == n.b && m.c == n.c && m.d == n.d && m.e == n.e && m.f == n.f }
+
+priv fn Compiler.compile_op(
+    mut c: Compiler, src: Source, op: scene.Op, lift: geom.Matrix, outer: [ClipData], allow_group: bool, depth: u64, mut out: mem.List<CompiledOp>,
+) -> bool needs { mem.Mem, libm.Libm } {
+    let s = src.scene
+    match op {
+        .Fill { path, to_node, rule, paint, state } => {
+            let .Some(color) = paint_rgb(s, paint) else { return false }
+            let .Some(inv) = s.matrices[to_node.index()].then(lift).invert() else { return false }
+            let .Some(shape) = c.fill_shape(src, path) else { return false }
+            let .Some(st) = c.compile_state(src, state, false, lift, outer) else { return false }
+            out.push(src.a, CompiledOp { kind: .Fill { shape: shape.get(), inv, rule, color }, state: st })
+        }
+        .Stroke { path, to_node, style, paint, state } => {
+            let .Some(color) = paint_rgb(s, paint) else { return false }
+            let .Some(inv) = s.matrices[to_node.index()].then(lift).invert() else { return false }
+            let .Some(shape) = c.stroke_shape(src, path, style) else { return false }
+            let .Some(st) = c.compile_state(src, state, true, lift, outer) else { return false }
+            out.push(src.a, CompiledOp { kind: .Stroke { shape: shape.get(), inv, color }, state: st })
+        }
+        .Shade { shading, to_node, state } => {
+            let .Some(eval) = shade_eval(s, shading, s.matrices[to_node.index()], lift) else { return false }
+            let .Some(st) = c.compile_state(src, state, false, lift, outer) else { return false }
+            out.push(src.a, CompiledOp { kind: .Shade(eval), state: st })
+        }
+        .Child { node, to_node, state } => {
+            if node.index() >= s.nodes.len() { return false }
+            let m = s.matrices[to_node.index()]
+            let child = s.nodes[node.index()]
+            if child.group is .None { return c.nested_child(src, node, m, state, lift, outer, depth, mut out) }
+            if !allow_group || !same_matrix(lift, geom.Matrix.identity()) { return false }
+            let at = src.layout.node_index[node.index()]
+            if at == NOWHERE { return false }
+            let combined = m.then(lift)
+            let .Some(inv) = combined.invert() else { return false }
+            let .Some(bbox) = child.bbox else { return false }
+            let .Some(st) = c.compile_state(src, state, false, lift, outer) else { return false }
+            out.push(src.a, CompiledOp { kind: .Child { child: at, inv, placed: bbox.transform_bbox(combined) }, state: st })
+        }
+        _ => return false
+    }
+    true
+}
+
+/// La máscara que es un único sombreado normal, sin recorte ni otra máscara.
+priv fn simple_mask(s: scene.Scene, node: scene.Node) -> Option<SimpleMask> {
+    if node.ops.len() != 1 { return .None }
+    let .Shade { shading, to_node, state } = node.ops[0] else { return .None }
+    if state.index() >= s.states.len() { return .None }
+    let st = s.states[state.index()]
+    if !(st.clip is .None) || st.blend != .Normal || !(st.soft_mask is .None) || st.fill_alpha <= 0.0f32 { return .None }
+    if to_node.index() >= s.matrices.len() { return .None }
+    let .Some(eval) = shade_eval(s, shading, s.matrices[to_node.index()], geom.Matrix.identity()) else { return .None }
+    .Some(SimpleMask { eval, alpha: st.fill_alpha })
+}
+
+/// Posición en `masks` de la máscara que es el nodo `at`, compilándola la primera vez.
+priv fn Compiler.get_mask(mut c: Compiler, src: Source, at: u64) -> Option<u64> needs { mem.Mem, libm.Libm } {
+    if c.mask_of.lookup(at) is .Some(found) { return .Some(found) }
+    if c.compiling.contains(at) { return .None }
+    c.compiling.insert(at)
+    if at >= src.scene.nodes.len() { return .None }
+    let node = src.scene.nodes[at]
+    let simple = simple_mask(src.scene, node)
+    let ops: mem.List<CompiledOp> = mem.List.new()
+    if simple is .None {
+        if !c.compile_ops(src, node.ops, geom.Matrix.identity(), [], false, 0, mut ops) { return .None }
+    }
+    c.masks.push(src.a, MaskNode { bbox: node.bbox, simple, ops: ops.view(src.a) })
+    c.compiling.remove(at)
+    let found = c.masks.len() - 1
+    c.mask_of.insert(at, found)
+    .Some(found)
+}
+
+/// Compila los nodos del reparto y el tramo de la raíz que los usa. `.None` si algo no se admite.
+pub fn compile_nodes(src: Source) -> Option<NodesPlan> from {} needs { mem.Mem, libm.Libm } {
+    let c = Compiler.new()
+    let nodes: mem.List<NodePlan> = mem.List.new()
+    for i in 0..src.layout.node_ids.len() {
+        let node = src.scene.nodes[src.layout.node_ids[i].index()]
+        let ops: mem.List<CompiledOp> = mem.List.new()
+        if !c.compile_ops(src, node.ops, geom.Matrix.identity(), [], true, 0, mut ops) { return .None }
+        let .Some(bbox) = node.bbox else { return .None }
+        nodes.push(src.a, NodePlan { bbox, ops: ops.view(src.a), texture: src.layout.textures[i] })
+    }
+    let root: mem.List<CompiledOp> = mem.List.new()
+    if !c.compile_ops(src, src.layout.span, geom.Matrix.identity(), [], true, 0, mut root) { return .None }
+    .Some(NodesPlan { nodes: nodes.view(src.a), root_ops: root.view(src.a), masks: c.masks.view(src.a) })
+}

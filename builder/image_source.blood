@@ -1,0 +1,215 @@
+/// Lectura de una imagen con lo que dice su diccionario: directa, comprimida o por el conversor de `image`. Portado de
+/// las imágenes de `src/content/resources.rs`.
+namespace builder
+
+/// Bytes de una imagen RGB que se monta entera en memoria como mucho.
+priv const MAX_IMAGE_BYTES: u64 = 1610612736
+
+/// Tamaño y bits de una imagen que no es una plantilla.
+@derive(Copy) struct ImageHeader { size: (u32, u32), bits: i64 }
+
+priv fn predictor_is_identity(c: image.Ctx, parms: syntax.Dict) -> bool needs { image.Io } fails { error.Error } {
+    let .Some(v) = values.get_optional(c.d, c.a, parms, b"Predictor")? else { return true }
+    v.as_i64() == .Some(1)
+}
+
+/// Componentes de una imagen que se usa tal cual: gris de hasta 8 bits o RGB de 8, sin DCT ni `/Decode`. `.None` si hay
+/// que convertirla.
+priv fn plain_components(c: image.Ctx, dict: syntax.Dict, bits: i64) -> Option<u64> needs { image.Io } fails { error.Error } {
+    let space = values.required(c.d, c.a, dict, b"ColorSpace", "Image /ColorSpace")?
+    let .Name(name) = space else { return .None }
+    let components: u64 = if name == b"DeviceRGB" && bits == 8 { 3 }
+        else if name == b"DeviceGray" && (bits == 1 || bits == 2 || bits == 4 || bits == 8) { 1 }
+        else { return .None }
+    if image.is_dct(c, dict)? { return .None }
+    let plain = try is_identity_decode(c, dict, components)
+    if plain is .Ok(true) { .Some(components) } else { .None }
+}
+
+priv fn is_single_flate_without_predictor(c: image.Ctx, dict: syntax.Dict) -> bool needs { image.Io } fails { error.Error } {
+    let .Some(filter) = values.get_optional(c.d, c.a, dict, b"Filter")? else { return false }
+    match filter {
+        .Name(n) => if n != b"FlateDecode" { return false }
+        .Array(items) => {
+            // Se miran todos antes de contarlos: uno que no se pueda leer es un error.
+            let flate = false
+            for item in items {
+                let .Name(n) = c.d.deref(c.a, item)? else { return false }
+                flate = n == b"FlateDecode"
+            }
+            if items.len() != 1 || !flate { return false }
+        }
+        _ => return false
+    }
+    let .Some(parms) = values.get_optional(c.d, c.a, dict, b"DecodeParms")? else { return true }
+    match parms {
+        .Dict(found) => predictor_is_identity(c, found)?
+        .Array(items) => {
+            if items.len() != 1 { return false }
+            match c.d.deref(c.a, items[0])? {
+                .Null => true
+                .Dict(found) => predictor_is_identity(c, found)?
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Si `/Decode` falta o es el de omisión. En Rust los demás casos son un error que nadie enseña.
+priv fn is_identity_decode(c: image.Ctx, dict: syntax.Dict, components: u64) -> bool needs { image.Io } fails { error.Error } {
+    let .Some(decode) = values.get_optional(c.d, c.a, dict, b"Decode")? else { return true }
+    let .Array(items) = decode else { return false }
+    if items.len() != components * 2 { return false }
+    for i in 0..items.len() {
+        let n = values.as_number(c.d.deref(c.a, items[i])?, "Image /Decode")?
+        let expected = if i % 2 == 0 { 0.0 } else { 1.0 }
+        if n != expected { return false }
+    }
+    true
+}
+
+/// Imagen con máscara propia: las muestras se decodifican ya, nunca al dibujar.
+priv fn masked_data(c: image.Ctx, dict: syntax.Dict, input: image.Input, header: ImageHeader, target: Option<(u32, u32)>, alpha: scene.ImageAlpha, weights: Option<image.Weights>) -> scene.ImageData from {}
+    needs { image.Io } fails { error.Error }
+{
+    let plain = plain_components(c, dict, header.bits)?
+    let whole: Option<u64> = if target is .None { plain } else { .None }
+    let data = if whole is .Some(components) { load_image(c, dict, input, header, components)? }
+        else { image.decode_image(c, dict, input, header.size, header.bits, target, weights)? }
+    let .Rgb(rgb) = data else { fail .Unsupported("Image con máscara sin muestras") }
+    .Masked { rgb: c.a.hold(rgb).get(), alpha: boxed(c.a, alpha).get()[0] }
+}
+
+/// Lee una imagen; con `shrink`, reducida a lo que pide lo que se dibuja.
+fn parse_image_source(c: image.Ctx, dict: syntax.Dict, input: image.Input, shrink: Option<image.Shrink>) -> scene.ImageSource from {}
+    needs { image.Io } fails { error.Error }
+{
+    let header = image_header(c, dict)?
+    let interpolate = image.parse_interpolate(c, dict)?
+    if image.is_jpx(c, dict)? { return image.jpx_picture(c, dict, input, interpolate, shrink)? }
+    let alpha = image.parse_mask(c, dict, input, header.size, header.bits, shrink)?
+    // Un flujo que se descomprime al dibujar no guarda nada ahora.
+    let lazy = alpha is .None && lazy_rgb(c, dict, input, header)?
+    let target: Option<(u32, u32)> = .None
+    if shrink is .Some(s) { if !lazy { target = s.target(header.size) } }
+    let data: mem.List<scene.ImageData> = mem.List.new()
+    if alpha is .Some(own) {
+        let weights: Option<image.Weights> = .None
+        if target is .Some(_) { weights = image.mask_weights(c, dict, input, header.size, header.bits)? }
+        // Antes de fallar se sueltan los pesos.
+        let read = try masked_data(c, dict, input, header, target, own, weights)
+        c.store.release_weights(weights)
+        match read {
+            .Ok(found) => data.push(c.a, found)
+            .Err(e) => fail e
+        }
+    } else {
+        let plain = plain_components(c, dict, header.bits)?
+        let whole: Option<u64> = if target is .None { plain } else { .None }
+        if whole is .Some(components) { data.push(c.a, plain_data(c, dict, input, header, components)?) }
+        else { data.push(c.a, image.decode_image(c, dict, input, header.size, header.bits, target, .None)?) }
+    }
+    let (width, height) = target ?? header.size
+    scene.ImageSource { width, height, interpolate, data: data.get(0) }
+}
+
+fn image_header(c: image.Ctx, dict: syntax.Dict) -> ImageHeader needs { image.Io } fails { error.Error } {
+    if image.is_stencil(c, dict)? { fail .Unsupported("Image /ImageMask") }
+    let size = image.image_size(c, dict)?
+    // En JPX la profundidad la da el fichero y la entrada es opcional (7.4.9).
+    if image.is_jpx(c, dict)? { return ImageHeader { size, bits: 8 } }
+    let .Some(v) = values.get_optional(c.d, c.a, dict, b"BitsPerComponent")? else { fail .Unsupported("Image sin BitsPerComponent") }
+    ImageHeader { size, bits: values.as_integer(v, "BitsPerComponent")? }
+}
+
+/// Si la imagen, sin máscara, se queda comprimida hasta que se dibuje.
+fn lazy_rgb(c: image.Ctx, dict: syntax.Dict, input: image.Input, header: ImageHeader) -> bool needs { image.Io } fails { error.Error } {
+    if plain_components(c, dict, header.bits)? != .Some(3) { return false }
+    is_lazy(c, dict, input)? || large_predictor(c, dict, input, header.size)? is .Some(_)
+}
+
+/// Un flujo de fichero que solo lleva Flate, sin predictor.
+priv fn is_lazy(c: image.Ctx, dict: syntax.Dict, input: image.Input) -> bool needs { image.Io } fails { error.Error } {
+    input is .Stream(_) && is_single_flate_without_predictor(c, dict)?
+}
+
+/// Gris o RGB sin conversión de color. Un flujo RGB que solo lleva Flate se descomprime al dibujar.
+priv fn plain_data(c: image.Ctx, dict: syntax.Dict, input: image.Input, header: ImageHeader, components: u64) -> scene.ImageData from {}
+    needs { image.Io } fails { error.Error }
+{
+    if components == 3 {
+        if input is .Stream(stream) {
+            let predictor = large_predictor(c, dict, input, header.size)?
+            if predictor is .Some(_) { return flate_range(c, stream, predictor)? }
+            if is_lazy(c, dict, input)? { return flate_range(c, stream, .None)? }
+        }
+    }
+    load_image(c, dict, input, header, components)?
+}
+
+/// El flujo se queda en el archivo y lo descomprime quien dibuja.
+fn flate_range(c: image.Ctx, stream: syntax.Stream, predictor: Option<filters.Predictor>) -> scene.ImageData from {} needs { image.Io } fails { error.Error } {
+    // Cifrado, los bytes del archivo no sirven: se quedan los descifrados.
+    if c.d.is_encrypted() {
+        let plain = c.d.raw_stream(c.a, stream)?
+        let whole: [scene.ImageData] = c.a.one(.Flate { source: source.Source.of(c.a, plain), from: 0, to: plain.len(), predictor, cut: scene.Cut.new(c.a) })
+        return c.a.hold(whole).get()[0]
+    }
+    let whole: [scene.ImageData] = c.a.one(.Flate { source: c.d.source(), from: stream.start, to: stream.end, predictor, cut: scene.Cut.new(c.a) })
+    c.a.hold(whole).get()[0]
+}
+
+/// Si la lectura entera acepta una imagen RGB de ese tamaño: con `MAX_IMAGE_BYTES` como mucho.
+priv fn fits_whole(size: (u32, u32)) -> bool {
+    std.u64.saturating_mul(size.0.to_u64() * size.1.to_u64(), 3) <= MAX_IMAGE_BYTES
+}
+
+/// El predictor de una imagen RGB que solo lleva Flate y que la lectura entera, con su tope, rechazaría.
+priv fn large_predictor(c: image.Ctx, dict: syntax.Dict, input: image.Input, size: (u32, u32)) -> Option<filters.Predictor> needs { image.Io } fails { error.Error } {
+    if !(input is .Stream(_)) || fits_whole(size) { return .None }
+    let doc: document.Document = c.d
+    let arena: mem.Arena = c.a
+    let chain = filters.parse(arena, dict, { obj => doc.deref(arena, obj)? })?
+    if chain.len() != 1 || chain[0].name != b"FlateDecode" { return .None }
+    filters.Predictor.parse(chain[0].parms)?
+}
+
+/// Descomprime las muestras y las deja en RGB de 8 bits.
+priv fn load_image(c: image.Ctx, dict: syntax.Dict, input: image.Input, header: ImageHeader, components: u64) -> scene.ImageData from {}
+    needs { image.Io } fails { error.Error }
+{
+    if !fits_whole(header.size) { fail .Invalid("imagen demasiado grande") }
+    let width = header.size.0.to_u64()
+    let height = header.size.1.to_u64()
+    let bits = header.bits.to_u64()
+    let row = (width * components * bits + 7) / 8
+    let decoded = input.samples(c, dict, row * height)?
+    if decoded.len() < row * height {
+        let kind = if components == 3 { "RGB" } else { "gris" }
+        fail .Invalid("imagen $kind truncada")
+    }
+    if components == 3 { return .Rgb(c.store.keep(move decoded)) }
+    let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
+    spread_gray(decoded.view_of(), width, height, row, bits, mut rgb)
+    .Rgb(c.store.keep(move rgb))
+}
+
+/// Muestras de 1, 2, 4 u 8 bits escaladas a 8 y repetidas en los tres canales; cada fila empieza en un byte.
+@overflow(wrap)
+priv fn spread_gray(data: [u8], width: u64, height: u64, row: u64, bits: u64, mut rgb: Vec<u8>) {
+    let max = (1u64 << bits) - 1
+    let to: u64 = 0
+    for y in 0..height {
+        let line = data[y * row..y * row + row]
+        for x in 0..width {
+            let shift = 8 - bits - (x * bits) % 8
+            let value = (line[x * bits / 8].to_u64() >> shift) & max
+            let gray = (value * 255 / max).to_u8()
+            rgb[to] = gray
+            rgb[to + 1] = gray
+            rgb[to + 2] = gray
+            to += 3
+        }
+    }
+}

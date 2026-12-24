@@ -1,0 +1,576 @@
+/// Reconocimiento de la trama (`hatch/mod.rs`, hasta `render`).
+namespace hatch
+
+priv const MAX_PERIOD_PX: f64 = 0.002
+priv const RELATION_LIMIT: f64 = 64.0
+pub const GAP_TOLERANCE: f64 = 0.002
+priv const ANGLE_TOLERANCE: f64 = 1e-9
+priv const FREQUENCY_TOLERANCE: f64 = 1e-12
+/// Sin familia anterior.
+priv const NO_FAMILY: u64 = 18446744073709551615
+
+/// Una línea ya llevada a píxeles.
+@derive(Copy) priv struct LineInfo {
+    dir: geom.Point
+    normal: geom.Point
+    center: f64
+    half: f64
+    g: Option<geom.Point>
+    a_pix: geom.Point
+    phase_cycles: f64
+    ink: f64
+    color: [f64; 3]
+}
+
+/// Lo que se sabe de un patrón de guiones.
+pub struct Dash {
+    /// Sin guiones: trazo continuo.
+    pub solid: bool
+    pub period: f64
+    pub ink: f64
+    pub dashes: u64
+    /// Los tramos pintados del periodo si son varios; vacío si es uno.
+    pub pieces: Vec<Piece>
+}
+
+/// Lo último que se miró. Las líneas de una familia suelen compartir estado y muchas el estilo, y las dos preguntas
+/// dependen solo de su identificador (Rust las repite en cada línea).
+priv struct Seen { style: u32, dash: Dash, state: u32 }
+
+priv struct RawFamily {
+    dir: geom.Point
+    normal: geom.Point
+    g: Option<geom.Point>
+    strips: Vec<Strip>
+    pieces: Vec<Piece>
+    closed: bool
+    /// Sus líneas no comparten la frecuencia de guiones: solo vale el muestreo por centro (`center`), que usa la
+    /// proporción de guion de cada línea.
+    mixed: bool
+}
+
+/// Indica si la raíz solo traza líneas: lo mínimo para intentar reconocer una trama y arrancar ya los hilos.
+pub fn only_strokes(s: scene.Scene) -> bool {
+    if s.root.index() >= s.nodes.len() { return false }
+    let ops = s.nodes[s.root.index()].ops
+    for i in 0..ops.len() {
+        if !(ops[i] is .Stroke { .. }) { return false }
+    }
+    ops.len() != 0
+}
+
+/// Reconoce una trama en la escena. Devuelve `.None` si alguna condición falla.
+pub fn recognize(s: scene.Scene, view: surface.View) -> Option<Hatch> needs { libm.Libm } {
+    if s.root.index() >= s.nodes.len() { return .None }
+    recognize_ops(s, s.nodes[s.root.index()].ops, .None, view)
+}
+
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz que puede ir bajo el recorte `clip` (que quien llama
+/// compone después).
+pub fn recognize_ops(s: scene.Scene, ops: [scene.Op], clip: Option<scene.ClipId>, view: surface.View) -> Option<Hatch> needs { libm.Libm } {
+    if view.width == 0 || view.height == 0 || s.root.index() >= s.nodes.len() { return .None }
+    let root = s.nodes[s.root.index()]
+    if ops.len() == 0 || root.bbox is .Some(_) || root.group is .Some(_) { return .None }
+    let raw: Vec<RawFamily> = Vec.with_capacity(MAX_FAMILIES)
+    let last = NO_FAMILY
+    let seen = Seen { style: NO_STRIP, dash: Dash { solid: true, period: 0.0, ink: 1.0, dashes: 0, pieces: Vec.new() }, state: NO_STRIP }
+    for i in 0..ops.len() {
+        let .Some(line) = parse_line(s, view, ops[i], clip, mut seen) else { return .None }
+        let index = family_index(mut raw, line, last)
+        if index == NO_FAMILY { return .None }
+        last = index
+        if !raw[index].add_line(line, seen.dash.pieces.view_of()) { return .None }
+    }
+    let mixed = false
+    let families: Vec<Family> = Vec.with_capacity(raw.len())
+    for r in move raw {
+        mixed = mixed || r.mixed
+        let .Some(family) = finish_family(move r) else { return .None }
+        families.push(move family)
+    }
+    let center = center_eligible(families)
+    if mixed && !center { return .None }
+    // Sin frecuencia común no hay relación entre las fases que buscar.
+    let relation: Option<Relation> = .None
+    if !mixed {
+        let .Some(found) = detect_relation(families) else { return .None }
+        relation = found.relation
+    }
+    if relation is .Some(r) { apply_relation_shifts(mut families, r.coeff) }
+    let fast = fast_eligible(families, relation, view)
+    .Some(Hatch { width: view.width, height: view.height, subrows: 0, families, relation, fast, center })
+}
+
+/// Los valores de la normal en las cuatro esquinas de la ventana: el menor y el mayor.
+pub fn reach(normal: geom.Point, width: u32, height: u32) -> (f64, f64) {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let xs: [f64; 4] = [0.0, w, w, 0.0]
+    let ys: [f64; 4] = [0.0, 0.0, h, h]
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for i in 0..4u64 {
+        let v = normal.x * xs[i] + normal.y * ys[i]
+        lo = geom.min(lo, v)
+        hi = geom.max(hi, v)
+    }
+    (lo, hi)
+}
+
+/// Indica si la trama cumple las condiciones del camino rápido de franjas.
+priv fn fast_eligible(families: Vec<Family>, relation: Option<Relation>, view: surface.View) -> bool {
+    if families.len() != 3 { return false }
+    let horizontals: u64 = 0
+    for f in 0..3u64 {
+        let nx = families[f].normal.x
+        let ny = families[f].normal.y
+        if nx.abs() < 1e-12 {
+            horizontals += 1
+            if horizontals > 1 || ny.abs() < 0.5 { return false }
+        } else if nx.abs() <= ny.abs() + 1e-9 {
+            return false
+        }
+        let strips = families[f].strips.view_of()
+        let n = strips.len()
+        if n == 0 { return false }
+        let (min_w, max_w) = reach(families[f].normal, view.width, view.height)
+        if strips[0].lo > min_w + 1e-9 || strips[n - 1].hi < max_w - 1e-9 { return false }
+        for i in 1..n {
+            if (strips[i].lo - strips[i - 1].hi).abs() > 1e-6 { return false }
+        }
+        let color = strips[0].color
+        let span = nx.abs() + ny.abs()
+        for i in 0..n {
+            if strips[i].piece_count != 0 { return false }
+            for c in 0..3u64 {
+                if (strips[i].color[c] - color[c]).abs() > 1e-12 { return false }
+            }
+            if strips[i].hi - strips[i].lo <= span + 1e-9 { return false }
+        }
+        let max_step: f64 = 0.0
+        for i in 1..n { max_step = geom.max(max_step, (strips[i].ink - strips[i - 1].ink).abs()) }
+        if max_step > 0.12 { return false }
+    }
+    if horizontals != 1 { return false }
+    if relation is .Some(r) {
+        let rx = r.residual.x.abs()
+        let ry = r.residual.y.abs()
+        if !rx.is_finite() || !ry.is_finite() { return false }
+        let max_span_x: f64 = 0.0
+        for f in 0..3u64 {
+            let nx = families[f].normal.x
+            if nx.abs() < 1e-12 { continue }
+            let strips = families[f].strips.view_of()
+            let spacing: f64 = 0.0
+            for k in 1..2 * strips.len() {
+                spacing = geom.max(spacing, (bound_at(strips, k) - bound_at(strips, k - 1)).abs() / nx.abs())
+            }
+            max_span_x = geom.max(max_span_x, spacing)
+        }
+        let delta_span = rx * max_span_x + ry
+        if !delta_span.is_finite() || delta_span > 4e-3 { return false }
+    }
+    true
+}
+
+/// Los dos extremos de un trazado que es un solo segmento.
+priv fn line_endpoints(s: scene.Scene, path: scene.PathId) -> Option<(geom.Point, geom.Point)> {
+    let .Some(data) = s.paths.get(path) else { return .None }
+    let segments = data.segments()
+    let .Some(first) = segments.next() else { return .None }
+    let .Move(a) = first else { return .None }
+    let .Some(second) = segments.next() else { return .None }
+    let .Line(b) = second else { return .None }
+    if segments.next() is .Some(_) || !finite_point(a) || !finite_point(b) { return .None }
+    .Some((a, b))
+}
+
+/// El estado traza opaco, con la mezcla normal y sin más recorte que el permitido o los que tapan la ventana.
+priv fn plain_state(s: scene.Scene, id: scene.StateId, allowed: Option<scene.ClipId>, view: surface.View) -> bool {
+    if id.index() >= s.states.len() { return false }
+    let st = s.states[id.index()]
+    if st.blend != .Normal || st.stroke_alpha != 1.0f32 || st.soft_mask is .Some(_) { return false }
+    let .Some(clip) = st.clip else { return true }
+    if allowed is .Some(outer) { if outer.id == clip.id { return true } }
+    clip_chain_covers(s, .Some(clip), view)
+}
+
+priv fn parse_line(s: scene.Scene, view: surface.View, op: scene.Op, clip: Option<scene.ClipId>, mut seen: Seen) -> Option<LineInfo> needs { libm.Libm } {
+    let .Stroke { path, to_node, style, paint, state } = op else { return .None }
+    let .Some(ends) = line_endpoints(s, path) else { return .None }
+    let (a, b) = ends
+    if style.index() >= s.strokes.len() { return .None }
+    let st = s.strokes[style.index()]
+    if !st.width.is_finite() || st.width <= 0.0 { return .None }
+    if state.id != seen.state {
+        if !plain_state(s, state, clip, view) { return .None }
+        seen.state = state.id
+    }
+    let .Some(color) = parse_color(s, paint) else { return .None }
+    if style.id != seen.style {
+        let .Some(dash) = reduce_dash(st.dash, st.dash_phase) else { return .None }
+        seen.dash = move dash
+        seen.style = style.id
+    }
+    if to_node.index() >= s.matrices.len() { return .None }
+    let matrix = s.matrices[to_node.index()].then(view.page_to_pixel)
+    let .Some(inverse) = matrix.invert() else { return .None }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length_obj = libm.Libm.hypot(dx, dy)
+    if !length_obj.is_finite() || length_obj <= 0.0 { return .None }
+    let dir_obj = geom.Point.new(dx / length_obj, dy / length_obj)
+    let a_pix = matrix.apply(a)
+    let b_pix = matrix.apply(b)
+    if !finite_point(a_pix) || !finite_point(b_pix) || !segment_covers_view(view, inverse, a, dir_obj, length_obj) { return .None }
+    let q = transpose_mul(inverse, geom.Point.new(-dir_obj.y, dir_obj.x))
+    let q_len = libm.Libm.hypot(q.x, q.y)
+    if !q_len.is_finite() || q_len <= 0.0 { return .None }
+    let half = (st.width * 0.5) / q_len
+    if !half.is_finite() || half < 0.0 { return .None }
+    let .Some(unit) = normalize(matrix.apply_vector(dir_obj)) else { return .None }
+    let dir = canonical_direction(unit)
+    let normal = geom.Point.new(-dir.y, dir.x)
+    let center = normal.x * a_pix.x + normal.y * a_pix.y
+    if seen.dash.solid {
+        return .Some(LineInfo { dir, normal, center, half, g: .None, a_pix, phase_cycles: 0.0, ink: 1.0, color })
+    }
+    let period = seen.dash.period
+    let period_px = period * (libm.Libm.hypot(b_pix.x - a_pix.x, b_pix.y - a_pix.y) / length_obj)
+    if !period_px.is_finite() || period_px <= 0.0 || period_px >= MAX_PERIOD_PX { return .None }
+    let ink = seen.dash.ink
+    if st.cap != .Butt {
+        let width_px = 2.0 * half
+        let extra = match st.cap {
+            .Square => seen.dash.dashes.to_f64() * width_px / period_px
+            .Round => seen.dash.dashes.to_f64() * (std.f64.PI / 4.0) * width_px / period_px
+            .Butt => 0.0
+        }
+        ink = geom.min(ink + extra, 1.0)
+    }
+    let along = transpose_mul(inverse, dir_obj)
+    let g = geom.Point.new(along.x / period, along.y / period)
+    if !finite_point(g) { return .None }
+    .Some(LineInfo { dir, normal, center, half, g: .Some(g), a_pix, phase_cycles: st.dash_phase / period, ink, color })
+}
+
+/// La familia de la línea, que se crea si no está. `NO_FAMILY` si sobra o si vuelve a una familia que ya se dejó: el
+/// orden de pintado tiene que ser por familias enteras.
+priv fn family_index(mut families: Vec<RawFamily>, line: LineInfo, last: u64) -> u64 {
+    let index = NO_FAMILY
+    for i in 0..families.len() {
+        let d = families[i].dir
+        if (d.x * line.dir.y - d.y * line.dir.x).abs() <= ANGLE_TOLERANCE {
+            index = i
+            break
+        }
+    }
+    if index != NO_FAMILY {
+        if families[index].closed { return NO_FAMILY }
+    } else {
+        if families.len() >= MAX_FAMILIES { return NO_FAMILY }
+        index = families.len()
+        families.push(RawFamily { dir: line.dir, normal: line.normal, g: .None, strips: Vec.new(), pieces: Vec.new(), closed: false, mixed: false })
+    }
+    if last != index && last != NO_FAMILY { families[last].closed = true }
+    index
+}
+
+/// Añade la línea a la familia; `pattern` son los tramos de su periodo, si son varios. `false` si la trama ya no se puede
+/// dibujar.
+priv fn RawFamily.add_line(mut f: RawFamily, line: LineInfo, pattern: [Piece]) -> bool needs { libm.Libm } {
+    let start: f64 = 0.0
+    let from = f.pieces.len()
+    let count: u64 = 0
+    if line.g is .Some(original) {
+        let forward = true
+        if f.g is .Some(existing) {
+            forward = original.x * existing.x + original.y * existing.y >= 0.0
+            let sx = if forward { original.x } else { -original.x }
+            let sy = if forward { original.y } else { -original.y }
+            let apart = libm.Libm.hypot(sx - existing.x, sy - existing.y)
+            if apart > FREQUENCY_TOLERANCE * libm.Libm.hypot(existing.x, existing.y) { f.mixed = true }
+        } else {
+            f.g = .Some(original)
+            forward = original.x * original.x + original.y * original.y >= 0.0
+        }
+        let c0 = line.phase_cycles - (line.a_pix.x * original.x + line.a_pix.y * original.y)
+        count = pattern.len()
+        for i in 0..count {
+            let p = pattern[i]
+            f.pieces.push(Piece { start: if forward { turn(-c0 + p.start) } else { turn(c0 - p.start - p.len) }, len: p.len })
+        }
+        start = if count != 0 { f.pieces[from].start } else if forward { turn(-c0) } else { turn(c0 - line.ink) }
+    }
+    // Con frecuencias distintas solo sirve el muestreo por centro, que no admite franjas de menos de un píxel: se sabe
+    // aquí, sin leer el resto.
+    if f.mixed && 2.0 * line.half < MIN_STRIP_WIDTH - GAP_TOLERANCE { return false }
+    f.strips.push(Strip {
+        lo: line.center - line.half, hi: line.center + line.half, start, ink: line.ink, color: line.color, relation_shift: 0.0
+        piece_from: from, piece_count: count.to_u32(), dashed: line.g is .Some(_)
+    })
+    true
+}
+
+/// La clave de `total_cmp`.
+@inline @overflow(wrap)
+priv fn total_key(x: f64) -> i64 {
+    let bits = x.to_bits()
+    (bits ^ ((0 - (bits >> 63)) >> 1)).to_i64()
+}
+
+/// Ordena las franjas y junta los bordes de las contiguas. `.None` si se pisan.
+priv fn finish_family(move raw: RawFamily) -> Option<Family> {
+    let RawFamily { normal, g, strips, pieces, .. } = move raw
+    strips.sort_by_key({ s => total_key(s.lo) })
+    for i in 1..strips.len() {
+        let previous_hi = strips[i - 1].hi
+        let current_lo = strips[i].lo
+        let overlap = previous_hi - current_lo
+        if overlap > GAP_TOLERANCE { return .None }
+        if overlap >= -GAP_TOLERANCE {
+            let middle = 0.5 * (previous_hi + current_lo)
+            strips[i - 1].hi = middle
+            strips[i].lo = middle
+        }
+    }
+    if strips.len() > 2147483647 { return .None }
+    let nx = normal.x
+    .Some(Family { normal, inv_nx: if nx != 0.0 { 1.0 / nx } else { 0.0 }, g, strips, pieces })
+}
+
+/// El desfase de cada franja en la relación entre familias.
+priv fn apply_relation_shifts(mut families: Vec<Family>, coeff: [i8; 3]) {
+    for f in 0..MAX_FAMILIES {
+        for i in 0..families[f].strips.len() {
+            let s = families[f].strips[i]
+            families[f].strips[i].relation_shift = if coeff[f] < 0 { s.ink + s.start } else { -s.start }
+        }
+    }
+}
+
+/// `Result<Option<Relation>, ()>`: `.None` si las fases están relacionadas de un modo que no se sabe dibujar.
+@derive(Copy) pub struct Found { pub relation: Option<Relation> }
+
+pub fn detect_relation(families: Vec<Family>) -> Option<Found> needs { libm.Libm } {
+    for first in 0..families.len() {
+        for second in first + 1..families.len() {
+            let .Some(f) = families[first].g else { continue }
+            let .Some(s) = families[second].g else { continue }
+            for i in 0..49i64 {
+                let a = i / 7 - 3
+                let b = i % 7 - 3
+                if a == 0 && b == 0 { continue }
+                let x = a.to_f64() * f.x + b.to_f64() * s.x
+                let y = a.to_f64() * f.y + b.to_f64() * s.y
+                if libm.Libm.hypot(x, y) < RELATION_LIMIT { return .None }
+            }
+        }
+    }
+    let none = Found { relation: .None }
+    if families.len() != MAX_FAMILIES { return .Some(none) }
+    let .Some(g0) = families[0].g else { return .Some(none) }
+    let .Some(g1) = families[1].g else { return .Some(none) }
+    let .Some(g2) = families[2].g else { return .Some(none) }
+    let found = false
+    let coeff: [i64; 3] = [0, 0, 0]
+    for i in 0..343i64 {
+        let a = i / 49 - 3
+        let b = i / 7 % 7 - 3
+        let c = i % 7 - 3
+        if gcd(gcd(a, b), c) != 1 { continue }
+        let first = if a != 0 { a } else if b != 0 { b } else { c }
+        if first < 0 { continue }
+        let x = a.to_f64() * g0.x + b.to_f64() * g1.x + c.to_f64() * g2.x
+        let y = a.to_f64() * g0.y + b.to_f64() * g1.y + c.to_f64() * g2.y
+        if libm.Libm.hypot(x, y) >= RELATION_LIMIT { continue }
+        if found { return .None }
+        found = true
+        coeff = [a, b, c]
+    }
+    if !found { return .Some(none) }
+    for k in 0..3u64 {
+        if coeff[k] != 1 && coeff[k] != -1 { return .None }
+    }
+    let (a, b, c) = (coeff[0].to_f64(), coeff[1].to_f64(), coeff[2].to_f64())
+    let residual = geom.Point.new(a * g0.x + b * g1.x + c * g2.x, a * g0.y + b * g1.y + c * g2.y)
+    .Some(Found { relation: .Some(Relation { coeff: [coeff[0].to_i8(), coeff[1].to_i8(), coeff[2].to_i8()], residual }) })
+}
+
+priv fn gcd(a: i64, b: i64) -> i64 {
+    let x = if a < 0 { -a } else { a }
+    let y = if b < 0 { -b } else { b }
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+priv fn parse_color(s: scene.Scene, paint: scene.PaintId) -> Option<[f64; 3]> {
+    if paint.index() >= s.paints.len() { return .None }
+    let .Rgb(rgb) = s.paints[paint.index()] else { return .None }
+    let color: [f64; 3] = [0.0; 3]
+    for c in 0..3u64 {
+        let v = rgb[c].to_f64()
+        if !v.is_finite() { return .None }
+        color[c] = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    }
+    .Some(color)
+}
+
+/// Reduce el patrón a su periodo más corto. `.None` si no se puede promediar.
+pub fn reduce_dash(raw: [f64], phase: f64) -> Option<Dash> {
+    let count = raw.len()
+    if count == 0 { return .Some(Dash { solid: true, period: 0.0, ink: 1.0, dashes: 0, pieces: Vec.new() }) }
+    let zeros = true
+    for i in 0..count {
+        if raw[i] < 0.0 || !raw[i].is_finite() { return .None }
+        if raw[i] != 0.0 { zeros = false }
+    }
+    if zeros || !phase.is_finite() { return .None }
+    let length = if count % 2 == 0 { count } else { count * 2 }
+    let period_length = length
+    for divisor in 1..length + 1 {
+        if length % divisor != 0 || (divisor != 1 && divisor % 2 != 0) { continue }
+        let repeats = true
+        for i in divisor..length {
+            if raw[i % count] != raw[i % divisor % count] {
+                repeats = false
+                break
+            }
+        }
+        if repeats {
+            period_length = divisor
+            break
+        }
+    }
+    if period_length == 1 {
+        if raw[0] <= 0.0 { return .None }
+        return .Some(Dash { solid: false, period: 2.0 * raw[0], ink: 0.5, dashes: 1, pieces: Vec.new() })
+    }
+    if period_length == 2 {
+        let on = raw[0]
+        let off = raw[1]
+        if on <= 0.0 || off <= 0.0 { return .None }
+        let period = on + off
+        if !period.is_finite() { return .None }
+        return .Some(Dash { solid: false, period, ink: on / period, dashes: 1, pieces: Vec.new() })
+    }
+    let period: f64 = 0.0
+    let on_total: f64 = 0.0
+    for i in 0..period_length {
+        let v = raw[i % count]
+        if v <= 0.0 { return .None }
+        period += v
+        if i % 2 == 0 { on_total += v }
+    }
+    if !period.is_finite() { return .None }
+    let pieces: Vec<Piece> = Vec.with_capacity(period_length / 2)
+    let cursor: f64 = 0.0
+    for i in 0..period_length / 2 {
+        let on = raw[2 * i % count]
+        let off = raw[(2 * i + 1) % count]
+        pieces.push(Piece { start: cursor / period, len: on / period })
+        cursor += on + off
+    }
+    .Some(Dash { solid: false, period, ink: on_total / period, dashes: period_length / 2, pieces })
+}
+
+/// Los extremos del segmento quedan fuera de la ventana por los dos lados.
+priv fn segment_covers_view(view: surface.View, inverse: geom.Matrix, a: geom.Point, dir: geom.Point, length: f64) -> bool {
+    let w = view.width.to_f64()
+    let h = view.height.to_f64()
+    let corners: [geom.Point; 4] = [geom.Point.new(0.0, 0.0), geom.Point.new(w, 0.0), geom.Point.new(w, h), geom.Point.new(0.0, h)]
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for i in 0..4u64 {
+        let p = inverse.apply(corners[i])
+        let u = (p.x - a.x) * dir.x + (p.y - a.y) * dir.y
+        lo = geom.min(lo, u)
+        hi = geom.max(hi, u)
+    }
+    lo.is_finite() && hi.is_finite() && lo > 0.0 && hi < length
+}
+
+/// Si `clip` y todos sus padres son rectángulos que tapan la ventana entera.
+pub fn clip_chain_covers(s: scene.Scene, clip: Option<scene.ClipId>, view: surface.View) -> bool {
+    let current = clip
+    let w = view.width.to_f64()
+    let h = view.height.to_f64()
+    let corners: [geom.Point; 4] = [geom.Point.new(0.0, 0.0), geom.Point.new(w, 0.0), geom.Point.new(w, h), geom.Point.new(0.0, h)]
+    // Una vuelta de más que recortes hay: con un ciclo no acabaría nunca.
+    for _ in 0..s.clips.len() + 1 {
+        let .Some(id) = current else { return true }
+        if id.index() >= s.clips.len() { return false }
+        let item = s.clips[id.index()]
+        let .Some(rect) = rectangle_bounds(s, item.path) else { return false }
+        let .Some(inverse) = item.to_node.then(view.page_to_pixel).invert() else { return false }
+        for i in 0..4u64 {
+            let p = inverse.apply(corners[i])
+            if !inside_rect(p.x, p.y, rect) { return false }
+        }
+        current = item.parent
+    }
+    current is .None
+}
+
+/// La caja de un trazado que es un rectángulo alineado con los ejes.
+pub fn rectangle_bounds(s: scene.Scene, path: scene.PathId) -> Option<[f64; 4]> {
+    let .Some(data) = s.paths.get(path) else { return .None }
+    let segments = data.segments()
+    let .Some(first) = segments.next() else { return .None }
+    let .Move(p0) = first else { return .None }
+    let points: [geom.Point; 4] = [p0; 4]
+    for i in 1..4u64 {
+        let .Some(segment) = segments.next() else { return .None }
+        let .Line(p) = segment else { return .None }
+        points[i] = p
+    }
+    if segments.next() is .Some(more) {
+        if !(more is .Close) { return .None }
+    }
+    if segments.next() is .Some(_) { return .None }
+    let (min_x, max_x) = (std.f64.INFINITY, -std.f64.INFINITY)
+    let (min_y, max_y) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for i in 0..4u64 {
+        if !finite_point(points[i]) { return .None }
+        min_x = geom.min(min_x, points[i].x)
+        max_x = geom.max(max_x, points[i].x)
+        min_y = geom.min(min_y, points[i].y)
+        max_y = geom.max(max_y, points[i].y)
+    }
+    if !(max_x > min_x && max_y > min_y) { return .None }
+    let eps = 1e-9 * (1.0 + geom.max(max_x.abs(), max_y.abs()))
+    let matched: [bool; 4] = [false; 4]
+    for i in 0..4u64 {
+        let p = points[i]
+        let left = (p.x - min_x).abs() <= eps
+        let low = (p.y - min_y).abs() <= eps
+        if !(left || (p.x - max_x).abs() <= eps) || !(low || (p.y - max_y).abs() <= eps) { return .None }
+        let corner: u64 = (if left { 0 } else { 2 }) + (if low { 0 } else { 1 })
+        if matched[corner] { return .None }
+        matched[corner] = true
+    }
+    .Some([min_x, min_y, max_x, max_y])
+}
+
+priv fn inside_rect(x: f64, y: f64, r: [f64; 4]) -> bool {
+    let eps = 1e-9 * (1.0 + geom.max(r[0].abs(), r[2].abs()))
+    x >= r[0] - eps && x <= r[2] + eps && y >= r[1] - eps && y <= r[3] + eps
+}
+
+priv fn transpose_mul(m: geom.Matrix, v: geom.Point) -> geom.Point { geom.Point.new(m.a * v.x + m.b * v.y, m.c * v.x + m.d * v.y) }
+
+priv fn normalize(v: geom.Point) -> Option<geom.Point> needs { libm.Libm } {
+    let len = libm.Libm.hypot(v.x, v.y)
+    if !len.is_finite() || len <= 0.0 { return .None }
+    .Some(geom.Point.new(v.x / len, v.y / len))
+}
+
+priv fn canonical_direction(d: geom.Point) -> geom.Point {
+    if d.y < 0.0 || (d.y == 0.0 && d.x < 0.0) { geom.Point.new(-d.x, -d.y) } else { d }
+}
+
+priv fn finite_point(p: geom.Point) -> bool { p.x.is_finite() && p.y.is_finite() }

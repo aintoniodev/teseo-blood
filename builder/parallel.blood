@@ -1,0 +1,429 @@
+/// Contenidos de página grandes, interpretados a trozos en varios hilos. Portado de `src/content/parallel/mod.rs`.
+///
+/// El contenido se corta por fronteras que no dependen del número de hilos (`cuts.blood`). Cada trozo se interpreta a la
+/// vez con un constructor propio y un estado inicial supuesto (`spec.blood`). Después, en orden, un trozo vale solo si lo
+/// que supuso encaja bit a bit con cómo acabó el anterior; los que no, se rehacen con el estado de verdad, todos los
+/// seguidos de una vez. Las tablas se unen en `merge.blood`.
+///
+/// Rust rehace cada trozo en una escena suelta y la une al final con los identificadores cambiados. Aquí se rehace
+/// directamente sobre la escena de la página, que da los mismos: un constructor recién puesto solo añade al final.
+namespace builder
+
+/// Los trabajos de los hilos.
+pub shareable extern service Jobs {
+    @c_symbol("builder_chunk_worker") fn chunk() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("builder_shading_worker") fn shading() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("builder_pattern_worker") fn pattern() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("builder_stream_worker") fn stream() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("builder_stream_body") fn stream_body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Contenido desde el que se reparte, y tamaño de cada trozo.
+const PARALLEL_MIN: u64 = 2097152
+const CHUNK_BYTES: u64 = 6291456
+/// Lo que se ejecuta en serie para suponer el estado con que empiezan los trozos.
+priv const PREDICT_BYTES: u64 = 65536
+
+/// Cómo repartir una página, sea cual sea su tamaño. Es para pruebas y comparadores: los hilos son los de `Context.pool`.
+@derive(Copy) pub struct ParallelOptions { pub chunk_bytes: u64 }
+
+/// Cuántos trozos hubo, cuántos valieron a la primera y cuántos se rehicieron.
+@derive(Copy, Eq, Show) pub struct ParallelStats { pub chunks: u64, pub accepted_first: u64, pub redone: u64 }
+
+pub fn ParallelStats.new() -> ParallelStats { ParallelStats { chunks: 0, accepted_first: 0, redone: 0 } }
+
+/// Un trozo interpretado, a la espera de saber si vale.
+struct SpecChunk {
+    scene: Tables
+    ops: Vec<scene.Op>
+    fonts: mem.List<FontDef>
+    loader: mem.Held<pdffonts.Loader>
+    state: mem.Held<gstate.GraphicsState>
+    saved: mem.List<gstate.GraphicsState>
+    path: PathState
+    spec: SpecControl
+    /// El primer trazado, entero, si seguía uno abierto antes.
+    joined: Option<scene.PathBuilder>
+}
+
+/// Lo que cada trozo deja al siguiente. Las fuentes, los patrones, los `q` abiertos y los vértices gastados están en el
+/// constructor de la página.
+struct Session {
+    state: mem.Held<gstate.GraphicsState>
+    path: PathState
+    bx_depth: u32
+    ops: Vec<scene.Op>
+    /// Aceptados y sin unir: se unen antes de rehacer otro, o al final.
+    pending: Vec<SpecChunk>
+    /// Recortes y trazados de la escena y de `pending`.
+    clips: u64
+    paths: u64
+    /// Las fuentes sustituidas se usan hasta el final.
+    loaders: mem.List<pdffonts.Loader>
+    stats: ParallelStats
+    /// Si la escena sigue vacía: aún no se unió ni se rehizo nada.
+    fresh: bool
+    /// En flujo nada se rehace y la arena de cada trozo se cierra al acabar con él: no se guardan ni sus fuentes ni sus `q`,
+    /// que no mira ningún otro trozo, y sus guiones se copian.
+    streaming: bool
+}
+
+@derive(Copy) priv struct ChunkCtx {
+    c: Context
+    resources: syntax.Dict
+    chunks: [Vec<u8>]
+    bounds: [u64]
+    predicted: mem.Held<gstate.GraphicsState>
+    out: [std.sync.Mutex<Vec<SpecChunk>>]
+}
+
+@c_fn("builder_chunk_worker") pub fn chunk_worker(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, Jobs } {
+            let t = par.Task.of(arg)
+            chunk_work(t.context<ChunkCtx>(), t)
+        }
+    }
+    1
+}
+
+priv fn chunk_work(x: ChunkCtx, t: par.Task) needs { Io } {
+    let c = Context { a: x.c.a.on(t.worker), ..x.c }
+    while t.next() is .Some(i) {
+        let got = run_chunk(c, x.resources, x.chunks, x.bounds[i], x.bounds[i + 1], x.predicted)
+        x.out[i].with { mut slot => if got.try_pop() is .Some(one) { slot.push(one) } }
+    }
+}
+
+/// Interpreta `[start, end)` sin saber lo de antes: ninguno o un trozo.
+fn run_chunk(c: Context, resources: syntax.Dict, chunks: [Vec<u8>], start: u64, end: u64, predicted: mem.Held<gstate.GraphicsState>) -> Vec<SpecChunk> needs { Io } {
+    run_chunk_in(c, resources, chunks, start, end, predicted, Tables.new())
+}
+
+/// Como `run_chunk`, sobre unas tablas vacías que ya tienen memoria.
+fn run_chunk_in(c: Context, resources: syntax.Dict, chunks: [Vec<u8>], start: u64, end: u64, predicted: mem.Held<gstate.GraphicsState>, move into: Tables) -> Vec<SpecChunk>
+    needs { Io }
+{
+    let out: Vec<SpecChunk> = []
+    let b = Builder.new(c)
+    b.scene = move into
+    b.spec = SpecControl.new(true)
+    b.ensure_scope(.Page, resources)
+    let exec = Exec.speculative(predicted.get()[0])
+    let done = try b.execute_range(mut exec, chunks, start, end)
+    let cut = match done { .Ok(bad) => bad, .Err(_) => true }
+    let clean = !cut && !b.spec.renounced && b.spec.bt_depth == 0 && exec.operands.len() == 0 && exec.bx_depth == 0
+        && b.patterns.len() == 0 && b.scene.nodes.len() == 1 && b.scene.shadings.len() == 0 && b.scene.images.len() == 0 && b.scene.tilings.len() == 0
+    if !clean {
+        b.loader.get()[0].release()
+        return out
+    }
+    let state = boxed(c.a, exec.state)
+    let Exec { ops, path, .. } = move exec
+    let Builder { scene: made, fonts, loader, saved, spec, .. } = move b
+    out.push(SpecChunk { scene: made, ops, fonts, loader, state, saved, path, spec, joined: .None })
+    out
+}
+
+/// El estado por defecto con la matriz y los espacios de color que hay después del principio del contenido: lo que suele
+/// quedar cuando los `q` se cierran.
+fn predict(c: Context, resources: syntax.Dict, chunks: [Vec<u8>], total: u64) -> mem.Held<gstate.GraphicsState> needs { Io } {
+    let guess = gstate.GraphicsState.new(c.a)
+    let b = Builder.new(c)
+    b.ensure_scope(.Page, resources)
+    let exec = Exec.new(.Page, gstate.GraphicsState.new(c.a), 0)
+    let done = try b.execute_range(mut exec, chunks, 0, std.num.min(PREDICT_BYTES, total))
+    if done is .Ok(_) {
+        let list = b.saved
+        if list.len() == 0 { list.push(c.a, exec.state) }
+        let seen = list.get(0)
+        guess.ctm = seen.ctm
+        guess.fill_space = seen.fill_space
+        guess.stroke_space = seen.stroke_space
+    }
+    b.loader.get()[0].release()
+    boxed(c.a, guess)
+}
+
+/// Con capas, un solo trozo: ninguno sabría si empieza dentro de una oculta. Con una imagen en línea tampoco se corta,
+/// porque sus bytes no se pueden recorrer desde en medio.
+priv fn chunk_step(c: Context, chunks: [Vec<u8>], chunk_bytes: u64, total: u64) -> u64 needs { Io } {
+    if content.may_contain(chunks) { return std.u64.MAX }
+    if gstate.is_declared(c.d, c.a) { return total }
+    std.num.max(chunk_bytes, 1)
+}
+
+/// Interpreta los trozos a la vez; en cada sitio, ninguno o uno.
+priv fn run_chunks(c: Context, resources: syntax.Dict, chunks: [Vec<u8>], bounds: [u64], predicted: mem.Held<gstate.GraphicsState>) -> Vec<Vec<SpecChunk>> needs { Io } {
+    let n = bounds.len() - 1
+    let cells: Vec<std.sync.Mutex<Vec<SpecChunk>>> = Vec.new_linear()
+    for _ in 0..n {
+        let none: Vec<SpecChunk> = []
+        cells.push_linear(std.sync.Mutex.new(move none))
+    }
+    c.pool.each(n, Jobs.chunk(), ChunkCtx { c, resources, chunks, bounds, predicted, out: cells.view_of() })
+    let out: Vec<Vec<SpecChunk>> = Vec.with_capacity(n)
+    for m in move cells { out.push(std.sync.Mutex.into_inner(move m)) }
+    out
+}
+
+/// El contenido de la página, a trozos: deja en la escena lo mismo que Rust con más de un hilo, sean cuantos sean.
+fn Builder.build_parallel(mut b: Builder, page: pages.PageInfo, move chunks: Vec<Vec<u8>>, chunk_bytes: u64) -> ParallelStats needs { Io } fails { error.Error } {
+    let c = context(b.held)
+    b.scene.nodes[0].bbox = .None
+    b.scene.nodes[0].group = page.group
+    let total = total_len(chunks.view_of())
+    if total == 0 { return ParallelStats.new() }
+    let predicted = predict(context(b.held), page.resources, chunks.view_of(), total)
+    let bounds = cut_points(chunks.view_of(), chunk_step(c, chunks.view_of(), chunk_bytes, total))
+    let tries = run_chunks(context(b.held), page.resources, chunks.view_of(), bounds.view_of(), predicted)
+    let s = Session {
+        state: boxed(c.a, gstate.GraphicsState.new(c.a)), path: PathState.new(), bx_depth: 0, ops: [], pending: [], clips: 0, paths: 0
+        loaders: mem.List.new(), stats: ParallelStats { chunks: tries.len(), accepted_first: 0, redone: 0 }
+        fresh: true, streaming: false
+    }
+    for i in 0..tries.len() { if tries[i].len() != 0 { s.loaders.push(c.a, tries[i][0].loader.get()[0]) } }
+    let done = try b.join_chunks(page.resources, chunks.view_of(), bounds.view_of(), mut tries, predicted, mut s)
+    // El contenido ya no hace falta, y las tablas aún están por duplicar.
+    chunks.truncate(0)
+    if done is .Ok(_) {
+        b.merge_pending(mut s)
+        b.scene.nodes[0].ops = std.mem.replace(mut s.ops, [])
+    }
+    for i in 0..s.loaders.len() { s.loaders.get(i).release() }
+    done?
+    s.stats
+}
+
+/// En orden: cada trozo se acepta o se rehace, junto con los siguientes que no se pudieron interpretar.
+priv fn Builder.join_chunks(mut b: Builder, resources: syntax.Dict, chunks: [Vec<u8>], bounds: [u64], mut tries: Vec<Vec<SpecChunk>>, predicted: mem.Held<gstate.GraphicsState>, mut s: Session)
+    needs { Io } fails { error.Error }
+{
+    let n = tries.len()
+    let i: u64 = 0
+    while i < n {
+        if tries[i].try_pop() is .Some(found) {
+            let one = found
+            if b.accept(mut s, mut one, predicted) {
+                s.pending.push(move one)
+                s.stats.accepted_first += 1
+                i += 1
+                continue
+            }
+            one.loader.get()[0].release()
+        }
+        let last = i
+        while last + 1 < n && tries[last + 1].len() == 0 { last += 1 }
+        if last + 1 < n && !range_end_ok(chunks, bounds[i], bounds[last + 1]) { last = n - 1 }
+        s.stats.redone += last - i + 1
+        b.redo(resources, chunks, bounds[i], bounds[last + 1], mut s)?
+        i = last + 1
+    }
+}
+
+/// Ejecuta `[start, end)` con el estado que dejó lo anterior, sobre la escena de la página.
+priv fn Builder.redo(mut b: Builder, resources: syntax.Dict, chunks: [Vec<u8>], start: u64, end: u64, mut s: Session) needs { Io } fails { error.Error } {
+    b.merge_pending(mut s)
+    s.fresh = false
+    s.loaders.push(context(b.held).a, b.loader.get()[0])
+    b.renew()
+    b.ensure_scope(.Page, resources)
+    let exec = Exec.new(.Page, s.state.get()[0], 0)
+    exec.saved = b.saved.len()
+    exec.path = std.mem.replace(mut s.path, PathState.new())
+    exec.bx_depth = s.bx_depth
+    exec.ops = std.mem.replace(mut s.ops, [])
+    if b.execute_range(mut exec, chunks, start, end)? { fail .Invalid("el corte de contenido no es válido al rehacer un trozo") }
+    s.state = boxed(context(b.held).a, exec.state)
+    s.bx_depth = exec.bx_depth
+    s.clips = b.scene.clips.len()
+    s.paths = b.scene.paths.spans.len()
+    let Exec { ops, path, .. } = move exec
+    s.ops = ops
+    s.path = path
+}
+
+/// Como `reset`, conservando lo que un trozo deja al siguiente. La fuente en uso, la caché de nodos y las demás empiezan
+/// de cero: por eso las tablas no dependen de los hilos.
+priv fn Builder.renew(mut b: Builder) needs { pdffonts.Io } {
+    // El cargador anterior lo guarda la sesión, que lo devolverá.
+    b.loader = fresh_loader(context(b.held))
+    let fonts = b.fonts
+    let patterns = b.patterns
+    let saved = b.saved
+    let shadings = std.mem.replace(mut b.read_shadings, ReadShadings.new())
+    let meshes = std.mem.replace(mut b.meshes, gstate.MeshBudget.new())
+    b.reset()
+    b.fonts = fonts
+    b.patterns = patterns
+    b.saved = saved
+    b.read_shadings = shadings
+    b.meshes = meshes
+}
+
+priv fn same_real(a: f64, b: f64) -> bool { a.to_bits() == b.to_bits() }
+
+@inline priv fn off(bits: u32, bit: u32, same: bool) -> bool { bits & bit != 0 && !same }
+
+/// Si los campos heredados que el trozo usó valían lo predicho.
+priv fn used_match(used: u32, state: gstate.GraphicsState, guess: gstate.GraphicsState) -> bool {
+    let bits = used & DEFAULT_CHECK_MASK
+    !(off(bits, INH_FILL_SPACE, state.fill_space == guess.fill_space) || off(bits, INH_STROKE_SPACE, state.stroke_space == guess.stroke_space)
+        || off(bits, INH_CHAR_SPACING, same_real(state.char_spacing, guess.char_spacing)) || off(bits, INH_WORD_SPACING, same_real(state.word_spacing, guess.word_spacing))
+        || off(bits, INH_HORIZONTAL_SCALE, same_real(state.horizontal_scale, guess.horizontal_scale)) || off(bits, INH_LEADING, same_real(state.leading, guess.leading))
+        || off(bits, INH_FONT, state.font == guess.font) || off(bits, INH_FONT_SIZE, same_real(state.font_size, guess.font_size))
+        || off(bits, INH_RENDER_MODE, state.render_mode == guess.render_mode) || off(bits, INH_RISE, same_real(state.rise, guess.rise))
+        || off(bits, INH_TEXT_MATRIX, gstate.matrix_bits(state.text_matrix) == gstate.matrix_bits(guess.text_matrix))
+        || off(bits, INH_TEXT_LINE_MATRIX, gstate.matrix_bits(state.text_line_matrix) == gstate.matrix_bits(guess.text_line_matrix))
+        || off(bits, INH_BLEND, state.blend == guess.blend) || off(bits, INH_FILL_ALPHA, state.fill_alpha.to_bits() == guess.fill_alpha.to_bits())
+        || off(bits, INH_STROKE_ALPHA, state.stroke_alpha.to_bits() == guess.stroke_alpha.to_bits()) || off(bits, INH_SOFT_MASK, state.soft_mask is .None))
+}
+
+priv fn shifted(id: Option<scene.ClipId>, by: u64) -> Option<scene.ClipId> { if id is .Some(c) { .Some(scene.ClipId.of(c.id + by.to_u32())) } else { .None } }
+
+/// El estado de un trozo con lo heredado puesto y sus identificadores ya en la página.
+priv fn completed(a: mem.Arena, held: mem.Held<gstate.GraphicsState>, flags: u32, before: mem.Held<gstate.GraphicsState>, used_ctm: bool, clips: u64, fonts: u64) -> mem.Held<gstate.GraphicsState> needs { mem.Mem } {
+    let s = held.get()[0]
+    let init = before.get()[0]
+    if !used_ctm { s.ctm = init.ctm }
+    if flags & INH_LINE_WIDTH != 0 { s.line_width = init.line_width }
+    if flags & INH_LINE_CAP != 0 { s.line_cap = init.line_cap }
+    if flags & INH_LINE_JOIN != 0 { s.line_join = init.line_join }
+    if flags & INH_MITER_LIMIT != 0 { s.miter_limit = init.miter_limit }
+    if flags & INH_DASH != 0 {
+        s.dash = init.dash
+        s.dash_phase = init.dash_phase
+    }
+    if flags & INH_FILL_SPACE != 0 { s.fill_space = init.fill_space }
+    if flags & INH_FILL_COLOR != 0 { s.fill_color = init.fill_color }
+    if flags & INH_STROKE_SPACE != 0 { s.stroke_space = init.stroke_space }
+    if flags & INH_STROKE_COLOR != 0 { s.stroke_color = init.stroke_color }
+    if flags & INH_CHAR_SPACING != 0 { s.char_spacing = init.char_spacing }
+    if flags & INH_WORD_SPACING != 0 { s.word_spacing = init.word_spacing }
+    if flags & INH_HORIZONTAL_SCALE != 0 { s.horizontal_scale = init.horizontal_scale }
+    if flags & INH_LEADING != 0 { s.leading = init.leading }
+    if flags & INH_FONT != 0 { s.font = init.font }
+    else if s.font is .Some(f) { s.font = .Some(gstate.FontDefId { id: f.id + fonts.to_u32() }) }
+    if flags & INH_FONT_SIZE != 0 { s.font_size = init.font_size }
+    if flags & INH_RENDER_MODE != 0 { s.render_mode = init.render_mode }
+    if flags & INH_RISE != 0 { s.rise = init.rise }
+    if flags & INH_TEXT_MATRIX != 0 { s.text_matrix = init.text_matrix }
+    if flags & INH_TEXT_LINE_MATRIX != 0 { s.text_line_matrix = init.text_line_matrix }
+    if flags & INH_BLEND != 0 { s.blend = init.blend }
+    if flags & INH_FILL_ALPHA != 0 { s.fill_alpha = init.fill_alpha }
+    if flags & INH_STROKE_ALPHA != 0 { s.stroke_alpha = init.stroke_alpha }
+    if flags & INH_SOFT_MASK != 0 { s.soft_mask = init.soft_mask }
+    s.clip = if flags & INH_CLIP != 0 { init.clip } else { shifted(s.clip, clips) }
+    boxed(a, s)
+}
+
+/// Si el trozo encaja con cómo acabó lo anterior. No cambia nada.
+priv fn fits(s: Session, one: SpecChunk, predicted: mem.Held<gstate.GraphicsState>) -> bool needs { mem.Mem } {
+    let state = s.state.get()[0]
+    let guess = predicted.get()[0]
+    if s.bx_depth != 0 { return false }
+    if one.spec.used_ctm && gstate.matrix_bits(state.ctm) != gstate.matrix_bits(guess.ctm) { return false }
+    if !used_match(one.spec.used_default, state, guess) { return false }
+    if (one.spec.used_nz && s.path.pending_nonzero) || (one.spec.used_eo && s.path.pending_evenodd) { return false }
+    if one.spec.fill_paint is .Some(_) && !(state.fill_color is .Rgb(_)) { return false }
+    if one.spec.stroke_paint is .Some(_) && !(state.stroke_color is .Rgb(_)) { return false }
+    if !s.path.has_path {
+        if one.spec.requires_open || one.spec.clip_before_path { return false }
+        // Sin trazado abierto, el que quedó a medias tiene que haber empezado por sí mismo.
+        return !(one.spec.resets == 0 && one.path.builder.verbs.len() != 0 && (one.spec.current_sym is .Some(_) || one.spec.subpath_sym is .Some(_)))
+    }
+    if one.spec.first_path is .Some(_) && !can_fix(s.path, one.spec.first_fixups.view_of()) { return false }
+    if one.spec.resets != 0 { return true }
+    if !can_fix(s.path, one.spec.fixups.view_of()) { return false }
+    if one.path.builder.verbs.len() == 0 { return true }
+    !((one.spec.current_sym is .Some(.Current) && s.path.current is .None) || (one.spec.current_sym is .Some(.Subpath) && s.path.subpath_start is .None)
+        || (one.spec.subpath_sym is .Some(_) && s.path.subpath_start is .None))
+}
+
+priv fn can_fix(open: PathState, fixups: [PathFixup]) -> bool {
+    for f in fixups { if prior_point(open.current, open.subpath_start, f.source) is .None { return false } }
+    true
+}
+
+priv fn prior_point(current: Option<geom.Point>, subpath: Option<geom.Point>, which: PriorPoint) -> Option<geom.Point> { match which { .Current => current, .Subpath => subpath } }
+
+/// Añade a `open` lo que construyó el trozo, que empezó sin saber dónde estaba.
+priv fn extend_open(mut open: scene.PathBuilder, close: bool, verbs: [u8], points: [geom.Point], fixups: [PathFixup], current: Option<geom.Point>, subpath: Option<geom.Point>) {
+    if close && (open.verbs.len() == 0 || open.verbs[open.verbs.len() - 1] != 3) { open.verbs.push(3) }
+    let fixed: Vec<geom.Point> = Vec.with_capacity(points.len())
+    for p in points { fixed.push(p) }
+    for f in fixups { if prior_point(current, subpath, f.source) is .Some(p) { fixed[f.index] = p } }
+    scene.append_path(mut open.verbs, mut open.points, verbs, fixed.view_of())
+}
+
+/// Si vale, completa lo heredado del trozo y pasa la sesión a cómo acaba él. Si no, no toca la sesión.
+fn Builder.accept(mut b: Builder, mut s: Session, mut one: SpecChunk, predicted: mem.Held<gstate.GraphicsState>) -> bool needs { mem.Mem } {
+    if !fits(s, one, predicted) { return false }
+    let a = context(b.held).a
+    let before = s.state
+    let open = s.path.has_path
+    let prior_ctm = s.path.ctm.clone()
+    let current = s.path.current
+    let subpath = s.path.subpath_start
+    one.complete_tables(before, open, prior_ctm, s.clips, s.paths)
+    if open { if one.spec.first_path is .Some(first) {
+        // El trazado abierto se lleva dentro el primero del trozo; el trozo ya puso el suyo al acabarlo.
+        let whole = std.mem.replace(mut s.path.builder, scene.PathBuilder.new())
+        let span = one.scene.paths.spans[first.index()]
+        extend_open(mut whole, one.spec.first_close, one.scene.paths.verbs[span.verbs_from..span.verbs_to], one.scene.paths.points[span.points_from..span.points_to]
+            one.spec.first_fixups.view_of(), current, subpath)
+        one.joined = .Some(whole)
+    } }
+    s.clips += one.scene.clips.len()
+    s.paths += one.scene.paths.spans.len()
+    let left = std.mem.replace(mut one.path, PathState.new())
+    if one.spec.resets > 0 { s.path = left } else { s.path.continue_with(move left, one.spec, open, current, subpath) }
+    let fonts = b.fonts.len()
+    let clips = s.clips - one.scene.clips.len()
+    s.state = completed(a, one.state, one.spec.flags, before, one.spec.used_ctm, clips, fonts)
+    if s.streaming {
+        let state = s.state.get()[0]
+        if one.spec.flags & INH_DASH == 0 && state.dash.len() != 0 {
+            state.dash = a.dup(state.dash)
+            s.state = boxed(a, state)
+        }
+        return true
+    }
+    for i in 0..one.saved.len() {
+        b.saved.push(a, completed(a, boxed(a, one.saved.get(i)), one.spec.saved_flags[i], before, one.spec.used_ctm, clips, fonts).get()[0])
+    }
+    for i in 0..one.fonts.len() {
+        let def = one.fonts.get(i)
+        // La identidad de una fuente es su posición en la página: la del trozo la tendría otra.
+        if def.key != 0 { def.key = b.fonts.len() + 1 }
+        b.fonts.push(a, def)
+    }
+    true
+}
+
+/// El trozo no llegó a acabar ningún trazado: el que hay sigue abierto, con lo que él añadió.
+priv fn PathState.continue_with(mut p: PathState, move left: PathState, spec: SpecControl, open: bool, current: Option<geom.Point>, subpath: Option<geom.Point>) {
+    let added = left.builder.verbs.len() != 0
+    // Uno nuevo no hereda el recorte pendiente.
+    let nz = spec.nz_override ?? (if !open && added { false } else { p.pending_nonzero })
+    let eo = spec.eo_override ?? (if !open && added { false } else { p.pending_evenodd })
+    if !added {
+        if spec.leading_close && open {
+            p.builder.close()
+            p.current = subpath
+        }
+    } else if open {
+        extend_open(mut p.builder, spec.leading_close, left.builder.verbs.view_of(), left.builder.points.view_of(), spec.fixups.view_of(), current, subpath)
+        p.current = if spec.current_sym is .Some(which) { prior_point(current, subpath, which) } else { left.current }
+        p.subpath_start = if spec.subpath_sym is .Some(which) { prior_point(current, subpath, which) } else { left.subpath_start }
+    } else {
+        let PathState { builder: made, current: at, subpath_start: from, .. } = move left
+        p.builder = made
+        p.has_path = true
+        p.ctm = spec.local_path_ctm.clone()
+        p.current = at
+        p.subpath_start = from
+    }
+    p.pending_nonzero = nz
+    p.pending_evenodd = eo
+}

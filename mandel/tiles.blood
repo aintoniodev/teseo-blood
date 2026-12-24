@@ -1,0 +1,275 @@
+/// Reparto Mariani–Silver por niveles para el negro del conjunto (`mandelbrot/tiles.rs`).
+///
+/// Cada M_N (los c que no escapan en N iteraciones) tiene complemento conexo, así que si todo el borde de un rectángulo
+/// está en M_N, el interior también. El nivel 0 calcula todos los píxeles de una rejilla de paso `LEVELS[0]`; cada nivel
+/// siguiente toma las celdas de la rejilla anterior: si todos los centros de su borde son negros, rellena el interior de
+/// negro sin iterar; si no, calcula las líneas de la rejilla más fina dentro de la celda. El último nivel tiene paso 1 y
+/// calcula lo que quede. Los puntos que escapan se calculan siempre uno a uno. Cada decisión depende solo de valores de
+/// píxel, que no dependen del reparto, así que la imagen es la misma con cualquier número de hilos.
+///
+/// En Rust la barrera entre niveles es `steps.rs`; aquí cada nivel es una región del pool y su `join` es la barrera.
+namespace mandel
+
+/// Pasos de las rejillas, de la más gruesa a la más fina (la última, 1). Con más niveles (16, 4, 1 o 32, 8, 2, 1) el
+/// cálculo total no baja de forma medible y cada nivel añade una barrera entre hilos.
+priv const LEVELS: [u64; 2] = [8, 1]
+/// Contadores con color precalculado.
+priv const COLOR_TABLE: u32 = 2048
+/// Filas por trozo en el pase de color.
+priv const COLOR_ROWS: u64 = 8
+
+priv const UNKNOWN: u32 = 0
+priv const WHITE: u32 = 1
+priv const BLACK: u32 = 2
+priv const ESCAPED: u32 = 3
+
+/// Lo que ven los trabajadores de un nivel: bits corrientes.
+@derive(Copy) pub struct Grid {
+    pub params: RenderParams
+    pub cells: [std.sync.Atomic<u32>]
+    pub width: u64
+    pub height: u64
+    /// Trabajos repartidos de la región en curso.
+    pub cursor: [std.sync.Atomic<u64>]
+}
+
+priv fn on_line(v: u64, step: u64, last: u64) -> bool { v % step == 0 || v == last }
+
+@inline priv fn Grid.get(g: Grid, x: u64, y: u64) -> u32 { g.cells[y * g.width + x].load(.Relaxed) }
+
+@inline priv fn Grid.set(g: Grid, pos: u64, value: u32) { g.cells[pos].store(value, .Relaxed) }
+
+/// Apunta el resultado del punto de etiqueta `tag`.
+@inline @overflow(wrap)
+pub fn Grid.store(g: Grid, tag: u32, outcome: Outcome) {
+    let value = match outcome {
+        .Black => BLACK
+        .Escaped(n) => ESCAPED + n
+    }
+    g.set(tag.to_u64(), value)
+}
+
+/// Lo apuntado en una celda, si es un punto ya resuelto.
+pub fn Grid.outcome(g: Grid, at: u64) -> Option<Outcome> {
+    let v = g.cells[at].load(.Relaxed)
+    if v == BLACK { .Some(.Black) } else if v >= ESCAPED { .Some(.Escaped(v - ESCAPED)) } else { .None }
+}
+
+/// Clasifica el píxel: fuera del dominio es blanco y dentro de la cardioide o del disco de periodo 2, negro; si no, lo
+/// encola.
+@inline(always)
+priv fn Grid.classify(g: Grid, x: u64, y: u64, mut queue: Vec<Point>, mut pre: Prepass) {
+    let m = g.params.to_domain
+    let d = g.params.domain
+    let fx = x.to_f64() + 0.5
+    let fy = y.to_f64() + 0.5
+    let cx = m.a * fx + m.c * fy + m.e
+    let cy = m.b * fx + m.d * fy + m.f
+    let pos = y * g.width + x
+    let inside = cx >= d[0] && cx <= d[1] && cy >= d[2] && cy <= d[3]
+    if !inside {
+        g.set(pos, WHITE)
+    } else if in_main_components(cx, cy) {
+        g.set(pos, BLACK)
+    } else {
+        pre.push(Point.new(pos.to_u32(), cx, cy), mut queue, g)
+    }
+}
+
+/// Columnas de celdas de la rejilla de paso `step`.
+priv fn Grid.across(g: Grid, step: u64) -> u64 { std.num.max(par.parts(g.width - 1, step), 1) }
+
+/// Filas de celdas de la rejilla de paso `step`.
+priv fn Grid.down(g: Grid, step: u64) -> u64 { std.num.max(par.parts(g.height - 1, step), 1) }
+
+priv fn Grid.items(g: Grid, level: u64) -> u64 {
+    if level == 0 { par.parts(g.height, LEVELS[0]) } else { g.down(LEVELS[level - 1]) }
+}
+
+/// Encola los puntos del trabajo `item` del nivel `level`: en el nivel 0, una franja de filas; en los demás, una fila de
+/// celdas de la rejilla anterior.
+pub fn Grid.generate(g: Grid, level: u64, item: u64, mut queue: Vec<Point>) {
+    let pre = Prepass.new(g.params.threshold)
+    g.generate_into(level, item, mut queue, mut pre)
+    pre.flush(mut queue, g)
+}
+
+priv fn Grid.generate_into(g: Grid, level: u64, item: u64, mut queue: Vec<Point>, mut pre: Prepass) {
+    let w_last = g.width - 1
+    let h_last = g.height - 1
+    if level == 0 {
+        let step = LEVELS[0]
+        let y_end = std.num.min((item + 1) * step, g.height)
+        for y in item * step..y_end {
+            let full = on_line(y, step, h_last)
+            for x in 0..g.width {
+                if full || on_line(x, step, w_last) { g.classify(x, y, mut queue, mut pre) }
+            }
+        }
+        return
+    }
+    let parent = LEVELS[level - 1]
+    let across = g.across(parent)
+    for index in item * across..(item + 1) * across {
+        g.refine_tile(level, parent, index, across, mut queue, mut pre)
+    }
+}
+
+/// Rellena de negro la celda `index` de la rejilla de paso `parent` si todo su borde es negro; si no, encola los puntos
+/// de la rejilla del nivel dentro de ella.
+priv fn Grid.refine_tile(g: Grid, level: u64, parent: u64, index: u64, across: u64, mut queue: Vec<Point>, mut pre: Prepass) {
+    let x0 = (index % across) * parent
+    let y0 = (index / across) * parent
+    let x1 = std.num.min(x0 + parent, g.width - 1)
+    let y1 = std.num.min(y0 + parent, g.height - 1)
+    if x1 < x0 + 2 || y1 < y0 + 2 || g.get(x0 + 1, y0 + 1) != UNKNOWN { return }
+    if g.border_is_black(x0, x1, y0, y1) {
+        for y in y0 + 1..y1 {
+            for x in x0 + 1..x1 { g.set(y * g.width + x, BLACK) }
+        }
+        return
+    }
+    let step = LEVELS[level]
+    let w_last = g.width - 1
+    let h_last = g.height - 1
+    for y in y0 + 1..y1 {
+        let full = step == 1 || on_line(y, step, h_last)
+        for x in x0 + 1..x1 {
+            if full || on_line(x, step, w_last) { g.classify(x, y, mut queue, mut pre) }
+        }
+    }
+}
+
+priv fn Grid.border_is_black(g: Grid, x0: u64, x1: u64, y0: u64, y1: u64) -> bool {
+    for x in x0..x1 + 1 {
+        if g.get(x, y0) != BLACK || g.get(x, y1) != BLACK { return false }
+    }
+    for y in y0 + 1..y1 {
+        if g.get(x0, y) != BLACK || g.get(x1, y) != BLACK { return false }
+    }
+    true
+}
+
+/// Los puntos de un nivel, en un hilo.
+priv fn work(g: Grid, level: u64) {
+    let lanes = Lanes.new(g.params.threshold)
+    let feed = Feed.new(level, g.items(level))
+    lanes.run(mut feed, g)
+}
+
+@derive(Copy) priv struct LevelJob { g: Grid, level: u64 }
+
+@derive(Copy) priv struct ColorJob { g: Grid, table: [u32], paper: paper.Paper, out: std.ffi.MutPtr<u64> }
+
+/// Los trabajos que se reparten.
+pub shareable extern service Jobs {
+    @c_symbol("mandel_level") fn level() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("mandel_color") fn color() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+@c_fn("mandel_level") pub fn level_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let job = t.context<LevelJob>()
+        work(job.g, job.level)
+    }
+    1
+}
+
+@c_fn("mandel_color") pub fn color_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let job = t.context<ColorJob>()
+        loop {
+            let index = job.g.cursor[0].fetch_add(1, .Relaxed)
+            if index * COLOR_ROWS >= job.g.height { break }
+            color_rows(job, index * COLOR_ROWS)
+        }
+    }
+    1
+}
+
+/// Colorea `COLOR_ROWS` filas desde `first_row`. Cada fila tiene sus propios bytes y la toma un solo hilo.
+priv fn color_rows(job: ColorJob, first_row: u64) needs { std.Unsafe } {
+    let g = job.g
+    let start = first_row * g.width
+    let end = std.num.min(first_row + COLOR_ROWS, g.height) * g.width
+    // Papel liso (la página pura es blanca): el color es una constante.
+    let flat = job.paper.uniform_bytes()
+    let white: [u8; 3] = if flat is .Some(c) { c } else { [0, 0, 0] }
+    let uniform = flat is .Some(_)
+    // De ocho en ocho píxeles, que son tres palabras: `start` es múltiplo de `COLOR_ROWS`, así que van alineadas.
+    let table = job.table
+    let cells = g.cells
+    let flat_word = packed(white)
+    let at = start
+    while at + 8 <= end {
+        let c: [u64; 8] = [0; 8]
+        let block = cells[at..at + 8]
+        for k in 0..8u64 {
+            let v = block[k].load(.Relaxed)
+            c[k] = if v >= ESCAPED {
+                let n = v - ESCAPED
+                if n.to_u64() < table.len() { table[n.to_u64()].to_u64() } else { packed(color_from_count(n, g.params)).to_u64() }
+            } else if v == WHITE {
+                if uniform { flat_word.to_u64() } else { packed(job.paper.bytes(at + k)).to_u64() }
+            } else {
+                0
+            }
+        }
+        job.out.byte_add(at * 3).write(c[0] | (c[1] << 24) | (c[2] << 48))
+        job.out.byte_add(at * 3 + 8).write((c[2] >> 16) | (c[3] << 8) | (c[4] << 32) | (c[5] << 56))
+        job.out.byte_add(at * 3 + 16).write((c[5] >> 8) | (c[6] << 16) | (c[7] << 40))
+        at += 8
+    }
+    let bytes = std.ffi.MutPtr.from_raw<u8>(job.out.raw())
+    while at < end {
+        let color = color_at(job, at, uniform, white)
+        for ch in 0..3u64 { bytes.write_at(at * 3 + ch, color[ch]) }
+        at += 1
+    }
+}
+
+/// Un color en los tres bytes bajos, en el orden de la memoria.
+@inline(always)
+priv fn packed(c: [u8; 3]) -> u32 { c[0].to_u32() | (c[1].to_u32() << 8) | (c[2].to_u32() << 16) }
+
+/// El color del píxel `at`, para los que no llegan a un grupo de ocho.
+priv fn color_at(job: ColorJob, at: u64, uniform: bool, white: [u8; 3]) -> [u8; 3] {
+    let v = job.g.cells[at].load(.Relaxed)
+    if v >= ESCAPED {
+        color_from_count(v - ESCAPED, job.g.params)
+    } else if v == WHITE {
+        if uniform { white } else { job.paper.bytes(at) }
+    } else {
+        [0, 0, 0]
+    }
+}
+
+/// Dibuja en `rgb` (`ancho * alto * 3`) la imagen de la función reconocida. El resultado es el mismo con cualquier
+/// número de hilos.
+pub fn render_into(pool: par.Pool, a: mem.Arena, params: RenderParams, mut rgb: Vec<u8>, sheet: paper.Paper)
+    needs { mem.Mem, par.Par, Jobs }
+{
+    let width = params.width
+    let height = params.height
+    if width == 0 || height == 0 { return }
+    assert rgb.len() == width * height * 3
+    let cells: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(width * height)
+    for _ in 0..width * height { cells.push(std.sync.Atomic.new(UNKNOWN)) }
+    let cursor: Vec<std.sync.Atomic<u64>> = Vec.new()
+    cursor.push(std.sync.Atomic.new(0u64))
+    let next = cursor.view_of()
+    let g = Grid { params, cells: cells.view_of(), width, height, cursor: next }
+    let threads = std.num.max(std.num.min(pool.threads(), height), 1)
+    for level in 0..2u64 {
+        next[0].store(0, .Relaxed)
+        pool.share(std.num.min(threads, g.items(level)), Jobs.level(), LevelJob { g, level })
+    }
+    let limit = std.num.min(params.threshold, COLOR_TABLE)
+    let table: Vec<u32> = Vec.with_capacity(limit.to_u64())
+    for n in 0..limit { table.push(packed(color_from_count(n, params))) }
+    next[0].store(0, .Relaxed)
+    let out = std.ffi.MutPtr.from_raw<u64>(mem.address(a, rgb.view_of()))
+    pool.share(std.num.min(threads, par.parts(height, COLOR_ROWS)), Jobs.color(), ColorJob { g, table: table.view_of(), paper: sheet, out })
+}

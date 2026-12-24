@@ -1,0 +1,166 @@
+/// El programa entero (`run` de `src/bin/teseo.rs`). `host.c` llama a `teseo_run`; es una biblioteca porque solo así
+/// se contiene un trap.
+namespace teseo
+
+pub shareable extern service Traps {
+    fn last_code() -> i32 = "blood_last_trap_code";
+}
+
+priv bundle Root = { Page, pages.Open, std.sys.Env, PageJobs, Traps }
+
+priv struct Opened { d: document.Document, tree: pages.PageTree }
+
+/// Abre el documento y su árbol de páginas en `keep`, en el orden de Rust: `rouse` entre uno y otro.
+priv fn open_book(pool: par.Pool, fl: inflate.Flate, keep: mem.Arena, path: [u8]) -> Opened from {} needs { Root } fails { error.Error } {
+    let held: [document.Document] = keep.one(document.Document.open_on(keep, fl, path)?)
+    // Tras abrir un archivo grande los hilos duermen; que ya giren cuando llegue la primera región.
+    pool.rouse()
+    let tree: [pages.PageTree] = keep.one(pages.PageTree.open(held[0], keep, pool)?)
+    Opened { d: held[0], tree: tree[0] }
+}
+
+priv fn panic_text() -> str needs { Traps } {
+    let code = Traps.last_code()
+    if code == 0 { "pánico desconocido" } else { "pánico: trampa $code de Blood" }
+}
+
+/// Cada vez que se abre de nuevo se quedan sin soltar las arenas de antes (unas pocas de 32 GiB de direcciones de las
+/// unas 4000 que caben): pasado este tope se sigue con el último documento abierto.
+priv const MAX_REOPENS: u32 = 200
+
+/// Las páginas pedidas. Devuelve cuántas fallaron.
+priv fn draw_all(run: Run, path: [u8], first: Book, wanted: [u32], keep: mem.Arena) -> u32 needs { Root } {
+    let pool = run.tools.pool
+    let failed: [Atomic<u64>] = keep.zeroed(1)
+    let book = first
+    let broken = false
+    let reopens: u32 = 0
+    let failures: u32 = 0
+    for k in 0..wanted.len() {
+        let n = wanted[k]
+        if broken && reopens < MAX_REOPENS {
+            reopens += 1
+            // Lo de antes se abandona con sus cerrojos: el documento se abre de nuevo.
+            try {
+                let again = mem.Arena.open()
+                let opened = open_book(pool, run.tools.fl, again, path)?
+                book = Book { d: opened.d, tree: opened.tree, fonts: builder.Fonts.open(again) }
+                broken = false
+            } catch { e => {
+                emit_error("pagina", .Some(n), e.text())
+                failures += 1
+                continue
+            } }
+        }
+        failed[0].store(0, .Relaxed)
+        if !pool.guard(PageJobs.page(), Job { run, book, number: n, failed }) {
+            emit_error("pagina", .Some(n), panic_text())
+            failures += 1
+            broken = true
+        } else if failed[0].load(.Acquire) != 0 {
+            failures += 1
+        }
+    }
+    failures
+}
+
+priv fn run_pages(args: Args, tools: fastr.Tools, keep: mem.Arena) -> u8 needs { Root } {
+    let pool = tools.pool
+    let options = if args.exact { surface.Options.exact(args.samples, args.seed) } else { surface.Options.new() }
+    let path = keep.dup(args.file.view_of())
+    // Solo lo que no lee el documento va antes del reloj (ADR 0010).
+    let kit = warm_up(tools, keep, args.side)
+    let run = Run { tools, options, side: args.side, prefix: keep.dup(args.prefix.view_of()), kit }
+    // La arena del documento y las fuentes, que Rust crea cuando le hacen falta, no lo leen: van también antes.
+    let book_keep = mem.Arena.open()
+    let fonts = builder.Fonts.open(book_keep)
+    let probe = diag.Probe.start(pool)
+    let start = std.perf.now_ns()
+    try {
+        let opened = open_book(pool, tools.fl, book_keep, path)?
+        // La primera página llega ya: se espera aquí, dentro de «abrir», a que los hilos que se durmieron mientras se
+        // abría vuelvan a girar.
+        let _ = pool.rouse_and_wait()
+        let s = seconds_since(start)
+        let _ = cli.emit(open_line(s, opened.tree.len(), probe.finish(pool)))
+        let book = Book { d: opened.d, tree: opened.tree, fonts }
+        let failures = draw_all(run, path, book, args.pages.view_of(), keep)
+        return if failures == 0 { 0 } else { 1 }
+    } catch { e => emit_error("abrir", .None, e.text()) }
+    1
+}
+
+priv fn run_args(raw: [std.bytes.Bytes]) -> u8 needs { Root } {
+    let env_exact = if std.sys.Env.var_bytes("TESEO_MODE") is .Some(v) { is_exact_mode(v.view_of()) } else { false }
+    match parse_args(raw, env_exact) {
+        .Err(message) => {
+            let line: [u8] = message
+            cli.complain(line)
+            2
+        }
+        .Ok(args) => with_tools(args)
+    }
+}
+
+/// Lo que dura tanto como el proceso: los hilos, los búferes de inflar y la letra de reserva. Nada se cierra: el proceso
+/// acaba aquí y el sistema lo recoge antes.
+priv fn with_tools(args: Args) -> u8 needs { Root } {
+    emit_motor()
+    let pool = par.Pool.open()
+    let keep = mem.Arena.open()
+    let builtin: Option<font.Builtin> = .Some(font.Builtin.load(keep) catch { _ => return 101 })
+    let engine = inflate.Engine.open(pool)
+    let code = run_pages(args, fastr.Tools { pool, fl: engine.flate(), builtin, gpu: !gpu.disabled() }, keep)
+    engine.close()
+    pool.close()
+    keep.close()
+    code
+}
+
+priv fn c_string(at: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(at)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        let c = p.read_at(i)
+        if c == 0 { break }
+        out.push_byte(c)
+        i += 1
+    }
+    out
+}
+
+priv fn arguments(argc: u64, argv: u64) -> Vec<std.bytes.Bytes> needs { std.Unsafe } {
+    let list = std.ffi.Ptr.from_raw<u64>(argv)
+    let raw: Vec<std.bytes.Bytes> = []
+    for i in 1..argc { raw.push(c_string(list.read_at(i))) }
+    raw
+}
+
+priv fn start(raw: [std.bytes.Bytes]) -> u8 needs { Root } {
+    // `std::env::args` entra en pánico con un argumento que no es UTF-8.
+    for x in raw {
+        if !cli.is_utf8(x.view_of()) {
+            let line: [u8] = "argumento que no es UTF-8"
+            cli.complain(line)
+            return 101
+        }
+    }
+    run_args(raw)
+}
+
+/// Devuelve el código de salida más 256. Si algo falla con un trap fuera de una página, la biblioteca devuelve 0 y
+/// `host.c` sale con 101, como el pánico de Rust.
+@export("teseo_run") pub fn teseo_run(argc: u64, argv: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide {
+            mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host,
+            pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs,
+            density.Jobs, shrink.Jobs, hatch.Jobs, dots.Heap, directo.Jobs, flujo.Jobs, diag.Sys, cli.Out, ppm.Sys, PageJobs, Traps
+        } {
+            let raw = arguments(argc, argv)
+            return 256 + start(raw.view_of()).to_u64()
+        }
+    }
+    0
+}

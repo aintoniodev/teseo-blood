@@ -1,0 +1,239 @@
+/// Lo que se lee por adelantado en varios hilos: los sombreados de la página y sus patrones de mosaico. Portado de
+/// `src/content/prefetch.rs` y de `prefetch_shadings` de `src/content/builder.rs`.
+///
+/// Solo acelera: lo que no se entienda se deja, y su error saldrá cuando el contenido lo use, si lo usa. Los
+/// identificadores se asignan entonces, así que las tablas son las mismas.
+///
+/// Rust descomprime los patrones mientras aún recorre su grafo. Aquí se recorre primero y se reparte después.
+namespace builder
+
+/// Tamaño del archivo desde el que se adelantan los sombreados.
+const SHADINGS_MIN_FILE: u64 = 1048576
+/// Un flujo de sombreado así de grande ya se infla en paralelo por dentro: se leen de dos en dos.
+priv const LARGE_SHADING: u64 = 8388608
+priv const LARGE_AT_ONCE: u64 = 2
+
+/// Contenido por debajo del que se adelantan los patrones.
+const PATTERNS_MAX_CONTENT: u64 = 1048576
+priv const PATTERNS_MIN: u64 = 8
+priv const PATTERN_WORKERS: u64 = 4
+/// Desde cuántos patrones, o cuántos bytes comprimidos, se reparten.
+priv const PATTERNS_PARALLEL: u64 = 32
+priv const PATTERN_BYTES_PARALLEL: u64 = 1048576
+/// Lo que se retiene como mucho, por patrón y en total.
+priv const PATTERN_LIMIT: u64 = 16777216
+priv const PATTERNS_TOTAL_LIMIT: u64 = 134217728
+
+/// Los sombreados leídos, por su referencia.
+struct ReadShadings { at: std.Map<syntax.ObjRef, u64>, all: mem.List<shading.Shading> }
+
+fn ReadShadings.new() -> ReadShadings { ReadShadings { at: std.Map.new(), all: mem.List.new() } }
+
+/// Los patrones leídos: su cabecera y su contenido, que se entrega una vez.
+struct ReadPatterns { at: std.Map<syntax.ObjRef, u64>, headers: mem.List<PatternHeader>, contents: Vec<Option<Vec<u8>>> }
+
+fn ReadPatterns.new() -> ReadPatterns { ReadPatterns { at: std.Map.new(), headers: mem.List.new(), contents: [] } }
+
+/// El contenido de un patrón, si está y no se ha entregado.
+fn ReadPatterns.take(mut r: ReadPatterns, reference: syntax.ObjRef) -> Option<Vec<u8>> {
+    let .Some(at) = r.at.lookup(reference) else { return .None }
+    std.mem.replace(mut r.contents[at], .None)
+}
+
+@derive(Copy) priv struct ShadingCtx { c: Context, objects: [syntax.Obj], first: u64, out: mem.Cache<shading.Shading> }
+
+@c_fn("builder_shading_worker") pub fn shading_worker(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, Jobs } {
+            let t = par.Task.of(arg)
+            shading_work(t.context<ShadingCtx>(), t)
+        }
+    }
+    1
+}
+
+priv fn shading_work(x: ShadingCtx, t: par.Task) needs { Io } {
+    let a = x.c.a.on(t.worker)
+    while t.next() is .Some(i) {
+        let got = try shading.Shading.parse(x.c.d, a, x.objects[x.first + i])
+        if got is .Ok(found) { let _ = x.out.put(a, x.first + i, found) }
+    }
+}
+
+/// El objeto al que lleva `value`, si se puede leer.
+priv fn object_of(c: Context, value: syntax.Obj) -> Option<mem.Held<syntax.Obj>> needs { document.Io } {
+    let got = try c.d.deref(c.a, value)
+    match move got { .Ok(object) => .Some(boxed(c.a, object)), .Err(_) => .None }
+}
+
+priv fn stream_len(c: Context, value: syntax.Obj) -> u64 needs { document.Io } {
+    let .Some(held) = object_of(c, value) else { return 0 }
+    let .Stream(stream) = held.get()[0] else { return 0 }
+    let raw = try c.d.raw_stream(c.a, stream[0])
+    if raw is .Ok(bytes) { bytes.len() } else { 0 }
+}
+
+/// Las referencias de una clase de recursos de la página, sin repetir.
+priv fn page_references(held: mem.Held<Context>, dict: syntax.Dict) -> mem.List<syntax.Obj> needs { mem.Mem } {
+    let out: mem.List<syntax.Obj> = mem.List.new()
+    let seen: std.Map<syntax.ObjRef, u64> = std.Map.new()
+    let a = context(held).a
+    for e in dict.entries {
+        let .Ref(r) = e.value else { continue }
+        if seen.contains(r) { continue }
+        seen.insert(r, 0)
+        out.push(a, .Ref(r))
+    }
+    out
+}
+
+/// Lee a la vez los sombreados que nombra la página.
+fn Builder.prefetch_shadings(mut b: Builder) needs { Io } {
+    let got = try category_dict(b.held, b.scope_dicts, b.scope_at(.Page), b"Shading")
+    let .Ok(.Some(dict)) = got else { return }
+    let found = page_references(b.held, dict)
+    let c = context(b.held)
+    // Los pequeños delante y los grandes detrás. Cada retícula puede llenar ella sola el tope: con muchas, de una en una.
+    let small: mem.List<syntax.Obj> = mem.List.new()
+    let large: mem.List<syntax.Obj> = mem.List.new()
+    let lattices: u64 = 0
+    for i in 0..found.len() {
+        let value = found.get(i)
+        if gstate.is_lattice(c.d, c.a, value) {
+            lattices += 1
+            if lattices > LARGE_AT_ONCE { continue }
+        }
+        if stream_len(c, value) >= LARGE_SHADING { large.push(c.a, value) } else { small.push(c.a, value) }
+    }
+    let few = small.len()
+    for i in 0..large.len() { small.push(c.a, large.get(i)) }
+    let n = small.len()
+    if n == 0 { return }
+    let objects = small.view(c.a)
+    let out: mem.Cache<shading.Shading> = c.a.cache(n)
+    c.pool.each(few, Jobs.shading(), ShadingCtx { c, objects, first: 0, out })
+    let from = few
+    while from < n {
+        let count = std.num.min(n - from, LARGE_AT_ONCE)
+        c.pool.each(count, Jobs.shading(), ShadingCtx { c, objects, first: from, out })
+        from += count
+    }
+    for i in 0..n {
+        let .Some(one) = out.get(i) else { continue }
+        let .Ref(r) = small.get(i) else { continue }
+        b.read_shadings.at.insert(r, b.read_shadings.all.len())
+        b.read_shadings.all.push(c.a, one)
+    }
+}
+
+/// El sombreado de `raw`, si se adelantó.
+fn read_shading(at: Option<u64>, all: mem.List<shading.Shading>) -> Option<shading.Shading> from {} needs { mem.Mem } { if at is .Some(i) { .Some(all.get(i)) } else { .None } }
+
+@derive(Copy) priv struct FoundPattern { reference: syntax.ObjRef, stream: syntax.Stream }
+
+/// Los nombres de `/Pattern` de unos recursos, a la pila. Falla si no es un diccionario.
+priv fn push_patterns(c: Context, resources: syntax.Dict, mut pending: Vec<syntax.ObjRef>) -> bool needs { document.Io } {
+    let .Some(raw) = resources.get(b"Pattern") else { return true }
+    let .Some(held) = object_of(c, raw) else { return false }
+    let .Dict(dict) = held.get()[0] else { return false }
+    for e in dict.entries { if e.value is .Ref(r) { pending.push(r) } }
+    true
+}
+
+/// Todos los patrones de mosaico a los que llegan los recursos de la página. Falso si alguno no lo es o no se lee.
+priv fn walk_patterns(c: Context, resources: syntax.Dict, mut found: mem.List<FoundPattern>) -> bool needs { document.Io } {
+    let pending: Vec<syntax.ObjRef> = []
+    if !push_patterns(c, resources, mut pending) { return false }
+    let seen: std.Map<syntax.ObjRef, u64> = std.Map.new()
+    while pending.len() != 0 {
+        let reference = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        if seen.contains(reference) { continue }
+        seen.insert(reference, 0)
+        let .Some(held) = object_of(c, .Ref(reference)) else { return false }
+        let .Stream(stream) = held.get()[0] else { return false }
+        let dict = stream[0].dict
+        let .Some(kind) = dict.get(b"PatternType") else { return false }
+        let .Some(number) = object_of(c, kind) else { return false }
+        let .Int(n) = number.get()[0] else { return false }
+        if n != 1 { return false }
+        if dict.get(b"Resources") is .Some(raw) {
+            let .Some(own) = object_of(c, raw) else { return false }
+            let .Dict(inner) = own.get()[0] else { return false }
+            if !push_patterns(c, inner, mut pending) { return false }
+        }
+        found.push(c.a, FoundPattern { reference, stream: stream[0] })
+    }
+    true
+}
+
+@derive(Copy) priv struct PatternCtx {
+    c: Context
+    found: [FoundPattern]
+    /// El siguiente sin repartir, y los bytes retenidos.
+    next: [Atomic<u64>]
+    headers: mem.Cache<PatternHeader>
+    out: [std.sync.Mutex<Vec<Vec<u8>>>]
+}
+
+@c_fn("builder_pattern_worker") pub fn pattern_worker(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, Jobs } {
+            let t = par.Task.of(arg)
+            pattern_work(t.context<PatternCtx>(), t.worker)
+        }
+    }
+    1
+}
+
+priv fn pattern_work(x: PatternCtx, worker: u64) needs { Io } {
+    let a = x.c.a.on(worker)
+    loop {
+        let i = x.next[0].fetch_add(1, .Relaxed)
+        if i >= x.found.len() { return }
+        if x.next[1].load(.Relaxed) > PATTERNS_TOTAL_LIMIT { return }
+        let one = x.found[i]
+        let got = try x.c.d.stream_data_capped(a, one.stream, filters.Cap.strict(PATTERN_LIMIT))
+        let .Ok(data) = move got else { return }
+        let _ = x.next[1].fetch_add(data.len(), .Relaxed)
+        let header = try parse_tiling_header(x.c.d, a, one.reference, one.stream)
+        let .Ok(found) = header else { return }
+        let ready: Vec<Vec<u8>> = []
+        ready.push(move data)
+        x.out[i].with { mut slot => if ready.try_pop() is .Some(bytes) { slot.push(bytes) } }
+        // La cabecera, al final: dice que el patrón está entero.
+        let _ = x.headers.put(a, i, found)
+    }
+}
+
+/// Lee a la vez los patrones de la página, si son bastantes y se entienden todos.
+fn Builder.prefetch_patterns(mut b: Builder, resources: syntax.Dict) needs { Io } {
+    if resources.get(b"Pattern") is .None { return }
+    let c = context(b.held)
+    let list: mem.List<FoundPattern> = mem.List.new()
+    if !walk_patterns(context(b.held), resources, mut list) { return }
+    let n = list.len()
+    if n < PATTERNS_MIN { return }
+    let found = list.view(c.a)
+    let bytes: u64 = 0
+    for one in found { bytes += std.u64.saturating_sub(one.stream.end, one.stream.start) }
+    let cells: Vec<std.sync.Mutex<Vec<Vec<u8>>>> = Vec.new_linear()
+    for _ in 0..n {
+        let none: Vec<Vec<u8>> = []
+        cells.push_linear(std.sync.Mutex.new(move none))
+    }
+    let headers: mem.Cache<PatternHeader> = c.a.cache(n)
+    let threads = if n >= PATTERNS_PARALLEL || bytes >= PATTERN_BYTES_PARALLEL { std.num.min(c.pool.threads(), PATTERN_WORKERS) } else { 1 }
+    c.pool.share(threads, Jobs.pattern(), PatternCtx { c, found, next: c.a.zeroed(2), headers, out: cells.view_of() })
+    let read = ReadPatterns.new()
+    for m in move cells {
+        let one = std.sync.Mutex.into_inner(move m)
+        read.contents.push(one.try_pop())
+    }
+    for i in 0..n {
+        let .Some(header) = headers.get(i) else { return }
+        read.at.insert(found[i].reference, i)
+        read.headers.push(c.a, header)
+    }
+    b.read_patterns = read
+}

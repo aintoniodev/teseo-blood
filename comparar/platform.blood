@@ -1,0 +1,509 @@
+/// `comparar platform CASOS`: una línea por caso, con la apertura y lectura de archivos, las regiones paralelas, el
+/// diagnóstico, el recuento de núcleos, las cuentas del ajuste del despertar y las pausas, y un estrés con ellas. Cada
+/// caso es una línea de campos separados por tabuladores. `bench` y `spin` miden tiempos y no se comparan.
+namespace comparar
+
+/// Los trabajos que reparte este modo.
+pub shareable extern service PlatformJobs {
+    @c_symbol("platform_build") fn build() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("platform_chunk") fn chunk() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("platform_outer") fn outer() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("platform_inner") fn inner() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("platform_add") fn add() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("platform_mark") fn mark() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("platform_pipe") fn pipe() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("platform_nothing") fn nothing() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+@overflow(wrap)
+priv fn plat_mix(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }
+priv const PLAT_SEED: u64 = 14695981039346656037
+
+priv fn plat_hash(data: [u8]) -> u64 {
+    let h = PLAT_SEED
+    for b in data { h = plat_mix(h, b.to_u64()) }
+    h
+}
+
+@overflow(wrap)
+priv fn plat_value(i: u64) -> u64 { i * i % 97 + i * 2654435761 }
+
+/// Construye en la arena y publica por índice.
+@derive(Copy) pub struct Build { a: mem.Arena, out: mem.Cache<[u64]> }
+
+@c_fn("platform_build") pub fn platform_build(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { mem.Sys } {
+        let t = par.Task.of(arg)
+        let c = t.context<Build>()
+        let a = c.a.on(t.worker)
+        while t.next() is .Some(i) {
+            let v: Vec<u64> = [plat_value(i), i]
+            let _ = c.out.put(a, i, a.keep(move v))
+        }
+    } }
+    1
+}
+
+@derive(Copy) pub struct Chunks { len: u64, size: u64, sums: [Atomic<u64>] }
+
+priv fn plat_sum_of(len: u64, size: u64, i: u64) -> u64 {
+    let (from, to) = par.part(len, size, i)
+    let h = plat_mix(plat_mix(PLAT_SEED, from), to)
+    for k in from..to { h = plat_mix(h, plat_value(k)) }
+    h
+}
+
+@c_fn("platform_chunk") pub fn platform_chunk(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let c = t.context<Chunks>()
+        while t.next() is .Some(i) { c.sums[i].store(plat_sum_of(c.len, c.size, i), .Relaxed) }
+    }
+    1
+}
+
+@derive(Copy) pub struct Nest { inner: u64, total: [Atomic<u64>] }
+
+@c_fn("platform_outer") pub fn platform_outer(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { par.Threads, par.Indirect, PlatformJobs } {
+        let t = par.Task.of(arg)
+        let c = t.context<Nest>()
+        while t.next() is .Some(_) { t.pool.each(c.inner, PlatformJobs.inner(), c) }
+    } }
+    1
+}
+
+@c_fn("platform_inner") pub fn platform_inner(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let c = t.context<Nest>()
+        while t.next() is .Some(i) { let _ = c.total[0].fetch_add(i + 1, .Relaxed) }
+    }
+    1
+}
+
+priv fn plat_number(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { n = n * 10 + (b - '0').to_u64() }
+    n
+}
+
+priv fn plat_open_case(mut o: std.bytes.Bytes, a: mem.Arena, f: [[u8]]) needs { source.Io } fails { error.Error } {
+    let s = source.Source.open(a, f[1])?
+    defer s.close()
+    if f[0] == b"open" {
+        o.push_str("len ${s.len()} ${plat_hash(s.bytes)}")
+    } else if f[0] == b"read" {
+        plat_read(mut o, s, plat_number(f[2]), plat_number(f[3]))?
+    } else if f[0] == b"advise" {
+        s.advise(plat_advice(plat_number(f[2])), plat_number(f[3]), plat_number(f[4]))?
+        o.push_str("ok")
+    } else {
+        s.release(plat_number(f[2]), plat_number(f[3]))
+        s.read_ahead()
+        o.push_str("${plat_hash(s.bytes)} ${s.offset_of(s.bytes) ?? 0}")
+    }
+}
+
+priv fn plat_read(mut o: std.bytes.Bytes, s: source.Source, offset: u64, len: u64) needs { source.Sys } fails { error.Error } {
+    let out: Vec<u8> = std.Vec.filled(len, 0)
+    let n = s.read_at(offset, mut out)?
+    o.push_str("$n ${plat_hash(out[0..n])}")
+}
+
+priv fn plat_advice(k: u64) -> source.Advice {
+    match k { 0 => .Sequential, 1 => .Random, 2 => .WillNeed, _ => .DontNeed }
+}
+
+priv fn plat_owned_case(mut o: std.bytes.Bytes, a: mem.Arena, f: [[u8]], move data: Vec<u8>) needs { source.Io } {
+    let s = source.Source.owned(a, move data)
+    try { plat_read(mut o, s, plat_number(f[2]), plat_number(f[3]))? } catch { e => failure(mut o, e) }
+    o.push_str("; ")
+    try { s.advise(plat_advice(plat_number(f[2]) % 4), plat_number(f[4]), plat_number(f[5]))?; o.push_str("ok") } catch { e => failure(mut o, e) }
+    s.release(plat_number(f[4]), plat_number(f[5]))
+    o.push_str(" ${plat_hash(s.bytes)}")
+}
+
+priv fn plat_parallel_case(mut o: std.bytes.Bytes, a: mem.Arena, pool: par.Pool, f: [[u8]]) needs { par.Par, mem.Sys, PlatformJobs, std.tasks.Tasks } {
+    if f[0] == b"map" {
+        let n = plat_number(f[1])
+        let pure = par.map(pool, n) { i => plat_value(i) }
+        let h = PLAT_SEED
+        for x in pure { h = plat_mix(h, x) }
+        let c = Build { a, out: a.cache(n) }
+        pool.each(n, PlatformJobs.build(), c)
+        let g = PLAT_SEED
+        for i in 0..n {
+            let .Some(v) = c.out.get(i) else { assert false; break }
+            assert v[1] == i
+            g = plat_mix(g, v[0])
+        }
+        o.push_str("$h $g")
+    } else if f[0] == b"chunks" {
+        let len = plat_number(f[1])
+        let size = plat_number(f[2])
+        let n = par.parts(len, size)
+        let pure = par.map(pool, n) { i => plat_sum_of(len, size, i) }
+        let h = PLAT_SEED
+        for x in pure { h = plat_mix(h, x) }
+        let sums = std.Vec.zeroed_atomic_u64(n)
+        pool.each(n, PlatformJobs.chunk(), Chunks { len, size, sums })
+        o.push_str("$n $h ${plat_fold(sums)}")
+    } else {
+        let total = std.Vec.zeroed_atomic_u64(1)
+        pool.each(plat_number(f[1]), PlatformJobs.outer(), Nest { inner: plat_number(f[2]), total })
+        o.push_str("${plat_fold(total)}")
+    }
+}
+
+priv fn plat_fold(v: [std.sync.Atomic<u64>]) -> u64 {
+    if v.len() == 1 { return v[0].load(.Relaxed) }
+    let h = PLAT_SEED
+    for i in 0..v.len() { h = plat_mix(h, v[i].load(.Relaxed)) }
+    h
+}
+
+/// Los hilos y los nombres de los campos, en orden; los valores cambian de una vez a otra.
+priv fn plat_probe_case(mut o: std.bytes.Bytes, pool: par.Pool) needs { diag.Sys, std.Unsafe } {
+    let text = diag.Probe.start(pool).finish(pool)
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '"' {
+            let j = i + 1
+            while b[j] != '"' { j += 1 }
+            o.push_byte(' ')
+            o.push_bytes(b[i + 1..j])
+            if b[i + 1..j] == b"hilos" {
+                o.push_byte('=')
+                let k = j + 2
+                while b[k] != ',' { o.push_byte(b[k]); k += 1 }
+            }
+            i = j + 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+// El recuento de núcleos.
+
+priv fn plat_hex(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() / 2 {
+        let hi = s[2 * i]
+        let lo = s[2 * i + 1]
+        let h = if hi >= 'a' { hi - 'a' + 10 } else { hi - '0' }
+        let l = if lo >= 'a' { lo - 'a' + 10 } else { lo - '0' }
+        out.push(h * 16 + l)
+    }
+    out
+}
+
+/// `cpus AFINIDAD EN_LÍNEA (RUTA CLASE DATOS)*`, con la ruta y los datos en hexadecimal.
+priv fn plat_cpus_case(mut o: std.bytes.Bytes, a: mem.Arena, f: [[u8]]) needs { mem.Mem, par.Threads } {
+    let count = (f.len() - 3) / 3
+    let files: Vec<par.FakeFile> = []
+    for i in 0..count {
+        let path = a.keep(plat_hex(f[3 + 3 * i]))
+        let data = a.keep(plat_hex(f[5 + 3 * i]))
+        files.push(par.FakeFile { path, kind: plat_number(f[4 + 3 * i]), data })
+    }
+    let quota = par.cgroup_quota(par.Files { real: false, fake: files.view_of() })
+    let affinity: Option<u64> = if f[1] == b"x" { .None } else { .Some(plat_number(f[1])) }
+    let online: i64 = if f[2] == b"-1" { -1 } else { plat_number(f[2]).to_i64() }
+    o.push_str("$quota ${par.parallelism(std.num.max(quota, 1), affinity, online)}")
+}
+
+// El ajuste del despertar.
+
+priv fn plat_parts(s: [u8], sep: u8) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i == s.len() || s[i] == sep {
+            out.push(plat_number(s[from..i]))
+            from = i + 1
+        }
+    }
+    out
+}
+
+/// `tune OP*`: `l,NS` aprender, `c,NS` calibrar, `p,AHORA` expulsión, `b,AHORA` presupuesto, `r,AHORA` rouse,
+/// `s,EMPIEZA,AHORA,PRESUPUESTO,ROUSABLE` si deja de girar.
+priv fn plat_tune_case(mut o: std.bytes.Bytes, f: [[u8]]) needs { par.Threads, std.Unsafe } {
+    let tu = par.Tuning.new(4)
+    for i in 1..f.len() {
+        let op = f[i]
+        let n = plat_parts(op[2..op.len()], ',')
+        if op[0] == 'l' {
+            tu.learn_wake(n[0])
+            o.push_str("${tu.wake_cost_ns()};")
+        } else if op[0] == 'c' {
+            tu.apply_calibration(n[0])
+            o.push_str("${tu.wake_cost_ns()},${tu.measured_ns() / 1000};")
+        } else if op[0] == 'p' {
+            tu.note_preemption(n[0])
+            o.push_str("${plat_bit(tu.congested(n[0]))};")
+        } else if op[0] == 'b' {
+            o.push_str("${tu.budget_at(n[0])},${plat_bit(tu.congested(n[0]))};")
+        } else if op[0] == 'r' {
+            tu.set_roused(n[0])
+            o.push_str("r;")
+        } else {
+            o.push_str("${plat_bit(tu.spin_over(n[0], n[1], n[2], n[3] != 0))};")
+        }
+    }
+    tu.close()
+}
+
+priv fn plat_bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// `median N*`: la mediana de las muestras de la calibración y lo que se gira con ese coste.
+priv fn plat_median_case(mut o: std.bytes.Bytes, f: [[u8]]) {
+    let samples: Vec<u64> = []
+    for i in 1..f.len() { samples.push(plat_number(f[i])) }
+    match par.median_sample(move samples) {
+        .Some(n) => o.push_str("$n ${par.budget_for(n)}"),
+        .None => o.push_str("-"),
+    }
+}
+
+/// `pause SEMILLA HILO VECES`: lo que hace el hilo que llega HILO-ésimo, y en qué cruces habría un fallo.
+priv fn plat_pause_case(mut o: std.bytes.Bytes, f: [[u8]]) {
+    let seed = plat_number(f[1])
+    let state = par.thread_state(seed, plat_number(f[2]))
+    for i in 0..plat_number(f[3]) {
+        state = par.next_state(state)
+        let (kind, n) = par.pause_action(par.mix(state))
+        o.push_str("$kind:$n ")
+        if par.panics_at(seed, i) { o.push_str("!$i ") }
+    }
+}
+
+// El estrés.
+
+@derive(Copy) pub struct PlatSum { total: [Atomic<u64>] }
+
+@c_fn("platform_add") pub fn platform_add(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let c = t.context<PlatSum>()
+        while t.next() is .Some(i) { let _ = c.total[0].fetch_add(i + 1, .Relaxed) }
+    }
+    1
+}
+
+@derive(Copy) pub struct PlatMarks { hits: [Atomic<u64>] }
+
+@c_fn("platform_mark") pub fn platform_mark(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let c = t.context<PlatMarks>()
+        let _ = c.hits[t.index].fetch_add(1, .Relaxed)
+    }
+    1
+}
+
+@c_fn("platform_nothing") pub fn platform_nothing(_arg: u64) -> u64 { 1 }
+
+/// Una cola de capacidad 1 entre dos tareas, con los avisos de trabajo y de sitio.
+@derive(Copy) pub struct PlatLine { slot: [Atomic<u64>], sum: [Atomic<u64>], work: par.Signal, space: par.Signal, rounds: u64 }
+
+priv fn plat_produce(c: PlatLine) needs { par.Threads, std.Unsafe } {
+    for x in 1..c.rounds + 1 {
+        loop {
+            let seen = c.space.epoch()
+            if c.slot[0].load(.Acquire) == 0 { break }
+            c.space.wait(seen, 0)
+        }
+        c.slot[0].store(x, .Release)
+        c.work.notify_one()
+    }
+}
+
+priv fn plat_consume(c: PlatLine) needs { par.Threads, std.Unsafe } {
+    for _ in 0..c.rounds {
+        loop {
+            let seen = c.work.epoch()
+            let x = c.slot[0].swap(0, .AcqRel)
+            if x != 0 {
+                let _ = c.sum[0].fetch_add(x, .Relaxed)
+                break
+            }
+            c.work.wait(seen, 0)
+        }
+        c.space.notify()
+    }
+}
+
+@c_fn("platform_pipe") pub fn platform_pipe(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { par.Threads, par.Indirect } {
+        let t = par.Task.of(arg)
+        let c = t.context<PlatLine>()
+        if t.index == 0 { plat_produce(c) } else { plat_consume(c) }
+    } }
+    1
+}
+
+priv fn plat_at(v: [std.sync.Atomic<u64>], i: u64) -> u64 { v[i].load(.Relaxed) }
+
+/// Cuántas tareas de `start` no corrieron las veces que debían.
+priv fn plat_started(pool: par.Pool, count: u64, late: par.Latecomers) -> u64 needs { par.Par, PlatformJobs } {
+    let hits = std.Vec.zeroed_atomic_u64(count)
+    pool.start(count, late, PlatformJobs.mark(), PlatMarks { hits }).join()
+    let bad: u64 = 0
+    for i in 0..count {
+        let n = plat_at(hits, i)
+        if n > 1 || late == .Run && n != 1 { bad += 1 }
+    }
+    bad
+}
+
+/// `stress HILOS VUELTAS SEMILLA COSTE_NS`: regiones pequeñas de todas las formas, anidadas y una tubería, con pausas
+/// al azar. Cada pieza se suma una vez, así que las sumas delatan una perdida o repetida.
+priv fn plat_stress_case(mut o: std.bytes.Bytes, f: [[u8]]) needs { par.Par, PlatformJobs } {
+    let width = plat_number(f[1])
+    let rounds = plat_number(f[2])
+    let seed = plat_number(f[3])
+    let cost = plat_number(f[4])
+    let pool = par.Pool.with_threads(width)
+    pool.set_pauses(if seed == 0 { .None } else { .Some(seed) }, .None)
+    pool.tuning().freeze_cost(cost)
+    let total = std.Vec.zeroed_atomic_u64(1)
+    let nested = std.Vec.zeroed_atomic_u64(1)
+    let bad: u64 = 0
+    for r in 0..rounds {
+        let n = 1 + (r * 7 + seed) % 23
+        pool.each(n, PlatformJobs.add(), PlatSum { total })
+        bad += plat_started(pool, 1 + r % 5, .Run)
+        bad += plat_started(pool, 1 + r % 7, .Revoke)
+        if r % 17 == 0 { pool.each(8, PlatformJobs.outer(), Nest { inner: 16, total: nested }) }
+        if r % 64 == 5 { pool.rouse() }
+        if r % 64 == 37 { let _ = pool.rouse_and_wait() }
+        // A veces, tiempo para que todos se duerman.
+        if r % 128 == 100 { let _ = par.Threads.usleep(2000) }
+    }
+    let slot = std.Vec.zeroed_atomic_u64(1)
+    let sum = std.Vec.zeroed_atomic_u64(1)
+    let work = pool.signal()
+    let space = pool.signal()
+    pool.run(2, PlatformJobs.pipe(), PlatLine { slot, sum, work, space, rounds: rounds * 4 })
+    work.close()
+    space.close()
+    pool.close()
+    o.push_str("${plat_fold(total)} ${plat_fold(nested)} ${plat_fold(sum)} $bad")
+}
+
+// Los tiempos.
+
+/// `bench todos|reparte HILOS PAUSA_US VECES`: mediana y percentil 90, en nanosegundos, de una región vacía tras estar
+/// parado. `todos` despierta a HILOS hilos y los espera; `reparte` es `each`, donde quien llama también trabaja.
+priv fn plat_bench_case(mut o: std.bytes.Bytes, f: [[u8]]) needs { par.Par, PlatformJobs } {
+    let width = plat_number(f[2])
+    let gap = plat_number(f[3])
+    let reps = plat_number(f[4])
+    let pool = par.Pool.with_threads(width)
+    pool.warm_up()
+    let none = std.Vec.zeroed_atomic_u64(1)
+    let samples: Vec<u64> = Vec.with_capacity(reps)
+    for _ in 0..reps {
+        if gap != 0 { let _ = par.Threads.usleep(gap.to_u32()) }
+        let from = std.perf.now_ns()
+        if f[1] == b"todos" {
+            pool.run(width, PlatformJobs.nothing(), PlatSum { total: none })
+        } else {
+            pool.each(width, PlatformJobs.nothing(), PlatSum { total: none })
+        }
+        samples.push(std.perf.now_ns() - from)
+    }
+    let measured = pool.measured_wake_us()
+    pool.close()
+    std.slice.sort(mut samples.slice_mut(0, reps))
+    o.push_str("${samples[reps / 2]} ${samples[reps * 9 / 10]} $measured")
+}
+
+/// `spin COSTE_NS PAUSA_US ROUSE`: el coste de despertar fijado (0: no se gira) y, 60 veces, una región de 4 tareas
+/// tras estar parado; con ROUSE, `rouse_and_wait` antes. Mediana, percentil 90 y CPU por vuelta.
+priv fn plat_spin_case(mut o: std.bytes.Bytes, f: [[u8]]) needs { par.Par, diag.Sys, PlatformJobs } {
+    let cost = plat_number(f[1])
+    let gap = plat_number(f[2])
+    let rouse = plat_number(f[3]) != 0
+    let pool = par.Pool.with_threads(4)
+    pool.warm_up()
+    pool.tuning().freeze_cost(cost)
+    let none = std.Vec.zeroed_atomic_u64(1)
+    let samples: Vec<u64> = Vec.with_capacity(60)
+    let cpu = diag.process_cpu_micros()
+    for _ in 0..60u64 {
+        pool.run(4, PlatformJobs.nothing(), PlatSum { total: none })
+        if gap != 0 { let _ = par.Threads.usleep(gap.to_u32()) }
+        if rouse { let _ = pool.rouse_and_wait() }
+        let from = std.perf.now_ns()
+        pool.run(4, PlatformJobs.nothing(), PlatSum { total: none })
+        samples.push(std.perf.now_ns() - from)
+    }
+    let used = (diag.process_cpu_micros() - cpu) / 60
+    std.slice.sort(mut samples.slice_mut(0, 60))
+    pool.close()
+    o.push_str("p50 ${samples[30] / 1000} p90 ${samples[54] / 1000} cpu $used")
+}
+
+priv fn platform_case(mut o: std.bytes.Bytes, a: mem.Arena, pool: par.Pool, line: [u8])
+    needs { par.Par, mem.Sys, source.Sys, diag.Sys, PlatformJobs, std.tasks.Tasks, std.sys.Fs } {
+    let fields: Vec<[u8]> = []
+    let from: u64 = 0
+    for i in 0..line.len() + 1 {
+        if i == line.len() || line[i] == '\t' { fields.push(mem.sub(line, from, i)); from = i + 1 }
+    }
+    let kind = fields[0]
+    if kind == b"errno" {
+        failure(mut o, error.Error.Io(source.os_error_text(plat_number(fields[1]).to_i32())))
+    } else if kind == b"open" || kind == b"read" || kind == b"advise" || kind == b"release" {
+        try { plat_open_case(mut o, a, fields)? } catch { e => failure(mut o, e) }
+    } else if kind == b"vec" {
+        let path = std.text.from_utf8_lossy(fields[1])
+        let data: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+        plat_owned_case(mut o, a, fields, move data)
+    } else if kind == b"cpus" {
+        plat_cpus_case(mut o, a, fields)
+    } else if kind == b"tune" {
+        plat_tune_case(mut o, fields)
+    } else if kind == b"median" {
+        plat_median_case(mut o, fields)
+    } else if kind == b"pause" {
+        plat_pause_case(mut o, fields)
+    } else if kind == b"stress" {
+        plat_stress_case(mut o, fields)
+    } else if kind == b"spin" {
+        plat_spin_case(mut o, fields)
+    } else if kind == b"bench" {
+        plat_bench_case(mut o, fields)
+    } else if kind == b"probe" {
+        plat_probe_case(mut o, pool)
+    } else {
+        plat_parallel_case(mut o, a, pool, fields)
+    }
+}
+
+pub fn platform_cases(path: str)
+    -> u8 needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, mem.Sys, par.Threads, par.Indirect, source.Sys, diag.Sys, PlatformJobs, std.tasks.Tasks } {
+    let file: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 1 }
+    let a = mem.Arena.open()
+    let pool = par.Pool.open()
+    let from: u64 = 0
+    let case: u64 = 0
+    for i in 0..file.len() {
+        if file[i] != '\n' { continue }
+        let o = std.bytes.Bytes.new()
+        o.push_str("caso $case ")
+        case += 1
+        platform_case(mut o, a, pool, file[from..i])
+        from = i + 1
+        o.push_byte('\n')
+        std.sys.Stdio.write_out(o) catch { std.sys.IoError { .. } => return 1 }
+    }
+    pool.close()
+    a.close()
+    0
+}

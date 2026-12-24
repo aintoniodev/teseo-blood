@@ -1,0 +1,420 @@
+/// Los hilos: cada uno toma lo que la cadena le da, lo hace fuera del cerrojo y deja el resultado. Portado de la segunda
+/// mitad de `src/flate/parallel/chain.rs`.
+///
+/// La entrega (resolver marcas, Adler y dar los bytes) la hace el hilo que decodificó el trozo si su ventana ya está
+/// lista; si no, toma otra tarea, y una entrega lista tiene prioridad sobre decodificar un trozo nuevo.
+///
+/// **Esperas.** Nadie duerme con el cerrojo del estado ni con trabajo en la mano: lee la cuenta de avisos, mira el
+/// estado y solo entonces duerme (`par.Signal`). Rust despierta a todos en cada cambio. Aquí, salvo si alguien lee en
+/// orden, quien cambia el estado mira enseguida qué hacer y, si tras tomar lo suyo queda algo para otro, despierta a uno
+/// solo, que hará lo mismo: lo que se puede hacer no depende de quién pregunte. Quien ve que se acabó sale, y al salir
+/// despierta a todos. Así un flujo de cien megas cambia de hilo cuatro veces menos.
+///
+/// **Traps.** `inflate_worker` llama al cuerpo por su dirección: en una biblioteca, un trap lo hace volver con 0, y aquí
+/// se apunta y se para a los demás, que si no esperarían un trozo que nadie va a acabar. Quien llamó aborta a su vez,
+/// como el pánico que Rust relanza.
+namespace inflate
+
+// Banderas de una llamada.
+/// Parar cuanto antes.
+const STOP: u64 = 0
+/// Un hilo acabó en un trap.
+const TRAPPED: u64 = 1
+/// Hilos que aún no han salido.
+const RUNNING: u64 = 2
+
+/// Los bytes que se resuelven y entregan de una vez.
+priv const DELIVERY_SLICE: u64 = 524288
+/// Los que se resuelven, suman y copian juntos, para que sigan en la caché.
+priv const RESOLVE_SPAN: u64 = 16384
+
+/// Una llamada en marcha, igual para todos sus hilos.
+@derive(Copy) struct Job {
+    fl: Flate
+    payload: [u8]
+    file: Option<Backing>
+    cfg: Config
+    cell: [std.sync.Mutex<Vec<State>>]
+    flags: [std.sync.Atomic<u64>]
+    sig: par.Signal
+    out: Output
+}
+
+/// La llamada cuyo bloque está en `at`. Lo que hay en el contexto de una región es esa dirección.
+fn job_at(at: u64) -> Job from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<Job>(at).read() }
+
+/// Adónde va la salida.
+@derive(Copy) enum Output {
+    /// A un destino reservado que empieza en esta dirección.
+    Direct(u64)
+    /// A la función `entry`, con el contexto en `ctx`.
+    Sink(u64, u64)
+    /// A `ready`, para quien la lee en orden.
+    Ordered
+}
+
+/// Un tramo de salida, como lo ve quien lo recibe: `let c = inflate.Slice.of(arg)`.
+@derive(Copy) pub struct Slice {
+    /// Dónde empieza en la salida.
+    pub pos: u64
+    pub bytes: [u8]
+    /// El hilo del pool que llama, para `arena.on(worker)`; 0 es el que pidió inflar.
+    pub worker: u64
+    priv ctx: u64
+}
+
+/// El tramo de una función que recibe salida. Vale hasta que la función vuelve.
+pub fn Slice.of(arg: u64) -> Slice from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<Slice>(arg).read() }
+/// Lo que se pasó con la función. `C` tiene que ser el mismo tipo: nadie lo comprueba.
+pub fn Slice.context<C: std.Copy>(s: Slice) -> C from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<C>(s.ctx).read() }
+
+/// Lo que un hilo tiene para sí.
+struct Hand {
+    kit: Kit
+    view: View
+    /// Donde se resuelven las marcas antes de entregarlas.
+    buf: Vec<u8>
+    /// Donde se escribe el `Slice` que recibe la salida.
+    sheet: u64
+    worker: u64
+    /// Estado de las pausas de las pruebas.
+    seed: u64
+}
+
+fn Hand.new(j: Job, worker: u64) -> Hand needs { Sys, std.Unsafe } {
+    let sheet = Sys.calloc(1, std.mem.size_of<Slice>())
+    assert sheet != 0
+    Hand { kit: Kit.new(j.fl), view: View { buf: [], base: 0 }, buf: [], sheet, worker, seed: first_seed(j.cfg.shake, worker) }
+}
+@overflow(wrap)
+priv fn first_seed(shake: u64, worker: u64) -> u64 { (shake * 0x9E37_79B9 + worker) | 1 }
+fn Hand.close(move h: Hand) needs { Sys, std.Unsafe } {
+    let Hand { kit, sheet, .. } = move h
+    Sys.free(sheet)
+    kit.close()
+}
+
+/// Solo en pruebas: cede el procesador un rato al azar.
+@cold @overflow(wrap)
+priv fn Hand.pause(mut h: Hand) needs { par.Threads } {
+    h.seed ^= h.seed << 13
+    h.seed ^= h.seed >> 7
+    h.seed ^= h.seed << 17
+    if h.seed & 3 != 0 { return }
+    for _ in 0..(h.seed >> 8) % 6 { let _ = par.Threads.sched_yield() }
+}
+
+@c_fn("inflate_worker") pub fn worker_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect } {
+        let j = job_at(par.Task.of(arg).context<u64>())
+        if par.Indirect.call(Sys.body().raw(), arg) == 0 {
+            j.flags[TRAPPED].store(1, .Release)
+            j.flags[STOP].store(1, .Release)
+        }
+        let _ = j.flags[RUNNING].fetch_sub(1, .AcqRel)
+        j.sig.notify()
+    } }
+    1
+}
+
+@c_fn("inflate_body") pub fn body_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys } {
+        let t = par.Task.of(arg)
+        work_loop(job_at(t.context<u64>()), t.worker)
+    } }
+    1
+}
+
+priv fn work_loop(j: Job, worker: u64) needs { Io } {
+    let h = Hand.new(j, worker)
+    let preferred: Option<u64> = .None
+    loop {
+        let seen = j.sig.epoch()
+        if j.flags[STOP].load(.Acquire) != 0 { break }
+        let more = false
+        let work = pick(j.cell[0], preferred, mut more)
+        if more { if j.out is .Ordered {} else { j.sig.notify_one() } }
+        preferred = .None
+        match move work {
+            .Done => { break }
+            .Wait => j.sig.park(seen)
+            other => { preferred = j.perform(mut h, move other) }
+        }
+    }
+    h.close()
+}
+
+/// Un trabajo, y si después queda otro que se pueda hacer ya.
+fn pick(cell: std.sync.Mutex<Vec<State>>, preferred: Option<u64>, mut more: bool) -> Work { cell.with { mut s => pick_in(mut s[0], preferred, mut more) } }
+priv fn pick_in(mut s: State, preferred: Option<u64>, mut more: bool) -> Work {
+    let work = s.select_work(preferred)
+    more = s.has_work()
+    work
+}
+/// Avisa a quien lee en orden y a sus hilos.
+priv fn Job.tell(j: Job) needs { par.Threads, std.Unsafe } { if j.out is .Ordered { j.sig.notify() } }
+
+/// Hace un trabajo y deja su resultado en la cadena. Devuelve el plan cuya entrega querría hacer después.
+fn Job.perform(j: Job, mut h: Hand, move work: Work) -> Option<u64> needs { Io } {
+    if j.cfg.shake != 0 { h.pause() }
+    match move work {
+        .Decode(id, plan, history) => {
+            if j.cfg.trap_at is .Some(n) { if n == id { let _ = j.payload[j.payload.len()] } }
+            let o = j.decode_plan(mut h, plan, move history)
+            if j.cfg.shake != 0 { h.pause() }
+            let slot: Vec<Outcome> = Vec.with_capacity(1)
+            slot.push(move o)
+            put_decoded(j.cell[0], j.payload, id, plan, mut slot)
+            j.tell()
+            .Some(id)
+        }
+        .Redo(r) => {
+            let id = r.plan_id
+            let slot: Vec<Found> = Vec.with_capacity(1)
+            slot.push(j.redo(mut h, r))
+            if j.cfg.shake != 0 { h.pause() }
+            put_redo(j.cell[0], j.payload, id, mut slot)
+            j.tell()
+            .Some(id)
+        }
+        .Deliver(d) => {
+            let order = d.order
+            let bytes = d.mem_bytes
+            let piece: Vec<Piece> = Vec.with_capacity(1)
+            let sum = try j.deliver(mut h, move d, mut piece)
+            if j.cfg.shake != 0 { h.pause() }
+            let failed: Vec<error.Error> = []
+            let adler: u32 = 1
+            match move sum {
+                .Ok(a) => { adler = a }
+                .Err(e) => { failed.push(move e) }
+            }
+            put_delivered(j.cell[0], order, bytes, adler, mut piece, mut failed)
+            j.tell()
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn put_decoded(cell: std.sync.Mutex<Vec<State>>, payload: [u8], id: u64, plan: Plan, mut slot: Vec<Outcome>) needs { std.Unsafe } {
+    cell.with { mut s => store_first(mut s[0], payload, id, plan, mut slot) }
+}
+priv fn store_first(mut s: State, payload: [u8], id: u64, plan: Plan, mut slot: Vec<Outcome>) needs { std.Unsafe } {
+    if slot.try_pop() is .Some(o) { s.store_decoded(payload, id, plan, move o) }
+}
+priv fn put_redo(cell: std.sync.Mutex<Vec<State>>, payload: [u8], id: u64, mut slot: Vec<Found>) needs { std.Unsafe } {
+    cell.with { mut s => store_again(mut s[0], payload, id, mut slot) }
+}
+priv fn store_again(mut s: State, payload: [u8], id: u64, mut slot: Vec<Found>) needs { std.Unsafe } {
+    if slot.try_pop() is .Some(f) { s.store_redo(payload, id, move f) }
+}
+priv fn put_delivered(cell: std.sync.Mutex<Vec<State>>, order: u64, bytes: u64, adler: u32, mut piece: Vec<Piece>, mut failed: Vec<error.Error>) {
+    cell.with { mut s => note_delivered(mut s[0], order, bytes, adler, mut piece, mut failed) }
+}
+priv fn note_delivered(mut s: State, order: u64, bytes: u64, adler: u32, mut piece: Vec<Piece>, mut failed: Vec<error.Error>) {
+    if failed.try_pop() is .Some(e) { s.fail_at(order, move e) }
+    s.delivered(order, adler)
+    s.drop_in_flight(bytes)
+    if piece.try_pop() is .Some(p) {
+        s.add_in_flight(p.size())
+        while s.ready.len() <= order { s.ready.push(.None) }
+        s.ready[order] = .Some(move p)
+        s.ready_count += 1
+    }
+}
+
+// Decodificar.
+
+/// Pasa las posiciones de bit de la ventana a las del flujo.
+priv fn moved_found(move f: Found, base_bits: u64) -> Found {
+    match move f {
+        .Chunk(c) => {
+            c.start_bit += base_bits
+            c.end_bit += base_bits
+            .Chunk(move c)
+        }
+        other => move other
+    }
+}
+priv fn moved_limit(limit: Option<u64>, base_bits: u64) -> Option<u64> { if limit is .Some(l) { .Some(l - base_bits) } else { .None } }
+
+/// Decodifica un plan: la continuación con la historia de su trozo anterior, el primero exacto y los demás especulando
+/// desde un candidato. Si el flujo se lee del archivo, sobre la ventana; un fallo exacto puede deberse a que se queda
+/// corta, así que se repite con el flujo entero, y uno especulativo ya lo rehace la cadena.
+priv fn Job.decode_plan(j: Job, mut h: Hand, plan: Plan, move history: Option<History>) -> Outcome needs { Io } {
+    let how = if plan.exact { How.Exact } else { How.Spec }
+    let windowed = h.view.load(j.payload.len(), j.file, plan.search_start, plan.limit)
+    if windowed {
+        let shift = h.view.base * 8
+        let local = plan.clone()
+        if plan.candidate is .Some(c) { local.candidate = .Some(c - shift) }
+        local.search_start = plan.search_start - shift
+        local.search_end = plan.search_end.saturating_sub(shift)
+        local.limit = moved_limit(plan.limit, shift)
+        let found = decode_local(mut h.kit, h.view.buf, j.cfg, local, history)
+        let retry = if found is .Failed(_) { plan.exact } else { false }
+        if !retry { return Outcome { how, found: moved_found(move found, shift) } }
+    }
+    Outcome { how, found: decode_local(mut h.kit, j.payload, j.cfg, plan, history) }
+}
+
+priv fn decode_local(mut k: Kit, payload: [u8], cfg: Config, plan: Plan, history: Option<History>) -> Found needs { std.Unsafe } {
+    if history is .Some(h) { return found_or_missing(decode_continuation(mut k, payload, plan.search_start, plan.limit, cfg, h)) }
+    if plan.exact { return found_or_failed(try decode_exact(mut k, payload, 0, plan.limit, [], cfg)) }
+    found_or_missing(decode_speculative(mut k, payload, plan.candidate, plan.search_start, plan.search_end, plan.limit, cfg))
+}
+priv fn found_or_missing(move c: Option<Chunk>) -> Found {
+    match move c {
+        .Some(x) => .Chunk(move x)
+        .None => .Missing
+    }
+}
+priv fn found_or_failed(move c: Result<Chunk, error.Error>) -> Found {
+    match move c {
+        .Ok(x) => .Chunk(move x)
+        .Err(e) => .Failed(move e)
+    }
+}
+
+/// Rehace en exacto un trozo, sobre la ventana si basta.
+priv fn Job.redo(j: Job, mut h: Hand, r: RedoRequest) -> Found needs { Io } {
+    let windowed = h.view.load(j.payload.len(), j.file, r.start_bit, r.limit)
+    if windowed {
+        let shift = h.view.base * 8
+        let c = try decode_exact(mut h.kit, h.view.buf, r.start_bit - shift, moved_limit(r.limit, shift), r.window, j.cfg)
+        if c is .Ok(_) { return moved_found(found_or_failed(move c), shift) }
+    }
+    found_or_failed(try decode_exact(mut h.kit, j.payload, r.start_bit, r.limit, r.window, j.cfg))
+}
+
+// Entregar.
+
+/// Entrega un trozo a donde vaya la salida y devuelve su Adler-32.
+priv fn Job.deliver(j: Job, mut h: Hand, move d: Delivery, mut piece: Vec<Piece>) -> u32 needs { Io } fails { error.Error } {
+    let Delivery { offset, body, window, .. } = move d
+    let sum = match j.out {
+        .Direct(to) => try deliver_direct(mut h, body, window, to + offset)
+        .Sink(entry, ctx) => try deliver_sink(mut h, body, window, offset, entry, ctx)
+        .Ordered => {
+            let (p, sum) = resolve_piece(mut h, move body, window)?
+            piece.push(move p)
+            return sum
+        }
+    }
+    j.fl.recycle(move body)
+    match move sum {
+        .Ok(a) => a
+        .Err(e) => { fail e }
+    }
+}
+
+/// Resuelve las marcas en tramos que caben en la caché y copia cada uno a `to`.
+priv fn deliver_direct(mut h: Hand, body: Body, window: [u8], to: u64) -> u32 needs { Sys } fails { error.Error } {
+    let at = to
+    let adler: u32 = 1
+    if body.needs_window() {
+        let full = build_lut(mut h.kit.lut, window)
+        let values = body.values()
+        let n = values.len() / 2
+        let part = [0u8; 16384]
+        let i: u64 = 0
+        while i < n {
+            let k = std.num.min<u64>(n - i, RESOLVE_SPAN)
+            resolve_into(values[i * 2..(i + k) * 2], h.kit.lut, full, window, mut part[0..k])?
+            adler = flate.adler32_update(adler, part[0..k])
+            let _ = Sys.copy(at, part[0..k])
+            at += k
+            i += k
+        }
+    }
+    let bytes = body.bytes()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let k = std.num.min<u64>(bytes.len() - i, RESOLVE_SPAN)
+        adler = flate.adler32_update(adler, bytes[i..i + k])
+        let _ = Sys.copy(at, bytes[i..i + k])
+        at += k
+        i += k
+    }
+    adler
+}
+
+/// `values` resueltos en `dest`, con su suma.
+priv fn resolve_adler(values: [u8], lut: [u8], full: bool, window: [u8], mut dest: [u8], adler: u32) -> u32 fails { error.Error } {
+    let sum = adler
+    let n = dest.len()
+    let i: u64 = 0
+    while i < n {
+        let k = std.num.min<u64>(n - i, RESOLVE_SPAN)
+        resolve_into(values[i * 2..(i + k) * 2], lut, full, window, mut dest[i..i + k])?
+        sum = flate.adler32_update(sum, dest[i..i + k])
+        i += k
+    }
+    sum
+}
+
+priv fn deliver_sink(mut h: Hand, body: Body, window: [u8], offset: u64, entry: u64, ctx: u64) -> u32 needs { par.Indirect, std.Unsafe } fails { error.Error } {
+    let at = offset
+    let adler: u32 = 1
+    if body.needs_window() {
+        let full = build_lut(mut h.kit.lut, window)
+        let values = body.values()
+        let n = values.len() / 2
+        let want = std.num.min<u64>(n, DELIVERY_SLICE)
+        if h.buf.len() < want { h.buf = std.Vec.zeroed_u8(want) }
+        let i: u64 = 0
+        while i < n {
+            let k = std.num.min<u64>(n - i, DELIVERY_SLICE)
+            adler = resolve_adler(values[i * 2..(i + k) * 2], h.kit.lut, full, window, mut h.buf.slice_mut(0, k), adler)?
+            hand_over(h.sheet, entry, Slice { pos: at, bytes: h.buf[0..k], worker: h.worker, ctx })
+            at += k
+            i += k
+        }
+    }
+    let bytes = body.bytes()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let k = std.num.min<u64>(bytes.len() - i, DELIVERY_SLICE)
+        adler = flate.adler32_update(adler, bytes[i..i + k])
+        hand_over(h.sheet, entry, Slice { pos: at, bytes: bytes[i..i + k], worker: h.worker, ctx })
+        at += k
+        i += k
+    }
+    adler
+}
+
+/// Un tramo para quien entregue los suyos con el mismo trato (el predictor); `ctx` es la dirección de un contexto.
+pub fn Slice.new(pos: u64, bytes: [u8], worker: u64, ctx: u64) -> Slice from { bytes } { Slice { pos, bytes, worker, ctx } }
+
+/// Llama a quien recibe la salida; `sheet` es un bloque de `size_of<Slice>()`. Un trap suyo es también nuestro.
+pub fn hand_over(sheet: u64, entry: u64, s: Slice) needs { par.Indirect, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Slice>(sheet).write(s.clone())
+    let ok = par.Indirect.call(entry, sheet)
+    assert ok != 0
+}
+
+/// Resuelve las marcas y suma una entrega sin copiar lo que ya son bytes.
+priv fn resolve_piece(mut h: Hand, move body: Body, window: [u8]) -> (Piece, u32) needs { std.Unsafe } fails { error.Error } {
+    let head: Vec<u8> = []
+    let adler: u32 = 1
+    if body.needs_window() {
+        let full = build_lut(mut h.kit.lut, window)
+        let n = body.len - body.start
+        head = h.kit.fl.take_bytes()
+        if head.cap() < n { head = std.Vec.zeroed_u8(n) } else { head.resize_u8(n, 0) }
+        let sum = try resolve_adler(body.values(), h.kit.lut, full, window, mut head.slice_mut(0, n), adler)
+        match move sum {
+            .Ok(a) => { adler = a }
+            .Err(e) => {
+                h.kit.fl.give_bytes(move head)
+                h.kit.fl.recycle(move body)
+                fail e
+            }
+        }
+    }
+    adler = flate.adler32_update(adler, body.bytes())
+    let Body { wide, tail, skip, .. } = move body
+    if wide.cap() != 0 { h.kit.fl.recycle(Body { wide: move wide, start: 0, len: 0, tail: [], skip: 0 }) }
+    (Piece { head: move head, tail: move tail, skip }, adler)
+}

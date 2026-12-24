@@ -1,0 +1,190 @@
+/// Relleno de un trazado en el modo exacto.
+namespace exact
+
+@derive(Copy) priv struct Edge { a: geom.Point, b: geom.Point }
+
+/// Relleno de un trazado.
+pub struct FillShape { priv edges: Vec<Edge>, priv index: BoxIndex }
+
+/// Un relleno como trozos: el prestado por `FillShape.view` o el guardado en la arena, que leen todos los hilos.
+@derive(Copy) pub struct FillRef { priv edges: [Edge], priv index: BoxView }
+
+/// La forma como trozos, prestada.
+@inline
+pub fn FillShape.view(f: FillShape) -> FillRef { FillRef { edges: f.edges.view_of(), index: f.index.view() } }
+
+/// Guarda la forma en la arena.
+pub fn FillShape.keep(move f: FillShape, a: mem.Arena) -> FillRef from {} needs { mem.Mem } {
+    let FillShape { edges, index } = move f
+    FillRef { edges: a.keep(move edges), index: index.keep(a) }
+}
+
+/// El subtrazado abierto mientras se construye el relleno: su inicio y el punto actual.
+priv struct Builder { edges: Vec<Edge>, active: bool, start: geom.Point, current: geom.Point, pending: bool, closed_at: geom.Point }
+
+@inline fn same_point(a: geom.Point, b: geom.Point) -> bool { a.x == b.x && a.y == b.y }
+
+priv fn Builder.finish_open(mut b: Builder) {
+    if b.active {
+        b.active = false
+        if !same_point(b.current, b.start) { b.edges.push(Edge { a: b.current, b: b.start }) }
+    }
+}
+
+/// Abre un subtrazado en el cierre anterior o, si no lo hay, en `p`.
+priv fn Builder.ensure(mut b: Builder, p: geom.Point) {
+    if !b.active {
+        let start = if b.pending { b.closed_at } else { p }
+        b.pending = false
+        b.active = true
+        b.start = start
+        b.current = start
+    }
+}
+
+@inline
+priv fn Builder.to(mut b: Builder, q: geom.Point) {
+    if !same_point(b.current, q) {
+        b.edges.push(Edge { a: b.current, b: q })
+        b.current = q
+    }
+}
+
+/// Construye la forma de relleno.
+///
+/// Las cúbicas se aplanan en el espacio del trazado con un error máximo de `2e-6` veces la diagonal de la caja del
+/// trazado. Los subtrazados abiertos se cierran para rellenar.
+pub fn FillShape.new(segments: scene.Segments) -> FillShape needs { libm.Libm } {
+    let tolerance = flatten_tolerance(path_bbox(segments))
+    let zero = geom.Point.new(0.0, 0.0)
+    let b = Builder { edges: Vec.new(), active: false, start: zero, current: zero, pending: false, closed_at: zero }
+    let cubic_points: Vec<geom.Point> = Vec.new()
+    let it = segments
+    while it.next() is .Some(segment) {
+        match segment {
+            .Move(p) => {
+                b.finish_open()
+                b.pending = false
+                b.active = true
+                b.start = p
+                b.current = p
+            }
+            .Line(p) => {
+                b.ensure(p)
+                b.to(p)
+            }
+            .Cubic(c1, c2, p) => {
+                b.ensure(p)
+                cubic_points.truncate(0)
+                flatten_cubic_points(b.current, c1, c2, p, tolerance, mut cubic_points)
+                for q in cubic_points { b.to(q) }
+            }
+            .Close => {
+                if b.active {
+                    b.active = false
+                    if !same_point(b.current, b.start) { b.edges.push(Edge { a: b.current, b: b.start }) }
+                    b.pending = true
+                    b.closed_at = b.start
+                }
+            }
+        }
+    }
+    b.finish_open()
+    let Builder { edges, .. } = move b
+    let boxes: Vec<geom.Rect> = Vec.with_capacity(edges.len())
+    for e in edges { boxes.push(geom.Rect.from_points(e.a, e.b)) }
+    let index = BoxIndex.new(boxes.view_of())
+    FillShape { edges, index }
+}
+
+/// Escribe en `out` (vaciándolo antes) los tramos de índices de muestra que están dentro: ordenados, disjuntos y no
+/// vacíos.
+pub fn FillShape.cover(f: FillShape, run: Run, rule: scene.FillRule, mut scratch: Scratch, mut out: Vec<Span>) {
+    f.view().cover(run, rule, mut scratch, mut out)
+}
+
+/// Como `FillShape.cover`.
+pub fn FillRef.cover(f: FillRef, run: Run, rule: scene.FillRule, mut scratch: Scratch, mut out: Vec<Span>) {
+    out.truncate(0)
+    let n = run.t.len()
+    if n == 0 { return }
+    // Como `clear` y `resize`: rellenar de golpe lo ya reservado sale mucho más barato que ir apilando ceros.
+    scratch.diffs.truncate(n)
+    let had = scratch.diffs.len()
+    std.slice.fill(mut scratch.diffs.slice_mut(0, had), 0i32)
+    for _i in had..n { scratch.diffs.push(0i32) }
+    let last_t = run.t[n - 1]
+    let ox = run.origin.x
+    let oy = run.origin.y
+    let dx = run.dir.x
+    let dy = run.dir.y
+    let inv_dir_sq = 1.0 / (dx * dx + dy * dy)
+    let edges = f.edges
+    let t = run.t
+    scratch.candidates.truncate(0)
+    f.index.query(run.origin, run.dir, -std.f64.INFINITY, last_t, mut scratch.candidates)
+    let found = scratch.candidates.len()
+    let len = scratch.diffs.len()
+    let diffs = scratch.diffs.slice_mut(0, len)
+    // La primera y la última muestra en las que cambia el número de vueltas.
+    let low = n
+    let high: u64 = 0
+    for k in 0..found {
+        let edge = edges[scratch.candidates[k].to_u64()]
+        let sa = dx * (edge.a.y - oy) - dy * (edge.a.x - ox)
+        let sb = dx * (edge.b.y - oy) - dy * (edge.b.x - ox)
+        let sa_positive = sa >= 0.0
+        let sb_positive = sb >= 0.0
+        if sa_positive == sb_positive { continue }
+        let sign: i32 = if sa_positive { 1 } else { -1 }
+        // El cruce se calcula con los mismos lados que deciden que lo hay: con signos opuestos, `s` queda en [0, 1] y
+        // el punto pertenece a la arista.
+        let s = sa / (sa - sb)
+        let px = edge.a.x + s * (edge.b.x - edge.a.x)
+        let py = edge.a.y + s * (edge.b.y - edge.a.y)
+        let crossing_t = ((px - ox) * dx + (py - oy) * dy) * inv_dir_sq
+        let index = first_greater(t, crossing_t)
+        // En release Rust no comprueba el desbordamiento del número de vueltas.
+        if index < n {
+            diffs[index] = diffs[index].wrapping_add(sign)
+            if index < low { low = index }
+            if index > high { high = index }
+        }
+    }
+    if low == n { return }
+
+    // Antes de `low` no hay vueltas y después de `high` no cambian: solo hay que mirar ese tramo.
+    let bits: i32 = match rule {
+        .NonZero => -1
+        .EvenOdd => 1
+    }
+    let window = diffs[low..high + 1]
+    let winding: i32 = 0
+    let inside = false
+    let start: u64 = 0
+    for i in 0..window.len() {
+        winding = winding.wrapping_add(window[i])
+        let now = (winding & bits) != 0
+        if now != inside {
+            if now { start = low + i } else { out.push(Span { start, end: low + i }) }
+            inside = now
+        }
+    }
+    if inside { out.push(Span { start, end: n }) }
+}
+
+/// Primera posición con `t[i] > x`; devuelve `t.len()` si ninguna lo supera. Es el `partition_point` de Rust, que da
+/// lo mismo aunque `x` sea NaN.
+@inline(always)
+fn first_greater(t: [f64], x: f64) -> u64 {
+    let size = t.len()
+    if size == 0 { return 0 }
+    let base: u64 = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if t[mid] <= x { base = mid }
+        size -= half
+    }
+    base + if t[base] <= x { 1 } else { 0 }
+}

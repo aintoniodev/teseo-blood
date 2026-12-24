@@ -1,0 +1,645 @@
+/// Reducción de imágenes Flate mientras se descomprimen. Portado de `src/render/fast/stream_image.rs`.
+///
+/// Cuando la imagen está alineada con los ejes de píxeles (con espejos y giros de 90°), el peso de cada píxel de la
+/// imagen en cada píxel del resultado es el producto de un peso en cada eje. Los pesos se guardan en coma fija y todas
+/// las sumas son enteras, así que el resultado no depende del orden de llegada de los trozos ni del número de hilos.
+///
+/// Rust tiene además una variante de 32 bits para las rachas cuyo peso total cabe (`narrow`). Cuando cabe, da los
+/// mismos números que la de 64: aquí solo está esta.
+namespace fastr
+
+/// Bits fraccionarios de los pesos. El producto de dos pesos máximos suma como mucho `4 * 255 * WEIGHT_SCALE^2 =
+/// 4,59e18 < u64::MAX`; el margen cubre el redondeo de hasta `2 * WEIGHT_SCALE` pesos por eje.
+priv const WEIGHT_SCALE: f64 = 67108864.0
+/// Dimensión máxima de la imagen que sigue teniendo peso distinto de cero: `1 << 27`.
+priv const MAX_SOURCE_DIM: u64 = 134217728
+/// Píxeles de un bloque de `udot`: tres vectores de 16 bytes.
+priv const SUM_BLOCK: u64 = 16
+
+/// Un píxel del resultado en el eje de las columnas de la imagen.
+@derive(Copy) priv struct OutRange { start: u64, count: u64, total: u64, clip: f64, lo_s: f64, hi_s: f64 }
+
+@derive(Copy) priv struct HotRange { start: u32, count: u32, first: u32, mid: u32, last: u32 }
+
+/// Las filas o columnas del resultado que toca una fila de la imagen.
+@derive(Copy) priv struct Hits { start: u64, count: u64, first: u32, mid: u32, last: u32 }
+
+/// Mapa de un eje entre píxeles de la imagen y el vector del resultado.
+priv struct VecAxis {
+    ranges: Vec<OutRange>
+    hot: Vec<HotRange>
+    n_src: u64
+    n_out: u64
+    slope: f64
+    offset: f64
+    scale: f64
+    active_start: u64
+    active_end: u64
+}
+
+/// Mapa de las filas de la imagen a las filas o columnas del resultado.
+priv struct SlabAxis { hits: Vec<Hits>, totals: Vec<u64>, clip: Vec<f64>, n_out: u64 }
+
+@inline priv fn unit_clamp(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+priv fn weight_source(c: u64, lo_s: f64, hi_s: f64, scale: f64) -> u32 {
+    let lo = geom.max(c.to_f64(), lo_s)
+    let hi = geom.min((c + 1).to_f64(), hi_s)
+    (geom.max(hi - lo, 0.0) * scale).round().to_u32()
+}
+
+priv fn VecAxis.build(n_src: u64, n_out: u64, slope: f64, offset: f64) -> VecAxis {
+    let scale = WEIGHT_SCALE / n_src.to_f64()
+    let ranges: Vec<OutRange> = Vec.with_capacity(n_out)
+    let hot: Vec<HotRange> = Vec.with_capacity(n_out)
+    let active_start = n_out
+    let active_end: u64 = 0
+    for j in 0..n_out {
+        let tex0 = slope * j.to_f64() + offset
+        let tex1 = tex0 + slope
+        let lo_t = geom.min(tex0, tex1)
+        let hi_t = geom.max(tex0, tex1)
+        let clip = geom.max(geom.min(hi_t, 1.0) - geom.max(lo_t, 0.0), 0.0)
+        if clip <= 0.0 {
+            ranges.push(OutRange { start: 0, count: 0, total: 0, clip: 0.0, lo_s: 0.0, hi_s: 0.0 })
+            hot.push(HotRange { start: 0, count: 0, first: 0, mid: 0, last: 0 })
+            continue
+        }
+        let lo_s = geom.max(lo_t, 0.0) * n_src.to_f64()
+        let hi_s = geom.min(hi_t, 1.0) * n_src.to_f64()
+        let start = std.num.min(lo_s.floor().to_u64(), n_src - 1)
+        let last = std.num.clamp(hi_s.ceil().to_u64().saturating_sub(1), start, n_src - 1)
+        let count = last - start + 1
+        let first = weight_source(start, lo_s, hi_s, scale)
+        let last_w: u32 = if count > 1 { weight_source(last, lo_s, hi_s, scale) } else { 0 }
+        let mid: u32 = if count > 2 { scale.round().to_u32() } else { 0 }
+        let total = if count == 1 { first.to_u64() } else { first.to_u64() + last_w.to_u64() + mid.to_u64() * (count - 2) }
+        if total > 0 {
+            active_start = std.num.min(active_start, j)
+            active_end = j + 1
+        }
+        ranges.push(OutRange { start, count, total, clip, lo_s, hi_s })
+        hot.push(HotRange { start: start.to_u32(), count: count.to_u32(), first, mid, last: last_w })
+    }
+    VecAxis { ranges: move ranges, hot: move hot, n_src, n_out, slope, offset, scale, active_start, active_end }
+}
+
+priv fn hit_weight_dev(lo: f64, hi: f64, o: u64, abs_slope: f64) -> u32 {
+    let left = geom.max(lo, o.to_f64())
+    let right = geom.min(hi, (o + 1).to_f64())
+    let overlap = geom.max(right - left, 0.0) * abs_slope
+    (overlap * WEIGHT_SCALE).round().to_u32()
+}
+
+@inline
+priv fn hit_weight(hits: Hits, k: u64) -> u32 {
+    if hits.count == 1 || k == 0 { hits.first } else if k + 1 == hits.count { hits.last } else { hits.mid }
+}
+
+priv fn SlabAxis.build(n_src: u64, n_out: u64, slope: f64, offset: f64) -> SlabAxis {
+    let abs_slope = slope.abs()
+    let hits: Vec<Hits> = Vec.with_capacity(n_src)
+    let totals: Vec<u64> = std.Vec.filled(n_out, 0u64)
+    for s in 0..n_src {
+        let tex0 = s.to_f64() / n_src.to_f64()
+        let tex1 = (s + 1).to_f64() / n_src.to_f64()
+        let d0 = (tex0 - offset) / slope
+        let d1 = (tex1 - offset) / slope
+        let lo = geom.max(geom.min(d0, d1), 0.0)
+        let hi = geom.min(geom.max(d0, d1), n_out.to_f64())
+        if hi <= lo {
+            hits.push(Hits { start: 0, count: 0, first: 0, mid: 0, last: 0 })
+            continue
+        }
+        let start = std.num.min(lo.floor().to_u64(), n_out - 1)
+        let last = std.num.clamp(hi.ceil().to_u64().saturating_sub(1), start, n_out - 1)
+        let count = last - start + 1
+        let first = hit_weight_dev(lo, hi, start, abs_slope)
+        let last_w: u32 = if count > 1 { hit_weight_dev(lo, hi, last, abs_slope) } else { 0 }
+        let mid: u32 = if count > 2 { (abs_slope * WEIGHT_SCALE).round().to_u32() } else { 0 }
+        let h = Hits { start, count, first, mid, last: last_w }
+        for k in 0..count { totals[start + k] += hit_weight(h, k).to_u64() }
+        hits.push(h)
+    }
+    let clip: Vec<f64> = Vec.with_capacity(n_out)
+    for o in 0..n_out {
+        let a = slope * o.to_f64() + offset
+        let b = a + slope
+        clip.push(geom.max(geom.min(geom.max(a, b), 1.0) - geom.max(geom.min(a, b), 0.0), 0.0))
+    }
+    SlabAxis { hits: move hits, totals: move totals, clip: move clip, n_out }
+}
+
+/// Los bytes sueltos de un píxel que dos trozos parten.
+@derive(Copy) struct Partial { pixel: u64, bytes: [u8; 3], mask: u8 }
+
+/// Lo que leen y donde suman todos los hilos que inflan.
+@derive(Copy) priv struct Reduction {
+    ranges: [OutRange]
+    hot: [HotRange]
+    hits: [Hits]
+    slabs: [std.sync.Mutex<Vec<u64>>]
+    pending: [std.sync.Mutex<Vec<Partial>>]
+    src_w: u64
+    src_h: u64
+    n_out: u64
+    offset: f64
+    slope: f64
+    scale: f64
+    active_start: u64
+    active_end: u64
+    expected: u64
+}
+
+@c_fn("fastr_feed") pub fn fastr_feed(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let s = inflate.Slice.of(arg)
+        s.context<Reduction>().feed(s.pos, s.bytes)
+    }
+    1
+}
+
+priv fn Reduction.feed(r: Reduction, pos: u64, data: [u8]) {
+    let end = std.num.min(std.u64.saturating_add(pos, data.len()), r.expected)
+    if pos >= end { return }
+    let data = data[0..end - pos]
+    let at = pos
+    let off: u64 = 0
+    let misalign = at % 3
+    if misalign != 0 {
+        let take = std.num.min(3 - misalign, data.len())
+        r.add_fragment(at / 3, misalign, data[0..take])
+        at += take
+        off += take
+        if off >= data.len() { return }
+    }
+    let full = (data.len() - off) / 3
+    if full > 0 {
+        r.feed_full_pixels(at / 3, full, data[off..off + full * 3])
+        off += full * 3
+        at += full * 3
+    }
+    let tail = data.len() - off
+    if tail > 0 { r.add_fragment(at / 3, 0, data[off..off + tail]) }
+}
+
+/// Apunta los bytes de un píxel partido; si con ellos está entero, lo saca.
+priv fn join(mut pending: Vec<Partial>, pixel: u64, channel: u64, bytes: [u8]) -> Option<[u8; 3]> {
+    let i: u64 = 0
+    while i < pending.len() && pending[i].pixel != pixel { i += 1 }
+    if i == pending.len() { pending.push(Partial { pixel, bytes: [0u8; 3], mask: 0 }) }
+    let entry = pending[i]
+    for k in 0..bytes.len() {
+        let ch = channel + k
+        if ch < 3 {
+            entry.bytes[ch] = bytes[k]
+            entry.mask |= 1u8 << ch.to_u8()
+        }
+    }
+    if entry.mask != 7 {
+        pending[i] = entry
+        return .None
+    }
+    pending[i] = pending[pending.len() - 1]
+    pending.truncate(pending.len() - 1)
+    .Some(entry.bytes)
+}
+
+priv fn Reduction.add_fragment(r: Reduction, pixel: u64, channel: u64, bytes: [u8]) {
+    let complete = r.pending[0].with { mut p => join(mut p, pixel, channel, bytes) }
+    if complete is .Some(value) {
+        let col = pixel % r.src_w
+        let row = pixel / r.src_w
+        if row < r.src_h { r.process_segment(row, col, value[0..3]) }
+    }
+}
+
+priv fn Reduction.process_segment(r: Reduction, row: u64, col: u64, bytes: [u8]) {
+    if row >= r.src_h || bytes.len() < 3 || bytes.len() % 3 != 0 { return }
+    let end = col + bytes.len() / 3
+    if end > r.src_w { return }
+    let need = r.n_out * 3
+    let scratch: Vec<u64> = std.Vec.filled(need, 0u64)
+    let touched = r.fill_row_buffer(mut scratch.slice_mut(0, need), col, end, bytes)
+    if touched is .Some(t) {
+        let (first, last) = t
+        r.flush_hits_clear(mut scratch.slice_mut(0, need), r.hits[row], first, last)
+    }
+}
+
+/// Una racha de filas de la imagen que van a la misma fila del resultado, aún sin sumar en ella.
+@derive(Copy) priv struct PendingRow { slab: u64, weight: u64, first_j: u64, last_j: u64 }
+
+priv fn Reduction.feed_full_pixels(r: Reduction, first_pixel: u64, count: u64, bytes: [u8]) {
+    let pixel = first_pixel
+    let remaining = count
+    let cursor: u64 = 0
+    let need = r.n_out * 3
+    let scratch: Vec<u64> = std.Vec.filled(need, 0u64)
+    let pending: Option<PendingRow> = .None
+    while remaining > 0 {
+        let col = pixel % r.src_w
+        let row = pixel / r.src_w
+        let take = std.num.min(remaining, r.src_w - col)
+        let slice = bytes[cursor..cursor + take * 3]
+        if row < r.src_h {
+            let hits = r.hits[row]
+            if hits.count == 1 {
+                let slab = hits.start
+                let weight = hits.first.to_u64()
+                if pending is .Some(p) {
+                    if p.slab != slab || p.weight != weight {
+                        r.flush_pending(mut scratch.slice_mut(0, need), p)
+                        pending = .None
+                    }
+                }
+                let touched = r.fill_row_buffer(mut scratch.slice_mut(0, need), col, col + take, slice)
+                if touched is .Some(t) {
+                    let (first, last) = t
+                    pending = if pending is .Some(p) {
+                        .Some(PendingRow { first_j: std.num.min(p.first_j, first), last_j: std.num.max(p.last_j, last), ..p })
+                    } else {
+                        .Some(PendingRow { slab, weight, first_j: first, last_j: last })
+                    }
+                }
+            } else {
+                if pending is .Some(p) { r.flush_pending(mut scratch.slice_mut(0, need), p) }
+                pending = .None
+                let touched = r.fill_row_buffer(mut scratch.slice_mut(0, need), col, col + take, slice)
+                if touched is .Some(t) {
+                    let (first, last) = t
+                    r.flush_hits_clear(mut scratch.slice_mut(0, need), hits, first, last)
+                }
+            }
+        }
+        pixel += take
+        remaining -= take
+        cursor += take * 3
+    }
+    if pending is .Some(p) { r.flush_pending(mut scratch.slice_mut(0, need), p) }
+}
+
+priv fn Reduction.flush_pending(r: Reduction, mut scratch: [u64], p: PendingRow) {
+    r.flush_to_slab(p.slab, p.weight, scratch, p.first_j, p.last_j)
+    std.slice.fill(mut scratch[p.first_j * 3..(p.last_j + 1) * 3], 0u64)
+}
+
+priv fn Reduction.fill_full_row(r: Reduction, mut scratch: [u64], bytes: [u8]) -> Option<(u64, u64)> {
+    let start = r.active_start
+    let end = r.active_end
+    if start >= end { return .None }
+    accumulate_run(mut scratch[start * 3..end * 3], bytes, 0, r.hot[start..end])
+    .Some((start, end - 1))
+}
+
+priv fn Reduction.fill_row_buffer(r: Reduction, mut scratch: [u64], src_start: u64, src_end: u64, bytes: [u8]) -> Option<(u64, u64)> {
+    if src_start == 0 && src_end == r.src_w {
+        r.fill_full_row(mut scratch, bytes)
+    } else {
+        r.fill_row_partial(mut scratch, src_start, src_end, bytes)
+    }
+}
+
+/// Índices de salida que pueden tocar las columnas `[a, b)`.
+priv fn Reduction.candidate_outputs(r: Reduction, a: u64, b: u64) -> (u64, u64) {
+    let t0 = a.to_f64() / r.src_w.to_f64()
+    let t1 = b.to_f64() / r.src_w.to_f64()
+    let d0 = (t0 - r.offset) / r.slope
+    let d1 = (t1 - r.offset) / r.slope
+    let lo = geom.max(geom.min(d0, d1), 0.0)
+    let hi = geom.min(geom.max(d0, d1), r.n_out.to_f64())
+    if hi <= lo { return (0, 0) }
+    let start = std.num.max(lo.floor().to_i64().saturating_sub(1), 0).to_u64()
+    let end = std.num.min(hi.ceil().to_i64().saturating_add(1), r.n_out.to_i64()).to_u64()
+    (std.num.min(start, r.n_out), end)
+}
+
+@inline
+priv fn touches(range: OutRange, src_start: u64, src_end: u64) -> bool {
+    range.count > 0 && range.start < src_end && range.start + range.count > src_start
+}
+
+priv fn Reduction.fill_row_partial(r: Reduction, mut scratch: [u64], src_start: u64, src_end: u64, bytes: [u8]) -> Option<(u64, u64)> {
+    let (j0, j1) = r.candidate_outputs(src_start, src_end)
+    while j0 < j1 {
+        if touches(r.ranges[j0], src_start, src_end) { break }
+        j0 += 1
+    }
+    while j0 < j1 {
+        if touches(r.ranges[j1 - 1], src_start, src_end) { break }
+        j1 -= 1
+    }
+    if j0 >= j1 { return .None }
+    r.accumulate_clipped(mut scratch, bytes, src_start, src_end, j0)
+    if j1 - 1 > j0 {
+        r.accumulate_clipped(mut scratch, bytes, src_start, src_end, j1 - 1)
+        if j0 + 1 < j1 - 1 {
+            accumulate_run(mut scratch[(j0 + 1) * 3..(j1 - 1) * 3], bytes, src_start, r.hot[j0 + 1..j1 - 1])
+        }
+    }
+    .Some((j0, j1 - 1))
+}
+
+priv fn Reduction.flush_hits_clear(r: Reduction, mut scratch: [u64], hits: Hits, first_j: u64, last_j: u64) {
+    for index in 0..hits.count {
+        let weight = hit_weight(hits, index).to_u64()
+        if weight != 0 { r.flush_to_slab(hits.start + index, weight, scratch, first_j, last_j) }
+    }
+    std.slice.fill(mut scratch[first_j * 3..(last_j + 1) * 3], 0u64)
+}
+
+/// `acc[i] += from[i] * weight`, sin desbordar como en Rust de publicación.
+@overflow(wrap)
+priv fn add_weighted(mut acc: [u64], from: [u64], weight: u64) {
+    let n = std.num.min(acc.len(), from.len())
+    let from = from[0..n]
+    for i in 0..n { acc[i] += from[i] * weight }
+}
+
+priv fn Reduction.flush_to_slab(r: Reduction, slab_index: u64, weight: u64, scratch: [u64], first_j: u64, last_j: u64) {
+    let base = first_j * 3
+    let end = (last_j + 1) * 3
+    let from = scratch[base..end]
+    r.slabs[slab_index].with { mut acc => add_weighted(mut acc.slice_mut(base, end), from, weight) }
+}
+
+/// Suma de una racha de píxeles RGB por canal. Los bloques de 16 píxeles van con `udot`: cada canal es un producto por
+/// una máscara de unos en sus posiciones.
+@inline
+@overflow(wrap)
+priv fn sum_rgb(bytes: [u8]) -> (u64, u64, u64) {
+    let pixels = bytes.len() / 3
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let s2: u64 = 0
+    let done: u64 = 0
+    if pixels >= SUM_BLOCK {
+        // Canal 0 en las posiciones múltiplo de 3 de los tres vectores seguidos; 16 % 3 == 1 desplaza cada uno.
+        let m0 = std.simd.u8x16.from_array([1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1])
+        let m1 = std.simd.u8x16.from_array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0])
+        let m2 = std.simd.u8x16.from_array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0])
+        while done + SUM_BLOCK <= pixels {
+            // Cada carril de 32 bits admite 4 * 255 por vuelta: cuatro millones de vueltas caben de sobra.
+            let turns = std.num.min((pixels - done) / SUM_BLOCK, 1000000)
+            let a0 = std.simd.u32x4.splat(0)
+            let a1 = std.simd.u32x4.splat(0)
+            let a2 = std.simd.u32x4.splat(0)
+            for _turn in 0..turns {
+                let at = done * 3
+                let x = std.simd.u8x16.load(bytes, at)
+                let y = std.simd.u8x16.load(bytes, at + 16)
+                let z = std.simd.u8x16.load(bytes, at + 32)
+                a0 = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(a0, x, m0), y, m2), z, m1)
+                a1 = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(a1, x, m1), y, m0), z, m2)
+                a2 = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(a2, x, m2), y, m1), z, m0)
+                done += SUM_BLOCK
+            }
+            s0 += lanes(a0)
+            s1 += lanes(a1)
+            s2 += lanes(a2)
+        }
+    }
+    // La cola, menos de `SUM_BLOCK` píxeles, cabe de sobra en 32 bits y tiene un solo control de límites por píxel.
+    let rest = bytes[done * 3..pixels * 3]
+    let t0: u32 = 0
+    let t1: u32 = 0
+    let t2: u32 = 0
+    let at: u64 = 0
+    while at + 3 <= rest.len() {
+        let p = rest[at..at + 3]
+        t0 += p[0].to_u32()
+        t1 += p[1].to_u32()
+        t2 += p[2].to_u32()
+        at += 3
+    }
+    (s0 + t0.to_u64(), s1 + t1.to_u64(), s2 + t2.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn lanes(v: simd<u32, 4>) -> u64 {
+    let x = std.simd.u32x4.to_array(v)
+    x[0].to_u64() + x[1].to_u64() + x[2].to_u64() + x[3].to_u64()
+}
+
+/// Suma en `slots`, tres por salida, los píxeles de cada rango de `ranges`, con sus pesos.
+@overflow(wrap)
+priv fn accumulate_run(mut slots: [u64], bytes: [u8], src_start: u64, ranges: [HotRange]) {
+    let n = ranges.len()
+    assert slots.len() >= n * 3
+    for j in 0..n {
+        let range = ranges[j]
+        let start = range.start.to_u64()
+        let count = range.count.to_u64()
+        let off = (start - src_start) * 3
+        let first = bytes[off..off + 3]
+        let first_w = range.first.to_u64()
+        let v0 = first[0].to_u64() * first_w
+        let v1 = first[1].to_u64() * first_w
+        let v2 = first[2].to_u64() * first_w
+        if count > 1 {
+            let last_off = off + (count - 1) * 3
+            let last = bytes[last_off..last_off + 3]
+            let last_w = range.last.to_u64()
+            v0 += last[0].to_u64() * last_w
+            v1 += last[1].to_u64() * last_w
+            v2 += last[2].to_u64() * last_w
+            if count > 2 {
+                let (s0, s1, s2) = sum_rgb(bytes[off + 3..last_off])
+                let mid_w = range.mid.to_u64()
+                v0 += s0 * mid_w
+                v1 += s1 * mid_w
+                v2 += s2 * mid_w
+            }
+        }
+        slots[j * 3] += v0
+        slots[j * 3 + 1] += v1
+        slots[j * 3 + 2] += v2
+    }
+}
+
+/// El rango `j` cuando la racha que ha llegado puede no cubrirlo entero.
+@overflow(wrap)
+priv fn Reduction.accumulate_clipped(r: Reduction, mut scratch: [u64], bytes: [u8], src_start: u64, src_end: u64, j: u64) {
+    let range = r.ranges[j]
+    let rs = range.start
+    let re = rs + range.count
+    let a = std.num.max(src_start, rs)
+    let b = std.num.min(src_end, re)
+    if a >= b { return }
+    if a == rs && b == re {
+        accumulate_run(mut scratch[j * 3..j * 3 + 3], bytes, src_start, r.hot[j..j + 1])
+        return
+    }
+    for c in a..b {
+        let lo = geom.max(c.to_f64(), range.lo_s)
+        let hi = geom.min((c + 1).to_f64(), range.hi_s)
+        if hi <= lo { continue }
+        let weight = ((hi - lo) * r.scale).round().to_u32()
+        if weight == 0 { continue }
+        let off = (c - src_start) * 3
+        let w = weight.to_u64()
+        scratch[j * 3] += bytes[off].to_u64() * w
+        scratch[j * 3 + 1] += bytes[off + 1].to_u64() * w
+        scratch[j * 3 + 2] += bytes[off + 2].to_u64() * w
+    }
+}
+
+/// Trabajo de reducción de una imagen Flate.
+@derive(Copy) struct StreamJob {
+    source: source.Source
+    from: u64
+    to: u64
+    predictor: Option<filters.Predictor>
+    src_w: u64
+    src_h: u64
+    out_w: u64
+    out_h: u64
+    transposed: bool
+    ax: f64
+    cx: f64
+    ay: f64
+    cy: f64
+    pixel_area: f64
+    expected: u64
+}
+
+/// Las sumas ya hechas, con lo que hace falta para sacar de ellas colores y cobertura.
+struct Reduced {
+    slabs: Vec<Vec<u64>>
+    ranges: Vec<OutRange>
+    slab_totals: Vec<u64>
+    slab_clip: Vec<f64>
+    transposed: bool
+    pixel_area: f64
+    out_w: u64
+    out_h: u64
+}
+
+/// Infla la imagen de `job` y suma cada píxel donde cae.
+fn run_reduction(fl: inflate.Flate, job: StreamJob) -> Reduced needs { inflate.Io, filters.PredictorJobs, Jobs } fails { error.Error } {
+    if job.from > job.to || job.to > job.source.bytes.len() { fail .Invalid("rango de imagen no válido") }
+    if job.src_w > MAX_SOURCE_DIM || job.src_h > MAX_SOURCE_DIM { fail .Unsupported("imagen demasiado ancha o alta para reducir en streaming") }
+    let across = if job.transposed { job.out_h } else { job.out_w }
+    let along = if job.transposed { job.out_w } else { job.out_h }
+    let VecAxis { ranges, hot, n_out, slope, offset, scale, active_start, active_end, .. } = VecAxis.build(job.src_w, across, job.ax, job.cx)
+    let SlabAxis { hits, totals, clip, .. } = SlabAxis.build(job.src_h, along, job.ay, job.cy)
+    let slabs: Vec<std.sync.Mutex<Vec<u64>>> = Vec.new_linear()
+    for _i in 0..along { slabs.push_linear(new_slab(n_out * 3)) }
+    let pending: Vec<std.sync.Mutex<Vec<Partial>>> = Vec.new_linear()
+    pending.push_linear(std.sync.Mutex.new(Vec.new()))
+    let reduction = Reduction {
+        ranges: ranges.view_of(), hot: hot.view_of(), hits: hits.view_of(), slabs: slabs.view_of(), pending: pending.view_of()
+        src_w: job.src_w, src_h: job.src_h, n_out, offset, slope, scale, active_start, active_end, expected: job.expected
+    }
+    let input = job.source.bytes[job.from..job.to]
+    let done = try inflate_into(fl, input, job.predictor, job.expected, reduction)
+    let out: Vec<Vec<u64>> = Vec.with_capacity(along)
+    for m in move slabs { out.push(std.sync.Mutex.into_inner(move m)) }
+    let left: u64 = 0
+    for m in move pending {
+        let rest = std.sync.Mutex.into_inner(move m)
+        left += rest.len()
+    }
+    let enough = match move done {
+        .Ok(x) => x
+        .Err(e) => { fail e }
+    }
+    if !enough { fail .Invalid("imagen RGB truncada: el flujo Flate termina antes que la imagen") }
+    if left != 0 { fail .Invalid("imagen RGB incompleta al terminar el flujo Flate") }
+    Reduced {
+        slabs: move out, ranges: move ranges, slab_totals: move totals, slab_clip: move clip, transposed: job.transposed
+        pixel_area: job.pixel_area, out_w: job.out_w, out_h: job.out_h
+    }
+}
+
+priv fn new_slab(cells: u64) -> std.sync.Mutex<Vec<u64>> { std.sync.Mutex.new(std.Vec.filled(cells, 0u64)) }
+
+/// Si el flujo daba la imagen entera.
+priv fn inflate_into(fl: inflate.Flate, input: [u8], predictor: Option<filters.Predictor>, expected: u64, reduction: Reduction) -> bool needs { inflate.Io, filters.PredictorJobs, Jobs } fails { error.Error } {
+    if predictor is .Some(p) { return filters.inflate_predicted(fl, input, p, expected, Jobs.feed(), reduction)? }
+    fl.chunks(input, Jobs.feed(), reduction)? >= expected
+}
+
+/// Color y cobertura de un píxel del resultado.
+@inline(always)
+priv fn Reduced.values(r: Reduced, row: u64, col: u64) -> ([f32; 3], f32) {
+    let slab_index = if r.transposed { col } else { row }
+    let vec_index = if r.transposed { row } else { col }
+    let total_x = r.ranges[vec_index].total
+    let total_y = r.slab_totals[slab_index]
+    let denom = std.u64.saturating_mul(total_x, total_y)
+    let base = vec_index * 3
+    let color = [0.0f32; 3]
+    if denom != 0 {
+        let d = denom.to_f64()
+        let nums = r.slabs[slab_index].view_of()[base..base + 3]
+        color = [(nums[0].to_f64() / d / 255.0).to_f32(), (nums[1].to_f64() / d / 255.0).to_f32(), (nums[2].to_f64() / d / 255.0).to_f32()]
+    }
+    let coverage: f32 = if r.pixel_area > 0.0 {
+        unit_clamp(r.ranges[vec_index].clip * r.slab_clip[slab_index] / r.pixel_area).to_f32()
+    } else { 0.0f32 }
+    (color, coverage)
+}
+
+@inline priv fn unit_clamp_f32(v: f32) -> f32 { if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v } }
+
+/// `(v * 255).round() as u8` con `v` entre 0 y 1, o no numérico.
+@inline
+priv fn to_u8_255(v: f32) -> u8 {
+    let x = v * 255.0f32
+    let n = x.to_u32()
+    (if x - n.to_f32() >= 0.5f32 { n + 1 } else { n }).to_u8()
+}
+
+/// La imagen sola sobre blanco.
+fn Reduced.alone(r: Reduced) -> Vec<u8> {
+    let rgb: Vec<u8> = std.Vec.filled(r.out_w * r.out_h * 3, 0u8)
+    for row in 0..r.out_h {
+        for col in 0..r.out_w {
+            let (color, cov) = r.values(row, col)
+            let base = (row * r.out_w + col) * 3
+            for ch in 0..3u64 { rgb[base + ch] = to_u8_255(unit_clamp_f32(color[ch] * cov + (1.0f32 - cov))) }
+        }
+    }
+    rgb
+}
+
+/// Capa premultiplicada en coma flotante para pintar encima.
+fn Reduced.layer(r: Reduced) -> Vec<f32> {
+    let rgba: Vec<f32> = std.Vec.filled(r.out_w * r.out_h * 4, 0.0f32)
+    for row in 0..r.out_h {
+        for col in 0..r.out_w {
+            let (color, cov) = r.values(row, col)
+            let base = (row * r.out_w + col) * 4
+            for ch in 0..3u64 { rgba[base + ch] = unit_clamp_f32(color[ch]) * cov }
+            rgba[base + 3] = cov
+        }
+    }
+    rgba
+}
+
+/// Bytes RGB de la imagen reducida.
+fn Reduced.raw_image(r: Reduced) -> Vec<u8> {
+    let rgb: Vec<u8> = std.Vec.filled(r.out_w * r.out_h * 3, 0u8)
+    for row in 0..r.out_h {
+        for col in 0..r.out_w {
+            let (color, _) = r.values(row, col)
+            let base = (row * r.out_w + col) * 3
+            for ch in 0..3u64 { rgb[base + ch] = to_u8_255(unit_clamp_f32(color[ch])) }
+        }
+    }
+    rgb
+}
+
+/// Cobertura de cada píxel del recuadro.
+fn Reduced.coverage(r: Reduced) -> Vec<u8> {
+    let alpha: Vec<u8> = Vec.with_capacity(r.out_w * r.out_h)
+    for row in 0..r.out_h {
+        for col in 0..r.out_w {
+            let (_, cov) = r.values(row, col)
+            alpha.push(to_u8_255(cov))
+        }
+    }
+    alpha
+}

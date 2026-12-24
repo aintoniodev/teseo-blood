@@ -1,0 +1,191 @@
+/// `comparar filters ARCHIVO`: cada caso es `[clase u8][n u32][texto][m u32][datos][k u32][opciones]`.
+///
+/// - `F`: el texto es un array PDF `[dicc obj1 obj2 …]`: el diccionario del flujo y los objetos a los que apunta
+///   (`k 0 R` es el elemento k; desde 900000 es un error y los demás que falten son `null`). Las opciones son
+///   `[n u32]([tope u64][truncar u8])*[fila u64][alto u64][falla u64]`. De cada uno sale `parse`, `decode` con cada tope
+///   y, si `alto` no es 0, `for_each_row`.
+/// - `M`: `decode_mmr`; las opciones son `[columnas u64][filas u64]`.
+///
+/// Es el mismo recorrido que `referencia/src/filters.rs`. Escribe tras cada caso: si uno aborta, se sabe cuál.
+namespace comparar
+
+@overflow(wrap)
+priv fn filters_digest(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let i: u64 = 0
+    let n = data.len()
+    while i + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(data, i)) * 0x0000_0100_0000_01b3
+        h ^= h >> 29
+        i += 8
+    }
+    while i < n {
+        h = (h ^ data[i].to_u64()) * 0x0000_0100_0000_01b3
+        i += 1
+    }
+    h
+}
+
+priv fn put_hex(mut o: std.bytes.Bytes, xs: [u8]) {
+    let digits = b"0123456789abcdef"
+    for x in xs { o.push_byte(digits[x >> 4]); o.push_byte(digits[x & 15]) }
+}
+
+priv fn put_obj(mut o: std.bytes.Bytes, x: syntax.Obj) {
+    match x {
+        .Null => o.push_byte('n')
+        .Bool(b) => o.push_byte(if b { 't' } else { 'f' })
+        .Int(i) => { o.push_byte('i'); o.push_i64(i) }
+        .Real(r) => { o.push_byte('r'); o.push_u64(r.to_bits()) }
+        .Str(s) => { o.push_byte('s'); put_hex(mut o, s) }
+        .Name(s) => { o.push_byte('/'); put_hex(mut o, s) }
+        .Array(xs) => { o.push_byte('['); for e in xs { put_obj(mut o, e); o.push_byte(' ') }; o.push_byte(']') }
+        .Dict(d) => { o.push_byte('<'); put_dict(mut o, d); o.push_byte('>') }
+        .Ref(r) => { o.push_byte('R'); o.push_u64(r.num.to_u64()); o.push_byte('.'); o.push_u64(r.gen.to_u64()) }
+        .Stream(_) => {}
+    }
+}
+
+priv fn put_dict(mut o: std.bytes.Bytes, d: syntax.Dict) {
+    for e in d.entries { put_hex(mut o, e.key); o.push_byte('='); put_obj(mut o, e.value); o.push_byte(' ') }
+}
+
+priv fn put_error(mut o: std.bytes.Bytes, e: error.Error) { o.push_str(" E "); o.push_str(e.text()) }
+
+priv fn put_bytes(mut o: std.bytes.Bytes, data: [u8]) {
+    o.push_byte(' ')
+    o.push_u64(data.len())
+    o.push_byte(' ')
+    o.push_u64(filters_digest(data))
+    if data.len() <= 64 { o.push_byte(' '); put_hex(mut o, data) }
+}
+
+priv fn u32_at(f: [u8], at: u64) -> u64 { std.bytes.load_u32_le(f, at).to_u64() }
+priv fn u64_at(f: [u8], at: u64) -> u64 { std.bytes.load_u64_le(f, at) }
+
+/// El mismo objeto sin préstamos.
+priv fn held_obj(a: mem.Arena, o: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } {
+    match o {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Real(r) => .Real(r)
+        .Str(s) => .Str(a.hold(s).get())
+        .Name(n) => .Name(a.hold(n).get())
+        .Array(items) => .Array(a.hold(items).get())
+        .Dict(d) => .Dict(syntax.Dict { entries: a.hold(d.entries).get() })
+        .Stream(s) => .Stream(a.hold(s).get())
+        .Ref(r) => .Ref(r)
+    }
+}
+
+/// `k 0 R` es el elemento k del array del caso.
+priv fn resolve(a: mem.Arena, objs: mem.Held<syntax.Obj>, o: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } fails { error.Error } {
+    let .Ref(r) = o else { return held_obj(a, o) }
+    let items = objs.get()
+    let num = r.num.to_u64()
+    if r.gen == 0 && num >= 1 && num < items.len() { return held_obj(a, items[num]) }
+    if num >= 900000 { fail .Invalid("sin objeto $num") }
+    .Null
+}
+
+priv fn decoded(mut o: std.bytes.Bytes, chain: [filters.Filter], data: [u8], cap: filters.Cap) {
+    try {
+        let out = filters.decode(chain, data, cap)?
+        put_bytes(mut o, out[0..out.len()])
+    } catch { e => put_error(mut o, e) }
+}
+
+struct RowsSeen { count: u64, hash: u64, fail_at: u64 }
+
+@overflow(wrap)
+priv fn RowsSeen.add(mut s: RowsSeen, row: [u8]) fails { error.Error } {
+    s.count += 1
+    if s.count == s.fail_at { fail .Invalid("basta") }
+    s.hash = (s.hash ^ filters_digest(row)) * 0x0000_0100_0000_01b3
+}
+
+priv fn rows_of(mut o: std.bytes.Bytes, chain: [filters.Filter], data: [u8], row_bytes: u64, height: u64, fail_at: u64) {
+    let seen = RowsSeen { count: 0, hash: 0, fail_at }
+    let verdict: str = ""
+    let failed: str = ""
+    try {
+        let done = filters.for_each_row(chain, data, row_bytes, height) { row => seen.add(row)? }?
+        verdict = if done { " si" } else { " no" }
+    } catch { e => failed = e.text() }
+    o.push_byte('R')
+    o.push_byte(' ')
+    o.push_u64(seen.count)
+    o.push_byte(' ')
+    o.push_u64(seen.hash)
+    o.push_str(verdict)
+    if failed != "" { o.push_str(" E "); o.push_str(failed) }
+    o.push_byte('\n')
+}
+
+priv fn chain_case(mut o: std.bytes.Bytes, a: mem.Arena, text: [u8], data: [u8], options: [u8]) needs { mem.Mem } {
+    try {
+        let lx = syntax.Lexer.new(a, text, 0)
+        let .Array(items) = lx.parse_object()? else { fail error.Error.Invalid("caso sin array") }
+        if items.len() == 0 { fail error.Error.Invalid("caso sin array") }
+        let .Dict(dict) = items[0] else { fail error.Error.Invalid("caso sin diccionario") }
+        let objs = a.hold(items)
+        let chain = filters.parse(a, dict) { x => resolve(a, objs, x.clone())? }?
+        o.push_byte('F')
+        for f in chain {
+            o.push_byte(' ')
+            put_hex(mut o, f.name)
+            o.push_byte('<')
+            put_dict(mut o, f.parms)
+            o.push_byte('>')
+        }
+        o.push_byte('\n')
+        let count = u32_at(options, 0)
+        for i in 0..count {
+            let at = 4 + 9 * i
+            o.push_byte('C')
+            decoded(mut o, chain, data, filters.Cap { bytes: u64_at(options, at), truncate: options[at + 8] != 0 })
+            o.push_byte('\n')
+        }
+        let at = 4 + 9 * count
+        let height = u64_at(options, at + 8)
+        if height != 0 { rows_of(mut o, chain, data, u64_at(options, at), height, u64_at(options, at + 16)) }
+    } catch {
+        e => { put_error(mut o, e); o.push_byte('\n') }
+    }
+}
+
+priv fn mmr_case(mut o: std.bytes.Bytes, data: [u8], options: [u8]) {
+    o.push_byte('M')
+    try {
+        let out = ccitt.decode_mmr(data, u64_at(options, 0), u64_at(options, 8))?
+        put_bytes(mut o, out.pixels[0..out.pixels.len()])
+        o.push_byte(' ')
+        o.push_u64(out.used)
+    } catch { e => put_error(mut o, e) }
+    o.push_byte('\n')
+}
+
+fn filters_cases(mut o: std.bytes.Bytes, a: mem.Arena, f: [u8]) needs { mem.Mem, std.sys.Stdio } fails { std.sys.IoError } {
+    let at: u64 = 0
+    let i: u64 = 0
+    while at < f.len() {
+        let kind = f[at]
+        let n = u32_at(f, at + 1)
+        let text = mem.sub(f, at + 5, at + 5 + n)
+        at += 5 + n
+        let m = u32_at(f, at)
+        let data = mem.sub(f, at + 4, at + 4 + m)
+        at += 4 + m
+        let k = u32_at(f, at)
+        let options = mem.sub(f, at + 4, at + 4 + k)
+        at += 4 + k
+        o.push_str("caso ")
+        o.push_u64(i)
+        o.push_byte('\n')
+        std.sys.Stdio.write_out(o)?
+        o.clear()
+        if kind == 'M' { mmr_case(mut o, data, options) } else { chain_case(mut o, a, text, data, options) }
+        i += 1
+    }
+}

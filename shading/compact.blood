@@ -1,0 +1,761 @@
+/// Almacén compacto sin pérdida y de acceso O(1) para mallas empaquetadas (16+16+8·3 bits)
+/// (`src/shading/compact.rs`).
+///
+/// Cada fila de la rejilla se divide en tramos de `SPAN` intervalos (con extremos compartidos en `0, 8, 16, …`) más un
+/// pequeño resto final de hasta 7 vértices guardados tal cual. Los vértices interiores `k ∈ 1..8` se guardan como
+/// residuo de 16 bits respecto a la interpolación lineal entre los dos extremos del tramo: 5 bits con signo para `x`, 5
+/// para `y` y 2 para cada canal RGB. Si algún vértice interior se sale de rango, los 7 vértices interiores del tramo se
+/// guardan en bruto en una tabla aparte marcada por un bit.
+///
+/// Las filas se agrupan en losas de `SLAB_ROWS` filas. La disposición de las losas es parte de la interfaz: la usan los
+/// aceleradores de mallas. Todas miden lo mismo: lo que sobra de la última se reserva y no se toca, como en Rust.
+///
+/// El constructor recibe trozos desde varios hilos a la vez y en cualquier orden. Rust tiene un cerrojo por losa; aquí
+/// las losas van en `STRIPES` franjas, cada una con el suyo. Se escriben ya en la arena de la malla (`mem.Raw`), como
+/// Rust en su memoria definitiva: montarlas aparte y copiarlas dejaba el doble ocupado al dibujar.
+namespace shading
+
+/// Longitud de cada tramo lineal (potencia de dos).
+pub const SPAN: u64 = 8
+priv const SHIFT: u64 = 3
+/// Vértices interiores por tramo.
+priv const INTERIOR: u64 = 7
+/// Bytes de un tramo completo incluyendo su extremo final.
+priv const SPAN_BYTES: u64 = 63
+/// Bytes en bruto de los vértices interiores de un tramo con desbordamiento.
+pub const RAW_INTERIOR_BYTES: u64 = 49
+/// Tramos de cada grupo con caja propia.
+priv const GROUP_SPANS: u64 = 4
+/// Celdas seguidas de una fila que cubre un grupo.
+pub const GROUP_CELLS: u64 = 32
+/// Filas por losa (potencia de dos para indexar con desplazamiento y máscara).
+priv const SLAB_SHIFT: u64 = 6
+priv const SLAB_ROWS: u64 = 64
+priv const SLAB_MASK: u64 = 63
+/// Franjas de losas: la `i` está en la franja `i % STRIPES`, en el sitio `i / STRIPES`.
+priv const STRIPES: u64 = 64
+
+/// Los vértices interiores en bruto del tramo `span` de su losa.
+@derive(Copy) pub struct Overflow { pub span: u32, pub raw: [u8; 49] }
+
+/// Una losa de filas.
+@derive(Copy) pub struct Slab {
+    pub endpoints: [u8]
+    pub residuals: [u16]
+    pub overflow_bits: [u64]
+    pub overflows: [Overflow]
+    /// Caja cruda de cada grupo de tramos, por filas: `[x mínima, y mínima, x máxima, y máxima]`.
+    pub extents: [[u16; 4]]
+}
+
+/// Vértices de una malla empaquetada con interpolación lineal por tramos. `tables` es un trozo de una.
+@derive(Copy) pub struct CompactVertices {
+    pub cols: u64
+    pub rows: u64
+    pub spans_per_row: u64
+    pub endpoints_per_row: u64
+    pub slabs: [Slab]
+    pub tables: [VertexTables]
+}
+
+pub fn CompactVertices.len(c: CompactVertices) -> u64 { c.cols * c.rows }
+pub fn CompactVertices.is_empty(c: CompactVertices) -> bool { c.len() == 0 }
+
+@inline
+priv fn is_overflow(slab: Slab, span_in_slab: u64) -> bool {
+    (slab.overflow_bits[span_in_slab >> 6] >> (span_in_slab & 63)) & 1 != 0
+}
+
+/// Los vértices en bruto del tramo, que tiene que estar entre los desbordados.
+priv fn lookup_overflow(slab: Slab, span_in_slab: u64) -> [u8; 49] {
+    let key = span_in_slab.to_u32()
+    let lo: u64 = 0
+    let hi = slab.overflows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if slab.overflows[mid].span < key { lo = mid + 1 } else { hi = mid }
+    }
+    assert lo < slab.overflows.len() && slab.overflows[lo].span == key
+    slab.overflows[lo].raw
+}
+
+@inline
+priv fn CompactVertices.endpoint(c: CompactVertices, slab: Slab, local_row: u64, slot: u64) -> [u8] from { slab } {
+    let idx = (local_row * c.endpoints_per_row + slot) * PACKED_VERTEX_BYTES
+    slab.endpoints[idx..idx + PACKED_VERTEX_BYTES]
+}
+
+/// Coordenadas crudas `(x, y)` del vértice `index` en tiempo O(1).
+@inline
+pub fn CompactVertices.raw_xy_at(c: CompactVertices, index: u64) -> (u16, u16) { c.raw_xy_rc(index / c.cols, index % c.cols) }
+
+@inline
+priv fn unpack_xy(v: [u8]) -> (i32, i32) {
+    let (x, y) = raw_xy(v)
+    (x.to_i32(), y.to_i32())
+}
+
+/// Coordenadas crudas `(x, y)` en `(row, col)` en tiempo O(1).
+@overflow(wrap)
+pub fn CompactVertices.raw_xy_rc(c: CompactVertices, row: u64, col: u64) -> (u16, u16) {
+    let slab = c.slabs[row >> SLAB_SHIFT]
+    let local_row = row & SLAB_MASK
+    let spans = c.spans_per_row
+    let full_end = spans * SPAN
+    if col >= full_end { return raw_xy(c.endpoint(slab, local_row, spans + (col - full_end))) }
+    let k = col & (SPAN - 1)
+    let span_in_row = col >> SHIFT
+    if k == 0 { return raw_xy(c.endpoint(slab, local_row, span_in_row)) }
+    let span_in_slab = local_row * spans + span_in_row
+    if is_overflow(slab, span_in_slab) {
+        let raw = lookup_overflow(slab, span_in_slab)
+        let base = (k - 1) * PACKED_VERTEX_BYTES
+        return raw_xy(raw[base..base + 4])
+    }
+    let (x0, y0) = unpack_xy(c.endpoint(slab, local_row, span_in_row))
+    let (x1, y1) = unpack_xy(c.endpoint(slab, local_row, span_in_row + 1))
+    let p = slab.residuals[span_in_slab * INTERIOR + (k - 1)]
+    let ki = k.to_i32()
+    let x = x0 + ((ki * (x1 - x0)) >> 3) + ((p & 0x1f).to_i32() - 16)
+    let y = y0 + ((ki * (y1 - y0)) >> 3) + (((p >> 5) & 0x1f).to_i32() - 16)
+    (x.to_u16(), y.to_u16())
+}
+
+/// Caja cruda de las celdas `group * GROUP_CELLS..` de una fila de vértices, hasta `GROUP_CELLS` celdas o el último
+/// tramo completo.
+@inline
+pub fn CompactVertices.group_extent(c: CompactVertices, row: u64, group: u64) -> [u16; 4] {
+    let slab = c.slabs[row >> SLAB_SHIFT]
+    let groups = ceil_div(c.spans_per_row, GROUP_SPANS)
+    slab.extents[(row & SLAB_MASK) * groups + group]
+}
+
+/// Decodifica en `out` (de `SPAN + 1` elementos) los pares crudos `(x, y)` de un tramo completo `(row, span_in_row)`.
+@overflow(wrap)
+pub fn CompactVertices.decode_span_xy(c: CompactVertices, row: u64, span_in_row: u64, mut out: [(u16, u16)]) {
+    let slab = c.slabs[row >> SLAB_SHIFT]
+    let local_row = row & SLAB_MASK
+    let spans = c.spans_per_row
+    let (x0, y0) = unpack_xy(c.endpoint(slab, local_row, span_in_row))
+    let (x1, y1) = unpack_xy(c.endpoint(slab, local_row, span_in_row + 1))
+    out[0] = (x0.to_u16(), y0.to_u16())
+    out[SPAN] = (x1.to_u16(), y1.to_u16())
+    let span_in_slab = local_row * spans + span_in_row
+    if is_overflow(slab, span_in_slab) {
+        let raw = lookup_overflow(slab, span_in_slab)
+        for i in 1..SPAN {
+            let base = (i - 1) * PACKED_VERTEX_BYTES
+            out[i] = raw_xy(raw[base..base + 4])
+        }
+        return
+    }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let res = slab.residuals[span_in_slab * INTERIOR..span_in_slab * INTERIOR + INTERIOR]
+    for k in 0..INTERIOR {
+        let ki = (k + 1).to_i32()
+        let p = res[k]
+        let x = x0 + ((ki * dx) >> 3) + ((p & 0x1f).to_i32() - 16)
+        let y = y0 + ((ki * dy) >> 3) + (((p >> 5) & 0x1f).to_i32() - 16)
+        out[k + 1] = (x.to_u16(), y.to_u16())
+    }
+}
+
+/// Decodifica un rango contiguo de vértices de `row` (`col0..col0 + out.len()`) directamente a posiciones de
+/// dispositivo usando las tablas `xt` e `yt`, de 65536 entradas.
+@overflow(wrap)
+pub fn CompactVertices.decode_row_xy_f32(
+    c: CompactVertices,
+    row: u64,
+    col0: u64,
+    xt: [f32],
+    yt: [f32],
+    mut out: [[f32; 2]],
+) {
+    let slab = c.slabs[row >> SLAB_SHIFT]
+    let local_row = row & SLAB_MASK
+    let spans = c.spans_per_row
+    let full_end = spans * SPAN
+    let dst: u64 = 0
+    let col = col0
+    let end_col = col0 + out.len()
+    while col < end_col && col < full_end {
+        let sp = col >> SHIFT
+        let k0 = col & (SPAN - 1)
+        let k_end = std.num.min<u64>(SPAN + 1, k0 + (end_col - col))
+        let (x0, y0) = unpack_xy(c.endpoint(slab, local_row, sp))
+        let (x1, y1) = unpack_xy(c.endpoint(slab, local_row, sp + 1))
+        let span_in_slab = local_row * spans + sp
+        if is_overflow(slab, span_in_slab) {
+            let raw = lookup_overflow(slab, span_in_slab)
+            for k in k0..k_end {
+                let xr: u16 = 0
+                let yr: u16 = 0
+                if k == 0 {
+                    xr = x0.to_u16()
+                    yr = y0.to_u16()
+                } else if k == SPAN {
+                    xr = x1.to_u16()
+                    yr = y1.to_u16()
+                } else {
+                    let base = (k - 1) * PACKED_VERTEX_BYTES
+                    let (a, b) = raw_xy(raw[base..base + 4])
+                    xr = a
+                    yr = b
+                }
+                out[dst] = [xt[xr.to_u64()], yt[yr.to_u64()]]
+                dst += 1
+            }
+        } else {
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let res = slab.residuals[span_in_slab * INTERIOR..span_in_slab * INTERIOR + INTERIOR]
+            let k = k0
+            if k == 0 {
+                out[dst] = [xt[x0.to_u64()], yt[y0.to_u64()]]
+                dst += 1
+                k = 1
+            }
+            let mid_end = std.num.min<u64>(k_end, SPAN)
+            let ax = dx * k.to_i32()
+            let ay = dy * k.to_i32()
+            for p in res[k - 1..mid_end - 1] {
+                let xr = (x0 + (ax >> 3) + ((p & 0x1f).to_i32() - 16)).to_u16()
+                let yr = (y0 + (ay >> 3) + (((p >> 5) & 0x1f).to_i32() - 16)).to_u16()
+                out[dst] = [xt[xr.to_u64()], yt[yr.to_u64()]]
+                dst += 1
+                ax += dx
+                ay += dy
+            }
+            if k_end > SPAN {
+                out[dst] = [xt[x1.to_u64()], yt[y1.to_u64()]]
+                dst += 1
+            }
+        }
+        col = (sp << SHIFT) + k_end
+    }
+    while col < end_col {
+        let (xr, yr) = raw_xy(c.endpoint(slab, local_row, spans + (col - full_end)))
+        out[dst] = [xt[xr.to_u64()], yt[yr.to_u64()]]
+        dst += 1
+        col += 1
+    }
+}
+
+/// Vértice completo en `(row, col)` sin división por columnas.
+@inline
+@overflow(wrap)
+pub fn CompactVertices.get_rc(c: CompactVertices, row: u64, col: u64) -> MeshVertex {
+    let slab = c.slabs[row >> SLAB_SHIFT]
+    let local_row = row & SLAB_MASK
+    let spans = c.spans_per_row
+    let full_end = spans * SPAN
+    let t = c.tables[0]
+    if col >= full_end { return t.vertex(c.endpoint(slab, local_row, spans + (col - full_end))) }
+    let k = col & (SPAN - 1)
+    let span_in_row = col >> SHIFT
+    if k == 0 { return t.vertex(c.endpoint(slab, local_row, span_in_row)) }
+    let span_in_slab = local_row * spans + span_in_row
+    if is_overflow(slab, span_in_slab) {
+        let raw = lookup_overflow(slab, span_in_slab)
+        let base = (k - 1) * PACKED_VERTEX_BYTES
+        return t.vertex(raw[base..base + PACKED_VERTEX_BYTES])
+    }
+    decode_residual_vertex(
+        t,
+        c.endpoint(slab, local_row, span_in_row),
+        c.endpoint(slab, local_row, span_in_row + 1),
+        k,
+        slab.residuals[span_in_slab * INTERIOR + (k - 1)],
+    )
+}
+
+/// Par de vértices adyacentes `(row, col)` y `(row, col + 1)` compartiendo la lectura de extremos cuando caen en el
+/// mismo tramo.
+@overflow(wrap)
+pub fn CompactVertices.get_pair_rc(c: CompactVertices, row: u64, col: u64) -> (MeshVertex, MeshVertex) {
+    let spans = c.spans_per_row
+    let full_end = spans * SPAN
+    let t = c.tables[0]
+    let slab = c.slabs[row >> SLAB_SHIFT]
+    let local_row = row & SLAB_MASK
+    if col >= full_end {
+        let slot = spans + (col - full_end)
+        return (t.vertex(c.endpoint(slab, local_row, slot)), t.vertex(c.endpoint(slab, local_row, slot + 1)))
+    }
+    let span_in_row = col >> SHIFT
+    let k = col & (SPAN - 1)
+    let span_in_slab = local_row * spans + span_in_row
+    if is_overflow(slab, span_in_slab) { return (c.get_rc(row, col), c.get_rc(row, col + 1)) }
+    let e0 = c.endpoint(slab, local_row, span_in_row)
+    let e1 = c.endpoint(slab, local_row, span_in_row + 1)
+    let base = span_in_slab * INTERIOR
+    if k == 0 { return (t.vertex(e0), decode_residual_vertex(t, e0, e1, 1, slab.residuals[base])) }
+    if k == SPAN - 1 {
+        return (decode_residual_vertex(t, e0, e1, SPAN - 1, slab.residuals[base + SPAN - 2]), t.vertex(e1))
+    }
+    (
+        decode_residual_vertex(t, e0, e1, k, slab.residuals[base + k - 1]),
+        decode_residual_vertex(t, e0, e1, k + 1, slab.residuals[base + k]),
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn decode_residual_vertex(t: VertexTables, e0: [u8], e1: [u8], k: u64, p: u16) -> MeshVertex {
+    let ki = k.to_i32()
+    let a = e0[0..7]
+    let b = e1[0..7]
+    let (x0, y0) = unpack_xy(a)
+    let (x1, y1) = unpack_xy(b)
+    let x = x0 + ((ki * (x1 - x0)) >> 3) + ((p & 0x1f).to_i32() - 16)
+    let y = y0 + ((ki * (y1 - y0)) >> 3) + (((p >> 5) & 0x1f).to_i32() - 16)
+    let r = a[4].to_i32() + ((ki * (b[4].to_i32() - a[4].to_i32())) >> 3) + (((p >> 10) & 0x3).to_i32() - 2)
+    let g = a[5].to_i32() + ((ki * (b[5].to_i32() - a[5].to_i32())) >> 3) + (((p >> 12) & 0x3).to_i32() - 2)
+    let bl = a[6].to_i32() + ((ki * (b[6].to_i32() - a[6].to_i32())) >> 3) + (((p >> 14) & 0x3).to_i32() - 2)
+    t.from_raw(x.to_u16(), y.to_u16(), r.to_u8(), g.to_u8(), bl.to_u8())
+}
+
+/// Vértice completo en `index` en tiempo O(1).
+@inline
+pub fn CompactVertices.get(c: CompactVertices, index: u64) -> MeshVertex { c.get_rc(index / c.cols, index % c.cols) }
+
+/// Calcula la caja de posiciones sin materializar los vértices.
+fn CompactVertices.bounds(c: CompactVertices) -> Option<[f32; 4]> {
+    if c.is_empty() { return .None }
+    let used = Used.new()
+    for row in 0..c.rows {
+        for col in 0..c.cols {
+            let (xr, yr) = c.raw_xy_rc(row, col)
+            used.x[xr.to_u64()] = true
+            used.y[yr.to_u64()] = true
+        }
+    }
+    used_bounds(used, c.tables[0])
+}
+
+/// Bytes que ocupan las losas.
+pub fn CompactVertices.heap_bytes(c: CompactVertices) -> u64 {
+    let n: u64 = 0
+    for s in c.slabs {
+        n += s.endpoints.len() + s.residuals.len() * 2 + s.overflow_bits.len() * 8
+            + s.overflows.len() * (4 + RAW_INTERIOR_BYTES) + s.extents.len() * 8
+    }
+    n
+}
+
+// Construcción.
+
+/// Las medidas de una fila.
+@derive(Copy) priv struct Layout { cols: u64, row_bytes: u64, spans_per_row: u64, endpoints_per_row: u64 }
+
+/// Una losa a medio llenar. Vacía hasta que llega una de sus filas.
+pub struct SlabBuf {
+    priv endpoints: mem.Raw<u8>
+    priv residuals: mem.Raw<u16>
+    priv overflow_bits: mem.Raw<u64>
+    priv overflows: Vec<Overflow>
+    priv extents: mem.Raw<[u16; 4]>
+}
+
+priv fn SlabBuf.empty() -> SlabBuf {
+    SlabBuf { endpoints: mem.Raw.none(), residuals: mem.Raw.none(), overflow_bits: mem.Raw.none(), overflows: [], extents: mem.Raw.none() }
+}
+
+priv fn SlabBuf.new(layout: Layout, a: mem.Arena) -> SlabBuf needs { mem.Mem } {
+    let total_spans = SLAB_ROWS * layout.spans_per_row
+    let slab = SlabBuf {
+        endpoints: a.raw(SLAB_ROWS * layout.endpoints_per_row * PACKED_VERTEX_BYTES),
+        residuals: a.raw(total_spans * INTERIOR),
+        overflow_bits: a.raw(ceil_div(total_spans, 64)),
+        overflows: [],
+        extents: a.raw(SLAB_ROWS * ceil_div(layout.spans_per_row, GROUP_SPANS)),
+    }
+    for i in 0..slab.extents.len() { slab.extents.put(i, [65535u16, 65535, 0, 0]) }
+    slab
+}
+
+/// Los 7 bytes del vértice que empieza en `bytes[at]`.
+@inline
+priv fn vertex_at(bytes: [u8], at: u64) -> [u8; 7] {
+    let v = bytes[at..at + PACKED_VERTEX_BYTES]
+    [v[0], v[1], v[2], v[3], v[4], v[5], v[6]]
+}
+
+/// Guarda un tramo interior completo: sus extremos, sus residuos o sus bytes en bruto, y su parte en la caja del grupo.
+@inline
+priv fn SlabBuf.store_span(mut slab: SlabBuf, layout: Layout, local_row: u64, span_in_row: u64, span_bytes: [u8])
+    needs { std.Unsafe }
+{
+    let ep0 = (local_row * layout.endpoints_per_row + span_in_row) * PACKED_VERTEX_BYTES
+    slab.endpoints.put(ep0, vertex_at(span_bytes, 0))
+    slab.endpoints.put(ep0 + PACKED_VERTEX_BYTES, vertex_at(span_bytes, SPAN * PACKED_VERTEX_BYTES))
+    let span_in_slab = local_row * layout.spans_per_row + span_in_row
+    let group = local_row * ceil_div(layout.spans_per_row, GROUP_SPANS) + span_in_row / GROUP_SPANS
+    let code = encode_span(span_bytes)
+    let e = slab.extents.read(group)
+    let n = code.extent
+    slab.extents.put(group, [
+        if n[0] < e[0] { n[0] } else { e[0] },
+        if n[1] < e[1] { n[1] } else { e[1] },
+        if n[2] > e[2] { n[2] } else { e[2] },
+        if n[3] > e[3] { n[3] } else { e[3] },
+    ])
+    if code.fits {
+        slab.residuals.put(span_in_slab * INTERIOR, code.residuals)
+    } else {
+        let raw: [u8; 49] = [0; 49]
+        let _ = std.slice.copy_from(mut raw[0..49], span_bytes[PACKED_VERTEX_BYTES..SPAN * PACKED_VERTEX_BYTES])
+        let word = span_in_slab >> 6
+        slab.overflow_bits.put(word, slab.overflow_bits.read(word) | (1u64 << (span_in_slab & 63)))
+        slab.overflows.push(Overflow { span: span_in_slab.to_u32(), raw })
+    }
+}
+
+/// Un resto de fila que no forma tramo entero en su trozo: `len` bytes del flujo en `off`, guardados desde `at`.
+@derive(Copy) priv struct Bound { off: u64, at: u64, len: u64 }
+
+/// Los restos de fila que aún no se han unido.
+struct Bounds { list: Vec<Bound>, bytes: Vec<u8> }
+
+/// Construye un `CompactVertices` mientras llegan los trozos del flujo inflado. Se gasta con `finish` o `close`.
+pub linear struct CompactBuilder {
+    priv layout: Layout
+    priv arena: mem.Arena
+    priv stripes: Vec<std.sync.Mutex<Vec<SlabBuf>>>
+    /// Uno solo: el de los restos.
+    priv bounds: Vec<std.sync.Mutex<Bounds>>
+}
+
+/// Lo que ve cada hilo de un constructor.
+@derive(Copy) pub struct CompactSink {
+    priv layout: Layout
+    priv arena: mem.Arena
+    priv stripes: [std.sync.Mutex<Vec<SlabBuf>>]
+    priv bounds: [std.sync.Mutex<Bounds>]
+}
+
+/// `a` es la arena donde quedará la malla.
+pub fn CompactBuilder.new(a: mem.Arena, cols: u64) -> CompactBuilder {
+    let inner = if cols == 0 { 0 } else { cols - 1 }
+    let spans_per_row = inner / SPAN
+    let tail = inner % SPAN
+    let layout = Layout {
+        cols,
+        row_bytes: cols * PACKED_VERTEX_BYTES,
+        spans_per_row,
+        endpoints_per_row: spans_per_row + 1 + tail,
+    }
+    let stripes: Vec<std.sync.Mutex<Vec<SlabBuf>>> = Vec.new_linear()
+    for _i in 0..STRIPES { stripes.push_linear(new_stripe()) }
+    let bounds: Vec<std.sync.Mutex<Bounds>> = Vec.new_linear()
+    bounds.push_linear(std.sync.Mutex.new(Bounds { list: [], bytes: [] }))
+    CompactBuilder { layout, arena: a, stripes, bounds }
+}
+
+priv fn new_stripe() -> std.sync.Mutex<Vec<SlabBuf>> { std.sync.Mutex.new(Vec.new()) }
+
+/// Devuelve al sistema las páginas de una losa que no se va a usar.
+priv fn SlabBuf.discard(slab: SlabBuf) needs { mem.Mem } {
+    slab.endpoints.discard()
+    slab.residuals.discard()
+    slab.overflow_bits.discard()
+    slab.extents.discard()
+}
+
+priv fn discard_all(slabs: [SlabBuf]) needs { mem.Mem } {
+    for i in 0..slabs.len() { slabs[i].discard() }
+}
+
+/// Suelta las losas.
+priv fn close_stripes(move stripes: Vec<std.sync.Mutex<Vec<SlabBuf>>>) needs { mem.Mem } {
+    for m in move stripes {
+        let list = std.sync.Mutex.into_inner(move m)
+        discard_all(list.view_of())
+    }
+}
+
+priv fn close_bounds(move bounds: Vec<std.sync.Mutex<Bounds>>) -> Bounds {
+    let out = Bounds { list: [], bytes: [] }
+    for m in move bounds { out = std.sync.Mutex.into_inner(move m) }
+    out
+}
+
+/// Descarta el constructor.
+pub fn CompactBuilder.close(move b: CompactBuilder) needs { mem.Mem } {
+    let CompactBuilder { stripes, bounds, .. } = move b
+    close_stripes(move stripes)
+    let _ = close_bounds(move bounds)
+}
+
+pub fn CompactBuilder.sink(b: CompactBuilder) -> CompactSink from { b } {
+    CompactSink { layout: b.layout, arena: b.arena, stripes: b.stripes.view_of(), bounds: b.bounds.view_of() }
+}
+
+/// Recibe un trozo arbitrario del flujo inflado en cualquier orden.
+pub fn CompactBuilder.push_chunk(b: CompactBuilder, offset: u64, bytes: [u8]) needs { mem.Mem } { b.sink().push_chunk(offset, bytes) }
+
+priv fn save_bound(mut saved: Bounds, off: u64, data: [u8]) {
+    saved.list.push(Bound { off, at: saved.bytes.len(), len: data.len() })
+    saved.bytes.push_bytes(data)
+}
+
+/// Como `CompactBuilder.push_chunk`, desde cualquier hilo.
+pub fn CompactSink.push_chunk(s: CompactSink, offset: u64, bytes: [u8]) needs { mem.Mem } {
+    if bytes.is_empty() || s.layout.spans_per_row == 0 { return }
+    let layout = s.layout
+    let a = s.arena
+    let end = offset + bytes.len()
+    let rb = layout.row_bytes
+    let row = offset / rb
+    let last_row = (end - 1) / rb
+    let saved = Bounds { list: [], bytes: [] }
+    while row <= last_row {
+        let slab_idx = row >> SLAB_SHIFT
+        let slab_end_row = std.num.min<u64>((slab_idx + 1) << SLAB_SHIFT, last_row + 1)
+        s.stripes[slab_idx % STRIPES].with { mut stripe =>
+            encode_slab(layout, a, mut stripe, slab_idx / STRIPES, row, slab_end_row, offset, bytes, mut saved)
+        }
+        row = slab_end_row
+    }
+    if !saved.list.is_empty() { s.bounds[0].with { mut all => append_bounds(mut all, saved) } }
+}
+
+priv fn append_bounds(mut all: Bounds, saved: Bounds) {
+    for x in saved.list { save_bound(mut all, x.off, saved.bytes[x.at..x.at + x.len]) }
+}
+
+/// Las filas `row..end_row` del trozo, que caen todas en la losa `at` de la franja.
+priv fn encode_slab(
+    layout: Layout,
+    a: mem.Arena,
+    mut stripe: Vec<SlabBuf>,
+    at: u64,
+    row: u64,
+    end_row: u64,
+    offset: u64,
+    bytes: [u8],
+    mut saved: Bounds,
+) needs { mem.Mem } {
+    while stripe.len() <= at { stripe.push(SlabBuf.empty()) }
+    // La losa sale mientras se llena: el compilador no presta dos campos a la vez.
+    let slab = std.mem.replace(mut stripe[at], SlabBuf.empty())
+    if slab.endpoints.len() == 0 {
+        let fresh = SlabBuf.new(layout, a)
+        slab = move fresh
+    }
+    let end = offset + bytes.len()
+    let rb = layout.row_bytes
+    let r = row
+    while r < end_row {
+        let row_start = r * rb
+        let lo = std.num.max<u64>(offset, row_start)
+        let hi = std.num.min<u64>(end, row_start + rb)
+        encode_row(layout, mut slab, r & SLAB_MASK, row_start, offset, bytes, lo, hi, mut saved)
+        r += 1
+    }
+    stripe[at] = move slab
+}
+
+priv fn encode_row(
+    layout: Layout,
+    mut slab: SlabBuf,
+    local_row: u64,
+    row_start: u64,
+    chunk_off: u64,
+    chunk: [u8],
+    lo: u64,
+    hi: u64,
+    mut saved: Bounds,
+) needs { std.Unsafe } {
+    let rel_lo = lo - row_start
+    let rel_hi = hi - row_start
+    let full = layout.spans_per_row * SPAN
+    let first_full = ceil_div(rel_lo, SPAN * PACKED_VERTEX_BYTES) * SPAN
+    if first_full > full { first_full = full }
+    let prefix_end = (first_full + 1) * PACKED_VERTEX_BYTES
+    let cut = std.num.min<u64>(prefix_end, rel_hi)
+    if rel_lo < cut {
+        let s = row_start + rel_lo - chunk_off
+        let e = row_start + cut - chunk_off
+        save_bound(mut saved, row_start + rel_lo, chunk[s..e])
+    }
+    let col = first_full
+    while col < full {
+        let start_b = col * PACKED_VERTEX_BYTES
+        if start_b + SPAN_BYTES > rel_hi { break }
+        let s = row_start + start_b - chunk_off
+        slab.store_span(layout, local_row, col >> SHIFT, chunk[s..s + SPAN_BYTES])
+        col += SPAN
+    }
+    let tail_start = col * PACKED_VERTEX_BYTES
+    let save_from = std.num.max<u64>(tail_start, rel_lo)
+    if save_from < rel_hi {
+        let s = row_start + save_from - chunk_off
+        let e = row_start + rel_hi - chunk_off
+        save_bound(mut saved, row_start + save_from, chunk[s..e])
+    }
+}
+
+priv fn apply_row_boundary(
+    layout: Layout,
+    mut slab: SlabBuf,
+    local_row: u64,
+    row_slice: [u8],
+    rel_lo: u64,
+    rel_hi: u64,
+) needs { std.Unsafe } {
+    for s in 0..layout.spans_per_row {
+        let sb = s * SPAN * PACKED_VERTEX_BYTES
+        let eb = sb + SPAN_BYTES
+        if sb < rel_lo || eb > rel_hi { continue }
+        slab.store_span(layout, local_row, s, row_slice[sb - rel_lo..eb - rel_lo])
+    }
+    let ep_row_base = local_row * layout.endpoints_per_row * PACKED_VERTEX_BYTES
+    let full_end_col = layout.spans_per_row * SPAN
+    for col in full_end_col + 1..layout.cols {
+        let cb = col * PACKED_VERTEX_BYTES
+        if cb >= rel_lo && cb + PACKED_VERTEX_BYTES <= rel_hi {
+            let slot = layout.spans_per_row + (col - full_end_col)
+            let dst = ep_row_base + slot * PACKED_VERTEX_BYTES
+            let src = cb - rel_lo
+            slab.endpoints.put(dst, vertex_at(row_slice, src))
+        }
+    }
+}
+
+/// Aplica un resto ya unido, fila a fila.
+priv fn apply(layout: Layout, mut slabs: Vec<SlabBuf>, off: u64, buf: [u8], total_bytes: u64, rows: u64)
+    needs { std.Unsafe }
+{
+    let end = std.num.min<u64>(off + buf.len(), total_bytes)
+    if off >= end { return }
+    let rb = layout.row_bytes
+    let row = off / rb
+    let last_row = (end - 1) / rb
+    while row < rows && row <= last_row {
+        let row_start = row * rb
+        let lo = std.num.max<u64>(off, row_start)
+        let hi = std.num.min<u64>(end, row_start + rb)
+        let rel_lo = lo - row_start
+        let rel_hi = hi - row_start
+        let base_s = lo - off
+        let row_slice = buf[base_s..base_s + (rel_hi - rel_lo)]
+        let slab = std.mem.replace(mut slabs[row >> SLAB_SHIFT], SlabBuf.empty())
+        apply_row_boundary(layout, mut slab, row & SLAB_MASK, row_slice, rel_lo, rel_hi)
+        slabs[row >> SLAB_SHIFT] = move slab
+        row += 1
+    }
+}
+
+/// Une los restos contiguos o solapados, por orden de posición, y los aplica.
+priv fn apply_boundaries(layout: Layout, mut slabs: Vec<SlabBuf>, move saved: Bounds, total_bytes: u64, rows: u64)
+    needs { std.Unsafe }
+{
+    let Bounds { list, bytes } = move saved
+    std.slice.sort_by_key(mut list.slice_mut(0, list.len()), |x| x.off)
+    let merged: Vec<u8> = []
+    let merged_off: u64 = 0
+    let open = false
+    for x in list {
+        let buf = bytes[x.at..x.at + x.len]
+        if open && merged_off + merged.len() == x.off {
+            merged.push_bytes(buf)
+        } else if open && x.off < merged_off + merged.len() {
+            let skip = merged_off + merged.len() - x.off
+            if skip < buf.len() { merged.push_bytes(buf[skip..buf.len()]) }
+        } else {
+            if open { apply(layout, mut slabs, merged_off, merged.view_of(), total_bytes, rows) }
+            merged.truncate(0)
+            merged.push_bytes(buf)
+            merged_off = x.off
+            open = true
+        }
+    }
+    if open { apply(layout, mut slabs, merged_off, merged.view_of(), total_bytes, rows) }
+}
+
+/// Las `needed` primeras losas en orden, vacías las que no llegaron.
+priv fn gather_slabs(move stripes: Vec<std.sync.Mutex<Vec<SlabBuf>>>, needed: u64) -> Vec<SlabBuf> needs { mem.Mem } {
+    let slabs: Vec<SlabBuf> = Vec.with_capacity(needed)
+    while slabs.len() < needed { slabs.push(SlabBuf.empty()) }
+    let first: u64 = 0
+    for m in move stripes {
+        let list = std.sync.Mutex.into_inner(move m)
+        for k in 0..list.len() {
+            let i = k * STRIPES + first
+            if i < needed { slabs[i] = std.mem.replace(mut list[k], SlabBuf.empty()) } else { list[k].discard() }
+        }
+        first += 1
+    }
+    slabs
+}
+
+/// Ordena por tramo, sin perder el orden de llegada, y deja una entrada por tramo.
+priv fn sort_overflows(mut list: Vec<Overflow>) {
+    std.slice.sort_by_key(mut list.slice_mut(0, list.len()), |x| x.span)
+    let kept: u64 = 0
+    for i in 0..list.len() {
+        if kept > 0 && list[kept - 1].span == list[i].span { continue }
+        list[kept] = list[i]
+        kept += 1
+    }
+    list.truncate(kept)
+}
+
+/// Termina el montaje. `.None` si hay menos de 9 columnas o más de un tramo de cada diez no cabe en sus residuos.
+pub fn CompactBuilder.finish(
+    move b: CompactBuilder,
+    a: mem.Arena,
+    total_bytes: u64,
+    rows: u64,
+    tables: [VertexTables],
+) -> Option<CompactVertices> from {} needs { mem.Mem } {
+    let CompactBuilder { layout, stripes, bounds, .. } = move b
+    let saved = close_bounds(move bounds)
+    if layout.spans_per_row == 0 || rows == 0 {
+        close_stripes(move stripes)
+        return .None
+    }
+    let needed = ceil_div(rows, SLAB_ROWS)
+    let built = gather_slabs(move stripes, needed)
+    for i in 0..needed {
+        if built[i].endpoints.len() != 0 { continue }
+        built[i] = SlabBuf.new(layout, a)
+    }
+    apply_boundaries(layout, mut built, move saved, total_bytes, rows)
+    let total_spans = rows * layout.spans_per_row
+    let overflow_count: u64 = 0
+    for i in 0..needed {
+        sort_overflows(mut built[i].overflows)
+        overflow_count += built[i].overflows.len()
+    }
+    if overflow_count * 10 > total_spans {
+        discard_all(built.view_of())
+        return .None
+    }
+    let slabs: mem.List<Slab> = mem.List.new()
+    for i in 0..needed {
+        let slab = std.mem.replace(mut built[i], SlabBuf.empty())
+        slabs.push(a, keep_slab(a, move slab, layout))
+    }
+    .Some(CompactVertices {
+        cols: layout.cols,
+        rows,
+        spans_per_row: layout.spans_per_row,
+        endpoints_per_row: layout.endpoints_per_row,
+        slabs: slabs.view(a),
+        tables: a.hold(tables).get(),
+    })
+}
+
+priv fn keep_slab(a: mem.Arena, move slab: SlabBuf, layout: Layout) -> Slab from {} needs { mem.Mem } {
+    let SlabBuf { endpoints, residuals, overflow_bits, overflows, extents } = move slab
+    Slab {
+        endpoints: endpoints.view(a, endpoints.len()),
+        residuals: residuals.view(a, residuals.len()),
+        overflow_bits: overflow_bits.view(a, overflow_bits.len()),
+        overflows: a.keep(move overflows),
+        extents: extents.view(a, extents.len()),
+    }
+}

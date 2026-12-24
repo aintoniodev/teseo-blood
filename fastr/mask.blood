@@ -1,0 +1,147 @@
+/// Máscaras de luminosidad por banda, calculadas solo en la región visible que las usa y guardadas para operaciones
+/// seguidas de la misma banda.
+namespace fastr
+
+@derive(Copy) pub struct MaskKey {
+    pub node: scene.NodeId
+    pub device: [u64; 6]
+    pub in_cell: bool
+    /// Un estado con esa máscara. Se comparan sus parámetros por contenido; en Rust, por dirección: iguales dan los
+    /// mismos valores.
+    pub state: scene.StateId
+}
+
+/// Valores de luminosidad en el rectángulo donde se calcularon. Fuera de él, `outside`, que no es 0 con `/BC` o `/TR`.
+@derive(Copy) pub struct MaskData { pub rect: raster.Region, pub values: u32, pub outside: f32 }
+
+@derive(Copy) pub struct CachedMask { pub key: MaskKey, pub data: MaskData }
+
+/// Lo que multiplica una máscara de suavizado.
+@derive(Copy) pub enum MaskMul { None, Zero, Values(MaskData) }
+
+/// Sin máscara vale 1 en todas partes.
+pub fn MaskMul.buf(m: MaskMul) -> u32 {
+    match m {
+        .Values(d) => d.values
+        _ => NO_BUF
+    }
+}
+
+/// `values` es la vista de `m.buf()`.
+@inline(always)
+pub fn MaskMul.at(m: MaskMul, values: [f32], col: i32, row: i32) -> f32 {
+    match m {
+        .None => 1.0f32
+        .Zero => 0.0f32
+        .Values(d) => d.at(values, col, row)
+    }
+}
+
+@inline(always) @overflow(wrap)
+pub fn MaskData.at(d: MaskData, values: [f32], col: i32, row: i32) -> f32 {
+    let r = d.rect
+    if col < r.x0 || col >= r.x1 || row < r.y0 || row >= r.y1 { return d.outside }
+    values[(row - r.y0).to_u64() * (r.x1 - r.x0).to_u64() + (col - r.x0).to_u64()]
+}
+
+priv fn contains_rect(d: MaskData, r: raster.Region) -> bool {
+    r.x0 >= d.rect.x0 && r.y0 >= d.rect.y0 && r.x1 <= d.rect.x1 && r.y1 <= d.rect.y1
+}
+
+priv fn same_params(a: Option<scene.MaskParams>, b: Option<scene.MaskParams>) -> bool {
+    let .Some(x) = a else { return b is .None }
+    let .Some(y) = b else { return false }
+    x == y
+}
+
+priv fn same_mask(s: scene.Scene, a: scene.StateId, b: scene.StateId) -> bool {
+    if a == b { return true }
+    let .Some(x) = s.states[a.index()].soft_mask else { return false }
+    let .Some(y) = s.states[b.index()].soft_mask else { return false }
+    same_params(x.params, y.params)
+}
+
+/// Posición de la máscara en la caché, o su longitud si no está.
+priv fn Band.find_mask(b: Band, held: [CachedMask], key: MaskKey) -> u64 {
+    for k in 0..held.len() {
+        let h = held[k].key
+        if h.node == key.node && h.device == key.device && h.in_cell == key.in_cell && same_mask(b.scene, h.state, key.state) { return k }
+    }
+    held.len()
+}
+
+/// Dibuja el nodo de máscara en una capa aislada sobre `needed` y devuelve su luminosidad multiplicadora. Quien la recibe
+/// suelta su búfer.
+pub fn Band.mask_values(
+    b: Band, mut st: BandState, sid: scene.StateId, node_to_device: geom.Matrix, in_cell: bool, depth: u64, wanted: raster.Region,
+) -> MaskData needs { Draw } fails { error.Error } {
+    let needed = intersect(wanted, b.area)
+    let .Some(mask) = b.scene.states[sid.index()].soft_mask else { fail .Invalid("estado sin máscara") }
+    let params = mask.params
+    let outside = if params is .Some(p) { p.outside() } else { 0.0f32 }
+    if needed.is_empty() || mask.to_node.invert() is .None {
+        // Sin nada que dibujar: la máscara es constante.
+        return MaskData { rect: raster.Region { x1: needed.x0, ..needed }, values: NO_BUF, outside }
+    }
+    let to_device = mask.to_node.then(node_to_device)
+    let key = MaskKey { node: mask.node, device: matrix_bits(to_device), in_cell, state: sid }
+    let slot = b.find_mask(st.mask_cache.view_of(), key)
+    if slot < st.mask_cache.len() {
+        let held = st.mask_cache[slot].data
+        if contains_rect(held, needed) {
+            st.bufs.retain(held.values)
+            return held
+        }
+    }
+    if mask.node.index() >= b.scene.nodes.len() { fail .Invalid("nodo de máscara inexistente") }
+    let isolated = false
+    if b.scene.nodes[mask.node.index()].group is .Some(g) {
+        if g.knockout { fail .Unsupported("grupo knockout") }
+        isolated = g.isolated
+    }
+    let layer = st.spare()
+    layer.init_isolated(needed)
+    if params is .Some(p) {
+        if p.seed(isolated) is .Some(c) {
+            for i in 0..layer.pixels() {
+                for ch in 0..3u64 { layer.rgba[i * 4 + ch] = c[ch] }
+                layer.rgba[i * 4 + 3] = 1.0f32
+            }
+        }
+    }
+    st.stack.push(move layer)
+    b.render_node(mut st, mask.node, to_device, [], in_cell, depth + 1, false)?
+    let done = st.pop_layer()
+    let values = st.bufs.take(done.pixels())
+    mask_from_layer(done.rgba.view_of(), params, mut st.bufs.data[values.to_u64()])
+    st.free.push(move done)
+    let data = MaskData { rect: needed, values, outside }
+    st.bufs.retain(values)
+    // Dibujar el nodo puede haber movido la caché.
+    let place = b.find_mask(st.mask_cache.view_of(), key)
+    if place < st.mask_cache.len() {
+        let old = st.mask_cache[place].data.values
+        st.bufs.release(old)
+        st.mask_cache[place] = CachedMask { key, data }
+        return data
+    }
+    if st.mask_cache.len() >= 16 {
+        let old = st.mask_cache[0].data.values
+        st.bufs.release(old)
+        st.mask_cache.drop_front(1)
+    }
+    st.mask_cache.push(CachedMask { key, data })
+    data
+}
+
+/// Valor de la máscara en cada píxel de la capa del grupo.
+priv fn mask_from_layer(rgba: [f32], params: Option<scene.MaskParams>, mut out: [f32]) {
+    for i in 0..out.len() {
+        let p = rgba[i * 4..i * 4 + 4]
+        out[i] = if params is .Some(m) {
+            m.value([p[0], p[1], p[2]], p[3])
+        } else {
+            unit(0.30f32 * p[0] + 0.59f32 * p[1] + 0.11f32 * p[2])
+        }
+    }
+}

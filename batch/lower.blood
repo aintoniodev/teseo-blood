@@ -1,0 +1,244 @@
+/// El paso de un bucle enrollado, sea cual sea la fórmula, como un programa de registros sobre carriles anchos
+/// (`src/function/batch/iterate.rs`). Lo ejecuta `iterate.blood`.
+namespace batch
+
+/// Instrucciones que como mucho tiene un paso.
+priv const MAX_INSTS: u64 = 1024
+/// Ranuras de estado que como mucho tiene un paso.
+priv const MAX_SLOTS: u64 = 32
+
+@derive(Copy, Eq) pub enum Code {
+    Add, Sub, Mul, Div, Neg, Abs, Sqrt, Sin, Cos, Floor, Ceiling, Truncate, Round, Copy, Lt, Le, Eq, Ne, And, Or, Xor, Not, Select,
+}
+
+/// Qué hay que comprobar en el resultado de una instrucción.
+@derive(Copy, Eq) pub enum Check {
+    None
+    Finite
+    Int
+    /// Producto de números que quizá son enteros: ni no finito ni `-0.0` (entre enteros daría `0`).
+    Product
+    /// Negación de uno de esos: ni no finito ni cero.
+    Negation
+}
+
+/// `guard` es un registro, o `NO_REG`.
+@derive(Copy) pub struct Inst { pub code: Code, pub check: Check, pub dest: u32, pub a: u32, pub b: u32, pub c: u32, pub guard: u32 }
+const NO_REG: u32 = 0xffff_ffff
+
+/// Papel de una ranura del estado.
+@derive(Copy, Eq) pub enum Role {
+    /// No cambia.
+    Fixed
+    /// Decide la órbita: se compara entre vueltas.
+    Core
+    /// Contador: nadie lo lee salvo para incrementarlo.
+    Counter
+}
+
+@derive(Copy) pub struct Const { pub reg: u32, pub value: f64 }
+@derive(Copy) pub struct Next { pub slot: u32, pub reg: u32 }
+
+/// Paso de un bucle listo para ejecutar en carriles.
+@derive(Copy) pub struct Kernel {
+    /// Los primeros registros son las ranuras del estado.
+    pub roles: [Role]
+    pub types: [Ty]
+    pub consts: [Const]
+    pub code: [Inst]
+    /// Registro con el valor nuevo de cada ranura que cambia; es propio de la ranura, así que se intercambia en vez de
+    /// copiarse.
+    pub next: [Next]
+    pub regs: u64
+}
+
+/// El paso compara algo: tiene una condición, y su dibujo, bordes sin escala mínima.
+pub fn Kernel.has_condition(k: Kernel) -> bool {
+    for i in k.code { if i.code is .Lt | .Le | .Eq | .Ne { return true } }
+    false
+}
+
+/// Máscara de carril como `f64`: todos los bits a uno si `b`.
+@inline(always) @overflow(wrap)
+fn lane_mask(b: bool) -> f64 {
+    let bit: u64 = if b { 1 } else { 0 }
+    std.f64.from_bits(0 - bit)
+}
+
+/// Cómo depende un valor de una ranura candidata a contador.
+@derive(Copy, Eq) priv enum Dep {
+    /// No depende.
+    Free
+    /// Es la ranura más algo que no depende de ella.
+    Shift
+    Other
+}
+
+priv fn dep_of(o: Operand, slot: u32, deps: [Dep]) -> Dep {
+    match o {
+        .Slot(i) => if i == slot { .Shift } else { .Free }
+        .Node(i) => deps[i.to_u64()]
+    }
+}
+
+/// La ranura `slot` es un contador: entera, solo se incrementa y ningún otro valor del paso depende de ella.
+priv fn is_counter(nodes: [IrNode], outputs: [Operand], types: [Ty], slot: u32) -> bool {
+    if types[slot.to_u64()] != Ty.Int { return false }
+    let deps: Vec<Dep> = Vec.with_capacity(nodes.len())
+    for node in nodes {
+        if node.guard is .Some(g) { if dep_of(g, slot, deps[..]) != Dep.Free { return false } }
+        let args = node.op.args()
+        let of: [Dep; 4] = [Dep.Free; 4]
+        let free = true
+        for i in 0..args.n {
+            of[i] = dep_of(args.at[i], slot, deps[..])
+            free = free && of[i] == Dep.Free
+        }
+        let shifts = match node.op {
+            .Binary(.Add, _, _) => (of[0] == Dep.Shift && of[1] == Dep.Free) || (of[0] == Dep.Free && of[1] == Dep.Shift)
+            .Binary(.Sub, _, _) => of[0] == Dep.Shift && of[1] == Dep.Free
+            .Select { .. } => of[0] == Dep.Free && of[1] == Dep.Shift && of[2] == Dep.Shift
+            _ => false
+        }
+        if !free && !shifts { return false }
+        deps.push(if free { Dep.Free } else { Dep.Shift })
+    }
+    for i in 0..outputs.len() {
+        let want: Dep = if i == slot.to_u64() { .Shift } else { .Free }
+        if dep_of(outputs[i], slot, deps[..]) != want { return false }
+    }
+    true
+}
+
+/// Operación de carril de un nodo, o `.None` si el núcleo no la tiene. `x` e `y` son los tipos de sus dos primeros
+/// operandos.
+priv fn lower_op(op: IrOp, x: Ty, y: Ty) -> Option<Code> {
+    match op {
+        .Unary(o, _) => match o {
+            .Neg => .Some(.Neg)
+            .Abs => .Some(.Abs)
+            .Sqrt => .Some(.Sqrt)
+            .Sin => .Some(.Sin)
+            .Cos => .Some(.Cos)
+            .Floor => .Some(if x == Ty.Int { .Copy } else { .Floor })
+            .Ceiling => .Some(if x == Ty.Int { .Copy } else { .Ceiling })
+            .Truncate => .Some(if x == Ty.Int { .Copy } else { .Truncate })
+            .Round => .Some(if x == Ty.Int { .Copy } else { .Round })
+            .Cvr => .Some(.Copy)
+            .Not => if x == Ty.Bool { .Some(.Not) } else { .None }
+            _ => .None
+        }
+        .Binary(o, _, _) => {
+            let bools = x == Ty.Bool && y == Ty.Bool
+            match o {
+                .Add => .Some(.Add)
+                .Sub => .Some(.Sub)
+                .Mul => .Some(.Mul)
+                .Div => .Some(.Div)
+                .Lt => .Some(.Lt)
+                .Le => .Some(.Le)
+                // Entre booleanos, iguales es «no distintos» en máscara.
+                .Eq => if bools { .None } else { .Some(.Eq) }
+                .Ne => .Some(if bools { .Xor } else { .Ne })
+                .And => if bools { .Some(.And) } else { .None }
+                .Or => if bools { .Some(.Or) } else { .None }
+                .Xor => if bools { .Some(.Xor) } else { .None }
+                _ => .None
+            }
+        }
+        .Select { .. } => .Some(.Select)
+        _ => .None
+    }
+}
+
+/// Nodos cuyo resultado hay que comprobar. Un no finito se propaga por suma, resta, producto, negación y valor absoluto:
+/// si alguno de esos consume el nodo bajo una guarda que cubre la suya, el error aparece en él (o más allá, por
+/// inducción) y aquí no hace falta mirarlo.
+priv fn sinks(nodes: [IrNode]) -> Vec<bool> {
+    let sink: Vec<bool> = Vec.filled(nodes.len(), true)
+    for node in nodes {
+        let passes = node.ty.is_f64() && (match node.op {
+            .Binary(o, _, _) => o is .Add | .Sub | .Mul
+            .Unary(o, _) => o is .Neg | .Abs
+            _ => false
+        })
+        if !passes { continue }
+        let args = node.op.args()
+        for i in 0..args.n {
+            if args.at[i] is .Node(k) {
+                if node.guard is .None || same_guard(node.guard, nodes[k.to_u64()].guard) { sink[k.to_u64()] = false }
+            }
+        }
+    }
+    sink
+}
+
+/// Baja el paso (sin fundir) al núcleo, o `.None` si usa algo que no tiene. `zero_unseen` dice que el programa no puede
+/// distinguir `-0.0` de `0`.
+pub fn Kernel.build(a: mem.Arena, types: [Ty], outputs: [Operand], nodes: [IrNode], zero_unseen: bool) -> Option<Kernel> from {}
+    needs { mem.Mem }
+{
+    let slots = types.len()
+    if slots == 0 || slots > MAX_SLOTS || outputs.len() != slots || nodes.len() > MAX_INSTS { return .None }
+    let first = slots.to_u32()
+    let sink = sinks(nodes)
+    let consts: Vec<Const> = []
+    let code: Vec<Inst> = Vec.with_capacity(nodes.len())
+    for id in 0..nodes.len() {
+        let node = nodes[id]
+        let dest = first + id.to_u32()
+        match node.op {
+            .ConstInt(v) => { consts.push(Const { reg: dest, value: v.to_f64() }); continue }
+            .ConstReal(v) => { consts.push(Const { reg: dest, value: v }); continue }
+            .ConstBool(v) => { consts.push(Const { reg: dest, value: lane_mask(v) }); continue }
+            _ => {}
+        }
+        let args = node.op.args()
+        let at: [u32; 4] = [0; 4]
+        let tys: [Ty; 4] = [Ty.Int; 4]
+        for i in 0..args.n {
+            match args.at[i] {
+                .Slot(k) => { at[i] = k; tys[i] = types[k.to_u64()] }
+                .Node(k) => { at[i] = first + k; tys[i] = nodes[k.to_u64()].ty }
+            }
+        }
+        for i in args.n..3 { at[i] = at[args.n - 1] }
+        let .Some(op) = lower_op(node.op, tys[0], tys[1]) else { return .None }
+        let check: Check = if node.ty == Ty.Num && op == Code.Mul && at[0] != at[1] && !zero_unseen { .Product }
+            else if node.ty == Ty.Num && op == Code.Neg && !zero_unseen { .Negation }
+            else if !node.can_error { .None }
+            else if node.ty == Ty.Int { .Int }
+            else if node.ty.is_f64() && sink[id] { .Finite }
+            else { .None }
+        let guard = if node.guard is .Some(g) { (match g { .Slot(k) => k, .Node(k) => first + k }) } else { NO_REG }
+        code.push(Inst { code: op, check, dest, a: at[0], b: at[1], c: at[2], guard })
+    }
+    let roles: Vec<Role> = Vec.with_capacity(slots)
+    let next: Vec<Next> = []
+    let regs = slots + nodes.len()
+    for i in 0..slots {
+        let own: Operand = .Slot(i.to_u32())
+        if outputs[i] == own {
+            roles.push(.Fixed)
+            continue
+        }
+        roles.push(if is_counter(nodes, outputs, types, i.to_u32()) { Role.Counter } else { Role.Core })
+        let from = match outputs[i] { .Slot(k) => k, .Node(k) => first + k }
+        // Un registro propio con su valor nuevo: si el de la salida es otra ranura, una constante o ya lo usa otra, se
+        // copia.
+        let shared = from < first
+        for c in consts { shared = shared || c.reg == from }
+        for n in next { shared = shared || n.reg == from }
+        if shared {
+            let dest = regs.to_u32()
+            regs += 1
+            code.push(Inst { code: .Copy, check: .None, dest, a: from, b: from, c: from, guard: NO_REG })
+            from = dest
+        }
+        next.push(Next { slot: i.to_u32(), reg: from })
+    }
+    .Some(Kernel {
+        roles: a.keep(move roles), types: a.dup(types), consts: a.keep(move consts), code: a.keep(move code),
+        next: a.keep(move next), regs,
+    })
+}

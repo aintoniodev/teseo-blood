@@ -1,0 +1,621 @@
+/// La ventana y sus eventos (`visor/src/app.rs`). Rust usa `winit` y `softbuffer`; aquí `host.m` solo traduce los
+/// eventos de AppKit, pone los píxeles y enseña el diálogo: todo lo que se decide, se decide aquí.
+namespace visor
+
+/// Píxeles lógicos que avanza una muesca de rueda o una flecha.
+priv const LINE_PIXELS: f64 = 48.0
+
+pub const SHIFT: u32 = 1
+pub const CONTROL: u32 = 2
+pub const ALT: u32 = 4
+pub const SUPER: u32 = 8
+
+/// La tecla pulsada (`winit::keyboard::Key`): las que tienen nombre, o el carácter que escribe sin Control.
+@derive(Copy, Eq) pub enum Key {
+    Escape
+    Enter
+    Backspace
+    ArrowDown
+    ArrowUp
+    ArrowLeft
+    ArrowRight
+    PageDown
+    PageUp
+    Space
+    Home
+    End
+    Character
+    Other
+}
+
+/// Un evento de la ventana. Las medidas del cursor y de la rueda en píxeles van en puntos lógicos.
+pub enum Event {
+    /// Tamaño en píxeles físicos y píxeles por punto. El primero es el de la ventana recién creada.
+    Resize { width: u32, height: u32, sf: f64 }
+    /// Una tecla apretada: `character` es la tecla lógica y `text`, lo que escribe.
+    Press { key: Key, character: Vec<u8>, text: Vec<u8> }
+    Modifiers(u32)
+    Wheel { dx: f64, dy: f64, lines: bool }
+    Cursor { x: f64, y: f64 }
+    Pinch(f64)
+    Drop(Vec<u8>)
+    Close
+    Redraw
+    /// Ha llegado un azulejo, un documento o su colocación.
+    Wake
+}
+
+/// Lo que manda el hilo que abre (`UserEvent::Loaded` y `UserEvent::Layout`).
+@derive(Copy) struct Post {
+    generation: u64
+    kind: PostKind
+}
+
+@derive(Copy) enum PostKind {
+    Opened(Loaded)
+    /// El bloque del texto del error.
+    Failed(u64)
+    /// El bloque de los tamaños, ancho y alto de cada página.
+    Sizes(u64)
+}
+
+@derive(Copy) struct Inbox { list: Shelf<Post> }
+
+/// El buzón de los hilos que abren: `refs` cuenta la ventana y los hilos.
+@derive(Copy) struct PostBox { lock: u64, state: u64, refs: u64 }
+
+priv fn new_postbox() -> PostBox needs { par.Threads, std.Unsafe } {
+    let refs = counters(1)
+    let atoms = words(refs)
+    atoms[0].store(1, .Release)
+    PostBox { lock: new_lock(), state: boxed<Inbox>(Inbox { list: Shelf.new() }), refs }
+}
+
+priv fn free_post(p: Post) needs { Draw } {
+    match p.kind {
+        .Opened(l) => {
+            l.doc.release()
+            if l.preview is .Some(t) { let e: Entry = .Ready(t)
+                e.drop() }
+        }
+        .Failed(at) => free(at)
+        .Sizes(at) => free(at)
+    }
+}
+
+priv fn postbox_release(b: PostBox) needs { Draw } {
+    let atoms = words(b.refs)
+    if atoms[0].fetch_sub(1, .AcqRel) != 1 { return }
+    let inbox = load<Inbox>(b.state)
+    for i in 0..inbox.list.len { free_post(inbox.list.get(i)) }
+    inbox.list.close()
+    free(b.state)
+    free(b.refs)
+    free_lock(b.lock)
+}
+
+priv fn post(b: PostBox, p: Post) needs { par.Threads, std.Unsafe, mem.Sys } {
+    lock(b.lock)
+    let inbox = load<Inbox>(b.state)
+    inbox.list.push(p)
+    store<Inbox>(b.state, inbox)
+    unlock(b.lock)
+}
+
+priv fn take_posts(b: PostBox) -> Vec<Post> needs { par.Threads, std.Unsafe } {
+    lock(b.lock)
+    let inbox = load<Inbox>(b.state)
+    let out: Vec<Post> = Vec.with_capacity(inbox.list.len)
+    for i in 0..inbox.list.len { out.push(inbox.list.get(i)) }
+    inbox.list.len = 0
+    store<Inbox>(b.state, inbox)
+    unlock(b.lock)
+    out
+}
+
+/// El encargo de un hilo que abre un archivo.
+@derive(Copy) struct LoadJob {
+    rt: Rt
+    path: u64
+    generation: u64
+    box_at: PostBox
+    wake: Wake
+}
+
+/// El hilo que abre: primero el documento y después, si cabe, el tamaño de todas las páginas.
+fn load_task(job: LoadJob) needs { Draw } {
+    let found = open(job.rt, view<u8>(job.path))
+    let kept: Option<Loaded> = .None
+    let kind: PostKind = match found {
+        .Ok(loaded) => {
+            kept = .Some(Loaded { doc: loaded.doc.retain(), first_size: loaded.first_size, preview: .None })
+            .Opened(loaded)
+        }
+        .Err(message) => {
+            let bytes: [u8] = message
+            .Failed(blob<u8>(bytes))
+        }
+    }
+    post(job.box_at, Post { generation: job.generation, kind })
+    job.wake.ring()
+    let .Some(again) = kept else { return }
+    if exact_sizes(again.doc, again.first_size) is .Some(sizes) {
+        post(job.box_at, Post { generation: job.generation, kind: .Sizes(blob<Size>(sizes.view_of())) })
+        job.wake.ring()
+    }
+    again.doc.release()
+}
+
+/// El cuerpo del hilo. Un trap dentro no dice nada, como un pánico en el hilo de Rust.
+fn load_in_background(at: u64) needs { Draw } {
+    let job = load<LoadJob>(at)
+    let _ = job.rt.pool.guard(Jobs.open(), job)
+    free(job.path)
+    postbox_release(job.box_at)
+    free(at)
+}
+
+/// La ventana y lo que se ve en ella (`App`).
+pub struct App {
+    rt: Rt
+    wake: Wake
+    /// El visor está dentro y no en un `Option`: `if x is .Some(v)` da una copia de `v`, y cambiarla no cambia nada.
+    viewer: Viewer
+    /// La ventana ya existe: hasta entonces el visor no se toca y lo que llega espera en el buzón.
+    born: bool
+    box_at: PostBox
+    width: u32
+    height: u32
+    sf: f64
+    modifiers: u32
+    generation: u64
+    reported: bool
+    /// Imprime el tiempo hasta la primera página y sale.
+    first_frame: bool
+    /// Imprime cuánto tarda cada fotograma.
+    timing: bool
+    started: u64
+    /// Lo que piden los manejadores: dibujar, salir y enseñar el diálogo de abrir.
+    pub redraw: bool
+    pub exit: bool
+    pub dialog: bool
+}
+
+/// Lo que pide la ventana.
+pub bundle Window = { Draw, Find, cli.Out }
+
+pub fn App.new(rt: Rt, wake: Wake, first_frame: bool, timing: bool) -> App from {} needs { par.Threads, std.Unsafe } {
+    App {
+        rt, wake, viewer: Viewer.new(rt, wake, 0, 0, 1.0), born: false, box_at: new_postbox(), width: 0, height: 0, sf: 1.0, modifiers: 0, generation: 0, reported: false,
+        first_frame, timing, started: std.perf.now_ns(), redraw: false, exit: false, dialog: false
+    }
+}
+
+/// Marca de tiempo desde el arranque, con `--timing`.
+priv fn App.trace(app: App, what: str) needs { cli.Out } {
+    if !app.timing { return }
+    let number: str = ""
+    std.text.push_f64_ties_even(mut number, std.perf.now_ns().saturating_sub(app.started).to_f64() / 1000000.0, 1)
+    let line: str = ""
+    for _ in number.len()..8 { line.push(" ") }
+    line.push(number)
+    line.push(" ms  ")
+    line.push(what)
+    let bytes: [u8] = line
+    cli.complain(bytes)
+}
+
+pub fn App.open_file(mut app: App, path: [u8]) needs { Window } {
+    app.generation += 1
+    if app.born { app.viewer.set_status(.Loading) }
+    let atoms = words(app.box_at.refs)
+    let _ = atoms[0].fetch_add(1, .AcqRel)
+    let job = boxed<LoadJob>(LoadJob { rt: app.rt, path: blob<u8>(path), generation: app.generation, box_at: app.box_at, wake: app.wake })
+    spawn(Jobs.loader(), job)
+}
+
+priv fn App.apply(mut app: App, p: Post) needs { Window } {
+    match p.kind {
+        .Opened(loaded) => {
+            if p.generation != app.generation {
+                free_post(p)
+                return
+            }
+            app.trace("documento abierto")
+            if app.born { app.viewer.open(loaded.doc, loaded.first_size, loaded.preview) }
+        }
+        .Failed(at) => {
+            if p.generation == app.generation {
+                cli.complain(view<u8>(at))
+                if app.born { app.viewer.set_status(.Failed) }
+            }
+            free(at)
+        }
+        .Sizes(at) => {
+            if p.generation == app.generation {
+                let found = view<Size>(at)
+                let sizes: Vec<Size> = Vec.with_capacity(found.len())
+                for s in found { sizes.push(s) }
+                if app.born { app.viewer.set_layout(Layout.exact(move sizes)) }
+            }
+            free(at)
+        }
+    }
+}
+
+/// Lo que ha llegado de los hilos, si ya hay ventana; si no, espera en el buzón.
+priv fn App.receive(mut app: App) needs { Window } {
+    if !app.born { return }
+    for p in take_posts(app.box_at) {
+        app.apply(p)
+        app.redraw = true
+    }
+}
+
+priv fn App.command_key(app: App) -> bool {
+    let bit = if std.os.target() is .MacOs { SUPER } else { CONTROL }
+    app.modifiers & bit != 0
+}
+
+priv fn App.shift(app: App) -> bool { app.modifiers & SHIFT != 0 }
+
+priv fn App.on_wheel(mut app: App, dx: f64, dy: f64, lines: bool) needs { libm.Libm } {
+    let zoom_mode = app.command_key()
+    if app.born {
+        let sf = app.sf
+        // `winit` da las muescas en `f32` y los píxeles, ya físicos.
+        let x = if lines { dx.to_f32().to_f64() } else { dx * sf }
+        let y = if lines { dy.to_f32().to_f64() } else { dy * sf }
+        if zoom_mode {
+            let step = if lines { 0.1 } else { 0.01 }
+            app.viewer.zoom_by(libm.Libm.exp(y * step))
+        } else if lines {
+            app.viewer.scroll(x * LINE_PIXELS * sf, y * LINE_PIXELS * sf)
+        } else {
+            app.viewer.scroll(x, y)
+        }
+        app.redraw = true
+    }
+}
+
+priv fn one_of(text: [u8], a: u8, b: u8) -> bool { text.len() == 1 && (text[0] == a || text[0] == b) }
+
+priv fn App.on_command_key(mut app: App, key: Key, text: [u8]) needs { Window } {
+    if key != .Character { return }
+    if one_of(text, 'o', 'O') {
+        app.dialog = true
+    } else if one_of(text, 'q', 'Q') || one_of(text, 'w', 'W') {
+        app.exit = true
+    } else if app.born {
+        if one_of(text, 'f', 'F') {
+            app.viewer.search_open()
+        } else if one_of(text, 'g', 'G') && app.viewer.search_is_open() {
+            app.viewer.search_step(!app.shift())
+        } else if one_of(text, 'g', 'G') {
+            app.viewer.goto_start()
+        } else if one_of(text, '+', '=') {
+            app.viewer.zoom_by(1.25)
+        } else if one_of(text, '-', '_') {
+            app.viewer.zoom_by(0.8)
+        } else if one_of(text, '0', '0') {
+            app.viewer.zoom_fit()
+        }
+    }
+}
+
+/// `char::is_control`.
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c <= 159) }
+
+/// Los caracteres de `text` que no son de control, en UTF-8.
+priv fn printable(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + 1
+        while end < text.len() && text[end] & 0xC0 == 0x80 { end += 1 }
+        let c = code_points(text[at..end])
+        if c.len() == 1 && !is_control(c[0]) { out.push_bytes(text[at..end]) }
+        at = end
+    }
+    out
+}
+
+priv fn App.on_search_key(mut app: App, key: Key, text: [u8]) needs { Window } {
+    let forward = !app.shift()
+    if app.born {
+        match key {
+            .Escape => app.viewer.search_close()
+            .Enter => app.viewer.search_step(forward)
+            .Backspace => app.viewer.search_pop()
+            _ => {
+                let typed = printable(text)
+                if typed.len() > 0 { app.viewer.search_push(typed.view_of()) }
+            }
+        }
+    }
+}
+
+priv fn App.on_goto_key(mut app: App, key: Key, character: [u8]) {
+    if app.born {
+        match key {
+            .Enter => app.viewer.goto_commit()
+            .Escape => app.viewer.goto_cancel()
+            .Backspace => app.viewer.goto_pop()
+            .Character => for c in character { if c >= '0' && c <= '9' { app.viewer.goto_push(c) } }
+            _ => {}
+        }
+    }
+}
+
+priv fn all_digits(text: [u8]) -> bool {
+    for c in text { if c < '0' || c > '9' { return false } }
+    true
+}
+
+priv fn App.on_plain_key(mut app: App, key: Key, character: [u8]) {
+    let line = LINE_PIXELS * app.sf
+    if key == .Character && all_digits(character) {
+        if app.born { app.viewer.goto_start() }
+        app.on_goto_key(key, character)
+        return
+    }
+    if app.born {
+        match key {
+            .ArrowDown => app.viewer.scroll(0.0, -line)
+            .ArrowUp => app.viewer.scroll(0.0, line)
+            .ArrowLeft => app.viewer.scroll(line, 0.0)
+            .ArrowRight => app.viewer.scroll(-line, 0.0)
+            .PageDown => app.viewer.scroll_screens(1.0)
+            .Space => app.viewer.scroll_screens(1.0)
+            .PageUp => app.viewer.scroll_screens(-1.0)
+            .Home => app.viewer.scroll_to_start()
+            .End => app.viewer.scroll_to_end()
+            _ => {}
+        }
+    }
+}
+
+priv fn App.on_key(mut app: App, key: Key, character: [u8], text: [u8]) needs { Window } {
+    let searching = if app.born { app.viewer.search_is_open() } else { false }
+    let going = if app.born { app.viewer.goto_active() } else { false }
+    if app.command_key() {
+        app.on_command_key(key, character)
+    } else if searching {
+        app.on_search_key(key, text)
+    } else if going {
+        app.on_goto_key(key, character)
+    } else {
+        app.on_plain_key(key, character)
+    }
+    app.redraw = true
+}
+
+/// La ventana ya existe: nace el visor y recibe lo que llegó antes.
+priv fn App.resumed(mut app: App) needs { Window } {
+    app.born = true
+    app.viewer.resize(app.width, app.height, app.sf)
+    app.viewer.set_cursor(app.width.to_f64() / 2.0, app.height.to_f64() / 2.0)
+    app.trace("ventana creada")
+    for p in take_posts(app.box_at) { app.apply(p) }
+    app.redraw = true
+}
+
+/// El manejador de todos los eventos.
+pub fn App.handle(mut app: App, event: Event) needs { Window, libm.Libm } {
+    match event {
+        .Resize { width, height, sf } => {
+            app.width = width
+            app.height = height
+            app.sf = sf
+            if !app.born { app.resumed() } else { app.redraw = true }
+        }
+        .Press { key, character, text } => app.on_key(key, character.view_of(), text.view_of())
+        .Modifiers(bits) => app.modifiers = bits
+        .Wheel { dx, dy, lines } => app.on_wheel(dx, dy, lines)
+        .Cursor { x, y } => {
+            let sf = app.sf
+            if app.born { app.viewer.set_cursor(x * sf, y * sf) }
+        }
+        .Pinch(delta) => {
+            if app.born { app.viewer.zoom_by(1.0 + delta) }
+            app.redraw = true
+        }
+        .Drop(path) => app.open_file(path.view_of())
+        .Close => app.exit = true
+        .Redraw => app.redraw = true
+        .Wake => {
+            app.receive()
+            if app.born { app.redraw = true }
+        }
+    }
+}
+
+/// Compone el fotograma en `canvas`, que toma el tamaño de la ventana. `false` si no hay nada que enseñar.
+pub fn App.compose(mut app: App, mut canvas: Canvas) -> Option<Frame> needs { Window } {
+    let w = app.width.to_u64()
+    let h = app.height.to_u64()
+    if w == 0 || h == 0 { return .None }
+    if app.born {
+        app.viewer.resize(app.width, app.height, app.sf)
+        if canvas.width != w || canvas.height != h { canvas = Canvas.new(w, h) }
+        return .Some(app.viewer.compose(mut canvas))
+    }
+    .None
+}
+
+priv fn push_millis(mut line: str, from: u64, to: u64, decimals: u8) requires decimals <= 18 {
+    std.text.push_f64_ties_even(mut line, to.saturating_sub(from).to_f64() / 1000000.0, decimals)
+}
+
+/// Lo que sigue a enseñar un fotograma compuesto entre `t0` y `t1`: los tiempos y la salida de `--first-frame`.
+pub fn App.presented(mut app: App, frame: Frame, t0: u64, t1: u64) needs { cli.Out } {
+    if app.timing {
+        let line: str = "fotograma: compone "
+        push_millis(mut line, t0, t1, 2)
+        line.push(" ms, presenta ")
+        push_millis(mut line, t1, std.perf.now_ns(), 2)
+        let missing = frame.missing
+        line.push(" ms, faltan $missing")
+        let bytes: [u8] = line
+        cli.complain(bytes)
+    }
+    if frame.drawn > 0 && !app.reported { app.trace("primera página presentada") }
+    if app.first_frame && frame.drawn > 0 {
+        let now = std.perf.now_ns()
+        if !app.reported {
+            app.reported = true
+            let line: str = "primera página visible: "
+            push_millis(mut line, app.started, now, 1)
+            line.push(" ms desde el arranque")
+            let _ = cli.emit(line)
+        }
+        if frame.missing == 0 {
+            let line: str = "primera página nítida: "
+            push_millis(mut line, app.started, now, 1)
+            line.push(" ms desde el arranque")
+            let _ = cli.emit(line)
+            app.exit = true
+        }
+    }
+}
+
+/// Suelta todo lo de la ventana.
+pub fn App.close(mut app: App) needs { Window } {
+    app.viewer.close()
+    app.born = false
+    postbox_release(app.box_at)
+}
+
+// El bucle.
+
+/// Las funciones de `host.m`.
+@derive(Copy) @repr(C) struct Host {
+    next_event: u64
+    present: u64
+    pick_file: u64
+    wake: u64
+    open: u64
+}
+
+/// Lo que escribe `next_event`, palabra a palabra (`TvEvent` en `host.m`).
+@derive(Copy) @repr(C) priv struct RawEvent {
+    kind: u64
+    key: u64
+    modifiers: u64
+    a: f64
+    b: f64
+    c: f64
+    text: u64
+    text_len: u64
+    character: u64
+    character_len: u64
+}
+
+priv fn bytes_at(at: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    if at == 0 { return out }
+    let p = std.ffi.Ptr.from_raw<u8>(at)
+    for i in 0..len { out.push(p.read_at(i)) }
+    out
+}
+
+priv fn key_of(code: u64) -> Key {
+    match code {
+        1 => .Escape
+        2 => .Enter
+        3 => .Backspace
+        4 => .ArrowDown
+        5 => .ArrowUp
+        6 => .ArrowLeft
+        7 => .ArrowRight
+        8 => .PageDown
+        9 => .PageUp
+        10 => .Space
+        11 => .Home
+        12 => .End
+        13 => .Character
+        _ => .Other
+    }
+}
+
+/// Entrega a la ventana el evento de `host.m`. Los que llevan modificadores los dejan puestos antes, como `winit`.
+priv fn App.take(mut app: App, raw: RawEvent) needs { Window, libm.Libm } {
+    match raw.kind {
+        1 => app.handle(.Resize { width: (raw.a.to_u64() & 0xffffffff).to_u32(), height: (raw.b.to_u64() & 0xffffffff).to_u32(), sf: raw.c })
+        2 => {
+            app.handle(.Modifiers((raw.modifiers & 15).to_u32()))
+            app.handle(.Press { key: key_of(raw.key), character: bytes_at(raw.character, raw.character_len), text: bytes_at(raw.text, raw.text_len) })
+        }
+        3 => app.handle(.Modifiers((raw.modifiers & 15).to_u32()))
+        4 => {
+            app.handle(.Modifiers((raw.modifiers & 15).to_u32()))
+            app.handle(.Wheel { dx: raw.a, dy: raw.b, lines: raw.key != 0 })
+        }
+        5 => app.handle(.Cursor { x: raw.a, y: raw.b })
+        6 => app.handle(.Pinch(raw.a))
+        7 => app.handle(.Drop(bytes_at(raw.text, raw.text_len)))
+        8 => app.handle(.Close)
+        9 => app.handle(.Redraw)
+        10 => app.handle(.Wake)
+        _ => {}
+    }
+}
+
+/// Como mucho tantos eventos seguidos antes de dibujar.
+priv const EVENT_BATCH: u32 = 256
+
+/// Recoge eventos, los maneja y dibuja cuando alguno lo pide (`run_app`).
+priv fn serve_window(mut app: App, host: Host) needs { Window, libm.Libm } {
+    let raw_at = block(128)
+    let path_at = block(4096)
+    let canvas = Canvas.new(0, 0)
+    while !app.exit {
+        // Con algo que dibujar no se espera.
+        let wait: u64 = if app.redraw { 0 } else { 1 }
+        let seen: u32 = 0
+        while seen < EVENT_BATCH && !app.exit {
+            if Calls.call3(host.next_event, raw_at, if seen == 0 { wait } else { 0 }, 0) == 0 { break }
+            app.take(load<RawEvent>(raw_at))
+            seen += 1
+        }
+        if app.dialog {
+            app.dialog = false
+            let len = Calls.call3(host.pick_file, path_at, 4096, 0)
+            if len != 0 {
+                let path = bytes_at(path_at, std.num.min(len, 4096))
+                app.open_file(path.view_of())
+            }
+            app.redraw = true
+        }
+        if app.exit { break }
+        if app.redraw {
+            app.redraw = false
+            let t0 = std.perf.now_ns()
+            if app.compose(mut canvas) is .Some(frame) {
+                let t1 = std.perf.now_ns()
+                let _ = Calls.call3(host.present, address_of<u32>(canvas.pixels.view_of()), canvas.width, canvas.height)
+                app.presented(frame, t0, t1)
+            }
+        }
+    }
+    free(raw_at)
+    free(path_at)
+}
+
+/// `app::run`.
+fn run_window(rt: Rt, file: Option<[u8]>, first_frame: bool, timing: bool, host: u64) -> u8 needs { Window, libm.Libm } {
+    if host == 0 {
+        let line: [u8] = "teseo-visor no tiene ventana en este sistema: usa --shot, --bench o --bench-search"
+        cli.complain(line)
+        return 1
+    }
+    let table = load<Host>(host)
+    let _ = Calls.call1(table.open, 0)
+    let _ = par.Threads.detach(warm_up(rt.pool))
+    let app = App.new(rt, Wake { fp: table.wake, ctx: 0 }, first_frame, timing)
+    // El documento se abre mientras el sistema crea la ventana.
+    if file is .Some(path) { app.open_file(path) }
+    serve_window(mut app, table)
+    app.close()
+    0
+}

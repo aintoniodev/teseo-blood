@@ -1,0 +1,196 @@
+/// Cajas del formato JP2 (ISO/IEC 15444-1, anexo I). Un flujo que empieza por `SOC` es el código a secas.
+namespace jpx
+
+/// Columnas y filas de paleta como mucho (I.5.3.4).
+priv const MAX_PALETTE_ENTRIES: u64 = 1024
+priv const MAX_CHANNELS: u64 = 64
+
+priv const BOX_JP2H: u64 = 0x6A703268
+priv const BOX_JP2C: u64 = 0x6A703263
+priv const BOX_COLR: u64 = 0x636F6C72
+priv const BOX_PCLR: u64 = 0x70636C72
+priv const BOX_CMAP: u64 = 0x636D6170
+priv const BOX_CDEF: u64 = 0x63646566
+
+/// Color que declara la caja `colr`.
+@derive(Copy, Eq) pub enum ColourSpec {
+    /// `EnumCS`: 12 CMYK, 16 sRGB, 17 gris, 18 sYCC.
+    Enumerated(u32)
+    /// `EnumCS` 14, CIELab, con sus parámetros `RL OL RA OA RB OB IL` si los trae (ISO/IEC 15444-2, M.11.7.4.1).
+    Lab(Option<[u32; 7]>)
+    /// Un perfil ICC, con los canales de su espacio de datos.
+    Icc(u8)
+}
+
+@derive(Copy) pub struct PaletteDepth { pub bits: u8, pub signed: bool }
+
+/// Paleta de `pclr`: `values[fila * columnas + columna]`.
+pub struct Palette {
+    pub depths: Vec<PaletteDepth>
+    pub values: Vec<i64>
+}
+
+/// Fila de `cmap`: componente de origen y, si pasa por la paleta, su columna.
+@derive(Copy) pub struct Mapping {
+    pub component: u64
+    pub column: Option<u64>
+}
+
+/// Fila de `cdef`.
+@derive(Copy) pub struct Definition {
+    pub channel: u64
+    /// 0 color, 1 opacidad, 2 opacidad premultiplicada.
+    pub kind: u16
+    /// 0 toda la imagen, `n` el color `n`.
+    pub association: u16
+}
+
+pub struct Header {
+    pub colour: Option<ColourSpec>
+    pub palette: Option<Palette>
+    pub mapping: Vec<Mapping>
+    pub definitions: Vec<Definition>
+}
+
+/// La cabecera y dónde está el flujo de código: `data[start..end]`.
+struct Split {
+    header: Header
+    start: u64
+    end: u64
+}
+
+/// Una caja: su tipo y dónde está su cuerpo.
+@derive(Copy) priv struct BoxSpan { kind: u64, start: u64, end: u64 }
+
+/// La caja que empieza en `at` dentro de `data[..limit]`; la última puede venir cortada.
+priv fn next_box(data: [u8], at: u64, limit: u64) -> Option<BoxSpan> {
+    let left = limit - at
+    if left < 8 { return .None }
+    let length = be(data, at, 4)
+    let kind = be(data, at + 4, 4)
+    let head: u64 = 8
+    if length == 1 {
+        if left < 16 { return .None }
+        length = be(data, at + 8, 8)
+        head = 16
+    } else if length == 0 {
+        length = left
+    }
+    if length < head { return .None }
+    let end = if length < left { length } else { left }
+    let stop = if end > head { end } else { head }
+    .Some(BoxSpan { kind, start: at + head, end: at + stop })
+}
+
+priv fn be(data: [u8], at: u64, count: u64) -> u64 {
+    let acc: u64 = 0
+    for i in 0..count { acc = (acc << 8) | data[at + i].to_u64() }
+    acc
+}
+
+/// Separa las cajas y devuelve el flujo de código.
+fn split(data: [u8]) -> Split fails { error.Error } {
+    let header = Header { colour: .None, palette: .None, mapping: [], definitions: [] }
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0x4F {
+        return Split { header: move header, start: 0, end: data.len() }
+    }
+    let found = false
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    while next_box(data, at, data.len()) is .Some(b) {
+        if b.kind == BOX_JP2H {
+            let inner = b.start
+            while next_box(data, inner, b.end) is .Some(child) {
+                // Una caja dañada no impide dibujar con las demás.
+                try { header_box(mut header, child.kind, data[child.start..child.end])? } catch { e => ignore(e) }
+                inner = child.end
+            }
+        } else if b.kind == BOX_JP2C {
+            found = true
+            start = b.start
+            end = b.end
+            break
+        }
+        at = b.end
+    }
+    if !found { fail bad("JP2 sin flujo de código") }
+    Split { header: move header, start, end }
+}
+
+priv fn header_box(mut header: Header, kind: u64, body: [u8]) fails { error.Error } {
+    let reader = Reader { pos: 0 }
+    // Con varias `colr` vale la primera (I.5.3.3).
+    if kind == BOX_COLR && header.colour.is_none() {
+        let method = reader.byte(body)?
+        let _skipped = reader.take(body, 2)?
+        if method == 1 {
+            let space = reader.long(body)?
+            header.colour = if space == 14 { .Some(.Lab(lab_parameters(body, mut reader))) } else { .Some(.Enumerated(space)) }
+        } else {
+            // El espacio de datos está en el byte 16 del perfil.
+            let profile = reader.rest(body)
+            let channels: u8 = 3
+            if profile.len() >= 20 {
+                let tag = be(profile, 16, 4)
+                if tag == 0x47524159 { channels = 1 } else if tag == 0x434D594B { channels = 4 }
+            }
+            header.colour = .Some(.Icc(channels))
+        }
+    } else if kind == BOX_PCLR {
+        let found = palette(body, mut reader)?
+        header.palette = .Some(move found)
+    } else if kind == BOX_CMAP {
+        while reader.remaining(body) >= 4 && header.mapping.len() < MAX_CHANNELS {
+            let component = reader.short(body)?.to_u64()
+            let direct = reader.byte(body)? == 0
+            let column = reader.byte(body)?.to_u64()
+            header.mapping.push(Mapping { component, column: if direct { .None } else { .Some(column) } })
+        }
+    } else if kind == BOX_CDEF {
+        let declared = reader.short(body)?.to_u64()
+        let count = if declared < MAX_CHANNELS { declared } else { MAX_CHANNELS }
+        for _i in 0..count {
+            let channel = reader.short(body)?.to_u64()
+            let definition_kind = reader.short(body)?
+            let association = reader.short(body)?
+            header.definitions.push(Definition { channel, kind: definition_kind, association })
+        }
+    }
+}
+
+priv fn lab_parameters(body: [u8], mut reader: Reader) -> Option<[u32; 7]> {
+    if reader.remaining(body) < 28 { return .None }
+    let values: [u32; 7] = [0; 7]
+    for i in 0..7 {
+        values[i] = be(body, reader.pos, 4).to_u32()
+        reader.pos += 4
+    }
+    .Some(values)
+}
+
+priv fn palette(body: [u8], mut reader: Reader) -> Palette fails { error.Error } {
+    let entries = reader.short(body)?.to_u64()
+    let columns = reader.byte(body)?.to_u64()
+    if entries == 0 || entries > MAX_PALETTE_ENTRIES || columns == 0 || columns > MAX_CHANNELS {
+        fail bad("paleta no válida")
+    }
+    let depths: Vec<PaletteDepth> = []
+    for _c in 0..columns {
+        let byte = reader.byte(body)?
+        let depth = (byte & 0x7F) + 1
+        if depth > 38 { fail bad("profundidad de paleta no válida") }
+        depths.push(PaletteDepth { bits: depth, signed: (byte & 0x80) != 0 })
+    }
+    let values: Vec<i64> = []
+    for _e in 0..entries {
+        for c in 0..columns {
+            let depth = depths[c].bits.to_u64()
+            let raw = reader.uint(body, (depth + 7) / 8)?.to_i64()
+            let shift = depth - 1
+            let sign: i64 = (1 << shift).to_i64()
+            values.push(if depths[c].signed && (raw & sign) != 0 { raw - (sign * 2) } else { raw })
+        }
+    }
+    Palette { depths, values }
+}

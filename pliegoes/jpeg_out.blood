@@ -1,0 +1,607 @@
+/// Codificador JPEG base (SOF0) con tablas estándar de IJG y Huffman del anexo K, en 4:2:0 o 4:4:4. Portado de
+/// `jpeg_out.rs`.
+///
+/// Cada fila de MCU se convierte a planos YCbCr en tiras reutilizadas, así que no se reserva memoria por bloque. La DCT
+/// es la AAN en coma flotante con el escalado fundido en la cuantización. Para imágenes grandes se reparten tramos de
+/// filas de MCU entre hilos y se unen con marcadores de reinicio: los bytes dependen del número de tramos, no de qué
+/// hilo hace cada uno.
+namespace pliegoes
+
+/// Submuestreo de la crominancia.
+@derive(Copy, Eq) pub enum Subsampling {
+    /// 4:2:0, la crominancia a media resolución en ambos ejes.
+    Chroma420
+    /// 4:4:4, sin submuestreo.
+    Full444
+}
+
+/// Parámetros de la codificación.
+@derive(Copy, Eq) pub struct JpegOptions {
+    /// Calidad de 1 a 100, con el escalado de las tablas de IJG.
+    pub quality: u8
+    pub subsampling: Subsampling
+    /// Hilos a usar; 0 elige según los núcleos y el tamaño de la imagen.
+    pub threads: u64
+}
+
+pub fn JpegOptions.new() -> JpegOptions { JpegOptions { quality: 85, subsampling: .Chroma420, threads: 0 } }
+
+/// Píxeles por hilo por debajo de los cuales no compensa repartir el trabajo.
+priv const MIN_PIXELS_PER_THREAD: u64 = 524288
+
+/// Factores de escala de la DCT AAN, uno por fila o columna.
+priv const AAN_SCALE: [f32; 8] = [1.0, 1.3870398, 1.306563, 1.1758756, 1.0, 0.78569496, 0.5411961, 0.2758994]
+
+/// Tabla de Huffman lista para codificar: código y longitud por símbolo.
+@derive(Copy) struct Huffman {
+    code: [u16; 256]
+    size: [u8; 256]
+}
+
+priv fn Huffman.new(bits: [u8; 16], values: [u8]) -> Huffman {
+    let code_of: [u16; 256] = [0; 256]
+    let size_of: [u8; 256] = [0; 256]
+    let code: u32 = 0
+    let index: u64 = 0
+    for k in 0..16u64 {
+        let length = (k + 1).to_u8()
+        for _ in 0..bits[k] {
+            let symbol = values[index].to_u64()
+            code_of[symbol] = code.to_u16()
+            size_of[symbol] = length
+            code += 1
+            index += 1
+        }
+        code <<= 1u32
+    }
+    Huffman { code: code_of, size: size_of }
+}
+
+/// Todo lo que no depende de la imagen: cuantización y tablas.
+@derive(Copy) struct Tables {
+    luma_quant: [u8; 64]
+    chroma_quant: [u8; 64]
+    /// Inversa del divisor de cada coeficiente, en orden natural, con el escalado de la DCT AAN incluido.
+    luma_recip: [f32; 64]
+    chroma_recip: [f32; 64]
+    dc_luma: Huffman
+    dc_chroma: Huffman
+    ac_luma: Huffman
+    ac_chroma: Huffman
+}
+
+priv fn Tables.new(quality: u8) -> Tables {
+    let lq = QUANT_LUMA
+    let cq = QUANT_CHROMA
+    let luma_quant = scaled_quant(lq, quality)
+    let chroma_quant = scaled_quant(cq, quality)
+    let dcv = DC_VALUES
+    let aclv = AC_LUMA_VALUES
+    let accv = AC_CHROMA_VALUES
+    Tables {
+        luma_recip: reciprocals(luma_quant)
+        chroma_recip: reciprocals(chroma_quant)
+        luma_quant
+        chroma_quant
+        dc_luma: Huffman.new(DC_LUMA_BITS, dcv[..])
+        dc_chroma: Huffman.new(DC_CHROMA_BITS, dcv[..])
+        ac_luma: Huffman.new(AC_LUMA_BITS, aclv[..])
+        ac_chroma: Huffman.new(AC_CHROMA_BITS, accv[..])
+    }
+}
+
+/// Escala una tabla base como `jpeg_set_quality` de IJG.
+priv fn scaled_quant(base: [u8; 64], quality: u8) -> [u8; 64] {
+    let q = std.num.min(std.num.max(quality, 1u8), 100u8).to_u32()
+    let scale = if q < 50 { 5000 / q } else { 200 - q * 2 }
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64u64 {
+        let v = (base[i].to_u32() * scale + 50) / 100
+        out[i] = std.num.min(std.num.max(v, 1u32), 255u32).to_u8()
+    }
+    out
+}
+
+priv fn reciprocals(quant: [u8; 64]) -> [f32; 64] {
+    let aan_scale = AAN_SCALE
+    let out: [f32; 64] = [0.0; 64]
+    for i in 0..64u64 {
+        let scale = aan_scale[i / 8] * aan_scale[i % 8] * 8.0f32
+        out[i] = 1.0f32 / (quant[i].to_f32() * scale)
+    }
+    out
+}
+
+/// Escritor de bits con relleno de bytes `0xFF 0x00`.
+struct BitWriter {
+    out: Vec<u8>
+    acc: u64
+    count: u32
+}
+
+/// Añade `length` bits (hasta 32) de `bits`, que no debe tener otros.
+@inline(always) @overflow(wrap)
+priv fn BitWriter.put(mut w: BitWriter, bits: u32, length: u32) {
+    w.acc = (w.acc << length.to_u64()) | bits.to_u64()
+    w.count += length
+    if w.count >= 32 {
+        w.count -= 32
+        let word = (w.acc >> w.count.to_u64()).to_u32()
+        // Hay algún byte 0xFF si alguno de `~word` es cero.
+        let inverted = ~word
+        let has_zero_byte = ((inverted - 0x01010101u32) & ~inverted & 0x80808080u32) != 0
+        let bytes: [u8; 4] = [(word >> 24u32).to_u8(), (word >> 16u32).to_u8(), (word >> 8u32).to_u8(), word.to_u8()]
+        if has_zero_byte {
+            for k in 0..4u64 {
+                let byte = bytes[k]
+                w.out.push(byte)
+                if byte == 0xFF { w.out.push(0) }
+            }
+        } else {
+            w.out.push_bytes(bytes[..])
+        }
+    }
+}
+
+/// Completa el último byte con unos y devuelve lo escrito.
+@overflow(wrap)
+priv fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    let BitWriter { out, acc, count } = move w
+    let pad = (8u32 - count % 8) % 8
+    if pad > 0 {
+        acc = (acc << pad.to_u64()) | ((1u64 << pad.to_u64()) - 1)
+        count += pad
+    }
+    while count >= 8 {
+        count -= 8
+        let byte = (acc >> count.to_u64()).to_u8()
+        out.push(byte)
+        if byte == 0xFF { out.push(0) }
+    }
+    out
+}
+
+/// Mariposa de la AAN a partir de las sumas y diferencias simétricas.
+@inline(always)
+priv fn aan(t0: f32, t1: f32, t2: f32, t3: f32, t4: f32, t5: f32, t6: f32, t7: f32) -> [f32; 8] {
+    let t10 = t0 + t3
+    let t13 = t0 - t3
+    let t11 = t1 + t2
+    let t12 = t1 - t2
+    let z1 = (t12 + t13) * 0.70710677f32
+    let e10 = t4 + t5
+    let e11 = t5 + t6
+    let e12 = t6 + t7
+    let z5 = (e10 - e12) * 0.38268343f32
+    let z2 = 0.5411961f32 * e10 + z5
+    let z4 = 1.306563f32 * e12 + z5
+    let z3 = e11 * 0.70710677f32
+    let z11 = t7 + z3
+    let z13 = t7 - z3
+    [
+        t10 + t11,
+        z11 + z4,
+        t13 + z1,
+        z13 - z2,
+        t10 - t11,
+        z13 + z2,
+        t13 - z1,
+        z11 - z4,
+    ]
+}
+
+/// DCT directa de 8x8 en coma flotante (AAN), con la entrada ya centrada: primero las columnas y después las filas.
+@inline(always) @overflow(wrap)
+priv fn dct(mut block: [[f32; 8]; 8]) {
+    let r0 = block[0]
+    let r1 = block[1]
+    let r2 = block[2]
+    let r3 = block[3]
+    let r4 = block[4]
+    let r5 = block[5]
+    let r6 = block[6]
+    let r7 = block[7]
+    let o0: [f32; 8] = [0.0; 8]
+    let o1: [f32; 8] = [0.0; 8]
+    let o2: [f32; 8] = [0.0; 8]
+    let o3: [f32; 8] = [0.0; 8]
+    let o4: [f32; 8] = [0.0; 8]
+    let o5: [f32; 8] = [0.0; 8]
+    let o6: [f32; 8] = [0.0; 8]
+    let o7: [f32; 8] = [0.0; 8]
+    for i in 0..8u64 {
+        let v = aan(
+            r0[i] + r7[i], r1[i] + r6[i], r2[i] + r5[i], r3[i] + r4[i],
+            r3[i] - r4[i], r2[i] - r5[i], r1[i] - r6[i], r0[i] - r7[i])
+        o0[i] = v[0]
+        o1[i] = v[1]
+        o2[i] = v[2]
+        o3[i] = v[3]
+        o4[i] = v[4]
+        o5[i] = v[5]
+        o6[i] = v[6]
+        o7[i] = v[7]
+    }
+    block[0] = o0
+    block[1] = o1
+    block[2] = o2
+    block[3] = o3
+    block[4] = o4
+    block[5] = o5
+    block[6] = o6
+    block[7] = o7
+    for k in 0..8u64 {
+        let d = block[k]
+        // La mariposa de la fila toma las diferencias en el orden 3-4, 2-5, 1-6 y 0-7.
+        block[k] = aan(
+            d[0] + d[7], d[1] + d[6], d[2] + d[5], d[3] + d[4],
+            d[3] - d[4], d[2] - d[5], d[1] - d[6], d[0] - d[7])
+    }
+}
+
+/// Geometría de la imagen respecto a las MCU.
+@derive(Copy) struct Layout {
+    width: u64
+    height: u64
+    subsampled: bool
+    mcu_size: u64
+    mcus_x: u64
+    mcus_y: u64
+}
+
+priv fn Layout.padded_width(l: Layout) -> u64 { l.mcus_x * l.mcu_size }
+
+/// RGB entrelazado a tres filas de YCbCr (JFIF, rango completo) con el borde derecho replicado hasta el ancho de la
+/// fila de destino.
+@overflow(wrap)
+priv fn convert_pixels(src: [u8], mut y: [u8], mut cb: [u8], mut cr: [u8]) {
+    // El desplazamiento lleva el redondeo, y el `- 1` evita que 255 pase a 256.
+    let offset: i32 = 8421375
+    for i in 0..y.len() {
+        let p: [u8] = src[i * 3..i * 3 + 3]
+        let r = p[0].to_i32()
+        let g = p[1].to_i32()
+        let b = p[2].to_i32()
+        y[i] = ((19595 * r + 38470 * g + 7471 * b + 32768) >> 16).to_u8()
+        cb[i] = ((-11059 * r - 21709 * g + 32768 * b + offset) >> 16).to_u8()
+        cr[i] = ((32768 * r - 27439 * g - 5329 * b + offset) >> 16).to_u8()
+    }
+}
+
+/// Repite el valor de `at - 1` desde `at` hasta el final.
+priv fn extend_right(mut row: [u8], at: u64) {
+    let v = row[at - 1]
+    let width = row.len()
+    std.slice.fill(mut row[at..width], v)
+}
+
+priv fn convert_row(src: [u8], mut y: [u8], mut cb: [u8], mut cr: [u8]) {
+    let pixels = src.len() / 3
+    convert_pixels(src, mut y[0..pixels], mut cb[0..pixels], mut cr[0..pixels])
+    extend_right(mut y, pixels)
+    extend_right(mut cb, pixels)
+    extend_right(mut cr, pixels)
+}
+
+/// Promedia cada cuadro de 2x2 de dos filas en una de la mitad.
+@overflow(wrap)
+priv fn halve_row(top: [u8], bottom: [u8], mut out: [u8]) {
+    for i in 0..out.len() {
+        let sum = top[2 * i].to_u32() + top[2 * i + 1].to_u32() + bottom[2 * i].to_u32() + bottom[2 * i + 1].to_u32()
+        out[i] = ((sum + 2) >> 2u32).to_u8()
+    }
+}
+
+/// Promedia cada cuadro de 2x2 de `full` (de ancho `stride`) en `half` (de la mitad).
+priv fn downsample(full: [u8], stride: u64, mut half: [u8]) {
+    let half_stride = stride / 2
+    for r in 0..half.len() / half_stride {
+        let top: [u8] = full[2 * r * stride..(2 * r + 1) * stride]
+        let bottom: [u8] = full[(2 * r + 1) * stride..(2 * r + 2) * stride]
+        halve_row(top, bottom, mut half[r * half_stride..(r + 1) * half_stride])
+    }
+}
+
+/// Repite la fila que empieza en `from` en la que empieza en `to`.
+priv fn repeat_row(mut plane: [u8], from: u64, to: u64, stride: u64) {
+    for i in 0..stride { plane[to + i] = plane[from + i] }
+}
+
+/// Convierte a YCbCr las filas de la fila de MCU `mcu_row`, replicando el borde derecho e inferior hasta completar las
+/// MCU. `cb` y `cr` son de resolución completa.
+priv fn load_strip(rgb: [u8], l: Layout, mcu_row: u64, mut y: [u8], mut cb: [u8], mut cr: [u8]) {
+    let stride = l.padded_width()
+    let first = mcu_row * l.mcu_size
+    for r in 0..l.mcu_size {
+        let row = first + r
+        if row >= l.height {
+            // Debajo de la imagen se repite la última fila convertida.
+            let from = (r - 1) * stride
+            repeat_row(mut y, from, r * stride, stride)
+            repeat_row(mut cb, from, r * stride, stride)
+            repeat_row(mut cr, from, r * stride, stride)
+            continue
+        }
+        let src: [u8] = rgb[row * l.width * 3..(row + 1) * l.width * 3]
+        let a = r * stride
+        let b = a + stride
+        convert_row(src, mut y[a..b], mut cb[a..b], mut cr[a..b])
+    }
+}
+
+/// DCT y cuantización del bloque de 8x8 que empieza en `at`; deja los coeficientes en orden de zigzag.
+@inline(always) @overflow(wrap)
+priv fn transform(plane: [u8], stride: u64, at: u64, recip: [f32; 64], mut out: [i16; 64]) {
+    let block: [[f32; 8]; 8] = [[0.0; 8]; 8]
+    for r in 0..8u64 {
+        let from = at + r * stride
+        let src: [u8] = plane[from..from + 8]
+        let row: [f32; 8] = [0.0; 8]
+        for i in 0..8u64 { row[i] = src[i].to_f32() - 128.0f32 }
+        block[r] = row
+    }
+    dct(mut block)
+    let q: [i16; 64] = [0; 64]
+    for r in 0..8u64 {
+        let row = block[r]
+        for i in 0..8u64 {
+            let v = row[i] * recip[r * 8 + i]
+            // Redondeo al más próximo con los empates hacia fuera, como IJG.
+            let half = std.f32.from_bits(0x3F000000u32 | (v.to_bits() & 0x80000000u32))
+            q[r * 8 + i] = (v + half).to_i16()
+        }
+    }
+    let zigzag = ZIGZAG
+    for k in 0..64u64 { out[k] = q[(zigzag[k] & 63).to_u64()] }
+}
+
+/// Número de bits que ocupa la magnitud de `value`.
+@inline(always) @overflow(wrap)
+priv fn category(value: i32) -> u32 {
+    let magnitude = if value < 0 { (0 - value).to_u32() } else { value.to_u32() }
+    32u32 - std.u32.leading_zeros(magnitude)
+}
+
+/// Bits de la magnitud de `value` de `size` bits (complemento a uno si es negativo).
+@inline(always) @overflow(wrap)
+priv fn magnitude_bits(value: i32, size: u32) -> u32 {
+    let v = if value < 0 { value - 1 } else { value }
+    v.to_u32() & ((1u32 << size) - 1u32)
+}
+
+/// Escribe un bloque: diferencia del DC y coeficientes AC con sus rachas de ceros.
+@inline(always) @overflow(wrap)
+priv fn emit(mut writer: BitWriter, coefs: [i16; 64], mut pred: [i32; 3], c: u64, dc: Huffman, ac: Huffman) {
+    let value = coefs[0].to_i32()
+    let diff = value - pred[c]
+    pred[c] = value
+    let size = category(diff)
+    let symbol = (size & 255).to_u64()
+    writer.put((dc.code[symbol].to_u32() << size) | magnitude_bits(diff, size), dc.size[symbol].to_u32() + size)
+    let run: u32 = 0
+    for k in 1..64u64 {
+        let coef = coefs[k]
+        if coef == 0 {
+            run += 1
+            continue
+        }
+        while run > 15 {
+            writer.put(ac.code[0xF0].to_u32(), ac.size[0xF0].to_u32())
+            run -= 16
+        }
+        let v = coef.to_i32()
+        let bits = category(v)
+        let code = (((run << 4u32) | bits) & 255).to_u64()
+        writer.put((ac.code[code].to_u32() << bits) | magnitude_bits(v, bits), ac.size[code].to_u32() + bits)
+        run = 0
+    }
+    if run > 0 { writer.put(ac.code[0].to_u32(), ac.size[0].to_u32()) }
+}
+
+/// Codifica las filas de MCU `from..to` y devuelve los bytes del barrido. Las tiras de planos y el escritor de bits son
+/// de quien lo hace.
+@overflow(wrap)
+priv fn encode_rows(rgb: [u8], l: Layout, t: Tables, from: u64, to: u64) -> Vec<u8> {
+    let stride = l.padded_width()
+    let rows = l.mcu_size
+    let y: Vec<u8> = std.Vec.filled(stride * rows, 0u8)
+    let full_cb: Vec<u8> = std.Vec.filled(stride * rows, 0u8)
+    let full_cr: Vec<u8> = std.Vec.filled(stride * rows, 0u8)
+    let half = if l.subsampled { (stride / 2) * (rows / 2) } else { 0 }
+    let half_cb: Vec<u8> = std.Vec.filled(half, 0u8)
+    let half_cr: Vec<u8> = std.Vec.filled(half, 0u8)
+    let pixels = (to - from) * l.mcu_size * stride
+    let writer = BitWriter { out: Vec.with_capacity(pixels / 4 + 64), acc: 0, count: 0 }
+    let pred: [i32; 3] = [0; 3]
+    let coefs: [i16; 64] = [0; 64]
+    for mcu_row in from..to {
+        load_strip(rgb, l, mcu_row, mut y.slice_mut(0, stride * rows), mut full_cb.slice_mut(0, stride * rows), mut full_cr.slice_mut(0, stride * rows))
+        if l.subsampled {
+            downsample(full_cb.view_of(), stride, mut half_cb.slice_mut(0, half))
+            downsample(full_cr.view_of(), stride, mut half_cr.slice_mut(0, half))
+        }
+        let luma: [u8] = y.view_of()
+        let cb: [u8] = if l.subsampled { half_cb.view_of() } else { full_cb.view_of() }
+        let cr: [u8] = if l.subsampled { half_cr.view_of() } else { full_cr.view_of() }
+        for mcu_x in 0..l.mcus_x {
+            if l.subsampled {
+                let base = mcu_x * 16
+                for block in 0..4u64 {
+                    let at = (block / 2) * 8 * stride + base + (block % 2) * 8
+                    transform(luma, stride, at, t.luma_recip, mut coefs)
+                    emit(mut writer, coefs, mut pred, 0, t.dc_luma, t.ac_luma)
+                }
+                let at = mcu_x * 8
+                transform(cb, stride / 2, at, t.chroma_recip, mut coefs)
+                emit(mut writer, coefs, mut pred, 1, t.dc_chroma, t.ac_chroma)
+                transform(cr, stride / 2, at, t.chroma_recip, mut coefs)
+                emit(mut writer, coefs, mut pred, 2, t.dc_chroma, t.ac_chroma)
+            } else {
+                let at = mcu_x * 8
+                transform(luma, stride, at, t.luma_recip, mut coefs)
+                emit(mut writer, coefs, mut pred, 0, t.dc_luma, t.ac_luma)
+                transform(cb, stride, at, t.chroma_recip, mut coefs)
+                emit(mut writer, coefs, mut pred, 1, t.dc_chroma, t.ac_chroma)
+                transform(cr, stride, at, t.chroma_recip, mut coefs)
+                emit(mut writer, coefs, mut pred, 2, t.dc_chroma, t.ac_chroma)
+            }
+        }
+    }
+    writer.finish()
+}
+
+priv fn segment(mut out: Vec<u8>, marker: u8, body: [u8]) {
+    out.push(0xFF)
+    out.push(marker)
+    push_be16(mut out, (body.len() + 2) & 0xFFFF)
+    out.push_bytes(body)
+}
+
+priv fn push_be16(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn quant_segment(mut out: Vec<u8>, id: u8, quant: [u8; 64]) {
+    let zigzag = ZIGZAG
+    let body: Vec<u8> = []
+    body.push(id)
+    for k in 0..64u64 { body.push(quant[zigzag[k].to_u64()]) }
+    segment(mut out, 0xDB, body.view_of())
+}
+
+priv fn huffman_segment(mut out: Vec<u8>, class_and_id: u8, bits: [u8; 16], values: [u8]) {
+    let body: Vec<u8> = []
+    body.push(class_and_id)
+    body.push_bytes(bits[..])
+    body.push_bytes(values)
+    segment(mut out, 0xC4, body.view_of())
+}
+
+priv fn thread_count(requested: u64, pixels: u64, mcu_rows: u64) -> u64 needs { par.Threads, std.Unsafe } {
+    let wanted = if requested == 0 { std.num.min(par.machine_threads(), pixels / MIN_PIXELS_PER_THREAD) } else { requested }
+    std.num.min(std.num.max(wanted, 1), std.num.max(mcu_rows, 1))
+}
+
+priv fn div_up(a: u64, b: u64) -> u64 { a / b + if a % b == 0 { 0 } else { 1 } }
+
+/// Lo que escribe en `needs` quien codifica.
+pub bundle Encode = { par.Threads, std.Unsafe, std.tasks.Tasks }
+
+/// Los barridos de los `count` tramos, en el orden de la imagen.
+priv fn encode_parts(rgb: [u8], layout: Layout, tables: Tables, per: u64, count: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let parts: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { parts.push(i) }
+    std.tasks.par_map_dynamic(parts.view_of(), 1) { i =>
+        encode_rows(rgb, layout, tables, i * per, std.num.min(i * per + per, layout.mcus_y))
+    }
+}
+
+/// Codifica `image` como JPEG base con JFIF.
+pub fn encode(image: surface.Image, options: JpegOptions) -> Vec<u8> needs { Encode } fails { Error } {
+    let width = image.width.to_u64()
+    let height = image.height.to_u64()
+    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        fail .Failed("dimensiones no admitidas por JPEG: ${image.width}x${image.height}")
+    }
+    if image.rgb.len() != width * height * 3 { fail .Failed("la imagen no tiene width*height*3 bytes") }
+    if options.quality < 1 || options.quality > 100 { fail .Failed("la calidad JPEG debe estar entre 1 y 100") }
+    let subsampled = options.subsampling is .Chroma420
+    let mcu_size: u64 = if subsampled { 16 } else { 8 }
+    let layout = Layout { width, height, subsampled, mcu_size, mcus_x: div_up(width, mcu_size), mcus_y: div_up(height, mcu_size) }
+    let tables = Tables.new(options.quality)
+
+    let threads = thread_count(options.threads, width * height, layout.mcus_y)
+    // El intervalo de reinicio cabe en 16 bits.
+    let per = if threads == 1 {
+        layout.mcus_y
+    } else {
+        std.num.max(std.num.min(div_up(layout.mcus_y, threads), 65535 / layout.mcus_x), 1)
+    }
+    let count = div_up(layout.mcus_y, per)
+
+    let rgb: [u8] = image.rgb.view_of()
+    let scans: Vec<Vec<u8>> = []
+    if threads == 1 {
+        scans.push(encode_rows(rgb, layout, tables, 0, layout.mcus_y))
+    } else {
+        scans = encode_parts(rgb, layout, tables, per, count)
+    }
+
+    let scan_len: u64 = 0
+    for i in 0..scans.len() { scan_len += scans[i].len() }
+    let out: Vec<u8> = Vec.with_capacity(scan_len + 700 + count * 2)
+    out.push(0xFF)
+    out.push(0xD8)
+    // JFIF 1.01, sin unidades y con aspecto 1:1.
+    let jfif: [u8; 14] = [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]
+    segment(mut out, 0xE0, jfif[..])
+    quant_segment(mut out, 0, tables.luma_quant)
+    quant_segment(mut out, 1, tables.chroma_quant)
+    let factors: u8 = if subsampled { 0x22 } else { 0x11 }
+    let frame: Vec<u8> = []
+    frame.push(8)
+    push_be16(mut frame, height)
+    push_be16(mut frame, width)
+    let rest: [u8; 10] = [3, 1, factors, 0, 2, 0x11, 1, 3, 0x11, 1]
+    frame.push_bytes(rest[..])
+    segment(mut out, 0xC0, frame.view_of())
+    let dcv = DC_VALUES
+    let aclv = AC_LUMA_VALUES
+    let accv = AC_CHROMA_VALUES
+    huffman_segment(mut out, 0x00, DC_LUMA_BITS, dcv[..])
+    huffman_segment(mut out, 0x10, AC_LUMA_BITS, aclv[..])
+    huffman_segment(mut out, 0x01, DC_CHROMA_BITS, dcv[..])
+    huffman_segment(mut out, 0x11, AC_CHROMA_BITS, accv[..])
+    if count > 1 {
+        let interval = (per * layout.mcus_x) & 0xFFFF
+        let body: [u8; 2] = [(interval >> 8).to_u8(), (interval & 255).to_u8()]
+        segment(mut out, 0xDD, body[..])
+    }
+    let sos: [u8; 10] = [3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]
+    segment(mut out, 0xDA, sos[..])
+    for i in 0..scans.len() {
+        if i > 0 {
+            out.push(0xFF)
+            out.push(0xD0 + ((i - 1) % 8).to_u8())
+        }
+        out.push_bytes(scans[i].view_of())
+    }
+    out.push(0xFF)
+    out.push(0xD9)
+    out
+}
+
+/// Lo que dice el marco de un JPEG.
+@derive(Copy, Eq) pub struct Probe { pub width: u32, pub height: u32, pub components: u8 }
+
+@inline priv fn be16(data: [u8], at: u64) -> u64 { (data[at].to_u64() << 8) | data[at + 1].to_u64() }
+
+/// Lee ancho, alto y componentes de la cabecera de un JPEG sin decodificarlo.
+pub fn probe(data: [u8]) -> Probe fails { Error } {
+    if data.len() < 2 || data[0] != 0xFF || data[1] != 0xD8 { fail .Failed("no es un JPEG: falta SOI") }
+    let pos: u64 = 2
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF { fail .Failed("JPEG corrupto: se esperaba un marcador") }
+        let marker = data[pos + 1]
+        if marker == 0xFF {
+            pos += 1
+            continue
+        }
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8) {
+            pos += 2
+            continue
+        }
+        let length = be16(data, pos + 2)
+        if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+            let from = pos + 4
+            let to = pos + 2 + length
+            if from > to || to > data.len() || to - from < 6 { fail .Failed("JPEG corrupto: marco truncado") }
+            let body: [u8] = data[from..to]
+            return Probe { width: be16(body, 3).to_u32(), height: be16(body, 1).to_u32(), components: body[5] }
+        }
+        if marker == 0xDA || marker == 0xD9 { break }
+        pos += 2 + length
+    }
+    fail .Failed("JPEG corrupto: no hay marco")
+}

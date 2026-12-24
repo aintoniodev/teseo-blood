@@ -1,0 +1,680 @@
+/// Mosaicos anidados como pintura de un relleno. Portado de `src/render/fast/nest/`.
+///
+/// Un relleno con un mosaico de mosaicos (`babel`) no se dibuja celda a celda: la cobertura del trazado, el recorte y lo
+/// que hay debajo y encima salen del camino general por bandas, y el color de cada píxel cubierto sale de `eval.blood`,
+/// que sigue el modelo de la referencia de la arena.
+///
+/// Aquí está la compilación de un mosaico anidado a celdas con casillas (`model.rs`). Cada mosaico cuyas celdas se
+/// llenan con rectángulos lisos, trazos de rectángulo y mosaicos hijos periódicos se convierte en una cuadrícula de
+/// casillas con la capa visible de cada una. El color medio de la celda sale de las áreas de esa cuadrícula y de la
+/// media de sus hijos, de dentro hacia fuera. Si algo no encaja (curvas, rotaciones, transparencia, huecos) se devuelve
+/// `.None` y la página sigue por el camino general.
+namespace nido
+
+/// Niveles de mosaico dentro de mosaico que se aceptan.
+pub const MAX_DEPTH: u64 = 128
+/// Cortes por eje que se aceptan en una celda.
+priv const MAX_CUTS: u64 = 256
+
+/// Fracción de celda (en área) a partir de la cual un píxel usa el color medio: un lado de 6 celdas, el `corte` 600 de la
+/// referencia sobre celdas de 100.
+pub const STOP_AREA: f64 = 36.0
+
+priv const LUT_SIZE: u64 = 512
+/// Marca de un tramo de la tabla que contiene algún corte.
+priv const AMBIGUOUS: u16 = 0x8000
+/// `std::f64::consts::SQRT_2`.
+priv const SQRT_2: f64 = 1.4142135623730951
+
+/// Franjas y tablas que se guardan sin repetir su cálculo.
+priv const STRIP_SLOTS: u64 = 65536
+pub const STRIP_ROWS: u64 = 16
+
+/// Contenido visible de una casilla de la cuadrícula.
+@derive(Copy) pub enum Slot {
+    Solid([f32; 3])
+    Child(u32)
+}
+
+/// La igualdad de Rust: la de los reales, no la de sus bits.
+@inline(always)
+pub fn Slot.same(a: Slot, b: Slot) -> bool {
+    match a {
+        .Solid(x) => if b is .Solid(y) { x[0] == y[0] && x[1] == y[1] && x[2] == y[2] } else { false }
+        .Child(i) => if b is .Child(j) { i == j } else { false }
+    }
+}
+
+/// Mosaico hijo: de las coordenadas de la celda a las de su patrón.
+@derive(Copy) pub struct Child {
+    pub cell: u32
+    pub inv: geom.Matrix
+    pub det_abs: f64
+    /// Color medio de la celda hija.
+    pub mean: [f32; 3]
+    /// Área de píxel (en la celda madre) a partir de la cual la muestra para en la hija con su color medio.
+    pub stop_area: f64
+}
+
+/// Búsqueda rápida del intervalo de un eje: una tabla por tramos de igual ancho da un índice de partida y unos pocos
+/// cortes lo afinan.
+@derive(Copy) pub struct Axis {
+    pub lo: f64
+    pub scale: f64
+    pub lut: [u16]
+    /// Cortes interiores y un infinito al final.
+    pub inner: [f64]
+}
+
+priv fn Axis.new(a: mem.Arena, cuts: [f64]) -> Axis from {} needs { mem.Mem } {
+    let lo = cuts[0]
+    let hi = cuts[cuts.len() - 1]
+    let scale = LUT_SIZE.to_f64() / (hi - lo)
+    let width = 1.0 / scale
+    let margin = width * 1e-6
+    let inner: Vec<f64> = Vec.with_capacity(cuts.len())
+    for i in 1..cuts.len() - 1 { inner.push(cuts[i]) }
+    let below: u64 = 0
+    let upto: u64 = 0
+    let lut: Vec<u16> = Vec.with_capacity(LUT_SIZE)
+    for bucket in 0..LUT_SIZE {
+        let from = lo + bucket.to_f64() * width - margin
+        let to = lo + (bucket + 1).to_f64() * width + margin
+        while below < inner.len() && inner[below] <= from { below += 1 }
+        if below > upto { upto = below }
+        while upto < inner.len() && inner[upto] <= to { upto += 1 }
+        let entry = below.to_u16()
+        lut.push(if upto > below { entry | AMBIGUOUS } else { entry })
+    }
+    inner.push(std.f64.INFINITY)
+    Axis { lo, scale, lut: a.keep(move lut), inner: a.keep(move inner) }
+}
+
+/// Intervalo que contiene `value`, acotado a los extremos.
+@inline(always)
+pub fn Axis.index(x: Axis, value: f64) -> u64 {
+    let bucket = std.num.min(((value - x.lo) * x.scale).to_u64(), LUT_SIZE - 1)
+    let entry = x.lut[bucket]
+    if entry & AMBIGUOUS == 0 { return entry.to_u64() }
+    let index = (entry & ~AMBIGUOUS).to_u64()
+    while value >= x.inner[index] { index += 1 }
+    index
+}
+
+/// Celda compilada de un mosaico periódico.
+@derive(Copy) pub struct Cell {
+    pub bbox: geom.Rect
+    pub step_x: f64
+    pub step_y: f64
+    pub inv_step_x: f64
+    pub inv_step_y: f64
+    pub xs: [f64]
+    pub ys: [f64]
+    pub axis_x: Axis
+    pub axis_y: Axis
+    pub slots: [Slot]
+    /// La misma cuadrícula en rectángulos lo más grandes posible.
+    pub pieces: [Piece]
+    /// Por casilla, la pieza que la cubre.
+    pub owner: [u32]
+    /// Texturas ya pedidas de la celda: ninguna o un juego. Se decide al compilar el modelo, no según qué hilo llegue antes.
+    pub textures: [Textures]
+    pub children: [Child]
+    /// Color medio exacto de la celda.
+    pub mean: [f32; 3]
+    pub area: f64
+}
+
+/// Franjas ya evaluadas de un mosaico colocado: un periodo entero en píxeles, en filas de `STRIP_ROWS` que se calculan la
+/// primera vez que alguien las pide.
+@derive(Copy) pub struct Strips {
+    pub period_x: u64
+    pub period_y: u64
+    pub rows: [mem.Once<mem.Held<u8>>]
+}
+
+/// Raíz y matriz (en bits) que identifican un mosaico colocado.
+@derive(Copy, Eq) priv struct StripKey { root: u32, matrix: [u64; 6] }
+
+@derive(Copy) priv struct StripEntry { key: StripKey, strips: Strips }
+
+/// Lo que comparten los hilos que dibujan con un modelo.
+@derive(Copy) pub struct Shared {
+    priv strip_lock: mem.Lock
+    priv strip_items: mem.Cache<StripEntry>
+    priv strip_count: [Atomic<u64>]
+    priv table_lock: mem.Lock
+    priv tables: mem.Cache<SharedTable>
+}
+
+/// Los mosaicos anidados de una escena, compilados, con sus celdas compartidas.
+@derive(Copy) pub struct Model {
+    pub cells: [Cell]
+    /// Por mosaico, su celda raíz más uno, o 0. Vacío si no hay ninguno.
+    priv roots: [u32]
+    /// Uno, o ninguno en el modelo vacío.
+    priv shared: [Shared]
+}
+
+pub fn Model.empty(a: mem.Arena) -> Model from {} needs { mem.Mem } {
+    let cells: Vec<Cell> = Vec.new()
+    let roots: Vec<u32> = Vec.new()
+    let shared: Vec<Shared> = Vec.new()
+    Model { cells: a.keep(move cells), roots: a.keep(move roots), shared: a.keep(move shared) }
+}
+
+pub fn Model.is_empty(m: Model) -> bool { m.roots.len() == 0 }
+
+/// Celda raíz del mosaico `tiling`, si se compiló.
+pub fn Model.root(m: Model, tiling: scene.TilingId) -> Option<u32> {
+    let i = tiling.index()
+    if i >= m.roots.len() || m.roots[i] == 0 { return .None }
+    .Some(m.roots[i] - 1)
+}
+
+priv fn strip_hash(key: StripKey) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325 ^ key.root.to_u64()
+    for k in 0..6u64 {
+        h = h.wrapping_mul(0x0000_0100_0000_01b3) ^ key.matrix[k]
+    }
+    (h ^ (h >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 32
+}
+
+priv fn new_strips(a: mem.Arena, period_x: u64, period_y: u64) -> Strips from {} needs { mem.Mem } {
+    let count = (period_y + STRIP_ROWS - 1) / STRIP_ROWS
+    let rows: Vec<mem.Once<mem.Held<u8>>> = Vec.with_capacity(count)
+    for _i in 0..count { rows.push(a.once()) }
+    Strips { period_x, period_y, rows: a.keep(move rows) }
+}
+
+/// Franjas del mosaico `key`, compartidas entre hilos.
+pub fn Model.strips(m: Model, a: mem.Arena, root: u32, matrix: [u64; 6], period_x: u64, period_y: u64) -> Strips needs { mem.Mem } {
+    let shared = m.shared[0]
+    let key = StripKey { root, matrix }
+    shared.strip_lock.acquire()
+    defer shared.strip_lock.release()
+    let slot = strip_hash(key) % STRIP_SLOTS
+    while shared.strip_items.get(slot) is .Some(e) {
+        if e.key == key { return e.strips }
+        slot = (slot + 1) % STRIP_SLOTS
+    }
+    let fresh = new_strips(a, period_x, period_y)
+    // Con la tabla medio llena, las franjas nuevas van por su cuenta: dan los mismos colores.
+    if shared.strip_count[0].load(.Relaxed) >= STRIP_SLOTS / 2 { return fresh }
+    let _ = shared.strip_count[0].fetch_add(1, .Relaxed)
+    let _ = shared.strip_items.put(a, slot, StripEntry { key, strips: fresh })
+    fresh
+}
+
+/// La posición de la tabla de `key` entre las compartidas. Las `MAX_TABLES` primeras claves se comparten; para las demás
+/// da `.None` y van en tablas de quien las pide. Dan los mismos valores, así que el dibujo no depende de qué hilo llegó
+/// antes.
+pub fn Model.table(m: Model, a: mem.Arena, key: TableKey, cell: Cell) -> Option<u32> needs { mem.Mem } {
+    let shared = m.shared[0]
+    shared.table_lock.acquire()
+    defer shared.table_lock.release()
+    let slot: u64 = 0
+    while shared.tables.get(slot) is .Some(t) {
+        if t.key == key { return .Some(slot.to_u32()) }
+        slot += 1
+    }
+    if slot >= MAX_TABLES { return .None }
+    let _ = shared.tables.put(a, slot, SharedTable.new(a, key, cell))
+    .Some(slot.to_u32())
+}
+
+pub fn Model.shared_table(m: Model, slot: u32) -> SharedTable {
+    if m.shared[0].tables.get(slot.to_u64()) is .Some(t) { return t }
+    // La posición la dio `table`, que la llenó antes de soltar el cerrojo.
+    assert false
+}
+
+/// Compila los mosaicos de la escena que son anidados y que sabemos evaluar. Los demás se quedan fuera y siguen por el
+/// camino general. Todo vive en `a`.
+pub fn Model.build(a: mem.Arena, s: scene.Scene) -> Model from {} needs { mem.Mem } {
+    // Solo es raíz una celda con hijos: sin un mosaico dentro de otro no hay nada que compilar.
+    if !any_nested(s) { return Model.empty(a) }
+    let n = s.tilings.len()
+    let b = Builder.new(n)
+    let roots: Vec<u32> = std.Vec.filled(n, 0u32)
+    let found = false
+    for index in 0..n {
+        if b.compile(a, s, index, 0) is .Some(cell) {
+            if b.cells.get(cell.to_u64()).children.len() != 0 {
+                roots[index] = cell + 1
+                found = true
+            }
+        }
+    }
+    if !found { return Model.empty(a) }
+    let cells: Vec<Cell> = Vec.with_capacity(b.cells.len())
+    for i in 0..b.cells.len() { cells.push(b.cells.get(i)) }
+    enable_textures(a, mut cells)
+    let kept = a.keep(move cells)
+    let shared = a.one(Shared {
+        strip_lock: a.lock()
+        strip_items: a.cache(STRIP_SLOTS)
+        strip_count: a.zeroed<Atomic<u64>>(1)
+        table_lock: a.lock()
+        tables: a.cache(MAX_TABLES)
+    })
+    Model { cells: kept, roots: a.keep(move roots), shared }
+}
+
+/// Si alguna celda de mosaico rellena con otro mosaico.
+priv fn any_nested(s: scene.Scene) -> bool {
+    for t in s.tilings {
+        if t.cell.index() >= s.nodes.len() { continue }
+        for op in s.nodes[t.cell.index()].ops {
+            let .Fill { paint, .. } = op else { continue }
+            if paint.index() < s.paints.len() && s.paints[paint.index()] is .Tiling(_) { return true }
+        }
+    }
+    false
+}
+
+/// Da textura a las `TEXTURED_CELLS` celdas más cercanas a las que no son hijas de ninguna, por niveles. No sirve partir
+/// de los mosaicos raíz: lo es cualquiera con hijos.
+priv fn enable_textures(a: mem.Arena, mut cells: Vec<Cell>) needs { mem.Mem } {
+    let has_parent: Vec<bool> = std.Vec.filled(cells.len(), false)
+    for i in 0..cells.len() {
+        for child in cells[i].children { has_parent[child.cell.to_u64()] = true }
+    }
+    // Un mosaico sin hijos ni madre no es anidado: no gasta puesto.
+    let queue: Vec<u64> = Vec.new()
+    for i in 0..cells.len() { if !has_parent[i] && cells[i].children.len() != 0 { queue.push(i) } }
+    let queued: Vec<bool> = Vec.with_capacity(cells.len())
+    for i in 0..has_parent.len() { queued.push(!has_parent[i]) }
+    let next: u64 = 0
+    while next < std.num.min(queue.len(), TEXTURED_CELLS) {
+        let at = queue[next]
+        cells[at].textures = new_textures(a)
+        next += 1
+        for child in cells[at].children {
+            let index = child.cell.to_u64()
+            if !queued[index] {
+                queued[index] = true
+                queue.push(index)
+            }
+        }
+    }
+}
+
+priv struct Builder {
+    cells: mem.List<Cell>
+    /// Por mosaico, su celda más uno, o 0.
+    done: Vec<u32>
+    /// Niveles de cada celda contando el suyo: el recorte baja recursivo, y un hijo ya compilado no pasa por el límite de
+    /// `depth`.
+    heights: Vec<u64>
+    failed: Vec<bool>
+}
+
+priv fn Builder.new(tilings: u64) -> Builder {
+    Builder { cells: mem.List.new(), done: std.Vec.filled(tilings, 0u32), heights: Vec.new(), failed: std.Vec.filled(tilings, false) }
+}
+
+priv fn Builder.compile(mut b: Builder, a: mem.Arena, s: scene.Scene, id: u64, depth: u64) -> Option<u32> needs { mem.Mem } {
+    if id >= b.done.len() { return .None }
+    if b.done[id] != 0 { return .Some(b.done[id] - 1) }
+    if depth > MAX_DEPTH || b.failed[id] { return .None }
+    let cell = b.compile_new(a, s, id, depth)
+    if cell is .None { b.failed[id] = true }
+    cell
+}
+
+priv fn Builder.compile_new(mut b: Builder, a: mem.Arena, s: scene.Scene, id: u64, depth: u64) -> Option<u32> needs { mem.Mem } {
+    let tiling = s.tilings[id]
+    let bbox = tiling.bbox
+    let w = bbox.width()
+    let h = bbox.height()
+    let periodic = close(tiling.x_step.abs(), w) && close(tiling.y_step.abs(), h)
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() && periodic) { return .None }
+    let parsed = Parsed.new()
+    if !b.parse_layers(a, s, tiling.cell, bbox, depth, mut parsed) { return .None }
+    let below: u64 = 0
+    for i in 0..parsed.children.len() { below = std.num.max(below, b.heights[parsed.children[i].cell.to_u64()]) }
+    let height = 1 + below
+    if height > MAX_DEPTH { return .None }
+    let cell = finish_cell(a, bbox, parsed)?
+    let index = b.cells.len().to_u32()
+    b.cells.push(a, cell.clone())
+    b.heights.push(height)
+    b.done[id] = index + 1
+    .Some(index)
+}
+
+priv enum LayerPaint {
+    Solid([f32; 3])
+    Child(u32)
+}
+
+priv struct SignedRect { rect: geom.Rect, sign: f64 }
+
+/// Capa de una celda: unión de los rectángulos `rects[from..to]` con su regla de relleno.
+priv struct Layer { from: u64, to: u64, rule: scene.FillRule, paint: LayerPaint }
+
+/// Las capas y los hijos de una celda.
+priv struct Parsed { rects: Vec<SignedRect>, layers: Vec<Layer>, children: Vec<Child> }
+
+priv fn Parsed.new() -> Parsed { Parsed { rects: Vec.new(), layers: Vec.new(), children: Vec.new() } }
+
+priv fn Parsed.contains(p: Parsed, layer: u64, x: f64, y: f64) -> bool {
+    let winding = 0.0
+    let hits: u64 = 0
+    for k in p.layers[layer].from..p.layers[layer].to {
+        let r = p.rects[k].rect
+        if x >= r.x0() && x < r.x1() && y >= r.y0() && y < r.y1() {
+            winding += p.rects[k].sign
+            hits += 1
+        }
+    }
+    match p.layers[layer].rule {
+        .NonZero => winding != 0.0
+        .EvenOdd => hits % 2 == 1
+    }
+}
+
+priv fn Builder.parse_layers(
+    mut b: Builder, a: mem.Arena, s: scene.Scene, node_id: scene.NodeId, bbox: geom.Rect, depth: u64, mut out: Parsed,
+) -> bool needs { mem.Mem } {
+    if node_id.index() >= s.nodes.len() { return false }
+    let node = s.nodes[node_id.index()]
+    if node.group is .Some(g) {
+        if g.knockout { return false }
+    }
+    if node.bbox is .Some(clip) {
+        if !(clip.x0() <= bbox.x0() && clip.y0() <= bbox.y0() && clip.x1() >= bbox.x1() && clip.y1() >= bbox.y1()) { return false }
+    }
+    for op in node.ops {
+        match op {
+            .Fill { path, to_node, rule, paint, state } => {
+                if !plain_state(s, state) { return false }
+                let from = out.rects.len()
+                if !rect_parts(s, path, to_node, mut out.rects) { return false }
+                let to = out.rects.len()
+                if paint.index() >= s.paints.len() { return false }
+                match s.paints[paint.index()] {
+                    .Rgb(color) => {
+                        if !finite_color(color) { return false }
+                        out.layers.push(Layer { from, to, rule, paint: .Solid(clamp_color(color)) })
+                    }
+                    .Tiling(tiling) => {
+                        let .Some(child) = b.child(a, s, tiling.index(), depth) else { return false }
+                        out.children.push(child)
+                        out.layers.push(Layer { from, to, rule, paint: .Child((out.children.len() - 1).to_u32()) })
+                    }
+                    .Mark => return false
+                }
+            }
+            .Stroke { path, to_node, style, paint, state } => {
+                if !plain_state(s, state) { return false }
+                if paint.index() >= s.paints.len() { return false }
+                let .Rgb(color) = s.paints[paint.index()] else { return false }
+                let from = out.rects.len()
+                if !stroke_rects(s, path, to_node, style, mut out.rects) { return false }
+                if !finite_color(color) { return false }
+                out.layers.push(Layer { from, to: out.rects.len(), rule: .NonZero, paint: .Solid(clamp_color(color)) })
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn Builder.child(mut b: Builder, a: mem.Arena, s: scene.Scene, tiling: u64, depth: u64) -> Option<Child> needs { mem.Mem } {
+    let cell = b.compile(a, s, tiling, depth + 1)?
+    let inv = s.tilings[tiling].to_node.invert()?
+    let det_abs = inv.determinant().abs()
+    if cell.to_u64() >= b.cells.len() || !(det_abs.is_finite() && det_abs > 0.0) { return .None }
+    let below = b.cells.get(cell.to_u64())
+    .Some(Child { cell, inv, det_abs, mean: below.mean, stop_area: STOP_AREA * below.area / det_abs })
+}
+
+priv fn finish_cell(a: mem.Arena, bbox: geom.Rect, p: Parsed) -> Option<Cell> from {} needs { mem.Mem } {
+    let xs = cuts(p, bbox.x0(), bbox.x1(), true)?
+    let ys = cuts(p, bbox.y0(), bbox.y1(), false)?
+    let nx = xs.len() - 1
+    let slots: Vec<Slot> = Vec.with_capacity(nx * (ys.len() - 1))
+    let mean: [f64; 3] = [0.0; 3]
+    for iy in 0..ys.len() - 1 {
+        for ix in 0..nx {
+            let cx = 0.5 * (xs[ix] + xs[ix + 1])
+            let cy = 0.5 * (ys[iy] + ys[iy + 1])
+            // La última capa que contiene el centro; sin ninguna hay un hueco.
+            let k = p.layers.len()
+            loop {
+                if k == 0 { return .None }
+                k -= 1
+                if p.contains(k, cx, cy) { break }
+            }
+            let slot: Slot = match p.layers[k].paint {
+                .Solid(color) => .Solid(color)
+                .Child(index) => .Child(index)
+            }
+            let color: [f32; 3] = match slot {
+                .Solid(color) => color
+                .Child(index) => p.children[index.to_u64()].mean
+            }
+            let area = (xs[ix + 1] - xs[ix]) * (ys[iy + 1] - ys[iy])
+            for ch in 0..3u64 { mean[ch] += area * color[ch].to_f64() }
+            slots.push(slot)
+        }
+    }
+    let area = bbox.width() * bbox.height()
+    let step_x = bbox.width()
+    let step_y = bbox.height()
+    let kept_x = a.keep(move xs)
+    let kept_y = a.keep(move ys)
+    let kept_slots = a.keep(move slots)
+    let pieces: Vec<Piece> = Vec.new()
+    let owner: Vec<u32> = Vec.with_capacity(kept_slots.len())
+    pieces_of(kept_x, kept_y, kept_slots, mut pieces, mut owner)
+    let children: Vec<Child> = Vec.with_capacity(p.children.len())
+    for i in 0..p.children.len() { children.push(p.children[i]) }
+    .Some(Cell {
+        bbox
+        step_x
+        step_y
+        inv_step_x: 1.0 / step_x
+        inv_step_y: 1.0 / step_y
+        xs: kept_x
+        ys: kept_y
+        axis_x: Axis.new(a, kept_x)
+        axis_y: Axis.new(a, kept_y)
+        slots: kept_slots
+        pieces: a.keep(move pieces)
+        owner: a.keep(move owner)
+        textures: no_textures(a)
+        children: a.keep(move children)
+        mean: [(mean[0] / area).to_f32(), (mean[1] / area).to_f32(), (mean[2] / area).to_f32()]
+        area
+    })
+}
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-12 * (1.0 + a.abs() + b.abs()) }
+
+/// El orden de `f64::total_cmp` como un entero sin signo.
+@inline(always) priv fn ordered(x: f64) -> u64 {
+    let bits = x.to_bits()
+    if bits >> 63 != 0 { ~bits } else { bits | (1u64 << 63) }
+}
+
+@inline(always) priv fn unordered(key: u64) -> f64 {
+    std.f64.from_bits(if key >> 63 != 0 { key & ~(1u64 << 63) } else { ~key })
+}
+
+/// Cortes ordenados de un eje: los bordes de la celda y los de cada capa que caen dentro.
+priv fn cuts(p: Parsed, lo: f64, hi: f64, horizontal: bool) -> Option<Vec<f64>> {
+    let keys: Vec<u64> = Vec.new()
+    keys.push(ordered(lo))
+    keys.push(ordered(hi))
+    for i in 0..p.rects.len() {
+        let r = p.rects[i].rect
+        let a = if horizontal { r.x0() } else { r.y0() }
+        let b = if horizontal { r.x1() } else { r.y1() }
+        if a > lo && a < hi { keys.push(ordered(a)) }
+        if b > lo && b < hi { keys.push(ordered(b)) }
+    }
+    keys.sort_unstable()
+    let out: Vec<f64> = Vec.new()
+    for i in 0..keys.len() {
+        let v = unordered(keys[i])
+        if out.len() != 0 && out[out.len() - 1] == v { continue }
+        if !v.is_finite() { return .None }
+        out.push(v)
+        if out.len() > MAX_CUTS { return .None }
+    }
+    .Some(out)
+}
+
+priv fn finite_color(c: [f32; 3]) -> bool { c[0].is_finite() && c[1].is_finite() && c[2].is_finite() }
+
+/// `f32::clamp(0.0, 1.0)`: -0.0 no cambia.
+@inline priv fn unit32(x: f32) -> f32 { if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x } }
+
+priv fn clamp_color(c: [f32; 3]) -> [f32; 3] { [unit32(c[0]), unit32(c[1]), unit32(c[2])] }
+
+/// Estado sin transparencia, mezcla, máscara ni recorte.
+priv fn plain_state(s: scene.Scene, id: scene.StateId) -> bool {
+    if id.index() >= s.states.len() { return false }
+    let state = s.states[id.index()]
+    state.blend == .Normal && state.fill_alpha == 1.0f32 && state.stroke_alpha == 1.0f32 && state.soft_mask is .None && state.clip is .None
+}
+
+/// Añade los rectángulos alineados con los ejes de un trazado, con el signo de su bobinado, ya en las coordenadas de la
+/// celda.
+priv fn rect_parts(s: scene.Scene, path: scene.PathId, to_node: scene.MatrixId, mut out: Vec<SignedRect>) -> bool {
+    if to_node.index() >= s.matrices.len() { return false }
+    let m = s.matrices[to_node.index()]
+    if m.invert() is .None { return false }
+    let .Some(polygons) = rect_polygons(s, path) else { return false }
+    for i in 0..polygons.len() {
+        let q = polygons[i]
+        let mapped: [geom.Point; 4] = [m.apply(q[0]), m.apply(q[1]), m.apply(q[2]), m.apply(q[3])]
+        let .Some(found) = axis_rect(mapped) else { return false }
+        out.push(found)
+    }
+    polygons.len() != 0
+}
+
+/// Subtrazados de cuatro vértices, sin curvas.
+priv fn rect_polygons(s: scene.Scene, path: scene.PathId) -> Option<Vec<[geom.Point; 4]>> {
+    let data = s.paths.get(path)?
+    let out: Vec<[geom.Point; 4]> = Vec.new()
+    let current: [geom.Point; 4] = [geom.Point { x: 0.0, y: 0.0 }; 4]
+    let count: u64 = 0
+    let segments = data.segments()
+    while segments.next() is .Some(segment) {
+        match segment {
+            .Move(point) => {
+                if count != 0 {
+                    if count != 4 { return .None }
+                    out.push(current)
+                }
+                current[0] = point
+                count = 1
+            }
+            .Line(point) => {
+                if count == 0 { return .None }
+                // Con cinco puntos ya no vale: basta contarlos.
+                if count < 4 { current[count] = point }
+                count += 1
+            }
+            .Close => {
+                if count != 4 { return .None }
+                out.push(current)
+                count = 0
+            }
+            .Cubic(_, _, _) => return .None
+        }
+    }
+    if count != 0 {
+        if count != 4 { return .None }
+        out.push(current)
+    }
+    .Some(out)
+}
+
+/// El cuadrilátero como rectángulo alineado con los ejes y su bobinado.
+priv fn axis_rect(points: [geom.Point; 4]) -> Option<SignedRect> {
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    for k in 0..4u64 {
+        min_x = geom.min(min_x, points[k].x)
+        max_x = geom.max(max_x, points[k].x)
+        min_y = geom.min(min_y, points[k].y)
+        max_y = geom.max(max_y, points[k].y)
+    }
+    if !(max_x > min_x && max_y > min_y) || !max_x.is_finite() || !max_y.is_finite() { return .None }
+    let eps = 1e-9 * (1.0 + geom.max(max_x.abs(), max_y.abs()))
+    let corners: [bool; 4] = [false; 4]
+    for k in 0..4u64 {
+        let p = points[k]
+        let on_x = (p.x - min_x).abs() <= eps || (p.x - max_x).abs() <= eps
+        let on_y = (p.y - min_y).abs() <= eps || (p.y - max_y).abs() <= eps
+        if !on_x || !on_y { return .None }
+        let right: u64 = if (p.x - min_x).abs() > eps { 2 } else { 0 }
+        let top: u64 = if (p.y - min_y).abs() > eps { 1 } else { 0 }
+        if corners[right + top] { return .None }
+        corners[right + top] = true
+    }
+    let area2 = 0.0
+    for k in 0..4u64 {
+        let p = points[k]
+        let q = points[(k + 1) % 4]
+        area2 += p.x * q.y - q.x * p.y
+    }
+    if !(area2 != 0.0) { return .None }
+    let sign = if area2 > 0.0 { 1.0 } else { -1.0 }
+    .Some(SignedRect { rect: geom.Rect.new(min_x, min_y, max_x, max_y), sign })
+}
+
+/// Las cuatro tiras de un trazo de rectángulo con unión en inglete.
+priv fn stroke_rects(
+    s: scene.Scene, path: scene.PathId, to_node: scene.MatrixId, style_id: scene.StrokeId, mut out: Vec<SignedRect>,
+) -> bool {
+    if to_node.index() >= s.matrices.len() { return false }
+    let m = s.matrices[to_node.index()]
+    if m.invert() is .None { return false }
+    if !(m.b == 0.0 && m.c == 0.0) && !(m.a == 0.0 && m.d == 0.0) { return false }
+    if style_id.index() >= s.strokes.len() { return false }
+    let style = s.strokes[style_id.index()]
+    if !style.width.is_finite() || style.width <= 0.0 || style.join != .Miter || style.dash.len() != 0
+        || !style.miter_limit.is_finite() || style.miter_limit < SQRT_2 - 1e-9 { return false }
+    let .Some(polygons) = rect_polygons(s, path) else { return false }
+    if polygons.len() != 1 { return false }
+    // Un trazo abierto no pinta el cuarto lado y acaba en extremos, no en ingletes: eso no son cuatro tiras.
+    let .Some(data) = s.paths.get(path) else { return false }
+    let segments = data.segments()
+    let closed = false
+    while segments.next() is .Some(segment) { if segment is .Close { closed = true } }
+    if !closed { return false }
+    let .Some(found) = axis_rect(polygons[0]) else { return false }
+    let rect = found.rect
+    let half = style.width * 0.5
+    let grown = geom.Rect.new(rect.x0() - half, rect.y0() - half, rect.x1() + half, rect.y1() + half)
+    let .Some(outer) = bounds_of(grown, m) else { return false }
+    let inner = geom.Rect.new(rect.x0() + half, rect.y0() + half, rect.x1() - half, rect.y1() - half)
+    if inner.width() <= 0.0 || inner.height() <= 0.0 || rect.width() <= style.width {
+        out.push(SignedRect { rect: outer, sign: 1.0 })
+        return true
+    }
+    let .Some(hole) = bounds_of(inner, m) else { return false }
+    strips_around(outer, hole, mut out)
+    true
+}
+
+priv fn bounds_of(rect: geom.Rect, m: geom.Matrix) -> Option<geom.Rect> {
+    let out = rect.transform_bbox(m)
+    if out.width().is_finite() && out.height().is_finite() { .Some(out) } else { .None }
+}
+
+priv fn strips_around(outer: geom.Rect, inner: geom.Rect, mut out: Vec<SignedRect>) {
+    if inner.y0() > outer.y0() { out.push(SignedRect { rect: geom.Rect.new(outer.x0(), outer.y0(), outer.x1(), inner.y0()), sign: 1.0 }) }
+    if outer.y1() > inner.y1() { out.push(SignedRect { rect: geom.Rect.new(outer.x0(), inner.y1(), outer.x1(), outer.y1()), sign: 1.0 }) }
+    if inner.x0() > outer.x0() { out.push(SignedRect { rect: geom.Rect.new(outer.x0(), inner.y0(), inner.x0(), inner.y1()), sign: 1.0 }) }
+    if outer.x1() > inner.x1() { out.push(SignedRect { rect: geom.Rect.new(inner.x1(), inner.y0(), outer.x1(), inner.y1()), sign: 1.0 }) }
+}

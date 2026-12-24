@@ -1,0 +1,119 @@
+/// Formas de los trazos de ancho cero de una página. Cada una se construye una sola vez y la comparten los hilos; entre
+/// todas no pasan de un tope de primitivas, porque la geometría depende de la escala y de los guiones que pida el
+/// fichero. Portado de `src/render/exact/hairline.rs`.
+///
+/// Las formas quedan en la arena: lo que `get` devuelve es `Copy` (en Rust, un `Arc`). La tabla es de claves a formas,
+/// con sondeo lineal, porque una página puede pedir cientos de miles.
+namespace exact
+
+/// Un trazo de ancho cero depende de la parte lineal de la matriz al dispositivo: `linear` son los bits de sus `a`, `b`,
+/// `c` y `d`.
+@derive(Copy) pub struct HairlineKey { pub path: scene.PathId, pub style: scene.StrokeId, pub linear: [u64; 4] }
+
+/// Tope de primitivas, sumadas entre todas las formas de una página.
+priv const MAX_PRIMITIVES: u64 = 1000000
+
+priv const TOO_MUCH: str = "demasiada geometría en trazos de ancho cero"
+
+@derive(Copy) priv struct HairEntry { key: HairlineKey, shape: StrokeRef }
+
+@derive(Copy) priv struct HairState {
+    entries: mem.List<HairEntry>
+    /// Potencia de dos; cada casilla es 0 o 1 más la posición en `entries`.
+    slots: mem.List<u64>
+    used: u64
+    full: bool
+}
+
+/// La caché de una página. Es `Copy`: todos los hilos usan la misma.
+@derive(Copy) pub struct HairlineCache { priv lock: mem.Lock, priv state: mem.List<HairState> }
+
+pub fn HairlineCache.new(a: mem.Arena) -> HairlineCache from {} needs { mem.Mem } {
+    let state: mem.List<HairState> = mem.List.new()
+    state.push(a, HairState { entries: mem.List.new(), slots: mem.List.new(), used: 0, full: false })
+    HairlineCache { lock: a.lock(), state }
+}
+
+@overflow(wrap)
+priv fn key_hash(k: HairlineKey) -> u64 {
+    let h = k.path.id.to_u64() * 0x9E3779B97F4A7C15 + k.style.id.to_u64()
+    for i in 0..4u64 { h = (h ^ k.linear[i]) * 0xBF58476D1CE4E5B9 }
+    h ^ (h >> 31)
+}
+
+priv fn same_key(a: HairlineKey, b: HairlineKey) -> bool {
+    a.path.id == b.path.id && a.style.id == b.style.id && a.linear[0] == b.linear[0] && a.linear[1] == b.linear[1]
+        && a.linear[2] == b.linear[2] && a.linear[3] == b.linear[3]
+}
+
+/// Primera casilla libre para `hash`.
+priv fn free_slot(slots: mem.List<u64>, hash: u64) -> u64 needs { mem.Mem } {
+    let mask = slots.len() - 1
+    let at = hash & mask
+    while slots.get(at) != 0 { at = (at + 1) & mask }
+    at
+}
+
+/// Apunta la última entrada en la tabla, que antes se duplica si pasa de la mitad.
+priv fn HairState.index_last(mut s: HairState, a: mem.Arena) needs { mem.Mem } {
+    let count = s.entries.len()
+    let size = s.slots.len()
+    if count * 2 > size {
+        let grown: mem.List<u64> = mem.List.new()
+        for _i in 0..std.num.max(size * 2, 16) { grown.push(a, 0u64) }
+        for i in 0..count { grown.set(free_slot(grown, key_hash(s.entries.get(i).key)), i + 1) }
+        s.slots = grown
+    } else {
+        s.slots.set(free_slot(s.slots, key_hash(s.entries.get(count - 1).key)), count)
+    }
+}
+
+/// La forma de `key`; si aún no está, la construye con las primitivas que quedan de tope. `to_space` es la parte lineal
+/// de la matriz al dispositivo, la misma que dio `key`.
+pub fn HairlineCache.get(
+    c: HairlineCache, a: mem.Arena, key: HairlineKey, segments: scene.Segments, style: scene.StrokeStyle, to_space: geom.Matrix,
+) -> Result<StrokeRef, error.Error> from {} needs { mem.Mem, libm.Libm } {
+    // Se construye con el cerrojo puesto: los demás hilos esperan esa forma en lugar de repetirla.
+    c.lock.acquire()
+    defer c.lock.release()
+    let state = c.state.get(0)
+    if state.slots.len() != 0 {
+        let mask = state.slots.len() - 1
+        let at = key_hash(key) & mask
+        loop {
+            let found = state.slots.get(at)
+            if found == 0 { break }
+            let entry = state.entries.get(found - 1)
+            if same_key(entry.key, key) { return .Ok(entry.shape) }
+            at = (at + 1) & mask
+        }
+    }
+    if state.full { return .Err(error.Error.Unsupported(TOO_MUCH)) }
+    let left = MAX_PRIMITIVES - state.used
+    match StrokeShape.new_hairline(segments, style, to_space, left) {
+        .Err(failure) => {
+            if failure is .Unsupported(_) {
+                state.full = true
+                c.state.set(0, state)
+                .Err(error.Error.Unsupported(TOO_MUCH))
+            } else {
+                .Err(failure)
+            }
+        }
+        .Ok(shape) => {
+            // Una forma vacía también ocupa una entrada.
+            let cost = std.num.max(shape.primitive_count(), 1)
+            if cost > left {
+                state.full = true
+                c.state.set(0, state)
+                return .Err(error.Error.Unsupported(TOO_MUCH))
+            }
+            state.used += cost
+            let kept = shape.keep(a)
+            state.entries.push(a, HairEntry { key, shape: kept })
+            state.index_last(a)
+            c.state.set(0, state)
+            .Ok(kept)
+        }
+    }
+}

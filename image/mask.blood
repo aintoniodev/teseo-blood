@@ -1,0 +1,220 @@
+/// Máscaras propias de una imagen (ISO 32000-1, 8.9.6 y 11.6.5.3): `/SMask`, la máscara por color y la máscara de
+/// recorte explícita. Todas acaban en un plano de alfa de 8 bits. Portado de `src/content/image_mask.rs` y de su
+/// `weights.rs`.
+///
+/// Las ya decodificadas quedan en el `Store`: muchas imágenes pequeñas pueden compartir una máscara enorme. Se
+/// decodifica sin el cerrojo: varios hilos pueden repetirla, no esperarse.
+namespace image
+
+/// Lo que sale de decodificar una máscara, antes de guardarlo.
+priv struct Decoded {
+    width: u32
+    height: u32
+    interpolate: bool
+    replaces_soft_mask: bool
+    data: Vec<u8>
+}
+
+priv fn keep_mask(c: Ctx, key: MaskKey, move found: Decoded) -> scene.ImageAlpha from {} needs { Io } {
+    let data = std.mem.replace(mut found.data, [])
+    c.store.insert_mask(key, found.width, found.height, found.interpolate, found.replaces_soft_mask, move data)
+}
+
+/// El alfa propio de la imagen `dict`, de `size` píxeles, si tiene alguno. `/SMask` manda sobre `/Mask`.
+pub fn parse_mask(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64, shrink: Option<Shrink>) -> Option<scene.ImageAlpha> from {} needs { Io } fails { error.Error } {
+    if values.get_optional(c.d, c.a, dict, b"SMask")? is .Some(soft) {
+        if !is_none_name(soft) {
+            let .Stream(found) = soft else { fail .Invalid("Image /SMask no es un flujo") }
+            let stream = found[0].clone()
+            let target = target_of(c, stream, shrink)?
+            let key = MaskKey { reference: stream.id, soft: true, target }
+            if c.store.mask(key) is .Some(alpha) { return .Some(alpha) }
+            let decoded = soft_mask(c, stream, target)?
+            return .Some(keep_mask(c, key, move decoded))
+        }
+    }
+    let .Some(mask) = values.get_optional(c.d, c.a, dict, b"Mask")? else { return .None }
+    if mask is .Array(ranges) {
+        let target: Option<(u32, u32)> = if shrink is .Some(s) { s.target(size) } else { .None }
+        return .Some(color_key(c, dict, input, ranges, size, bits, target)?)
+    }
+    let .Stream(found) = mask else { fail .Invalid("Image /Mask no válida") }
+    let stream = found[0].clone()
+    let target = target_of(c, stream, shrink)?
+    let key = MaskKey { reference: stream.id, soft: false, target }
+    if c.store.mask(key) is .Some(alpha) { return .Some(alpha) }
+    let decoded = explicit_mask(c, stream, target)?
+    .Some(keep_mask(c, key, move decoded))
+}
+
+priv fn is_none_name(obj: syntax.Obj) -> bool { if obj is .Name(n) { n == b"None" } else { false } }
+
+/// El tamaño al que se lee la máscara de diccionario `dict`.
+priv fn target_of(c: Ctx, stream: syntax.Stream, shrink: Option<Shrink>) -> Option<(u32, u32)> needs { Io } fails { error.Error } {
+    let dict = stream.dict
+    let .Some(found) = shrink else { return .None }
+    let drawn: (f64, f64) = if found.shared is .Some(d) { d } else { found.drawn }
+    let reduced = Shrink { drawn, factor: found.factor, shared: found.shared, budgeted: found.budgeted, coarse: found.coarse }
+    if is_jpx(c, dict)? {
+        // Su tamaño sale del fichero y se elige siempre, quepa o no.
+        let stored = stored_size(c, dict, .Stream(stream.clone()), .Some(reduced))?
+        let target: (u32, u32) = if reduced.target(stored) is .Some(t) { t } else { stored }
+        return .Some(target)
+    }
+    reduced.target(image_size(c, dict)?)
+}
+
+/// Una imagen `DeviceGray` cuyo valor, tras `/Decode`, es el alfa.
+priv fn soft_mask(c: Ctx, stream: syntax.Stream, target: Option<(u32, u32)>) -> Decoded needs { Io } fails { error.Error } {
+    let dict = stream.dict
+    // Deshacer el color de fondo pide las muestras antes de convertirlas.
+    if values.get_optional(c.d, c.a, dict, b"Matte")? is .Some(_) { fail .Unsupported("Image /SMask con /Matte") }
+    let input = Input.Stream(stream.clone())
+    if is_jpx(c, dict)? {
+        let found = jpx_mask(c, dict, input, target)?
+        let width = found.width
+        let height = found.height
+        let interpolate = parse_interpolate(c, dict)?
+        let data = std.mem.replace(mut found.data, [])
+        return Decoded { width, height, interpolate, replaces_soft_mask: true, data: move data }
+    }
+    let space = values.required(c.d, c.a, dict, b"ColorSpace", "SMask /ColorSpace")?
+    let gray = if space is .Name(n) { n == b"DeviceGray" } else { false }
+    if !gray { fail .Unsupported("Image /SMask que no es DeviceGray") }
+    let size = image_size(c, dict)?
+    let bits_obj = values.required(c.d, c.a, dict, b"BitsPerComponent", "SMask /BitsPerComponent")?
+    let bits = values.as_integer(bits_obj, "BitsPerComponent")?
+    let data = decode_plane(c, dict, input, size, bits, target, 1)?
+    let shown: (u32, u32) = if target is .Some(t) { t } else { size }
+    let interpolate = parse_interpolate(c, dict)?
+    Decoded { width: shown.0, height: shown.1, interpolate, replaces_soft_mask: true, data: move data }
+}
+
+/// Un píxel cuyas muestras, sin decodificar, caen todas en su rango no pinta.
+priv fn color_key(c: Ctx, dict: syntax.Dict, input: Input, ranges: [syntax.Obj], size: (u32, u32), bits: i64, target: Option<(u32, u32)>) -> scene.ImageAlpha from {} needs { Io } fails { error.Error } {
+    let most = if target is .Some(_) { MOST_SOURCE_PIXELS } else { jpeg.MAX_PIXELS }
+    if size.0.to_u64() * size.1.to_u64() > most { fail .Invalid("imagen demasiado grande") }
+    let sink = PlaneSink.plane(0)
+    if target is .Some(t) { sink = PlaneSink.reduced(size, t, 1) }
+    let done = keyed_rows(c, dict, input, ranges, size, bits, target is .Some(_), move sink)?
+    let data = done.finish()
+    let shown: (u32, u32) = if target is .Some(t) { t } else { size }
+    scene.ImageAlpha { width: shown.0, height: shown.1, interpolate: false, replaces_soft_mask: false, data: c.store.keep(move data), levels: scene.AlphaLevels.none() }
+}
+
+/// El alfa de una clave de color, fila a fila.
+priv fn keyed_rows(c: Ctx, dict: syntax.Dict, input: Input, ranges: [syntax.Obj], size: (u32, u32), bits: i64, streamed: bool, move sink: PlaneSink) -> PlaneSink needs { Io } fails { error.Error } {
+    let components = color.Space.parse(c.d, c.a, values.required(c.d, c.a, dict, b"ColorSpace", "Image /ColorSpace")?)?.components()
+    if components == 0 || components > color.MAX_COMPONENTS || ranges.len() != components * 2 { fail .Invalid("Image /Mask de color no válida") }
+    let bounds: Vec<i64> = Vec.with_capacity(components * 2)
+    for i in 0..ranges.len() {
+        bounds.push(values.as_integer(c.d.deref(c.a, ranges[i].clone())?, "Image /Mask")?)
+    }
+    let depth: u64 = if is_dct(c, dict)? { 8 } else { checked_bits(bits)? }
+    let rows = Rows.keying(move bounds, components, move sink)
+    let width = size.0.to_u64()
+    let height = size.1.to_u64()
+    if streamed {
+        reduced_rows(c, dict, input, components, width, height, depth, mut rows)?
+    } else {
+        sample_rows(c, dict, input, components, width, height, depth, mut rows)?
+    }
+    std.mem.replace(mut rows.sink, PlaneSink.plane(0))
+}
+
+/// El alfa de una plantilla, fila a fila. Las muestras que falten no pintan.
+priv fn stencil_rows(c: Ctx, stream: syntax.Stream, mut sink: PlaneSink) needs { Io } fails { error.Error } {
+    let dict = stream.dict
+    if !is_stencil(c, dict)? { fail .Invalid("Image /Mask sin /ImageMask") }
+    let (width, height) = stencil_size(c, dict)?
+    let painted = painted_bit(c, dict)?
+    let samples = stream_samples(c, stream)?
+    let row_bytes = (width + 7) / 8
+    let line: Vec<u8> = Vec.filled(width, 0u8)
+    for y in 0..height {
+        fill_alpha(samples.view_of(), y * row_bytes, painted, mut line.slice_mut(0, width))
+        sink.push(line.view_of())
+    }
+}
+
+@overflow(wrap)
+priv fn fill_alpha(samples: [u8], at: u64, painted: bool, mut line: [u8]) {
+    let n = line.len()
+    for x in 0..n {
+        let i = at + x / 8
+        let paints = i < samples.len() && ((samples[i] & (0x80u8 >> (x % 8).to_u8())) != 0) == painted
+        line[x] = if paints { 255 } else { 0 }
+    }
+}
+
+/// Una plantilla de 1 bit: pinta donde ella pintaría.
+priv fn explicit_mask(c: Ctx, stream: syntax.Stream, target: Option<(u32, u32)>) -> Decoded needs { Io } fails { error.Error } {
+    let (width, height) = stencil_size(c, stream.dict)?
+    let size = (width.to_u32(), height.to_u32())
+    let sink = PlaneSink.plane(0)
+    if target is .Some(t) { sink = PlaneSink.reduced(size, t, 1) }
+    stencil_rows(c, stream, mut sink)?
+    let data = sink.finish()
+    let shown: (u32, u32) = if target is .Some(t) { t } else { size }
+    let interpolate = parse_interpolate(c, stream.dict)?
+    Decoded { width: shown.0, height: shown.1, interpolate, replaces_soft_mask: false, data: move data }
+}
+
+/// Los pesos de la máscara propia de `dict`, con el mismo orden de preferencia que `parse_mask`. Quien los recibe los
+/// suelta con `c.store.release_weights`.
+pub fn mask_weights(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64) -> Option<Weights> from {} needs { Io } fails { error.Error } {
+    if values.get_optional(c.d, c.a, dict, b"SMask")? is .Some(soft) {
+        if soft is .Stream(found) {
+            let stream = found[0].clone()
+            let dict = stream.dict
+            if is_jpx(c, dict)? { return .Some(jpx_weights(c, stream)?) }
+            let bits_obj = values.required(c.d, c.a, dict, b"BitsPerComponent", "SMask /BitsPerComponent")?
+            let soft_bits = values.as_integer(bits_obj, "BitsPerComponent")?
+            let soft_size = image_size(c, dict)?
+            return .Some(soft_weights(c, stream, soft_size, soft_bits)?)
+        }
+    }
+    let .Some(mask) = values.get_optional(c.d, c.a, dict, b"Mask")? else { return .None }
+    if mask is .Array(ranges) {
+        let builder = WeightsBuilder.new(size)?
+        let done = keyed_rows(c, dict, input, ranges, size, bits, true, PlaneSink.weighing(move builder))?
+        return .Some(done.weights(c.store))
+    }
+    let .Stream(found) = mask else { return .None }
+    .Some(stencil_weights(c, found[0].clone())?)
+}
+
+// Las tres se calculan con el cerrojo de los pesos cogido.
+
+priv fn jpx_weights(c: Ctx, stream: syntax.Stream) -> Weights from {} needs { Io } fails { error.Error } {
+    c.store.lock_weights()
+    defer c.store.unlock_weights()
+    if c.store.cached_weights(stream.id, true) is .Some(w) { return w }
+    let found = jpx_mask(c, stream.dict, .Stream(stream.clone()), .None)?
+    let w = weights_of(c.store, (found.width, found.height), found.data.view_of())?
+    c.store.cache_weights(stream.id, true, w)
+    w
+}
+
+priv fn soft_weights(c: Ctx, stream: syntax.Stream, size: (u32, u32), bits: i64) -> Weights from {} needs { Io } fails { error.Error } {
+    c.store.lock_weights()
+    defer c.store.unlock_weights()
+    if c.store.cached_weights(stream.id, true) is .Some(w) { return w }
+    let builder = WeightsBuilder.new(size)?
+    let done = plane_rows(c, stream.dict, .Stream(stream.clone()), size, bits, true, 1, PlaneSink.weighing(move builder))?
+    let w = done.weights(c.store)
+    c.store.cache_weights(stream.id, true, w)
+    w
+}
+
+priv fn stencil_weights(c: Ctx, stream: syntax.Stream) -> Weights from {} needs { Io } fails { error.Error } {
+    c.store.lock_weights()
+    defer c.store.unlock_weights()
+    if c.store.cached_weights(stream.id, false) is .Some(w) { return w }
+    let builder = WeightsBuilder.new(image_size(c, stream.dict)?)?
+    let sink = PlaneSink.weighing(move builder)
+    stencil_rows(c, stream, mut sink)?
+    let w = sink.weights(c.store)
+    c.store.cache_weights(stream.id, false, w)
+    w
+}

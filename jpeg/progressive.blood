@@ -1,0 +1,403 @@
+/// JPEG progresivo (T.81 anexo G): los barridos van completando los
+/// coeficientes de toda la imagen y la IDCT se hace al final, fila de MCU a
+/// fila de MCU.
+namespace jpeg
+
+/// Barridos como máximo: la secuencia habitual usa unos 10, y una de un
+/// coeficiente por barrido en color, unos 190.
+priv const MAX_PROGRESSIVE_SCANS: u64 = 256
+/// Bloques de coeficientes como máximo (512 MiB), además del límite que
+/// imponen los datos.
+priv const MAX_BLOCKS: u64 = 4_194_304
+/// Bloques de coeficientes que se guardan a la vez (96 MiB). Con más, los
+/// barridos se recorren una vez por cada banda de filas de MCU.
+priv const BAND_BLOCKS: u64 = 786_432
+/// Mayor desplazamiento de la aproximación sucesiva (T.81, tabla B.3).
+priv const MAX_SHIFT: u8 = 13
+/// Coeficiente que ningún barrido ha traído todavía.
+priv const UNSEEN: u8 = 255
+
+/// Coeficientes de un componente, sin descuantizar y en orden de zigzag.
+struct Coefficients {
+    blocks: Vec<[i16; 64]>
+    /// Bloques por fila, contando los de relleno de los MCU.
+    stride: u64
+    /// Filas de bloques de la banda: `blocks` guarda solo estas.
+    first: u64
+    end: u64
+    /// De los bloques de las filas anteriores, qué coeficientes no son cero:
+    /// es lo que pide decodificar los refinamientos.
+    nonzero: Vec<u64>
+    /// Por coeficiente, el `Al` del último barrido que lo trajo.
+    shift: [u8; 64]
+    /// Tabla vigente en el primer barrido del componente.
+    has_quant: bool
+    quant: [u16; 64]
+}
+
+/// Estado del descodificador de entropía dentro de un intervalo de reinicio.
+@derive(Copy) struct Run {
+    predictors: [i32; 4]
+    /// Bloques que faltan de la racha de fin de banda.
+    end_of_band: u32
+}
+
+priv fn decode_progressive(mut d: Decoder, transform: bool, sink: (u64, [u8]) -> ()) fails { error.Error } {
+    let rows = band_rows(d)?
+    if rows >= d.frame.mcus_high {
+        decode_band(mut d, 0, rows, transform, sink)?
+        return
+    }
+    let pos = d.pos
+    let tables = d.tables.clone()
+    let first: u64 = 0
+    while first < d.frame.mcus_high {
+        d.pos = pos
+        d.tables = tables.clone()
+        decode_band(mut d, first, rows, transform, sink)?
+        first += rows
+    }
+}
+
+/// Recorre los barridos y entrega las filas de MCU `first..first + rows`.
+priv fn decode_band(mut d: Decoder, first: u64, rows: u64, transform: bool, sink: (u64, [u8]) -> ()) fails { error.Error } {
+    let wanted = first.saturating_add(rows)
+    let end = if d.frame.mcus_high < wanted { d.frame.mcus_high } else { wanted }
+    let coefficients = make_coefficients(d.frame, first, end)
+    let header = parse_scan_header(d.frame, d.data, d.pos)?
+    for _i in 0..MAX_PROGRESSIVE_SCANS {
+        admit(d, header, mut coefficients)?
+        let at = progressive_scan(d, header, mut coefficients)?
+        let next: Option<ScanHeader> = next_progressive_scan(d.data, mut d.tables, d.frame, at) catch {
+            // Sin EOI solo vale si no quedaba nada por llegar.
+            e => {
+                if !is_complete(coefficients) { fail e }
+                .None
+            }
+        }
+        if next is .Some(following) {
+            header = following
+        } else {
+            render(d.frame, coefficients, first, end, transform, sink)?
+            return
+        }
+    }
+    fail bad("demasiados barridos")
+}
+
+priv fn is_complete(all: Vec<Coefficients>) -> bool {
+    for c in all {
+        for k in 0..64 {
+            if c.shift[k] != 0 { return false }
+        }
+    }
+    true
+}
+
+/// Filas de MCU por banda, si los datos justifican las dimensiones.
+priv fn band_rows(d: Decoder) -> u64 fails { error.Error } {
+    let frame = d.frame
+    let total: u64 = 0
+    // El primer barrido DC gasta al menos un bit por bloque visible.
+    let visible: u64 = 0
+    for i in 0..frame.count {
+        let c = frame.components[i]
+        total += (frame.mcus_wide * c.h) * (frame.mcus_high * c.v)
+        visible += c.wide * c.high
+    }
+    if visible > d.data.len() * 8 { fail bad("datos truncados") }
+    if total > MAX_BLOCKS { fail .Unsupported("JPEG progresivo demasiado grande") }
+    let per_row = total / (if frame.mcus_high > 1 { frame.mcus_high } else { 1 })
+    if total <= BAND_BLOCKS { return frame.mcus_high }
+    let rows = BAND_BLOCKS / (if per_row > 1 { per_row } else { 1 })
+    if rows > 1 { rows } else { 1 }
+}
+
+/// Los coeficientes de las filas de MCU `first..end`, a cero.
+priv fn make_coefficients(frame: Frame, first: u64, end: u64) -> Vec<Coefficients> {
+    let out: Vec<Coefficients> = []
+    for i in 0..frame.count {
+        let c = frame.components[i]
+        let wide = frame.mcus_wide * c.h
+        out.push(Coefficients {
+            blocks: std.Vec.filled(wide * (end - first) * c.v, [0; 64]),
+            stride: wide,
+            first: first * c.v,
+            end: end * c.v,
+            nonzero: std.Vec.filled(wide * first * c.v, 0),
+            shift: [UNSEEN; 64],
+            has_quant: false,
+            quant: [0; 64],
+        })
+    }
+    out
+}
+
+/// Comprueba que el barrido sigue la progresión (T.81 §G.1.1.1) y la anota.
+priv fn admit(d: Decoder, header: ScanHeader, mut all: Vec<Coefficients>) fails { error.Error } {
+    let ss = header.ss
+    let se = header.se
+    let ah = header.ah
+    let al = header.al
+    let band = if ss == 0 { se == 0 } else { ss <= se && se < 64 && header.n == 1 }
+    if !band || al > MAX_SHIFT || (ah != 0 && ah != al + 1) { fail bad("barrido progresivo no válido") }
+    let expected = if ah == 0 { UNSEEN } else { ah }
+    for p in 0..header.n {
+        let index = header.parts[p].index
+        let from = ss.to_u64()
+        let to = se.to_u64() + 1
+        if ss != 0 && all[index].shift[0] == UNSEEN { fail bad("barrido fuera de la progresión") }
+        for k in from..to {
+            if all[index].shift[k] != expected { fail bad("barrido fuera de la progresión") }
+        }
+        for k in from..to { all[index].shift[k] = al }
+        if !all[index].has_quant {
+            let q = d.frame.components[index].quant
+            if !d.tables.has_quant[q] { fail bad("falta una tabla") }
+            all[index].quant = d.tables.quant[q]
+            all[index].has_quant = true
+        }
+    }
+}
+
+/// Cabecera del barrido siguiente, o nada si llega EOI.
+priv fn next_progressive_scan(data: [u8], mut tables: Tables, frame: Frame, at: u64) -> Option<ScanHeader> fails { error.Error } {
+    let pos = at
+    loop {
+        let (marker, start) = next_marker(data, pos)?
+        if marker == 0xDA { return .Some(parse_scan_header(frame, data, start)?) }
+        if marker == 0xD9 { return .None }
+        let end = segment(data, start)?
+        read_tables(mut tables, marker, data[start + 2..end])?
+        pos = end
+    }
+}
+
+/// Decodifica un barrido y devuelve dónde sigue el fichero.
+@overflow(wrap)
+priv fn progressive_scan(d: Decoder, header: ScanHeader, mut all: Vec<Coefficients>) -> u64 fails { error.Error } {
+    let frame = d.frame
+    let single = header.n == 1
+    let wide = frame.mcus_wide
+    let high = frame.mcus_high
+    if single {
+        let c = frame.components[header.parts[0].index]
+        wide = c.wide
+        high = c.high
+    }
+    let reader = BitReader.new(d.data, header.start)
+    let run = Run { predictors: [0; 4], end_of_band: 0 }
+    let restart = d.tables.restart
+    let total = wide * high
+    for mcu in 0..total {
+        if restart != 0 && mcu != 0 && mcu % restart == 0 {
+            reader.restart()?
+            run = Run { predictors: [0; 4], end_of_band: 0 }
+        }
+        let mcu_col = mcu % wide
+        let mcu_row = mcu / wide
+        for p in 0..header.n {
+            let part = header.parts[p]
+            let c = frame.components[part.index]
+            let h: u64 = if single { 1 } else { c.h }
+            let v: u64 = if single { 1 } else { c.v }
+            let t = part.index
+            for block in 0..h * v {
+                let x = mcu_col * h + block % h
+                let y = mcu_row * v + block / h
+                // Lo de debajo de la banda no hace falta: el barrido
+                // siguiente se busca por su marcador.
+                if y >= all[t].end {
+                    if single { return header.start }
+                    continue
+                }
+                if y >= all[t].first {
+                    let at = (y - all[t].first) * all[t].stride + x
+                    progressive_block(d.tables, mut reader, header, part, mut run, mut all[t].blocks[at])?
+                    continue
+                }
+                let at = y * all[t].stride + x
+                let mask = all[t].nonzero[at]
+                let earlier: [i16; 64] = [0; 64]
+                for k in 0..64 { earlier[k] = ((mask >> k) & 1).to_i16() }
+                progressive_block(d.tables, mut reader, header, part, mut run, mut earlier)?
+                let after: u64 = 0
+                for k in 0..64 {
+                    if earlier[k] != 0 {
+                        let one: u64 = 1
+                        after |= one << k
+                    }
+                }
+                all[t].nonzero[at] = after
+            }
+        }
+    }
+    reader.finish()
+}
+
+@overflow(wrap)
+priv fn progressive_block(tables: Tables, mut reader: BitReader, header: ScanHeader, part: ScanComponent, mut run: Run, mut block: [i16; 64]) fails { error.Error } {
+    if header.ss == 0 {
+        if header.ah == 0 {
+            if !tables.huff[part.dc].present { fail bad("falta una tabla") }
+            let predictor = run.predictors[part.index]
+            first_dc(mut reader, tables.huff[part.dc], mut predictor, header.al, mut block)?
+            run.predictors[part.index] = predictor
+        } else if reader.bit()? {
+            let one: i16 = 1
+            block[0] |= one << header.al.to_i16()
+        }
+    } else {
+        if !tables.huff[4 + part.ac].present { fail bad("falta una tabla") }
+        let from = header.ss.to_u64()
+        let to = header.se.to_u64() + 1
+        if header.ah != 0 {
+            refine_ac(mut reader, tables.huff[4 + part.ac], from, to, header.al, mut run.end_of_band, mut block)?
+        } else {
+            first_ac(mut reader, tables.huff[4 + part.ac], from, to, header.al, mut run.end_of_band, mut block)?
+        }
+    }
+}
+
+/// Descuantiza, transforma y entrega, fila de MCU a fila de MCU.
+priv fn render(frame: Frame, all: Vec<Coefficients>, first: u64, end: u64, transform: bool, sink: (u64, [u8]) -> ()) fails { error.Error } {
+    // Un componente sin ningún barrido no se puede pintar.
+    for c in all {
+        if !c.has_quant { fail bad("faltan barridos") }
+    }
+    let planes = make_planes(frame, true)
+    let row: Vec<u8> = std.Vec.filled(frame.width * frame.count, 0)
+    let emitted = first * frame.v_max * 8
+    for mcu_row in first..end {
+        for i in 0..frame.count {
+            let c = frame.components[i]
+            render_row(all[i], mut planes[i], mcu_row * c.v, c.v)
+        }
+        let limit = (mcu_row + 1) * frame.v_max * 8
+        emit_rows(frame, planes, if frame.height < limit { frame.height } else { limit }, transform, mut row, mut emitted, sink)
+    }
+}
+
+/// Transforma `count` filas de bloques desde `first`.
+@overflow(wrap)
+priv fn render_row(source: Coefficients, mut plane: Plane, first: u64, count: u64) {
+    if !source.has_quant { return }
+    for y in first..first + count {
+        let base = (y - source.first) * source.stride
+        for x in 0..source.stride {
+            let block: [i32; 64] = [0; 64]
+            for k in 0..64 {
+                let position = ZIGZAG[k].to_u64()
+                block[position & 63] = source.blocks[base + x][k].to_i32().saturating_mul(source.quant[k].to_i32())
+            }
+            let pixels = idct(block)
+            put_block(mut plane, x, y, pixels)
+        }
+    }
+}
+
+/// Valor desplazado `al` bits, saturado a lo que cabe en un coeficiente.
+@inline @overflow(wrap)
+priv fn scaled(value: i32, al: u8) -> i16 {
+    let shifted = value << al.to_i32()
+    if shifted < -32768 { -32768 } else if shifted > 32767 { 32767 } else { shifted.to_i16() }
+}
+
+priv fn first_dc(mut reader: BitReader, table: Huffman, mut predictor: i32, al: u8, mut block: [i16; 64]) fails { error.Error } {
+    reader.fill()
+    let size = reader.symbol(table)?.to_u32()
+    if size > 15 { fail bad("categoría DC") }
+    predictor = clamp16(predictor.saturating_add(reader.signed(size)?))
+    block[0] = scaled(predictor, al)
+}
+
+/// Longitud de una racha de fin de banda (T.81 §G.1.2.2), con este bloque.
+@overflow(wrap)
+priv fn band_run(mut reader: BitReader, bits: u32) -> u32 fails { error.Error } {
+    reader.fill()
+    let one: u32 = 1
+    (one << bits) + reader.take(bits)?
+}
+
+@overflow(wrap)
+priv fn first_ac(mut reader: BitReader, table: Huffman, from: u64, to: u64, al: u8, mut end_of_band: u32, mut block: [i16; 64]) fails { error.Error } {
+    if end_of_band > 0 {
+        end_of_band -= 1
+        return
+    }
+    let k = from
+    while k < to {
+        reader.fill()
+        let symbol = reader.symbol(table)?
+        let run = (symbol >> 4).to_u64()
+        let size = (symbol & 15).to_u32()
+        if size == 0 {
+            if run != 15 {
+                end_of_band = band_run(mut reader, run.to_u32())? - 1
+                break
+            }
+            k += 16
+            continue
+        }
+        k += run
+        if k >= to { fail bad("coeficiente fuera de la banda") }
+        block[k] = scaled(reader.signed(size)?, al)
+        k += 1
+    }
+}
+
+/// Bit de corrección de un coeficiente que ya no era cero (T.81 §G.1.2.3).
+@overflow(wrap)
+priv fn correct(mut reader: BitReader, mut value: i16, al: u8) fails { error.Error } {
+    let one: i16 = 1
+    let step = one << al.to_i16()
+    if reader.bit()? && (value & step) == 0 {
+        value = value.saturating_add(if value < 0 { -step } else { step })
+    }
+}
+
+@overflow(wrap)
+priv fn refine_ac(mut reader: BitReader, table: Huffman, from: u64, to: u64, al: u8, mut end_of_band: u32, mut block: [i16; 64]) fails { error.Error } {
+    let one: i16 = 1
+    let k = from
+    while end_of_band == 0 && k < to {
+        reader.fill()
+        let symbol = reader.symbol(table)?
+        let run = symbol >> 4
+        let size = symbol & 15
+        let new: i16 = 0
+        if size == 0 {
+            if run != 15 {
+                end_of_band = band_run(mut reader, run.to_u32())?
+                break
+            }
+        } else if size == 1 {
+            new = if reader.bit()? { one << al.to_i16() } else { -(one << al.to_i16()) }
+        } else {
+            fail bad("coeficiente de refinamiento")
+        }
+        // Salta `run` coeficientes a cero, corrigiendo los demás al pasar.
+        while k < to {
+            if block[k] != 0 {
+                correct(mut reader, mut block[k], al)?
+            } else if run == 0 {
+                break
+            } else {
+                run -= 1
+            }
+            k += 1
+        }
+        if new != 0 {
+            if k >= to { fail bad("coeficiente fuera de la banda") }
+            block[k] = new
+        }
+        k += 1
+    }
+    if end_of_band > 0 {
+        while k < to {
+            if block[k] != 0 { correct(mut reader, mut block[k], al)? }
+            k += 1
+        }
+        end_of_band -= 1
+    }
+}

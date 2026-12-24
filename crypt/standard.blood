@@ -1,0 +1,178 @@
+/// Manejador de seguridad estándar (ISO 32000-1, 7.6.3; ISO 32000-2, 7.6.4): lee `/Encrypt`, comprueba la contraseña de
+/// usuario vacía y da la clave del fichero. Portado de `src/crypt/standard.rs`.
+///
+/// `deref` resuelve las referencias indirectas de `/Encrypt`.
+namespace crypt
+
+/// Relleno de las contraseñas (algoritmo 2); es la contraseña vacía rellenada.
+priv const PAD: [u8; 32] = [
+    0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08,
+    0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a,
+]
+
+/// Filtros de cifrado declarados en `/CF` como mucho.
+priv const MAX_CRYPT_FILTERS: u64 = 64
+
+priv fn get(dict: syntax.Dict, key: [u8], deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> syntax.Obj from {} fails E {
+    let .Some(value) = dict.get(key) else { return .Null }
+    deref(value)?
+}
+
+priv fn integer(dict: syntax.Dict, key: [u8], deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> Option<i64> fails { error.Error, E } {
+    match get(dict, key, deref)? {
+        .Null => .None
+        .Int(n) => .Some(n)
+        _ => fail .Invalid("entero de /Encrypt no válido")
+    }
+}
+
+/// Los primeros `len` bytes de una cadena obligatoria.
+priv fn string(dict: syntax.Dict, key: [u8], len: u64, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> [u8] from {} fails { error.Error, E } {
+    let value = get(dict, key, deref)?
+    if value is .Str(s) && s.len() >= len { return mem.sub(s, 0, len) }
+    let name = std.text.from_utf8_lossy(key)
+    fail .Invalid("/$name de /Encrypt falta o es corta")
+}
+
+/// Lee el diccionario `/Encrypt` y abre con la contraseña vacía. `id` es la primera cadena de `/ID` del trailer.
+priv fn open_security(a: mem.Arena, dict: syntax.Dict, id: [u8], deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> Security from {} needs { mem.Mem } fails { error.Error, E } {
+    let handler = get(dict, b"Filter", deref)?
+    let standard = handler is .Name(n) && n == b"Standard"
+    if !standard {
+        let shown: [u8] = if handler is .Name(n) { n } else { b"?" }
+        let name = std.text.from_utf8_lossy(shown)
+        fail .Unsupported("cifrado con el manejador $name")
+    }
+    let version = integer(dict, b"V", deref)? ?? 0
+    let revision = integer(dict, b"R", deref)? ?? { fail .Missing("/R en /Encrypt") }
+    let encrypt_metadata = version < 4 || !(get(dict, b"EncryptMetadata", deref)? is .Bool(false))
+    let key = if (version == 1 || version == 2 || version == 4) && revision >= 2 && revision <= 4 {
+        legacy_key(a, dict, id, version, revision, encrypt_metadata, deref)?
+    } else if version == 5 && (revision == 5 || revision == 6) {
+        modern_key(a, dict, revision, deref)?
+    } else {
+        fail .Unsupported("cifrado /V $version /R $revision")
+    }
+    let stm: Method = .Rc4
+    let strf: Method = .Rc4
+    let security = Security { key, stm, strf, filters: a.keep([]), encrypt_metadata }
+    if version >= 4 {
+        security.filters = crypt_filters(a, dict, version, deref)?
+        security.stm = security.default_filter(get(dict, b"StmF", deref)?)?
+        security.strf = security.default_filter(get(dict, b"StrF", deref)?)?
+    }
+    security
+}
+
+/// Los filtros de `/CF` con su método. El que no sabemos aplicar se queda en `.None` y solo falla si algo lo usa.
+priv fn crypt_filters(a: mem.Arena, dict: syntax.Dict, version: i64, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> [NamedFilter] from {} needs { mem.Mem } fails { error.Error, E } {
+    let value = get(dict, b"CF", deref)?
+    let out: Vec<NamedFilter> = []
+    if value is .Dict(filters) {
+        for e in filters.entries {
+            if out.len() >= MAX_CRYPT_FILTERS { fail .Invalid("demasiados filtros de cifrado") }
+            let entry = deref(e.value)?
+            let filter = match entry { .Dict(d) => d, _ => fail .Invalid("filtro de cifrado no válido") }
+            let cfm = get(filter, b"CFM", deref)?
+            let method: Option<Method> = .None
+            if cfm is .Name(n) {
+                if version == 4 && n == b"V2" { method = .Some(.Rc4) }
+                else if version == 4 && n == b"AESV2" { method = .Some(.Aes128) }
+                else if version == 5 && n == b"AESV3" { method = .Some(.Aes256) }
+            }
+            out.push(NamedFilter { name: e.key, method })
+        }
+    }
+    a.keep(move out)
+}
+
+/// Algoritmos 2, 4 y 5: la clave de las revisiones 2 a 4.
+priv fn legacy_key(a: mem.Arena, dict: syntax.Dict, id: [u8], version: i64, revision: i64, encrypt_metadata: bool, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> [u8] from {} needs { mem.Mem } fails { error.Error, E } {
+    let bits: i64 = if version == 4 { 128 } else if version == 2 { integer(dict, b"Length", deref)? ?? 40 } else { 40 }
+    // Hay quien escribe `/Length` en bytes.
+    if bits >= 5 && bits <= 16 { bits = bits * 8 }
+    if bits < 40 || bits > 128 || bits % 8 != 0 { fail .Invalid("/Length de /Encrypt no válido") }
+    let len: u64 = if revision == 2 { 5 } else { bits.to_u64() / 8 }
+    let owner = string(dict, b"O", 32, deref)?
+    let user = string(dict, b"U", 32, deref)?
+    // `/P` es de 32 bits con signo, aunque alguno la escriba sin él.
+    let permissions = integer(dict, b"P", deref)? ?? { fail .Missing("/P en /Encrypt") }
+
+    let input: Vec<u8> = PAD.to_vec()
+    input.push_bytes(owner)
+    let p = permissions.to_u32()
+    for i in 0..4 { input.push((p >> (8 * i.to_u32()) & 255).to_u8()) }
+    input.push_bytes(id)
+    if revision >= 4 && !encrypt_metadata { input.push_bytes([0xff, 0xff, 0xff, 0xff]) }
+    let digest = md5(input)
+    if revision >= 3 {
+        for _i in 0..50 {
+            let previous = digest
+            digest = md5(previous[0..len])
+        }
+    }
+    let key = digest[0..len]
+    if !opens(key, revision, id, user) { fail needs_password() }
+    a.keep(key.to_vec())
+}
+
+/// Algoritmo 6: rehace `/U` con la clave y la compara.
+priv fn opens(key: [u8], revision: i64, id: [u8], user: [u8]) -> bool {
+    if revision == 2 {
+        let expected: [u8; 32] = PAD
+        rc4(key, mut expected)
+        return user == expected[0..32]
+    }
+    let input: Vec<u8> = PAD.to_vec()
+    input.push_bytes(id)
+    let expected = md5(input)
+    let turned: [u8; 16] = [0; 16]
+    for round in 0..20 {
+        for i in 0..key.len() { turned[i] = key[i] ^ round.to_u8() }
+        rc4(turned[0..key.len()], mut expected)
+    }
+    user.len() >= 16 && user[0..16] == expected[0..16]
+}
+
+priv fn needs_password() -> error.Error { error.Error.Unsupported("cifrado: el documento necesita contraseña") }
+
+/// Algoritmo 2.A de ISO 32000-2: la clave de las revisiones 5 y 6.
+priv fn modern_key(a: mem.Arena, dict: syntax.Dict, revision: i64, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> [u8] from {} needs { mem.Mem } fails { error.Error, E } {
+    let user = string(dict, b"U", 48, deref)?
+    let check = user[0..32]
+    let validation = user[32..40]
+    let wrap = user[40..48]
+    let h = password_hash(revision, validation)
+    if h.bytes[0..h.len] != check { fail needs_password() }
+    let intermediate = password_hash(revision, wrap)
+    let key: Vec<u8> = string(dict, b"UE", 32, deref)?.to_vec()
+    let iv: [u8; 16] = [0; 16]
+    Aes.decryptor(intermediate.bytes[0..intermediate.len]).cbc_decrypt(iv, mut key.slice_mut(0, 32))
+    a.keep(move key)
+}
+
+/// Resumen de la contraseña vacía con su sal: SHA-256 en la revisión 5 y el algoritmo 2.B en la 6. Sin contraseña de
+/// propietario no entra `/U`.
+priv fn password_hash(revision: i64, salt: [u8]) -> Hash {
+    let hash = sha(0, salt)
+    if revision == 5 { return hash }
+    let block: Vec<u8> = []
+    let round: u32 = 0
+    loop {
+        block.clear()
+        for _i in 0..64 { block.push_bytes(hash.bytes[0..hash.len]) }
+        let iv: [u8; 16] = [0; 16]
+        for i in 0..16 { iv[i] = hash.bytes[16 + i] }
+        let len = block.len()
+        Aes.encryptor(hash.bytes[0..16]).cbc_encrypt(iv, mut block.slice_mut(0, len))
+        // Como 256 ≡ 1 (mod 3), el resto del número es el de la suma de bytes.
+        let sum: u32 = 0
+        for i in 0..16 { sum += block[i].to_u32() }
+        hash = sha(sum % 3, block)
+        round += 1
+        let last = block[len - 1].to_u32()
+        if round >= 64 && last <= round - 32 { break }
+    }
+    hash.len = 32
+    hash
+}

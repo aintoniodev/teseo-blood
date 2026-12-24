@@ -1,0 +1,660 @@
+/// Estado del visor: desplazamiento, zoom, caché y composición de cada fotograma (`visor/src/viewer.rs`). No depende de
+/// la ventana, así que el modo de prueba lo maneja con eventos simulados.
+namespace visor
+
+/// Margen lateral al ajustar al ancho, en píxeles lógicos.
+priv const MARGIN: f64 = 16.0
+priv const BACKGROUND: u32 = 0x0058585e
+priv const PAPER: u32 = 0x00ffffff
+priv const CACHE_BYTES: u64 = 805306368
+priv const MIN_ZOOM: f64 = 0.2
+pub const MAX_ZOOM: f64 = 64.0
+
+/// Lo que el usuario ve en lugar de un documento. El texto del fallo ya se escribió al recibirlo.
+@derive(Copy, Eq) pub enum Status {
+    Empty
+    Loading
+    Failed
+    Ready
+}
+
+/// Resultado de componer un fotograma.
+@derive(Copy) pub struct Frame {
+    /// Azulejos visibles a la escala actual que aún no han llegado.
+    pub missing: u64
+    /// Azulejos dibujados (a cualquier escala), nítidos o estirados.
+    pub drawn: u64
+}
+
+/// Azulejo colocado en la pantalla.
+@derive(Copy) struct Placed {
+    key: TileKey
+    x: i64
+    y: i64
+    visible: bool
+}
+
+/// Página colocada en la pantalla, con sus azulejos.
+struct Sheet {
+    page: u32
+    x: i64
+    y: i64
+    width: u32
+    height: u32
+    tiles: Vec<Placed>
+}
+
+pub struct Viewer {
+    rt: Rt
+    doc: Option<Doc>
+    workers: Option<Workers>
+    threads: u64
+    wake: Wake
+    layout: Layout
+    cache: TileCache
+    status: Status
+    /// Píxeles físicos por píxel lógico.
+    sf: f64
+    /// Píxeles lógicos por punto.
+    zoom: f64
+    fitting: bool
+    /// Coordenadas del documento (puntos) de la esquina superior izquierda.
+    ox: f64
+    oy: f64
+    win_w: u32
+    win_h: u32
+    cursor_x: f64
+    cursor_y: f64
+    goto_on: bool
+    goto_text: Vec<u8>
+    search: Search
+}
+
+/// `TESEO_VISOR_THREADS` o la mitad de los núcleos, entre 2 y 4.
+pub fn worker_threads() -> u64 needs { par.Threads, std.Unsafe } {
+    if par.Threads.getenv(c"TESEO_VISOR_THREADS") is .Some(c) {
+        let text = c.to_str() catch { std.Malformed { .. } => "" }
+        let bytes: [u8] = text
+        if parse_usize(bytes) is .Some(n) { return std.num.max(n, 1) }
+    }
+    std.num.min(std.num.max(par.machine_threads() / 2, 2), 4)
+}
+
+/// `str::parse::<usize>`.
+priv fn parse_usize(s: [u8]) -> Option<u64> {
+    let from: u64 = if s.len() > 1 && s[0] == '+' { 1 } else { 0 }
+    if from >= s.len() { return .None }
+    let n: u64 = 0
+    for i in from..s.len() {
+        if s[i] < '0' || s[i] > '9' { return .None }
+        let d = (s[i] - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+/// `Copy` no: hay que llamar a `close`.
+pub fn Viewer.new(rt: Rt, wake: Wake, win_w: u32, win_h: u32, sf: f64) -> Viewer from {} needs { par.Threads, std.Unsafe } {
+    Viewer {
+        rt, doc: .None, workers: .None, threads: worker_threads(), wake,
+        layout: Layout.uniform(0, Size.new(1.0, 1.0)), cache: TileCache.new(CACHE_BYTES), status: .Empty, sf, zoom: 1.0,
+        fitting: true, ox: 0.0, oy: 0.0, win_w, win_h, cursor_x: win_w.to_f64() / 2.0, cursor_y: win_h.to_f64() / 2.0,
+        goto_on: false, goto_text: Vec.new(), search: Search.new(rt.pool, wake)
+    }
+}
+
+priv fn Viewer.drop_workers(mut v: Viewer) needs { Draw } {
+    if v.workers is .Some(w) { w.stop() }
+    v.workers = .None
+}
+
+/// El `Drop` de Rust.
+pub fn Viewer.close(mut v: Viewer) needs { Draw, Find } {
+    v.drop_workers()
+    v.search.stop()
+    v.cache.clear()
+    if v.doc is .Some(d) { d.release() }
+    v.doc = .None
+}
+
+pub fn Viewer.set_status(mut v: Viewer, status: Status) { v.status = status }
+
+/// Empieza a mostrar un documento nuevo, con el tamaño de su primera página. Se queda con la referencia de `doc` y con
+/// los píxeles de `preview`.
+pub fn Viewer.open(mut v: Viewer, doc: Doc, first_size: Size, preview: Option<Tile>) needs { Draw, Find } {
+    v.drop_workers()
+    v.cache.clear()
+    v.cache = TileCache.new(CACHE_BYTES)
+    v.layout = Layout.uniform(doc.state().tree.len(), first_size)
+    if preview is .Some(tile) { v.cache.insert(preview_key(1, first_size), .Ready(tile)) }
+    v.workers = .Some(Workers.start(v.rt, doc, v.threads, v.wake))
+    v.search.set_doc(.Some(doc))
+    if v.doc is .Some(old) { old.release() }
+    v.doc = .Some(doc)
+    v.status = .Ready
+    v.fitting = true
+    v.oy = 0.0
+    v.refit()
+}
+
+/// Cambia la colocación conservando la página que estaba arriba.
+@overflow(wrap)
+pub fn Viewer.set_layout(mut v: Viewer, move layout: Layout) {
+    let page = v.layout.page_at(v.oy + 0.5)
+    let inside = if page > 0 { v.oy - v.layout.top(page) } else { 0.0 }
+    v.layout = layout
+    if page <= v.layout.count() && page > 0 { v.oy = v.layout.top(page) + inside }
+    v.refit()
+}
+
+pub fn Viewer.resize(mut v: Viewer, win_w: u32, win_h: u32, sf: f64) {
+    v.win_w = win_w
+    v.win_h = win_h
+    v.sf = sf
+    v.refit()
+}
+
+fn Viewer.scale(v: Viewer) -> f64 { v.zoom * v.sf }
+
+priv fn Viewer.fit_zoom(v: Viewer) -> f64 {
+    let width = v.layout.width()
+    if v.layout.count() == 0 || width <= 0.0 { return 1.0 }
+    geom.max((v.win_w.to_f64() / v.sf - 2.0 * MARGIN) / width, 0.01)
+}
+
+priv fn Viewer.refit(mut v: Viewer) {
+    if v.fitting {
+        v.zoom = v.fit_zoom()
+        v.ox = -(v.win_w.to_f64() / v.scale()) / 2.0
+    }
+    v.clamp()
+}
+
+/// `f64::clamp`: aborta si los extremos no están en orden, también con un NaN.
+priv fn bounded(x: f64, lo: f64, hi: f64) -> f64 {
+    assert lo <= hi
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn Viewer.clamp(mut v: Viewer) {
+    let s = v.scale()
+    let vw = v.win_w.to_f64() / s
+    let vh = v.win_h.to_f64() / s
+    let max_y = geom.max(v.layout.height() - vh, 0.0)
+    v.oy = bounded(v.oy, 0.0, max_y)
+    let half = v.layout.width() / 2.0
+    let margin = MARGIN / v.zoom
+    if 2.0 * (half + margin) <= vw {
+        v.ox = -vw / 2.0
+    } else {
+        v.ox = bounded(v.ox, -half - margin, half + margin - vw)
+    }
+}
+
+/// Desplaza en píxeles físicos (positivo: el contenido se mueve hacia abajo).
+pub fn Viewer.scroll(mut v: Viewer, dx: f64, dy: f64) {
+    let s = v.scale()
+    v.ox -= dx / s
+    v.oy -= dy / s
+    v.clamp()
+}
+
+/// Desplaza en pantallas (`1.0` = una pantalla hacia abajo).
+pub fn Viewer.scroll_screens(mut v: Viewer, screens: f64) {
+    v.oy += screens * 0.9 * v.win_h.to_f64() / v.scale()
+    v.clamp()
+}
+
+pub fn Viewer.scroll_to_start(mut v: Viewer) {
+    v.oy = 0.0
+    v.clamp()
+}
+
+pub fn Viewer.scroll_to_end(mut v: Viewer) {
+    v.oy = v.layout.height()
+    v.clamp()
+}
+
+pub fn Viewer.set_cursor(mut v: Viewer, x: f64, y: f64) {
+    v.cursor_x = x
+    v.cursor_y = y
+}
+
+/// Multiplica el zoom por `factor` manteniendo fijo el punto bajo el cursor.
+pub fn Viewer.zoom_by(mut v: Viewer, factor: f64) {
+    let fit = v.fit_zoom()
+    let target = bounded(v.zoom * factor, fit * MIN_ZOOM, fit * MAX_ZOOM)
+    let cx = v.cursor_x
+    let cy = v.cursor_y
+    let s0 = v.scale()
+    let px = v.ox + cx / s0
+    let py = v.oy + cy / s0
+    v.zoom = target
+    v.fitting = false
+    let s1 = v.scale()
+    v.ox = px - cx / s1
+    v.oy = py - cy / s1
+    v.clamp()
+}
+
+/// Vuelve a ajustar la página al ancho de la ventana.
+pub fn Viewer.zoom_fit(mut v: Viewer) {
+    let page = v.current_page()
+    v.fitting = true
+    v.refit()
+    v.goto_page(page)
+}
+
+/// Zoom como múltiplo del ajuste al ancho.
+pub fn Viewer.zoom_multiple(v: Viewer) -> f64 { v.zoom / v.fit_zoom() }
+
+pub fn Viewer.current_page(v: Viewer) -> u32 { v.layout.page_at(v.oy + 1.0) }
+
+pub fn Viewer.goto_page(mut v: Viewer, page: u32) {
+    if v.layout.count() == 0 { return }
+    let count = v.layout.count()
+    let to = if page < 1 { 1 } else if page > count { count } else { page }
+    v.oy = v.layout.top(to)
+    v.clamp()
+}
+
+pub fn Viewer.goto_active(v: Viewer) -> bool { v.goto_on }
+
+pub fn Viewer.goto_start(mut v: Viewer) {
+    v.goto_on = true
+    v.goto_text.clear()
+}
+
+pub fn Viewer.goto_push(mut v: Viewer, digit: u8) {
+    if !v.goto_on { v.goto_start() }
+    if v.goto_text.len() < 9 { v.goto_text.push(digit) }
+}
+
+pub fn Viewer.goto_pop(mut v: Viewer) {
+    if v.goto_on && v.goto_text.len() > 0 { v.goto_text.truncate(v.goto_text.len() - 1) }
+}
+
+pub fn Viewer.goto_cancel(mut v: Viewer) { v.goto_on = false }
+
+pub fn Viewer.goto_commit(mut v: Viewer) {
+    let typed: Option<u32> = .None
+    if v.goto_on { typed = cli.parse_u32(v.goto_text.view_of()) }
+    v.goto_on = false
+    if typed is .Some(page) { v.goto_page(page) }
+}
+
+pub fn Viewer.search_open(mut v: Viewer) needs { Find } {
+    v.goto_on = false
+    let page = v.current_page()
+    v.search.open(page)
+}
+
+pub fn Viewer.search_close(mut v: Viewer) needs { Find } { v.search.close() }
+
+pub fn Viewer.search_is_open(v: Viewer) -> bool { v.search.is_open() }
+
+pub fn Viewer.search_push(mut v: Viewer, text: [u8]) needs { Find } {
+    let page = v.current_page()
+    v.search.push_str(text, page)
+}
+
+pub fn Viewer.search_pop(mut v: Viewer) needs { Find } {
+    let page = v.current_page()
+    v.search.pop(page)
+}
+
+pub fn Viewer.search_step(mut v: Viewer, forward: bool) {
+    v.search.step(forward)
+    v.follow_search()
+}
+
+pub fn Viewer.searching(v: Viewer) -> bool { v.search.searching() }
+
+pub fn Viewer.search_status(v: Viewer) -> str { v.search.status_text() }
+
+/// La página de la coincidencia actual.
+pub fn Viewer.found_page(v: Viewer) -> Option<u32> {
+    let .Some(at) = v.search.results.current() else { return .None }
+    .Some(at.page)
+}
+
+/// Lleva la vista a la coincidencia actual si acaba de cambiar.
+priv fn Viewer.follow_search(mut v: Viewer) {
+    if v.search.take_jump() is .Some(jump) { v.reveal(jump.page, jump.rect) }
+}
+
+/// Centra en la ventana la caja `rect` (puntos de la página `page`).
+priv fn Viewer.reveal(mut v: Viewer, page: u32, rect: geom.Rect) {
+    if page == 0 || page > v.layout.count() { return }
+    let s = v.scale()
+    let vw = v.win_w.to_f64() / s
+    let vh = v.win_h.to_f64() / s
+    let cx = -v.layout.size(page).w / 2.0 + (rect.x0() + rect.x1()) / 2.0
+    let cy = v.layout.top(page) + (rect.y0() + rect.y1()) / 2.0
+    v.ox = cx - vw / 2.0
+    v.oy = cy - vh / 2.0
+    v.clamp()
+}
+
+/// `self.scale() as f32 as f64`.
+priv fn Viewer.drawn_scale(v: Viewer) -> f64 { v.scale().to_f32().to_f64() }
+
+/// Dibuja el fotograma y cuenta lo que falta y lo dibujado. `canvas` mide lo que la ventana.
+@overflow(wrap)
+pub fn Viewer.compose(mut v: Viewer, mut canvas: Canvas) -> Frame needs { Draw, Find } {
+    v.drain()
+    let _ = v.search.poll()
+    v.follow_search()
+    v.cache.begin_frame()
+    let w = v.win_w.to_i64()
+    let h = v.win_h.to_i64()
+    canvas.fill(0, 0, w, h, BACKGROUND)
+    let sheets = v.place(h / 2)
+    let frame = Frame { missing: 0, drawn: 0 }
+    for i in 0..sheets.len() {
+        let got = v.draw_sheet(mut canvas, sheets[i])
+        frame.missing += got.missing
+        frame.drawn += got.drawn
+    }
+    let scale = v.drawn_scale()
+    for i in 0..sheets.len() { v.search.draw_highlights(mut canvas, sheets[i].page, sheets[i].x, sheets[i].y, scale) }
+    v.request(sheets)
+    v.draw_hud(mut canvas)
+    if v.search.is_open() {
+        let font = geom.max(v.sf.round(), 1.0).to_i64() * 2
+        v.search.draw_bar(mut canvas, font)
+    }
+    frame
+}
+
+priv fn Viewer.drain(mut v: Viewer) needs { Draw } {
+    let .Some(workers) = v.workers else { return }
+    let learned = false
+    for done in workers.take_ready() {
+        match done.entry {
+            .Failed(at) => {
+                let line: Vec<u8> = Vec.new()
+                line.push_str("página ")
+                line.push_u64(done.key.page.to_u64())
+                line.push_str(": ")
+                line.push_bytes(view<u8>(at))
+                cli.complain(line.view_of())
+            }
+            .Ready(tile) => {
+                if v.learn(done.key.page, tile.page_pt) { learned = true }
+            }
+        }
+        v.cache.insert(done.key, done.entry)
+    }
+    if learned { v.clamp() }
+}
+
+/// Anota el tamaño real de una página sin mover lo que se está viendo.
+@overflow(wrap)
+priv fn Viewer.learn(mut v: Viewer, page: u32, size: Size) -> bool {
+    let anchor = v.layout.page_at(v.oy + 0.5)
+    if anchor == 0 { return false }
+    let inside = v.oy - v.layout.top(anchor)
+    if !v.layout.learn(page, size) { return false }
+    v.oy = v.layout.top(anchor) + inside
+    true
+}
+
+/// `i64::div_euclid` con divisor positivo.
+@overflow(wrap)
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+@derive(Copy) struct Span { first: i64, last: i64 }
+
+/// Los azulejos de un eje que caen entre `lo` y `hi`.
+@overflow(wrap)
+priv fn tile_range(origin: i64, len: u32, lo: i64, hi: i64) -> Span {
+    let t = TILE.to_i64()
+    let n = (len.to_i64() + t - 1) / t
+    let first = std.num.max(floor_div(lo - origin, t), 0)
+    let last = std.num.min(floor_div(hi - origin, t), n - 1)
+    Span { first, last }
+}
+
+/// Páginas y azulejos que tocan la pantalla ensanchada `margin` píxeles por arriba y por abajo (esa franja es lo que se
+/// pide por adelantado).
+@overflow(wrap)
+priv fn Viewer.place(v: Viewer, margin: i64) -> Vec<Sheet> {
+    let out: Vec<Sheet> = Vec.new()
+    if v.doc is .None || v.layout.count() == 0 { return out }
+    let s = v.drawn_scale()
+    let m = margin.to_f64() / s
+    let y1 = v.oy + v.win_h.to_f64() / s
+    let scale_bits = s.to_f32().to_bits()
+    let (first, past) = v.layout.visible(v.oy - m, y1 + m)
+    for page in first..past { out.push(v.place_page(page, s, scale_bits, margin)) }
+    out
+}
+
+@overflow(wrap)
+priv fn Viewer.place_page(v: Viewer, page: u32, s: f64, scale_bits: u32, margin: i64) -> Sheet {
+    let size_pt = v.layout.size(page)
+    let (width, height) = page_pixels(size_pt, s)
+    let x = ((-size_pt.w / 2.0 - v.ox) * s).round().to_i64()
+    let y = ((v.layout.top(page) - v.oy) * s).round().to_i64()
+    let w = v.win_w.to_i64()
+    let h = v.win_h.to_i64()
+    let t = TILE.to_i64()
+    let tiles: Vec<Placed> = Vec.new()
+    let rows = tile_range(y, height, -margin, h + margin)
+    let ty = rows.first
+    while ty <= rows.last {
+        let columns = tile_range(x, width, 0, w)
+        let tx = columns.first
+        while tx <= columns.last {
+            let px = x + tx * t
+            let py = y + ty * t
+            let key = TileKey { page, scale: scale_bits, tx: (tx & 0xffffffff).to_u32(), ty: (ty & 0xffffffff).to_u32() }
+            tiles.push(Placed { key, x: px, y: py, visible: py < h && py + t > 0 })
+            tx += 1
+        }
+        ty += 1
+    }
+    Sheet { page, x, y, width, height, tiles }
+}
+
+@overflow(wrap)
+priv fn Viewer.draw_sheet(mut v: Viewer, mut canvas: Canvas, sheet: Sheet) -> Frame needs { Draw } {
+    canvas.fill(sheet.x, sheet.y, sheet.width.to_i64(), sheet.height.to_i64(), PAPER)
+    let missing: u64 = 0
+    for t in sheet.tiles { if t.visible && !v.cache.contains(t.key) { missing += 1 } }
+    let drawn: u64 = 0
+    if missing > 0 { drawn += v.draw_fallback(mut canvas, sheet) }
+    for placed in sheet.tiles {
+        if !placed.visible { continue }
+        match v.cache.get(placed.key) {
+            .Some(entry) => match entry {
+                .Ready(tile) => {
+                    blit(mut canvas, tile.pixels(), tile.width, tile.height, placed.x, placed.y)
+                    drawn += 1
+                }
+                .Failed(_) => v.draw_failed(mut canvas, sheet, placed)
+            }
+            .None => {}
+        }
+    }
+    Frame { missing, drawn }
+}
+
+/// Mientras llega el azulejo bueno, estira el que haya de otra escala.
+@overflow(wrap)
+priv fn Viewer.draw_fallback(mut v: Viewer, mut canvas: Canvas, sheet: Sheet) -> u64 needs { Draw } {
+    let current = v.scale().to_f32().to_bits()
+    let .Some(other) = v.cache.nearest_other_scale(sheet.page, current) else { return 0 }
+    let drawn: u64 = 0
+    let ratio = v.drawn_scale() / std.f32.from_bits(other).to_f64()
+    for key in v.cache.keys_of(sheet.page, other) {
+        let .Some(entry) = v.cache.get(key) else { continue }
+        match entry {
+            .Ready(tile) => {
+                let t = TILE.to_f64() * ratio
+                let dx = sheet.x.to_f64() + key.tx.to_f64() * t
+                let dy = sheet.y.to_f64() + key.ty.to_f64() * t
+                blit_scaled(mut canvas, tile.pixels(), tile.width, tile.height, dx, dy, ratio)
+                drawn += 1
+            }
+            .Failed(_) => {}
+        }
+    }
+    drawn
+}
+
+@overflow(wrap)
+priv fn Viewer.draw_failed(v: Viewer, mut canvas: Canvas, sheet: Sheet, placed: Placed) {
+    let t = TILE.to_i64()
+    let w = std.num.min(sheet.width.to_i64() - placed.key.tx.to_i64() * t, t)
+    let h = std.num.min(sheet.height.to_i64() - placed.key.ty.to_i64() * t, t)
+    canvas.fill(placed.x, placed.y, w, h, 0x00ffe4e4)
+    let x0 = std.num.max(placed.x, 0)
+    let y0 = std.num.max(placed.y, 0)
+    let x1 = std.num.min(placed.x + w, canvas.width.to_i64())
+    let y1 = std.num.min(placed.y + h, canvas.height.to_i64())
+    let scale = geom.max(v.sf.round(), 1.0).to_i64() * 2
+    let text: Vec<u8> = Vec.new()
+    text.push_str("ERROR EN LA PAGINA ")
+    text.push_u64(sheet.page.to_u64())
+    canvas.badge((x0 + x1) / 2, (y0 + y1) / 2, text.view_of(), scale)
+}
+
+@derive(Copy) struct Want { distance: i64, key: TileKey }
+
+/// Pide los azulejos que faltan, los más cercanos al centro primero.
+@overflow(wrap)
+priv fn Viewer.request(v: Viewer, sheets: [Sheet]) needs { Draw } {
+    let .Some(workers) = v.workers else { return }
+    let cx = v.win_w.to_i64() / 2
+    let cy = v.win_h.to_i64() / 2
+    let t = TILE.to_i64()
+    let wanted: Vec<Want> = Vec.new()
+    for i in 0..sheets.len() {
+        for p in sheets[i].tiles {
+            if v.cache.contains(p.key) { continue }
+            let distance = (p.x + t / 2 - cx).abs() + (p.y + t / 2 - cy).abs()
+            wanted.push(Want { distance, key: p.key })
+        }
+    }
+    wanted.sort_by_key({ w => w.distance })
+    let keys = v.previews(sheets)
+    for w in wanted { keys.push(w.key) }
+    workers.set_wanted(keys.view_of())
+}
+
+/// Vista previa barata de las páginas visibles de las que no hay nada en la caché: sale antes que el azulejo nítido y se
+/// estira mientras tanto.
+priv fn Viewer.previews(v: Viewer, sheets: [Sheet]) -> Vec<TileKey> {
+    let scale = v.drawn_scale()
+    let out: Vec<TileKey> = Vec.new()
+    for i in 0..sheets.len() {
+        let any = false
+        for t in sheets[i].tiles { if t.visible { any = true } }
+        if !any { continue }
+        let page = sheets[i].page
+        let key = preview_key(page, v.layout.size(page))
+        if scale > std.f32.from_bits(key.scale).to_f64() * 1.5 && !v.cache.has_page(page) { out.push(key) }
+    }
+    out
+}
+
+priv fn open_hint(mut out: Vec<u8>) {
+    out.push_str("ARRASTRA UN PDF O PULSA ")
+    out.push_str(if std.os.target() is .MacOs { "CMD" } else { "CTRL" })
+    out.push_str("+O")
+}
+
+@overflow(wrap)
+priv fn Viewer.draw_hud(v: Viewer, mut canvas: Canvas) {
+    let scale = geom.max(v.sf.round(), 1.0).to_i64() * 2
+    let cx = canvas.width.to_i64() / 2
+    let bottom = canvas.height.to_i64() - 14 * scale
+    let text: Vec<u8> = Vec.new()
+    if v.goto_on {
+        text.push_str("IR A: ")
+        text.push_bytes(v.goto_text.view_of())
+        text.push('_')
+    } else {
+        match v.status {
+            .Empty => open_hint(mut text)
+            .Loading => text.push_str("ABRIENDO...")
+            .Failed => text.push_str("NO SE PUDO ABRIR EL ARCHIVO")
+            .Ready => {
+                text.push_u64(v.current_page().to_u64())
+                text.push_str(" / ")
+                text.push_u64(v.layout.count().to_u64())
+            }
+        }
+    }
+    let centered = v.status is .Empty || v.status is .Failed
+    let cy = if centered && !v.goto_on { canvas.height.to_i64() / 2 } else { bottom }
+    canvas.badge(cx, cy, text.view_of(), scale)
+}
+
+/// Bytes que ocupa la caché de azulejos.
+pub fn Viewer.cache_bytes(v: Viewer) -> u64 { v.cache.bytes() }
+
+pub fn Viewer.page_count(v: Viewer) -> u32 { v.layout.count() }
+
+/// El documento abierto, sin otra referencia: vale mientras no se abra otro.
+pub fn Viewer.document(v: Viewer) -> Option<Doc> { v.doc }
+
+/// Nada pedido ni por recoger. Para las pruebas.
+pub fn Viewer.idle(v: Viewer) -> bool needs { par.Threads, std.Unsafe } {
+    if v.workers is .Some(w) { return w.idle() }
+    true
+}
+
+/// Copia el azulejo con su esquina en `(dx, dy)`, recortado al lienzo.
+@overflow(wrap)
+fn blit(mut canvas: Canvas, pixels: [u32], width: u32, height: u32, dx: i64, dy: i64) {
+    let cw = canvas.width.to_i64()
+    let ch = canvas.height.to_i64()
+    let x0 = std.num.max(dx, 0)
+    let x1 = std.num.min(dx + width.to_i64(), cw)
+    if x0 >= x1 { return }
+    let y = std.num.max(dy, 0)
+    let y1 = std.num.min(dy + height.to_i64(), ch)
+    let len = (x1 - x0).to_u64()
+    while y < y1 {
+        let src = ((y - dy) * width.to_i64() + (x0 - dx)).to_u64()
+        let dst = (y * cw + x0).to_u64()
+        let out: [u32] = canvas.pixels.items.slice_mut(dst, dst + len)
+        let _ = std.slice.copy_from(mut out, pixels[src..src + len])
+        y += 1
+    }
+}
+
+/// Como `blit`, pero estirando el azulejo `ratio` veces (vecino más cercano).
+@overflow(wrap)
+fn blit_scaled(mut canvas: Canvas, pixels: [u32], width: u32, height: u32, dx: f64, dy: f64, ratio: f64) {
+    let cw = canvas.width.to_i64()
+    let ch = canvas.height.to_i64()
+    let x0 = std.num.max(dx.floor().to_i64(), 0)
+    let x1 = std.num.min((dx + width.to_f64() * ratio).ceil().to_i64(), cw)
+    let y0 = std.num.max(dy.floor().to_i64(), 0)
+    let y1 = std.num.min((dy + height.to_f64() * ratio).ceil().to_i64(), ch)
+    if x0 >= x1 || y0 >= y1 { return }
+    let last_x = width.to_u64() - 1
+    let columns: Vec<u64> = Vec.with_capacity((x1 - x0).to_u64())
+    let x = x0
+    while x < x1 {
+        columns.push(std.num.min(geom.max((x.to_f64() + 0.5 - dx) / ratio, 0.0).to_u64(), last_x))
+        x += 1
+    }
+    let y = y0
+    while y < y1 {
+        let sy = std.num.min(geom.max((y.to_f64() + 0.5 - dy) / ratio, 0.0).to_u64(), height.to_u64() - 1)
+        let row = pixels[sy * width.to_u64()..(sy + 1) * width.to_u64()]
+        let from = (y * cw + x0).to_u64()
+        let out: [u32] = canvas.pixels.items.slice_mut(from, (y * cw + x1).to_u64())
+        for i in 0..columns.len() { out[i] = row[columns[i]] }
+        y += 1
+    }
+}

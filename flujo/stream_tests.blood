@@ -1,0 +1,294 @@
+/// El dibujo en flujo por dentro: el mismo dibujo con cualquier tamaño de bloque y número de hilos. Portado de lo que las
+/// pruebas de `src/render/fast/stream/direct_tests.rs` dicen de los dos lectores; lo que solo es del directo está en
+/// `direct_tests.blood`.
+namespace flujo
+
+bundle Tested = { Render, pages.Open }
+
+const T_SIDE: u32 = 96
+
+fn t_put(mut out: Vec<u8>, text: str) { out.push_bytes(text) }
+
+/// `n` décimas, como número de PDF.
+priv fn t_tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
+
+/// Un PDF de una página de 200 × 150 con un flujo sin comprimir de verdad por parte. `extra` son los objetos desde el 4, que
+/// pueden nombrar `resources` y `root`, lo que se añade al catálogo.
+fn t_pdf(parts: [[u8]], resources: str, root: str, extra: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = b"%PDF-1.7\n".to_vec()
+    let refs: str = ""
+    for k in 0..parts.len() { refs = "$refs ${k + 4 + extra.len()} 0 R" }
+    let offsets: Vec<u64> = []
+    let heads = ["<< /Type /Catalog /Pages 2 0 R $root >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] /Resources << $resources >> /Contents [$refs] >>"]
+    for k in 0..3 + extra.len() + parts.len() {
+        offsets.push(out.len())
+        t_put(mut out, "${k + 1} 0 obj\n")
+        if k < 3 { t_put(mut out, heads[k]) }
+        else if k < 3 + extra.len() { out.push_bytes(extra[k - 3].view_of()) }
+        else { out.push_bytes(t_stream("/Filter /FlateDecode", t_zlib(parts[k - 3 - extra.len()]).view_of()).view_of()) }
+        t_put(mut out, "\nendobj\n")
+    }
+    let xref = out.len()
+    t_put(mut out, "xref\n0 ${offsets.len() + 1}\n0000000000 65535 f \n")
+    for at in offsets {
+        let digits: str = "$at"
+        for _ in digits.len()..10 { out.push('0') }
+        t_put(mut out, "$digits 00000 n \n")
+    }
+    t_put(mut out, "trailer\n<< /Size ${offsets.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    out
+}
+
+fn t_stream(head: str, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    t_put(mut out, "<< $head /Length ${data.len()} >>\nstream\n")
+    out.push_bytes(data)
+    t_put(mut out, "\nendstream")
+    out
+}
+
+const T_FONTS: str = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+
+fn t_zlib(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [120u8, 1u8]
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(60000, data.len() - at)
+        out.push(if at + n == data.len() { 1u8 } else { 0u8 })
+        for v in [n, 65535 - n] { out.push((v & 255).to_u8()); out.push((v >> 8).to_u8()) }
+        out.push_bytes(data[at..at + n])
+        at += n
+        if at == data.len() { break }
+    }
+    let a: u64 = 1
+    let b: u64 = 0
+    for x in data { a = (a + x.to_u64()) % 65521; b = (b + a) % 65521 }
+    for v in [b >> 8, b & 255, a >> 8, a & 255] { out.push(v.to_u8()) }
+    out
+}
+
+@derive(Copy) struct Lab { pool: par.Pool, a: mem.Arena, store: image.Store, fonts: builder.Fonts }
+
+fn Lab.open() -> Lab needs { Tested } {
+    let a = mem.Arena.open()
+    Lab { pool: par.Pool.with_threads(8), a, store: image.Store.open(), fonts: builder.Fonts.open(a) }
+}
+
+fn Lab.close(l: Lab) needs { Tested } { l.store.close(); l.a.close(); l.pool.close() }
+
+/// La página dibujada en flujo; falla si el depósito de escenas pasa de su tope.
+fn t_draw(l: Lab, parts: [[u8]], t: Tuning) -> Drawn needs { Tested } fails { error.Error } { t_page(t_open(l, t_pdf(parts, T_FONTS, "", []))?, t)? }
+
+/// Un PDF abierto: su página, sus flujos y dónde se dibujan.
+@derive(Copy) struct Sheet { c: builder.Context, page: pages.PageInfo, raws: [[u8]] }
+
+fn t_open(l: Lab, move file: Vec<u8>) -> Sheet from {} needs { Tested } fails { error.Error } {
+    let opened = l.a.hold(l.a.one(document.Document.from_bytes(l.a, move file)?))
+    let numbered = l.a.hold(l.a.one(pages.PageTree.open(opened.get()[0], l.a, l.pool)?))
+    l.a.hold(l.a.one(t_sheet(l, opened.get()[0], numbered.get()[0])?)).get()[0]
+}
+
+priv fn t_sheet(l: Lab, d: document.Document, tree: pages.PageTree) -> Sheet from { l, d, tree } needs { Tested } fails { error.Error } {
+    let page = tree.page(d, l.a, 1)?
+    let raws: mem.List<[u8]> = mem.List.new()
+    for reference in page.contents {
+        let .Stream(found) = d.resolve(l.a, reference)? else { fail .Invalid("no es un flujo") }
+        raws.push(l.a, d.raw_stream(l.a, found[0])?)
+    }
+    Sheet { c: builder.Context { d, a: l.a, store: l.store, pool: l.pool, fonts: l.fonts }, page, raws: raws.view(l.a) }
+}
+
+fn t_page(s: Sheet, t: Tuning) -> Drawn needs { Tested } fails { error.Error } {
+    let drawn = render_streaming_tuned(s.c, s.page, s.raws, surface.View.new(s.page, T_SIDE), t, Kit.none())
+    if drawn.scenes > 4 { fail .Invalid("el depósito de escenas crece") }
+    drawn
+}
+
+/// Con el lector general; para el directo, `direct: true`.
+fn t_with(threads: u64, block: u64) -> Tuning { Tuning { direct: false, min_ops: 0, early_min_ops: 0, block, general_block: block, ..Tuning.of(threads) } }
+
+/// El dibujo de `content` con bloques grandes y un hilo; con los demás tamaños, hilos y lectores tiene que salir el mismo.
+fn t_same(l: Lab, content: [u8], blocks: [u64]) -> surface.Image needs { Tested } fails { error.Error } {
+    let s = t_open(l, t_pdf([content], T_FONTS, "", []))?
+    let Drawn { image: whole, .. } = t_page(s, t_with(1, 1048576))?
+    let .Some(first) = whole else { fail .Invalid("no se dibuja en flujo") }
+    for block in blocks { for threads in [1u64, 2, 8] { for direct in [false, true] {
+        let Drawn { image, direct: read, .. } = t_page(s, Tuning { direct, ..t_with(threads, block) })?
+        if read != direct { fail .Invalid("lo lee el otro lector: bloques de $block, $threads hilos") }
+        let .Some(got) = image else { fail .Invalid("con bloques de $block y $threads hilos no se dibuja") }
+        if got.rgb.view_of() != first.rgb.view_of() { fail .Invalid("con bloques de $block y $threads hilos sale otro dibujo") }
+    } } }
+    first
+}
+
+/// El color, 0xRRGGBB, en el punto (x, y) de la página.
+fn t_pixel(i: surface.Image, x: u64, y: u64) -> u32 {
+    let at = ((150 - y) * 48 / 100 * i.width.to_u64() + x * 48 / 100) * 3
+    let p = i.rgb.view_of()
+    p[at].to_u32() << 16 | p[at + 1].to_u32() << 8 | p[at + 2].to_u32()
+}
+
+/// Miles de rectángulos pequeños en filas de `row`, con pasos en décimas.
+priv fn t_rects(mut out: Vec<u8>, count: u64, row: u64, dx: u64, dy: u64, size: str) {
+    for i in 0..count { t_put(mut out, "${t_tenths(i % row * dx)} ${t_tenths(i / row * dy)} $size re f\n") }
+}
+
+/// Un solo trazado de rectángulos: con `re`, con `l` o con curvas rectas.
+priv fn t_grid(style: u64) -> Vec<u8> {
+    let out: Vec<u8> = b"1.5 w 1 j 0 0 0.5 RG\n".to_vec()
+    for i in 0u64..60 {
+        let x = i % 10 * 19 + 3
+        let y = i / 10 * 22 + 3
+        let xs = [x, x + 14, x + 14, x]
+        let ys = [y, y, y + 17, y + 17]
+        if style == 0 { t_put(mut out, "$x $y 14 17 re "); continue }
+        t_put(mut out, "$x $y m ")
+        for k in 1u64..(if style == 1 { 4 } else { 5 }) {
+            let from = "${xs[k - 1]} ${ys[k - 1]}"
+            let to = "${xs[k % 4]} ${ys[k % 4]}"
+            if style == 1 { t_put(mut out, "$to l "); continue }
+            match (i + k) % 3 {
+                0 => t_put(mut out, "$from $to $to c ")
+                1 => t_put(mut out, "$to $to v ")
+                _ => t_put(mut out, "$from $to y ")
+            }
+        }
+        t_put(mut out, "h ")
+    }
+    t_put(mut out, "S\n")
+    out
+}
+
+priv fn rectangles_written_three_ways(l: Lab) needs { Tested } fails { error.Error } {
+    let plain = t_same(l, t_grid(0).view_of(), [64, 300])?
+    for style in [1u64, 2] {
+        let got = t_same(l, t_grid(style).view_of(), [64, 300])?
+        assert got.rgb.view_of() == plain.rgb.view_of()
+    }
+    let curved = t_grid(2)
+    t_put(mut curved, "0 0 0 RG 3 w 20 120 m 20 150 60 150 60 120 c S\n")
+    let with_curve = t_same(l, curved.view_of(), [64, 700])?
+    // Lo más alto de la curva: ahí solo ella pinta.
+    assert t_pixel(with_curve, 40, 142) == 0x000000
+    assert t_pixel(plain, 40, 142) != 0x000000
+}
+
+priv fn strokes_keep_their_place(l: Lab) needs { Tested } fails { error.Error } {
+    let mixed: Vec<u8> = b"0.9 0.9 0.9 rg 0 0 200 150 re f\n0 1 0 rg\n".to_vec()
+    t_rects(mut mixed, 3000, 60, 33, 29, "0.4 0.4")
+    t_put(mut mixed, "1 0 0 rg 0 70 200 12 re f\n0 0 0 RG 10 w [20 20] 0 d 0 76 m 200 76 l S\n[] 0 d 0 0 1 rg 90 60 20 30 re f\n")
+    let image = t_same(l, mixed.view_of(), [97, 640, 4096])?
+    // Con guion, negro; con hueco, el rojo de debajo; encima, azul.
+    assert t_pixel(image, 10, 76) == 0x000000
+    assert t_pixel(image, 30, 76) == 0xff0000
+    assert t_pixel(image, 50, 76) == 0x000000
+    assert t_pixel(image, 100, 76) == 0x0000ff
+    let last: Vec<u8> = b"0.2 0.8 0.2 rg\n".to_vec()
+    t_rects(mut last, 2000, 50, 40, 35, "3 3")
+    t_put(mut last, "1 J 0.6 0 0 RG 14 w [30 30] 15 d 10 75 m 190 75 l S\n[] 0 d\n")
+    let on_top = t_same(l, last.view_of(), [512])?
+    assert t_pixel(on_top, 20, 75) == 0x990000
+    assert t_pixel(on_top, 60, 75) == 0x990000
+}
+
+priv fn straight_curves_at_any_cut(l: Lab) needs { Tested } fails { error.Error } {
+    let text: Vec<u8> = b"0.9 0.9 0.9 rg 0 0 200 150 re f\n0 1 0 rg\n".to_vec()
+    t_rects(mut text, 3000, 60, 33, 29, "0.4 0.4")
+    t_put(mut text, "0 0 0 RG 6 w [7 5] 0 d\n20 20 40 40 re 20 20 20 20 160 20 160 20 c S\n30 90 m 90 90 l 60 130 l h 30 90 30 90 170 110 170 110 c S\n[] 0 d\n")
+    let image = t_same(l, text.view_of(), [61, 97, 640, 4096])?
+    assert t_pixel(image, 107, 20) == 0x000000
+}
+
+/// Un trazado de miles de rectángulos que cruza muchos bloques: lo ya leído se guarda como rejilla y no como trazado.
+priv fn grids_cross_many_blocks(l: Lab) needs { Tested } fails { error.Error } {
+    let grid: Vec<u8> = b"0.2 w 0.2 0.4 0.6 RG\n".to_vec()
+    for i in 0u64..40000 { t_put(mut grid, "${t_tenths(i % 250 * 8)} ${t_tenths(i / 250 * 9)} 0.6 0.7 re\n") }
+    let closed = grid.clone()
+    t_put(mut closed, "S 1 0 0 rg 5 5 20 20 re f\n")
+    let _ = t_same(l, closed.view_of(), [20000, 100000])?
+    // Sin pintar, no deja nada.
+    let dropped = grid.clone()
+    t_put(mut dropped, "n 1 0 0 rg 5 5 20 20 re f\n")
+    let image = t_same(l, dropped.view_of(), [20000, 100000])?
+    assert t_pixel(image, 100, 75) == 0xffffff
+    assert t_pixel(image, 15, 15) == 0xff0000
+}
+
+priv fn fine_dashes_keep_their_tone(l: Lab) needs { Tested } fails { error.Error } {
+    let tone: Vec<u8> = []
+    for count in [10u64, 25000] {
+        let text: Vec<u8> = b"1 1 1 rg 0 0 200 150 re f\n0 1 0 rg\n".to_vec()
+        for i in 0..count { t_put(mut text, "${i % 200} ${i / 200 % 50} 0.3 0.3 re f\n") }
+        t_put(mut text, "0 0 0 RG 20 w [0.01 0.01] 0 d 0 75 m 200 75 l S\n")
+        let image = t_same(l, text.view_of(), [4096])?
+        tone.push((t_pixel(image, 100, 75) >> 16).to_u8())
+    }
+    assert tone[0] >= 125 && tone[0] <= 131
+    assert tone[0] == tone[1]
+}
+
+/// Un comentario que acaba un flujo no se traga el principio del siguiente; una cadena abierta no cruza de uno a otro.
+priv fn boundaries_between_streams(l: Lab) needs { Tested } fails { error.Error } {
+    for threads in [1u64, 4] { for direct in [false, true] {
+        let t = Tuning { direct, ..t_with(threads, 1048576) }
+        let Drawn { image, .. } = t_draw(l, [b"1 0 0 rg % nota", b"10 10 90 90 re f"], t)?
+        let .Some(got) = image else { fail .Invalid("no se dibuja") }
+        assert t_pixel(got, 50, 50) == 0xff0000
+        assert t_draw(l, [b"10 10 90 90 re f BT /F1 9 Tf (ab", b"c) Tj ET"], t)?.image is .None
+    } }
+}
+
+/// Un hilo de bandas más lento que quien reparte, y al revés, no pierden bloques ni se cuelgan; y lo que no encaja a mitad
+/// acaba en `.None` con todos los hilos sueltos.
+priv fn slow_stages_deliver_everything(l: Lab) needs { Tested } fails { error.Error } {
+    let text: Vec<u8> = b"0.3 0.5 0.7 rg\n".to_vec()
+    t_rects(mut text, 4000, 60, 33, 21, "2 2")
+    // Con los mismos bloques: el lote de un color se compone al final de cada uno, así que dónde caen se nota donde dos
+    // figuras vecinas comparten subcelda. En Rust también.
+    let bad = text.clone()
+    t_put(mut bad, "0 0 50 50 re W n 1 1 90 90 re f\n")
+    let good = t_open(l, t_pdf([text.view_of()], T_FONTS, "", []))?
+    let odd = t_open(l, t_pdf([bad.view_of()], T_FONTS, "", []))?
+    for direct in [false, true] {
+        let Drawn { image: alone, .. } = t_page(good, Tuning { direct, ..t_with(1, 1500) })?
+        let .Some(whole) = alone else { fail .Invalid("sin hilos no se dibuja") }
+        for threads in [2u64, 4, 14] { for d in [builder.Delays { producer: 200, interpreter: 0, fault: .None }, builder.Delays { producer: 0, interpreter: 300, fault: .None }] {
+            let t = Tuning { direct, delays: d, ..t_with(threads, 1500) }
+            let Drawn { image, direct: read, .. } = t_page(good, t)?
+            let .Some(got) = image else { fail .Invalid("no se dibuja con $threads ${d.producer} ${d.interpreter}") }
+            if read != direct { fail .Invalid("lo lee el otro lector") }
+            if got.rgb.view_of() != whole.rgb.view_of() { fail .Invalid("con retrasos sale otro dibujo") }
+            if t_page(odd, t)?.image is .Some(_) { fail .Invalid("se dibuja un recorte") }
+        } }
+        // Con menos operaciones de las pedidas, no se queda con el dibujo.
+        let few = Tuning { direct, ..t_with(4, 1500) }
+        assert t_page(good, Tuning { min_ops: 4000, ..few })?.image is .Some(_)
+        assert t_page(good, Tuning { min_ops: 4001, ..few })?.image is .None
+        assert t_page(good, Tuning { early_min_ops: 4000, ..few })?.image is .None
+    }
+}
+
+test "threads are split between readers and bands" {
+    assert split_threads(1) == Splits { interpreters: 1, band_workers: 1 }
+    assert split_threads(3) == Splits { interpreters: 1, band_workers: 1 }
+    assert split_threads(4) == Splits { interpreters: 1, band_workers: 1 }
+    assert split_threads(8) == Splits { interpreters: 3, band_workers: 3 }
+    assert split_threads(15) == Splits { interpreters: 6, band_workers: 7 }
+}
+
+test "few operations after the first blocks give up" {
+    let p = Progress { ops: 0, blocks: 0 }
+    for _ in 0..3 { assert p.add(1, 1000) }
+    assert !p.add(1, 1000)
+    let q = Progress { ops: 0, blocks: 0 }
+    for _ in 0..4 { assert q.add(250, 1000) }
+}
+
+test "rectangles stroke the same with re, lines or straight curves" { provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, dots.Heap, directo.Jobs, Jobs } { let l = Lab.open(); let done = try rectangles_written_three_ways(l); let why: str = match move done { .Ok(_) => "", .Err(e) => e.text() }; l.close(); std.test.assert_eq(why, why, "") } } }
+test "dashed strokes keep their dashes and their order" { provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, dots.Heap, directo.Jobs, Jobs } { let l = Lab.open(); let done = try strokes_keep_their_place(l); let why: str = match move done { .Ok(_) => "", .Err(e) => e.text() }; l.close(); std.test.assert_eq(why, why, "") } } }
+test "a straight curve after a closed subpath is the same at any block size" { provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, dots.Heap, directo.Jobs, Jobs } { let l = Lab.open(); let done = try straight_curves_at_any_cut(l); let why: str = match move done { .Ok(_) => "", .Err(e) => e.text() }; l.close(); std.test.assert_eq(why, why, "") } } }
+test "a grid that crosses many blocks draws whole" { provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, dots.Heap, directo.Jobs, Jobs } { let l = Lab.open(); let done = try grids_cross_many_blocks(l); let why: str = match move done { .Ok(_) => "", .Err(e) => e.text() }; l.close(); std.test.assert_eq(why, why, "") } } }
+test "fine dashes keep their tone" { provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, dots.Heap, directo.Jobs, Jobs } { let l = Lab.open(); let done = try fine_dashes_keep_their_tone(l); let why: str = match move done { .Ok(_) => "", .Err(e) => e.text() }; l.close(); std.test.assert_eq(why, why, "") } } }
+test "stream boundaries end comments and reject open strings" { provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, dots.Heap, directo.Jobs, Jobs } { let l = Lab.open(); let done = try boundaries_between_streams(l); let why: str = match move done { .Ok(_) => "", .Err(e) => e.text() }; l.close(); std.test.assert_eq(why, why, "") } } }
+test "slow stages deliver every block" { provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, dots.Heap, directo.Jobs, Jobs } { let l = Lab.open(); let done = try slow_stages_deliver_everything(l); let why: str = match move done { .Ok(_) => "", .Err(e) => e.text() }; l.close(); std.test.assert_eq(why, why, "") } } }
+

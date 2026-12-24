@@ -1,0 +1,452 @@
+/// Pruebas del mosaico anidado que dibujan la página (`fast/nest/tests.rs` y `tests_hostile.rs`): contra un puerto lento y
+/// directo del modelo de la referencia de la arena (32×32 muestras por píxel, bajada hasta 6 celdas y color medio de la
+/// celda al parar), escrito aquí sin compartir código con `nido`. El modo rápido integra la cobertura en vez de muestrear
+/// así, de ahí la tolerancia.
+namespace fastr
+
+/// Rejilla con la que el puerto lento integra el color medio de una celda. Los bordes de las pruebas caen en múltiplos de
+/// 0,5, así que es exacta.
+priv const NT_MEAN_GRID: u64 = 128
+priv const NT_PAGE: u32 = 64
+
+priv fn nt_big_rect() -> geom.Rect { geom.Rect.new(-100.0, -100.0, 200.0, 200.0) }
+
+priv fn nt_view(size: u32, page_to_pixel: geom.Matrix) -> surface.View { surface.View { width: size, height: size, page_to_pixel } }
+
+priv fn nt_identity_view() -> surface.View { nt_view(NT_PAGE, geom.Matrix.new(1.0, 0.0, 0.0, -1.0, 0.0, 64.0)) }
+
+priv fn nt_state_fill(mut s: scene.SceneBuf, node: scene.NodeId, path: scene.PathId, rule: scene.FillRule, paint: scene.Paint, state: scene.State) {
+    let p = s.add_paint(paint)
+    let id = s.add_state(state)
+    s.push_op(node, scene.Op.Fill { path, to_node: scene.MatrixId.of(0), rule, paint: p, state: id })
+}
+
+/// En la raíz.
+priv fn nt_paint(mut s: scene.SceneBuf, path: scene.PathId, rule: scene.FillRule, paint: scene.Paint) {
+    nt_push(mut s, scene.NodeId.of(0), path, rule, paint)
+}
+
+priv fn nt_circle(mut s: scene.SceneBuf, cx: f64, cy: f64, r: f64) -> scene.PathId {
+    let k = 0.5522847498 * r
+    let b = scene.PathBuilder.new()
+    b.move_to(geom.Point.new(cx + r, cy))
+    b.cubic_to(geom.Point.new(cx + r, cy + k), geom.Point.new(cx + k, cy + r), geom.Point.new(cx, cy + r))
+    b.cubic_to(geom.Point.new(cx - k, cy + r), geom.Point.new(cx - r, cy + k), geom.Point.new(cx - r, cy))
+    b.cubic_to(geom.Point.new(cx - r, cy - k), geom.Point.new(cx - k, cy - r), geom.Point.new(cx, cy - r))
+    b.cubic_to(geom.Point.new(cx + k, cy - r), geom.Point.new(cx + r, cy - k), geom.Point.new(cx + r, cy))
+    b.close()
+    s.add_path(b.finish())
+}
+
+// ---- Puerto lento del modelo ----
+
+@derive(Copy) priv struct NtMean { known: bool, color: [f64; 3] }
+
+/// Pintura del último relleno de la celda que contiene `p`. La celda siempre tiene fondo.
+priv fn nt_top_paint(s: scene.Scene, tiling: scene.Tiling, p: geom.Point) -> scene.Paint {
+    let ops = s.nodes[tiling.cell.index()].ops
+    for back in 0..ops.len() {
+        let .Fill { path, paint, .. } = ops[ops.len() - 1 - back] else { continue }
+        let .Some(data) = s.paths.get(path) else { assert false }
+        let .Some(bounds) = data.bbox() else { continue }
+        if bounds.contains(p) { return s.paints[paint.index()] }
+    }
+    assert false
+}
+
+priv fn nt_widen(c: [f32; 3]) -> [f64; 3] { [c[0].to_f64(), c[1].to_f64(), c[2].to_f64()] }
+
+priv fn nt_mean(s: scene.Scene, mut means: Vec<NtMean>, id: scene.TilingId) -> [f64; 3] {
+    let at = id.index()
+    if means[at].known { return means[at].color }
+    let tiling = s.tilings[at]
+    let step = NT_CELL / NT_MEAN_GRID.to_f64()
+    let sum: [f64; 3] = [0.0; 3]
+    for iy in 0..NT_MEAN_GRID {
+        for ix in 0..NT_MEAN_GRID {
+            let p = geom.Point.new((ix.to_f64() + 0.5) * step, (iy.to_f64() + 0.5) * step)
+            let color: [f64; 3] = match nt_top_paint(s, tiling, p) {
+                .Rgb(c) => nt_widen(c)
+                .Tiling(child) => nt_mean(s, mut means, child)
+            }
+            for k in 0..3u64 { sum[k] += color[k] }
+        }
+    }
+    let n = (NT_MEAN_GRID * NT_MEAN_GRID).to_f64()
+    let mean: [f64; 3] = [sum[0] / n, sum[1] / n, sum[2] / n]
+    means[at] = NtMean { known: true, color: mean }
+    mean
+}
+
+/// Una muestra: `point` en el espacio del nodo del relleno y `area` el área de un píxel en ese espacio.
+priv fn nt_sample(s: scene.Scene, mut means: Vec<NtMean>, id: scene.TilingId, point: geom.Point, area: f64) -> [f64; 3] {
+    let tiling = s.tilings[id.index()]
+    let inv = nt_invert(tiling.to_node)
+    let inner = area * inv.determinant().abs()
+    if inner > 36.0 * NT_CELL * NT_CELL { return nt_mean(s, mut means, id) }
+    let p = inv.apply(point)
+    let local = geom.Point.new(p.x - (p.x / NT_CELL).floor() * NT_CELL, p.y - (p.y / NT_CELL).floor() * NT_CELL)
+    match nt_top_paint(s, tiling, local) {
+        .Rgb(c) => nt_widen(c)
+        .Tiling(child) => nt_sample(s, mut means, child, local, inner)
+    }
+}
+
+/// Lo que se pinta en la escena de prueba, en el orden del lienzo. Las formas, en el espacio de la página.
+@derive(Copy) priv enum NtShape {
+    Box(geom.Rect)
+    Disc { x: f64, y: f64, r: f64 }
+    Star([geom.Point; 5])
+    /// Rectángulo recortado por un disco.
+    Clipped { rect: geom.Rect, x: f64, y: f64, r: f64 }
+    /// Disco en el espacio de un hijo, con la matriz que lleva la página a él.
+    Moved { back: geom.Matrix, x: f64, y: f64, r: f64 }
+}
+
+priv fn nt_star_contains(points: [geom.Point; 5], p: geom.Point) -> bool {
+    let crossings: u64 = 0
+    for i in 0..5u64 {
+        let a = points[i]
+        let b = points[(i + 1) % 5]
+        let side = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)
+        if a.y <= p.y && b.y > p.y && side > 0.0 {
+            crossings += 1
+        } else if a.y > p.y && b.y <= p.y && side < 0.0 {
+            crossings += 1
+        }
+    }
+    crossings % 2 == 1
+}
+
+priv fn NtShape.contains(shape: NtShape, p: geom.Point) -> bool needs { libm.Libm } {
+    match shape {
+        .Box(r) => r.contains(p)
+        .Disc { x, y, r } => libm.Libm.hypot(p.x - x, p.y - y) <= r
+        .Star(points) => nt_star_contains(points, p)
+        .Clipped { rect, x, y, r } => rect.contains(p) && libm.Libm.hypot(p.x - x, p.y - y) <= r
+        .Moved { back, x, y, r } => {
+            let q = back.apply(p)
+            libm.Libm.hypot(q.x - x, q.y - y) <= r
+        }
+    }
+}
+
+@derive(Copy) priv struct NtItem {
+    shape: NtShape
+    paint: scene.Paint
+    /// Del espacio del nodo del relleno (donde vive el mosaico) a la página.
+    to_page: geom.Matrix
+}
+
+priv fn nt_item(shape: NtShape, paint: scene.Paint) -> NtItem { NtItem { shape, paint, to_page: geom.Matrix.identity() } }
+
+priv fn nt_item_color(
+    s: scene.Scene, mut means: Vec<NtMean>, item: NtItem, to_page: geom.Matrix, x: u64, y: u64, samples: u64,
+) -> [u8; 3] {
+    let tiling: scene.TilingId = match item.paint {
+        .Rgb(c) => return [(c[0].to_f64() * 255.0).round().to_u8(), (c[1].to_f64() * 255.0).round().to_u8(), (c[2].to_f64() * 255.0).round().to_u8()]
+        .Tiling(id) => id
+    }
+    let to_node = nt_invert(item.to_page)
+    let area = to_page.determinant().abs() * to_node.determinant().abs()
+    let sum: [f64; 3] = [0.0; 3]
+    let n = samples.to_f64()
+    for j in 0..samples {
+        for i in 0..samples {
+            let d = geom.Point.new(x.to_f64() + (i.to_f64() + 0.5) / n, y.to_f64() + (j.to_f64() + 0.5) / n)
+            let node = to_node.apply(to_page.apply(d))
+            let color = nt_sample(s, mut means, tiling, node, area)
+            for k in 0..3u64 { sum[k] += color[k] }
+        }
+    }
+    let count = (samples * samples).to_f64()
+    [(sum[0] / count * 255.0).round().to_u8(), (sum[1] / count * 255.0).round().to_u8(), (sum[2] / count * 255.0).round().to_u8()]
+}
+
+/// Compara el dibujo rápido con el puerto lento en los píxeles donde ningún borde pone en duda la cobertura (no son cosa
+/// del modelo de color).
+priv fn nt_check(s: scene.Scene, view: surface.View, items: [NtItem]) needs { Render } {
+    let got = t_view(s, view)
+    let size = view.width.to_u64()
+    let to_page = nt_invert(view.page_to_pixel)
+    let means: Vec<NtMean> = std.Vec.filled(s.tilings.len(), NtMean { known: false, color: [0.0; 3] })
+    let total: u64 = 0
+    let count: u64 = 0
+    for y in 0..size {
+        for x in 0..size {
+            let color: [u8; 3] = [255, 255, 255]
+            let known = true
+            for item in items {
+                let hits: u64 = 0
+                for j in 0..7u64 {
+                    for i in 0..7u64 {
+                        let d = geom.Point.new(x.to_f64() - 0.5 + i.to_f64() / 6.0 * 2.0, y.to_f64() - 0.5 + j.to_f64() / 6.0 * 2.0)
+                        if item.shape.contains(to_page.apply(d)) { hits += 1 }
+                    }
+                }
+                if hits == 49 {
+                    color = nt_item_color(s, mut means, item, to_page, x, y, 32)
+                } else if hits != 0 {
+                    known = false
+                    break
+                }
+            }
+            if !known { continue }
+            let at = (y * size + x) * 3
+            for c in 0..3u64 { total += t_apart(got.rgb[at + c], color[c]) }
+            count += 3
+        }
+    }
+    assert count * 4 > size * size * 3
+    assert total.to_f64() / count.to_f64() <= 0.5
+}
+
+priv fn nt_root_matrix() -> geom.Matrix { geom.Matrix.new(0.6, 0.0, 0.0, 0.6, 2.0, 3.0) }
+
+priv fn nt_rect_case(a: mem.Arena, root: geom.Matrix, view: surface.View) needs { Render } {
+    let s = scene.SceneBuf.new()
+    let tiling = nt_nest(mut s, root)
+    let path = nt_path(mut s, nt_big_rect())
+    nt_paint(mut s, path, .NonZero, scene.Paint.Tiling(tiling))
+    let pages = a.one(s.freeze(a))
+    let items: [NtItem; 1] = [nt_item(.Box(nt_big_rect()), scene.Paint.Tiling(tiling))]
+    nt_check(pages[0], view, items)
+}
+
+test "nest draw: rectangle, integer period and turned cells match the slow port" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let a = mem.Arena.open()
+        defer a.close()
+        nt_rect_case(a, nt_root_matrix(), nt_identity_view())
+        nt_rect_case(a, geom.Matrix.new(1.0, 0.0, 0.0, 1.0, 7.5, 3.25), nt_identity_view())
+        let degrees: [f64; 2] = [30.0, 45.0]
+        for d in degrees {
+            let turn = libm.Libm.sincos(d * (3.141592653589793 / 180.0))
+            let c = 0.6 * turn.cos
+            let n = 0.6 * turn.sin
+            nt_rect_case(a, geom.Matrix.new(c, n, -n, c, 30.0, 3.0), nt_identity_view())
+        }
+    } }
+}
+
+test "nest draw: a rotated and unevenly scaled ctm matches the slow port" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let a = mem.Arena.open()
+        defer a.close()
+        let turn = libm.Libm.sincos(0.35)
+        let page_to_pixel = geom.Matrix.new(1.3 * turn.cos, 1.3 * turn.sin, -0.8 * turn.sin, 0.8 * turn.cos, 12.0, 6.0)
+        nt_rect_case(a, geom.Matrix.new(0.7, 0.2, -0.1, 0.45, 5.0, 1.0), nt_view(NT_PAGE, page_to_pixel))
+    } }
+}
+
+test "nest draw: a circle, an even-odd star and an active clip match the slow port" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let a = mem.Arena.open()
+        defer a.close()
+        {
+            let s = scene.SceneBuf.new()
+            let tiling = nt_nest(mut s, nt_root_matrix())
+            let path = nt_circle(mut s, 32.0, 32.0, 26.0)
+            nt_paint(mut s, path, .NonZero, scene.Paint.Tiling(tiling))
+            let pages = a.one(s.freeze(a))
+            let items: [NtItem; 1] = [nt_item(.Disc { x: 32.0, y: 32.0, r: 26.0 }, scene.Paint.Tiling(tiling))]
+            nt_check(pages[0], nt_identity_view(), items)
+        }
+        {
+            let s = scene.SceneBuf.new()
+            let tiling = nt_nest(mut s, nt_root_matrix())
+            let points: [geom.Point; 5] = [geom.Point.new(0.0, 0.0); 5]
+            for i in 0..5u64 {
+                let turn = libm.Libm.sincos(1.5707963267948966 + i.to_f64() * 4.0 * 3.141592653589793 / 5.0)
+                points[i] = geom.Point.new(32.0 + 28.0 * turn.cos, 32.0 + 28.0 * turn.sin)
+            }
+            let b = scene.PathBuilder.new()
+            b.move_to(points[0])
+            for i in 1..5u64 { b.line_to(points[i]) }
+            b.close()
+            let path = s.add_path(b.finish())
+            nt_paint(mut s, path, .EvenOdd, scene.Paint.Tiling(tiling))
+            let pages = a.one(s.freeze(a))
+            let items: [NtItem; 1] = [nt_item(.Star(points), scene.Paint.Tiling(tiling))]
+            nt_check(pages[0], nt_identity_view(), items)
+        }
+        {
+            let s = scene.SceneBuf.new()
+            let tiling = nt_nest(mut s, nt_root_matrix())
+            let clip_path = nt_circle(mut s, 30.0, 34.0, 24.0)
+            let clip = s.add_clip(scene.Clip { parent: .None, path: clip_path, to_node: geom.Matrix.identity(), rule: .NonZero })
+            let state = scene.State.new()
+            state.clip = .Some(clip)
+            let inner = geom.Rect.new(6.0, 6.0, 58.0, 58.0)
+            let path = nt_path(mut s, inner)
+            nt_state_fill(mut s, scene.NodeId.of(0), path, .NonZero, scene.Paint.Tiling(tiling), state)
+            let pages = a.one(s.freeze(a))
+            let items: [NtItem; 1] = [nt_item(.Clipped { rect: inner, x: 30.0, y: 34.0, r: 24.0 }, scene.Paint.Tiling(tiling))]
+            nt_check(pages[0], nt_identity_view(), items)
+        }
+    } }
+}
+
+/// Un rectángulo liso debajo, el mosaico y otro encima; con `more`, siete rectángulos más al azar (diez piezas).
+priv fn nt_pieces_case(a: mem.Arena, more: bool) needs { Render } {
+    let s = scene.SceneBuf.new()
+    let tiling = nt_nest(mut s, nt_root_matrix())
+    let items: Vec<NtItem> = Vec.new()
+    let rects: [geom.Rect; 3] = [geom.Rect.new(4.0, 4.0, 40.0, 30.0), geom.Rect.new(10.0, 10.0, 54.0, 54.0), geom.Rect.new(20.0, 22.0, 60.0, 50.0)]
+    let paints: [scene.Paint; 3] = [
+        scene.Paint.Rgb([230.0f32 / 255.0f32, 26.0f32 / 255.0f32, 26.0f32 / 255.0f32]),
+        scene.Paint.Tiling(tiling),
+        scene.Paint.Rgb([26.0f32 / 255.0f32, 51.0f32 / 255.0f32, 230.0f32 / 255.0f32]),
+    ]
+    for i in 0..3u64 {
+        let path = nt_path(mut s, rects[i])
+        nt_paint(mut s, path, .NonZero, paints[i])
+        items.push(nt_item(.Box(rects[i]), paints[i]))
+    }
+    if more {
+        let rng = NtLcg { state: 99 }
+        for _i in 0..7u64 {
+            let x0 = rng.half(0.0, 50.0)
+            let y0 = rng.half(0.0, 50.0)
+            let w = rng.half(2.0, 12.0)
+            let h = rng.half(2.0, 12.0)
+            let rect = geom.Rect.new(x0, y0, x0 + w, y0 + h)
+            let paint = scene.Paint.Rgb(rng.color())
+            let path = nt_path(mut s, rect)
+            nt_paint(mut s, path, .NonZero, paint)
+            items.push(nt_item(.Box(rect), paint))
+        }
+    }
+    let pages = a.one(s.freeze(a))
+    nt_check(pages[0], nt_identity_view(), items.view_of())
+}
+
+test "nest draw: solid pieces below and above match the slow port" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let a = mem.Arena.open()
+        defer a.close()
+        nt_pieces_case(a, false)
+        nt_pieces_case(a, true)
+    } }
+}
+
+test "nest draw: a tiling inside a form matches the slow port" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let a = mem.Arena.open()
+        defer a.close()
+        let s = scene.SceneBuf.new()
+        let tiling = nt_nest(mut s, nt_root_matrix())
+        let form = s.add_node(scene.NodeBuf.new())
+        let path = nt_circle(mut s, 20.0, 20.0, 18.0)
+        nt_push(mut s, form, path, .NonZero, scene.Paint.Tiling(tiling))
+        let to_page = geom.Matrix.new(1.2, 0.0, 0.0, 1.2, 6.0, 9.0)
+        let matrix = s.add_matrix(to_page)
+        let state = s.add_state(scene.State.new())
+        s.push_op(scene.NodeId.of(0), scene.Op.Child { node: form, to_node: matrix, state })
+        let pages = a.one(s.freeze(a))
+        let items: [NtItem; 1] = [
+            NtItem { shape: .Moved { back: nt_invert(to_page), x: 20.0, y: 20.0, r: 18.0 }, paint: scene.Paint.Tiling(tiling), to_page },
+        ]
+        nt_check(pages[0], nt_identity_view(), items)
+    } }
+}
+
+/// Diferencia media por canal entre el modo rápido y el exacto.
+priv fn nt_from_exact(s: scene.Scene, view: surface.View) -> f64 needs { Render } {
+    t_gap(t_view(s, view), t_exact(s, view, 64, 1)).mean
+}
+
+/// Dos niveles de mosaico de lado 16 sobre la celda `cell`, que se pintan en toda la página.
+priv fn nt_two_levels(mut s: scene.SceneBuf, cell: scene.NodeId, root: geom.Matrix) {
+    let bbox = geom.Rect.new(0.0, 0.0, 16.0, 16.0)
+    let child = s.add_tiling(scene.Tiling { cell, to_node: geom.Matrix.scale(0.5, 0.5), bbox, x_step: 16.0, y_step: 16.0 })
+    let outer = nt_node(mut s, bbox)
+    nt_fill(mut s, outer, bbox, scene.Paint.Tiling(child))
+    let top = s.add_tiling(scene.Tiling { cell: outer, to_node: root, bbox, x_step: 16.0, y_step: 16.0 })
+    let path = nt_path(mut s, nt_big_rect())
+    nt_paint(mut s, path, .NonZero, scene.Paint.Tiling(top))
+}
+
+test "nest draw: a cell with a curve falls back to the general path" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let a = mem.Arena.open()
+        defer a.close()
+        let s = scene.SceneBuf.new()
+        let cell = nt_node(mut s, geom.Rect.new(0.0, 0.0, 16.0, 16.0))
+        let path = nt_circle(mut s, 8.0, 8.0, 6.0)
+        nt_push(mut s, cell, path, .NonZero, scene.Paint.Rgb([0.8f32, 0.1f32, 0.2f32]))
+        nt_two_levels(mut s, cell, geom.Matrix.scale(0.9, 0.9))
+        let pages = a.one(s.freeze(a))
+        assert nt_built(a, pages[0]).is_empty()
+        assert nt_from_exact(pages[0], nt_view(32, geom.Matrix.new(1.0, 0.0, 0.0, -1.0, 0.0, 32.0))) <= 2.0
+    } }
+}
+
+/// La celda de dentro lleva un fondo liso y un rectángulo trazado, cerrado con `h` o abierto (tres lados). Uno cerrado es
+/// un marco de cuatro tiras y se compila; uno abierto no.
+priv fn nt_stroked(a: mem.Arena, closed: bool) needs { Render } {
+    let s = scene.SceneBuf.new()
+    let bbox = geom.Rect.new(0.0, 0.0, 16.0, 16.0)
+    let cell = nt_node(mut s, bbox)
+    nt_fill(mut s, cell, bbox, scene.Paint.Rgb([0.1f32, 0.2f32, 0.9f32]))
+    let b = scene.PathBuilder.new()
+    b.move_to(geom.Point.new(4.0, 4.0))
+    b.line_to(geom.Point.new(12.0, 4.0))
+    b.line_to(geom.Point.new(12.0, 12.0))
+    b.line_to(geom.Point.new(4.0, 12.0))
+    if closed { b.close() }
+    let path = s.add_path(b.finish())
+    let dash: Vec<f64> = Vec.new()
+    let style = s.add_stroke(scene.StrokeStyle { width: 2.0, cap: .Butt, join: .Miter, miter_limit: 10.0, dash: a.keep(move dash), dash_phase: 0.0 })
+    let paint = s.add_paint(scene.Paint.Rgb([0.9f32, 0.1f32, 0.1f32]))
+    let state = s.add_state(scene.State.new())
+    s.push_op(cell, scene.Op.Stroke { path, to_node: scene.MatrixId.of(0), style, paint, state })
+    nt_two_levels(mut s, cell, geom.Matrix.scale(2.0, 2.0))
+    let pages = a.one(s.freeze(a))
+    assert nt_built(a, pages[0]).is_empty() == !closed
+    assert nt_from_exact(pages[0], nt_identity_view()) <= 1.0
+}
+
+test "nest draw: a closed stroked rectangle in a cell compiles and an open one falls back" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let a = mem.Arena.open()
+        defer a.close()
+        nt_stroked(a, true)
+        nt_stroked(a, false)
+    } }
+}
+
+// ---- Hijos muy anisótropos (`tests_hostile.rs`) ----
+
+priv const NT_ROOT_SIDE: f64 = 20.3
+priv const NT_CHILD_SIDE: f64 = 0.5
+
+/// Página de 100 × 100 con un mosaico cuyo cuadrado central es un hijo estirado por `k` a lo ancho y encogido por `k` a lo
+/// alto.
+priv fn nt_hostile_page(a: mem.Arena, k: f64) needs { Render } {
+    let s = scene.SceneBuf.new()
+    let c = NT_CHILD_SIDE
+    let inner: [NtOp; 2] = [nt_op(0.0, 0.0, c, c, nt_gray(1.0)), nt_op(0.0, 0.0, c / 2.0, c, nt_gray(0.0))]
+    let child = nt_tiling(mut s, c, geom.Matrix.new(k, 0.0, 0.0, 1.0 / k, 0.0, 0.0), inner)
+    let r = NT_ROOT_SIDE
+    let outer: [NtOp; 2] = [nt_op(0.0, 0.0, r, r, nt_gray(0.5)), nt_op(r * 0.25, r * 0.25, r * 0.75, r * 0.75, scene.Paint.Tiling(child))]
+    let root = nt_tiling(mut s, r, geom.Matrix.scale(1.0, 1.0), outer)
+    nt_fill(mut s, scene.NodeId.of(0), geom.Rect.new(0.0, 0.0, 100.0, 100.0), scene.Paint.Tiling(root))
+    let pages = a.one(s.freeze(a))
+    let image = t_view(pages[0], nt_view(700, geom.Matrix.new(7.0, 0.0, 0.0, -7.0, 0.0, 700.0)))
+    // Con el hijo tan estirado, el cuadrado central es negro. El píxel (70, 593) está a caballo de su borde de arriba: ha
+    // de ver ese negro y no la media del hijo.
+    if k >= 3000.0 { assert image.rgb[3 * (593 * 700 + 70)] < 100 }
+}
+
+test "nest draw: anisotropic children finish" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let stretches: [f64; 5] = [30.0, 3000.0, 1e4, 1e5, 1e8]
+        for k in stretches {
+            let a = mem.Arena.open()
+            defer a.close()
+            nt_hostile_page(a, k)
+            nt_hostile_page(a, 1.0 / k)
+        }
+    } }
+}

@@ -1,0 +1,636 @@
+/// Estimador puntual de la pirámide (`memo/pyramid/render.rs` y `deferred.rs`): los mismos puntos y la misma composición que
+/// el modo exacto, bajando por instancias y con la hoja resuelta por consultas puntuales rápidas.
+///
+/// Es la salida de las cadenas que no caben en texturas. Una fila va por teselas y carriles (`pyramid_tiled.blood`), por el
+/// árbol podado de cada píxel si aquello no admite el plan o se desborda, o por la cadena entera si podar no compensa.
+namespace memo
+
+/// Número de muestras por píxel del estimador. Rust deja cambiarlas, y la semilla, con variables de entorno de depuración.
+const POINT_SAMPLES: u32 = 96
+priv const MAX_PRUNE_BRANCH: u64 = 64
+
+/// La página en marcha: cada pieza es una fila.
+@derive(Copy) pub struct PointJob {
+    a: mem.Arena
+    s: scene.Scene
+    /// Un trozo de una.
+    plan: [Pyramid]
+    width: u64
+    prune: bool
+    batches: [Option<batch.BatchFunction>]
+    out: std.ffi.MutPtr<u8>
+}
+
+@inline fn fractional(x: f64) -> f64 { x - x.floor() }
+
+@inline @overflow(wrap)
+fn row_shift(row: u64) -> f64 { fraction(mix64(row * 0xD1B54A32D192ED03 + 0x243F6A8885A308D3)) }
+
+@inline @overflow(wrap)
+fn column_shift(row: u64, col: u64) -> f64 {
+    fraction(mix64(row * 0xD1B54A32D192ED03 + col * 0x94D049BB133111EB + 0xB7E151628AED2A6B))
+}
+
+/// Muestra como recta del modo exacto: punto = origin + dir * t.
+@derive(Copy) pub struct Ray { pub origin: geom.Point, pub dir: geom.Point, pub t: f64 }
+
+@inline(always)
+fn Ray.point(r: Ray) -> geom.Point { geom.Point.new(r.origin.x + r.dir.x * r.t, r.origin.y + r.dir.y * r.t) }
+
+@inline(always)
+fn Ray.through(r: Ray, m: geom.Matrix) -> Ray { Ray { origin: m.apply(r.origin), dir: m.apply_vector(r.dir), t: r.t } }
+
+@inline(always)
+fn is_identity(m: geom.Matrix) -> bool { m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0 }
+
+/// Aplica la matriz al estado de la muestra; si es la identidad no toca la aritmética.
+@inline(always)
+fn Ray.moved(r: Ray, m: geom.Matrix) -> Ray { if is_identity(m) { r } else { r.through(m) } }
+
+/// Por dónde baja entera una tesela de la página: las colocaciones que la contienen, de arriba abajo.
+@derive(Copy) struct Prefix { empty: bool, depth: u64, check_top: bool, path: [u8; 64] }
+
+priv const EDGE: f64 = 1e-7
+
+@inline(always)
+priv fn rect_inside(inner: geom.Rect, outer: geom.Rect) -> bool {
+    inner.x0() >= outer.x0() + EDGE && inner.x1() <= outer.x1() - EDGE && inner.y0() >= outer.y0() + EDGE && inner.y1() <= outer.y1() - EDGE
+}
+
+@inline(always)
+priv fn rect_disjoint(p: geom.Rect, q: geom.Rect) -> bool {
+    p.x1() < q.x0() - EDGE || p.x0() > q.x1() + EDGE || p.y1() < q.y0() - EDGE || p.y0() > q.y1() + EDGE
+}
+
+/// La tesela de unos píxeles es un paralelogramo orientado; se transforma por sus cuatro esquinas para que no crezca al
+/// girar en cada nivel.
+@derive(Copy) struct Tile { p: [geom.Point; 4] }
+
+priv fn Tile.bbox(t: Tile) -> geom.Rect {
+    let p = t.p
+    geom.Rect.new(
+        geom.min(geom.min(geom.min(p[0].x, p[1].x), p[2].x), p[3].x), geom.min(geom.min(geom.min(p[0].y, p[1].y), p[2].y), p[3].y)
+        geom.max(geom.max(geom.max(p[0].x, p[1].x), p[2].x), p[3].x), geom.max(geom.max(geom.max(p[0].y, p[1].y), p[2].y), p[3].y)
+    )
+}
+
+@inline
+priv fn Tile.through(t: Tile, m: geom.Matrix) -> Tile { Tile { p: [m.apply(t.p[0]), m.apply(t.p[1]), m.apply(t.p[2]), m.apply(t.p[3])] } }
+
+/// Si las proyecciones de la tesela y del rectángulo sobre `(nx, ny)` no se tocan.
+@inline
+priv fn Tile.apart(t: Tile, rect: geom.Rect, nx: f64, ny: f64) -> bool {
+    let tol = 1e-7 * (nx.abs() + ny.abs())
+    if tol == 0.0 { return false }
+    let min_t = std.f64.INFINITY
+    let max_t = -std.f64.INFINITY
+    for i in 0..4u64 {
+        let v = nx * t.p[i].x + ny * t.p[i].y
+        min_t = geom.min(min_t, v)
+        max_t = geom.max(max_t, v)
+    }
+    let xs: [f64; 4] = [rect.x0(), rect.x1(), rect.x1(), rect.x0()]
+    let ys: [f64; 4] = [rect.y0(), rect.y0(), rect.y1(), rect.y1()]
+    let min_r = std.f64.INFINITY
+    let max_r = -std.f64.INFINITY
+    for i in 0..4u64 {
+        let v = nx * xs[i] + ny * ys[i]
+        min_r = geom.min(min_r, v)
+        max_r = geom.max(max_r, v)
+    }
+    max_t < min_r - tol || max_r < min_t - tol
+}
+
+priv fn Tile.disjoint_rect(t: Tile, rect: geom.Rect) -> bool {
+    if rect_disjoint(t.bbox(), rect) { return true }
+    let e1 = geom.Point.new(t.p[1].x - t.p[0].x, t.p[1].y - t.p[0].y)
+    let e2 = geom.Point.new(t.p[3].x - t.p[0].x, t.p[3].y - t.p[0].y)
+    t.apart(rect, -e1.y, e1.x) || t.apart(rect, -e2.y, e2.x)
+}
+
+priv fn Tile.inside_rect(t: Tile, r: geom.Rect) -> bool {
+    for i in 0..4u64 {
+        let p = t.p[i]
+        if !(p.x >= r.x0() + EDGE && p.x <= r.x1() - EDGE && p.y >= r.y0() + EDGE && p.y <= r.y1() - EDGE) { return false }
+    }
+    true
+}
+
+/// Lo que se puede bajar de una vez: mientras una sola colocación contenga la tesela entera y las demás no la toquen.
+priv fn template_prefix(plan: Pyramid, tile: geom.Rect) -> Prefix {
+    let bbox = plan.base_bbox
+    let out = Prefix { empty: false, depth: 0, check_top: false, path: [0u8; 64] }
+    if rect_disjoint(tile, bbox) {
+        out.empty = true
+        return out
+    }
+    if !rect_inside(tile, bbox) {
+        out.check_top = true
+        return out
+    }
+    // Rust guarda las cajas hijas en una lista de 16 y se cae con más colocaciones: aquí también se para.
+    assert plan.template.len() <= 16
+    let current = tile
+    while out.depth < plan.template_count && out.depth < 64 {
+        let full: u64 = 0
+        let count: u64 = 0
+        let next = current
+        let partial = false
+        for i in 0..plan.template.len() {
+            let child = current.transform_bbox(plan.template[i].inv)
+            if rect_disjoint(child, bbox) { continue }
+            if rect_inside(child, bbox) {
+                full = i
+                next = child
+                count += 1
+            } else {
+                partial = true
+            }
+        }
+        if partial || count != 1 { break }
+        out.path[out.depth] = full.to_u8()
+        out.depth += 1
+        current = next
+    }
+    out
+}
+
+/// El prefijo del rectángulo de la página y la tesela, ya en el sistema del nodo al que se baja.
+fn rect_prefix(plan: Pyramid, x0: f64, y0: f64, x1: f64, y1: f64) -> (Prefix, Tile) {
+    let m = plan.top_inv
+    let tile = Tile { p: [m.apply(geom.Point.new(x0, y0)), m.apply(geom.Point.new(x1, y0)), m.apply(geom.Point.new(x1, y1)), m.apply(geom.Point.new(x0, y1))] }
+    let prefix = template_prefix(plan, tile.bbox())
+    if !prefix.empty { for level in 0..prefix.depth { tile = tile.through(plan.template[prefix.path[level].to_u64()].inv) } }
+    (prefix, tile)
+}
+
+priv fn pixel_prefix(plan: Pyramid, col: u64, row: u64) -> (Prefix, Tile) {
+    let x0 = col.to_f64()
+    let y0 = row.to_f64()
+    rect_prefix(plan, x0, y0, x0 + 1.0, y0 + 1.0)
+}
+
+/// Nodo del árbol podado: nivel 0 es una lista de colocaciones de hoja.
+@derive(Copy) struct PruneNode { level: u64, start: u64, count: u64 }
+
+/// Operación hija superviviente de un nodo podado; `child` es el nodo siguiente. `inside` y `child_inside` dicen que no hace
+/// falta mirar la caja de la colocación o la del hijo.
+@derive(Copy) struct PruneChild { op: u64, inside: bool, child_inside: bool, child: u64, dir: geom.Point }
+
+/// El árbol podado de un píxel o de una tesela, con la dirección de las muestras en cada paso del prefijo.
+struct Pruned { nodes: Vec<PruneNode>, edges: Vec<PruneChild>, dirs: Vec<geom.Point>, root: bool }
+
+fn Pruned.new() -> Pruned { Pruned { nodes: Vec.new(), edges: Vec.new(), dirs: Vec.new(), root: false } }
+
+fn Pruned.clear(mut t: Pruned) {
+    t.nodes.truncate(0)
+    t.edges.truncate(0)
+    t.dirs.truncate(0)
+    t.root = false
+}
+
+priv fn Pruned.grow(mut t: Pruned, plan: Pyramid, level: u64, tile: Tile, dir: geom.Point) -> u64 {
+    let index = t.nodes.len()
+    t.nodes.push(PruneNode { level, start: 0, count: 0 })
+    if level == 0 {
+        let start = t.edges.len()
+        for i in 0..plan.bottom.len() {
+            let op = plan.bottom[i]
+            if tile.disjoint_rect(op.placed) { continue }
+            let below = tile.through(op.inv)
+            let bounds = plan.leaves[op.leaf].content_bounds
+            if below.disjoint_rect(bounds) { continue }
+            t.edges.push(PruneChild {
+                op: i, inside: tile.inside_rect(op.placed), child_inside: below.inside_rect(bounds), child: 0, dir: op.inv.apply_vector(dir)
+            })
+        }
+        t.nodes[index] = PruneNode { level, start, count: t.edges.len() - start }
+        return index
+    }
+    let kept: Vec<PruneChild> = Vec.new()
+    for i in 0..plan.template.len() {
+        let op = plan.template[i]
+        if op.state.alpha <= 0.0f32 || tile.disjoint_rect(op.placed) { continue }
+        let below = tile.through(op.inv)
+        if below.disjoint_rect(plan.base_bbox) { continue }
+        let child_dir = op.inv.apply_vector(dir)
+        let child = t.grow(plan, level - 1, below, child_dir)
+        if t.nodes[child].count == 0 { continue }
+        kept.push(PruneChild {
+            op: i, inside: tile.inside_rect(op.placed), child_inside: below.inside_rect(plan.base_bbox), child, dir: child_dir
+        })
+    }
+    let start = t.edges.len()
+    for i in 0..kept.len() { t.edges.push(kept[i]) }
+    t.nodes[index] = PruneNode { level, start, count: kept.len() }
+    index
+}
+
+/// Construye el árbol podado; `root` dice si queda algo.
+fn Pruned.build(mut t: Pruned, plan: Pyramid, prefix: Prefix, tile: Tile, root_dir: geom.Point) {
+    t.clear()
+    if prefix.empty { return }
+    let dir = root_dir
+    t.dirs.push(dir)
+    for level in 0..prefix.depth {
+        dir = plan.template[prefix.path[level].to_u64()].inv.apply_vector(dir)
+        t.dirs.push(dir)
+    }
+    let top = t.grow(plan, plan.template_count - prefix.depth, tile, dir)
+    t.root = t.nodes[top].count != 0
+}
+
+/// Si la plantilla y la base caben en el árbol podado.
+priv fn prunable(plan: Pyramid) -> bool { plan.template.len() <= MAX_PRUNE_BRANCH && plan.bottom.len() <= 255 }
+
+/// Decide si la poda por píxel compensa: en hojas subpíxel el árbol podado crece mucho más de lo que ahorra y conviene el
+/// recorrido directo.
+priv fn choose_pruning(plan: Pyramid, width: u64, height: u64) -> bool {
+    if !prunable(plan) { return false }
+    let root_dir = plan.root_inv.apply_vector(plan.device_to_root.apply_vector(geom.Point.new(1.0, 0.0)))
+    let probes: [(u64, u64); 4] = [(0, 0), (width / 2, height / 2), (width - 1, height - 1), (width / 3, height / 3)]
+    let tree = Pruned.new()
+    for i in 0..4u64 {
+        let (col, row) = probes[i]
+        let (prefix, tile) = pixel_prefix(plan, col, row)
+        tree.build(plan, prefix, tile, root_dir)
+        if tree.nodes.len() > 256 { return false }
+    }
+    true
+}
+
+/// De dónde sale el color de un sombreado al evaluar un punto.
+@derive(Copy, Eq) priv enum Tint {
+    /// De la función, en el momento.
+    Direct
+    /// Solo se apunta: se evalúan todos juntos después.
+    Collect
+    /// De los ya evaluados, en el mismo orden en que se apuntaron.
+    Replay
+}
+
+/// Memoria de trabajo de una consulta puntual, una por hilo.
+pub struct Walk {
+    geom: exact.Scratch
+    ranges: Vec<exact.Span>
+    stack: Vec<function.Value>
+    tint: Tint
+    points: Vec<Vec<geom.Point>>
+    colors: Vec<Vec<Option<[f32; 3]>>>
+    used: Vec<u64>
+}
+
+pub fn Walk.new(shadings: u64) -> Walk {
+    let points: Vec<Vec<geom.Point>> = Vec.with_capacity(shadings)
+    let colors: Vec<Vec<Option<[f32; 3]>>> = Vec.with_capacity(shadings)
+    for _i in 0..shadings {
+        points.push(Vec.new())
+        colors.push(Vec.new())
+    }
+    Walk {
+        geom: exact.Scratch.new(), ranges: Vec.new(), stack: std.Vec.filled(256, function.Value.Int(0)), tint: .Direct, points, colors
+        used: std.Vec.filled(shadings, 0u64)
+    }
+}
+
+/// `t.clamp(0.0, 1.0)`: un NaN pasa tal cual.
+@inline(always) fn unit_real(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+/// Luminosidad de la máscara en la muestra.
+fn mask_value(masks: [MaskDef], use: MaskUse, run: Ray) -> f32 needs { libm.Libm } {
+    let there = run.through(use.inv)
+    let def = masks[use.mask]
+    if def.bbox is .Some(bbox) { if !rect_contains(bbox, there.point()) { return 0.0f32 } }
+    let q = there.through(def.to_domain).point()
+    let dx = q.x - def.cx
+    let dy = q.y - def.cy
+    let t = unit_real((dx * dx + dy * dy).sqrt() * def.inv_r1)
+    let power = if def.n == 1.5 { t * t.sqrt() } else { libm.Libm.pow(t, def.n) }
+    unit_real(unit_real(1.0 - power) * def.alpha.to_f64()).to_f32()
+}
+
+@inline(always)
+fn state_alpha(state: CompiledState, run: Ray, masks: [MaskDef]) -> f32 needs { libm.Libm } {
+    let mask = if state.mask is .Some(m) { mask_value(masks, m, run) } else { 1.0f32 }
+    unit(state.alpha * mask)
+}
+
+@inline
+priv fn Walk.on_stroke(mut w: Walk, shape: exact.StrokeRef, run: Ray) -> bool {
+    let t: [f64; 1] = [run.t]
+    shape.point_covered(exact.Run { origin: run.origin, dir: run.dir, t: t[0..1] }, mut w.geom, mut w.ranges)
+}
+
+@inline
+priv fn in_clips(clips: [ClipData], run: Ray) -> bool {
+    for clip in clips { if clip.fast.len() == 0 || !clip.fast[0].contains(run.moved(clip.inv).point(), clip.rule) { return false } }
+    true
+}
+
+/// Pone el color del sombreado en `domain` sobre `out`.
+priv fn Walk.shade(mut w: Walk, j: PointJob, eval: ShadeEval, domain: geom.Point, state: CompiledState, alpha: f32, out: [f32; 4]) -> [f32; 4]
+    needs { libm.Libm }
+{
+    let at = eval.shading
+    if w.tint == .Direct || j.batches[at] is .None {
+        let n = w.stack.len()
+        let .Some(color) = j.s.shadings[at].color_on(mut w.stack.slice_mut(0, n), domain) else { return out }
+        return composite(out, color, alpha, state.blend)
+    }
+    if w.tint == .Collect {
+        w.points[at].push(domain)
+        return out
+    }
+    let k = w.used[at]
+    w.used[at] = k + 1
+    if w.colors[at][k] is .Some(color) { composite(out, color, alpha, state.blend) } else { out }
+}
+
+/// Las operaciones de una hoja en un punto de su espacio, sobre `base`.
+priv fn Walk.leaf_ops(mut w: Walk, j: PointJob, leaf: LeafModel, run: Ray, base: [f32; 4]) -> [f32; 4] needs { libm.Libm } {
+    let out = base
+    let at = run.point()
+    let masks = j.plan[0].masks
+    for i in 0..leaf.ops.len() {
+        let op = leaf.ops[i]
+        let state = op.state
+        if state.alpha <= 0.0f32 { continue }
+        if op.bounds is .Some(bounds) { if !rect_contains(bounds, at) { continue } }
+        if !in_clips(state.clips, run) { continue }
+        let alpha = state_alpha(state, run, masks)
+        if alpha <= 0.0f32 { continue }
+        match op.kind {
+            .Fill { fast, inv, rule, color } => {
+                if fast[0].contains(run.moved(inv).point(), rule) { out = composite(out, color, alpha, state.blend) }
+            }
+            .Stroke { shape, inv, color } => {
+                if w.on_stroke(shape[0], run.moved(inv)) { out = composite(out, color, alpha, state.blend) }
+            }
+            .Shade(eval) => {
+                if eval.bbox is .Some(bbox) { if !rect_contains(bbox, run.moved(eval.to_shade).point()) { continue } }
+                out = w.shade(j, eval, run.moved(eval.to_domain).point(), state, alpha, out)
+            }
+            .Glyphs { .. } => {}
+        }
+    }
+    out
+}
+
+/// Evalúa el nodo base (las hojas colocadas) en una muestra de su espacio.
+priv fn Walk.bottom(mut w: Walk, j: PointJob, run: Ray) -> [f32; 4] needs { libm.Libm } {
+    let plan = j.plan[0]
+    let p = run.point()
+    let out: [f32; 4] = [0.0f32; 4]
+    for i in 0..plan.bottom.len() {
+        let op = plan.bottom[i]
+        if !rect_contains(op.placed, p) { continue }
+        let below = run.through(op.inv)
+        let leaf = plan.leaves[op.leaf]
+        if !rect_contains(leaf.content_bounds, below.point()) { continue }
+        out = w.leaf_ops(j, leaf, below, out)
+    }
+    out
+}
+
+/// Evalúa el nodo base en un punto suelto de su espacio.
+pub fn Walk.base_point(mut w: Walk, j: PointJob, p: geom.Point) -> [f32; 4] needs { libm.Libm } {
+    w.bottom(j, Ray { origin: p, dir: geom.Point.new(1.0, 0.0), t: 0.0 })
+}
+
+/// El nodo de `level` sin podar.
+priv fn Walk.whole_node(mut w: Walk, j: PointJob, level: u64, run: Ray) -> [f32; 4] needs { libm.Libm } {
+    if level == 0 { return w.bottom(j, run) }
+    let plan = j.plan[0]
+    let p = run.point()
+    let out: [f32; 4] = [0.0f32; 4]
+    for i in 0..plan.template.len() {
+        let op = plan.template[i]
+        if op.state.alpha <= 0.0f32 || !rect_contains(op.placed, p) { continue }
+        let below = run.through(op.inv)
+        if !rect_contains(plan.base_bbox, below.point()) { continue }
+        let child = w.whole_node(j, level - 1, below)
+        if child[3] <= 0.0f32 { continue }
+        let alpha = child[3] * state_alpha(op.state, run, plan.masks)
+        if alpha > 0.0f32 { out = composite(out, [child[0], child[1], child[2]], alpha, op.state.blend) }
+    }
+    out
+}
+
+/// El nodo `at` del árbol podado.
+priv fn Walk.pruned_node(mut w: Walk, j: PointJob, tree: Pruned, at: u64, run: Ray) -> [f32; 4] needs { libm.Libm } {
+    let plan = j.plan[0]
+    let node = tree.nodes[at]
+    let p = run.point()
+    let out: [f32; 4] = [0.0f32; 4]
+    for e in node.start..node.start + node.count {
+        let entry = tree.edges[e]
+        if node.level == 0 {
+            let op = plan.bottom[entry.op]
+            if !entry.inside && !rect_contains(op.placed, p) { continue }
+            let below = Ray { origin: op.inv.apply(run.origin), dir: entry.dir, t: run.t }
+            let leaf = plan.leaves[op.leaf]
+            if !entry.child_inside && !rect_contains(leaf.content_bounds, below.point()) { continue }
+            out = w.leaf_ops(j, leaf, below, out)
+            continue
+        }
+        let op = plan.template[entry.op]
+        if !entry.inside && !rect_contains(op.placed, p) { continue }
+        let below = Ray { origin: op.inv.apply(run.origin), dir: entry.dir, t: run.t }
+        if !entry.child_inside && !rect_contains(plan.base_bbox, below.point()) { continue }
+        let child = w.pruned_node(j, tree, entry.child, below)
+        if child[3] <= 0.0f32 { continue }
+        let alpha = child[3] * state_alpha(op.state, run, plan.masks)
+        if alpha > 0.0f32 { out = composite(out, [child[0], child[1], child[2]], alpha, op.state.blend) }
+    }
+    out
+}
+
+/// La cadena en una muestra de la página, sobre `canvas`: baja por el prefijo y evalúa lo que queda, podado o no.
+priv fn Walk.chain(mut w: Walk, j: PointJob, page: Ray, prefix: Prefix, tree: Pruned, canvas: [f32; 4]) -> [f32; 4] needs { libm.Libm } {
+    if prefix.empty { return canvas }
+    let plan = j.plan[0]
+    let run = page.through(plan.root_inv)
+    if prefix.check_top && !rect_contains(plan.base_bbox, run.point()) { return canvas }
+    let factors: [[f32; 2]; 64] = [[0.0f32; 2]; 64]
+    for level in 0..prefix.depth {
+        let op = plan.template[prefix.path[level].to_u64()]
+        if op.state.alpha <= 0.0f32 { return canvas }
+        factors[level] = [op.state.alpha, if op.state.mask is .Some(m) { mask_value(plan.masks, m, run) } else { 1.0f32 }]
+        run = run.through(op.inv)
+    }
+    if j.prune && !tree.root { return canvas }
+    let sample = if j.prune { w.pruned_node(j, tree, 0, run) } else { w.whole_node(j, plan.template_count - prefix.depth, run) }
+    let left = prefix.depth
+    while left > 0 {
+        left -= 1
+        sample[3] = unit((sample[3] * factors[left][0]) * factors[left][1])
+        if sample[3] <= 0.0f32 { return canvas }
+    }
+    if sample[3] > 0.0f32 { composite(canvas, [sample[0], sample[1], sample[2]], sample[3], .Normal) } else { canvas }
+}
+
+/// Una operación de la raíz en una muestra de la página.
+pub fn Walk.root_op(mut w: Walk, j: PointJob, op: InkOp, page: Ray, canvas: [f32; 4]) -> [f32; 4] needs { libm.Libm } {
+    let state = op.state
+    if state.alpha <= 0.0f32 { return canvas }
+    if op.kind is .Glyphs { bbox, .. } { if bbox is .Some(b) { if !rect_contains(b, page.point()) { return canvas } } }
+    if !in_clips(state.clips, page) { return canvas }
+    let alpha = state_alpha(state, page, j.plan[0].masks)
+    if alpha <= 0.0f32 { return canvas }
+    let out = canvas
+    match op.kind {
+        .Glyphs { shapes, color, .. } => {
+            for i in 0..shapes.len() {
+                let glyph = shapes[i]
+                let q = page.moved(glyph.inv).point()
+                if glyph.bbox is .Some(b) { if !rect_contains(b, q) { continue } }
+                if glyph.fast[0].contains(q, .NonZero) { out = composite(out, color, alpha, state.blend) }
+            }
+        }
+        .Fill { fast, inv, rule, color } => {
+            if fast[0].contains(page.moved(inv).point(), rule) { out = composite(out, color, alpha, state.blend) }
+        }
+        .Stroke { shape, inv, color } => {
+            if w.on_stroke(shape[0], page.moved(inv)) { out = composite(out, color, alpha, state.blend) }
+        }
+        .Shade(eval) => {
+            let p = page.point()
+            if eval.bbox is .Some(bbox) { if !rect_contains(bbox, eval.to_shade.apply(p)) { return canvas } }
+            out = w.shade(j, eval, eval.to_domain.apply(p), state, alpha, out)
+        }
+    }
+    out
+}
+
+/// La página entera en una muestra.
+priv fn Walk.sample(mut w: Walk, j: PointJob, page: Ray, prefix: Prefix, tree: Pruned) -> [f32; 4] needs { libm.Libm } {
+    let plan = j.plan[0]
+    let canvas: [f32; 4] = [0.0f32; 4]
+    for i in 0..plan.root_before.len() { canvas = w.root_op(j, plan.root_before[i], page, canvas) }
+    canvas = w.chain(j, page, prefix, tree, canvas)
+    for i in 0..plan.root_after.len() { canvas = w.root_op(j, plan.root_after[i], page, canvas) }
+    w.ranges.truncate(0)
+    canvas
+}
+
+@inline
+fn accumulate(sums: [f64; 3], sample: [f32; 4]) -> [f64; 3] {
+    let alpha = unit(sample[3])
+    let out = sums
+    for ch in 0..3u64 { out[ch] += unit(unit(sample[ch]) * alpha + (1.0f32 - alpha)).to_f64() * 255.0 }
+    out
+}
+
+/// `(valor * inv).round().clamp(0.0, 255.0) as u8`.
+@inline
+fn mean_byte(sum: f64, inv: f64) -> u8 {
+    let v = (sum * inv).round()
+    (if v < 0.0 { 0.0 } else if v > 255.0 { 255.0 } else { v }).to_u8()
+}
+
+fn PointJob.put(j: PointJob, row: u64, col: u64, sums: [f64; 3]) needs { std.Unsafe } {
+    let inv = 1.0 / POINT_SAMPLES.to_f64()
+    for ch in 0..3u64 { j.out.write_at((row * j.width + col) * 3 + ch, mean_byte(sums[ch], inv)) }
+}
+
+/// Dónde caen las muestras de una fila: el origen de cada una en la página y su parte de la columna.
+struct Spread { origins: Vec<geom.Point>, radicals: Vec<f64> }
+
+fn PointJob.spread(j: PointJob, row: u64) -> Spread {
+    let n = POINT_SAMPLES.to_f64()
+    let ry = row_shift(row)
+    let out = Spread { origins: Vec.new(), radicals: Vec.new() }
+    for k in 0..POINT_SAMPLES {
+        let y = row.to_f64() + fractional((k.to_f64() + 0.5) / n + ry)
+        out.origins.push(j.plan[0].device_to_root.apply(geom.Point.new(0.0, y)))
+        out.radicals.push(k.reverse_bits().to_f64() / 4294967296.0)
+    }
+    out
+}
+
+/// Píxeles que se apuntan antes de evaluar sus sombreados juntos.
+priv const CHUNK_PIXELS: u64 = 128
+
+/// Las muestras de los píxeles `from..to` de la fila; con `sum`, deja sus bytes.
+priv fn PointJob.pixels(j: PointJob, row: u64, from: u64, to: u64, places: Spread, mut tree: Pruned, mut w: Walk, sum: bool) needs { std.Unsafe, libm.Libm } {
+    let plan = j.plan[0]
+    let page_dir = plan.device_to_root.apply_vector(geom.Point.new(1.0, 0.0))
+    let root_dir = plan.root_inv.apply_vector(page_dir)
+    for col in from..to {
+        let (prefix, tile) = pixel_prefix(plan, col, row)
+        if j.prune { tree.build(plan, prefix, tile, root_dir) }
+        let shift = column_shift(row, col)
+        let sums: [f64; 3] = [0.0; 3]
+        for k in 0..places.origins.len() {
+            let page = Ray { origin: places.origins[k], dir: page_dir, t: col.to_f64() + fractional(places.radicals[k] + shift) }
+            sums = accumulate(sums, w.sample(j, page, prefix, tree))
+        }
+        if sum { j.put(row, col, sums) }
+    }
+}
+
+/// Una fila píxel a píxel. Con poda, los sombreados de cada tanda se evalúan juntos: una pasada los apunta y otra pinta.
+priv fn PointJob.plain_row(j: PointJob, row: u64, mut tree: Pruned, mut w: Walk) needs { std.Unsafe, mem.Mem, libm.Libm } {
+    let places = j.spread(row)
+    if !j.prune {
+        w.tint = .Direct
+        j.pixels(row, 0, j.width, places, mut tree, mut w, true)
+        return
+    }
+    let from: u64 = 0
+    while from < j.width {
+        let to = std.num.min(from + CHUNK_PIXELS, j.width)
+        for i in 0..w.points.len() {
+            w.points[i].truncate(0)
+            w.colors[i].truncate(0)
+            w.used[i] = 0
+        }
+        w.tint = .Collect
+        j.pixels(row, from, to, places, mut tree, mut w, false)
+        for i in 0..w.points.len() {
+            let n = w.points[i].len()
+            if n == 0 { continue }
+            for _k in 0..n { w.colors[i].push(.None) }
+            if j.batches[i] is .Some(b) { j.s.shadings[i].colors_at(b, w.points[i].view_of(), mut w.colors[i].slice_mut(0, n)) }
+        }
+        w.tint = .Replay
+        j.pixels(row, from, to, places, mut tree, mut w, true)
+        from = to
+    }
+}
+
+/// Dibuja filas de la página mientras queden.
+pub fn PointJob.work(j: PointJob, t: par.Task) needs { std.Unsafe, mem.Mem, libm.Libm } {
+    let w = Walk.new(j.s.shadings.len())
+    let tree = Pruned.new()
+    while t.next() is .Some(row) {
+        if !(j.prune && j.tiled_row(row)) { j.plain_row(row, mut tree, mut w) }
+    }
+}
+
+/// Las funciones de los sombreados, con seno y coseno vectoriales.
+priv fn fast_batches(a: mem.Arena, s: scene.Scene) -> [Option<batch.BatchFunction>] from {} needs { mem.Mem, libm.Libm } {
+    let out: mem.List<Option<batch.BatchFunction>> = mem.List.new()
+    for sh in s.shadings {
+        match sh.kind {
+            .FunctionBased { function, .. } => out.push(a, .Some(batch.BatchFunction.fast(a, function[0])))
+            .Axial { function, .. } => out.push(a, .Some(batch.BatchFunction.fast(a, function[0])))
+            .Radial { function, .. } => out.push(a, .Some(batch.BatchFunction.fast(a, function[0])))
+            .LatticeMesh { .. } => out.push(a, .None)
+        }
+    }
+    out.view(a)
+}
+
+/// Dibuja la página entera con el estimador puntual.
+pub fn Pyramid.render_points(p: Pyramid, crew: Crew, a: mem.Arena, s: scene.Scene, view: surface.View) -> surface.Image needs { Render } fails { error.Error } {
+    let width = view.width.to_u64()
+    let height = view.height.to_u64()
+    let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
+    let job = PointJob {
+        a, s, plan: a.one(p), width, prune: choose_pruning(p, width, height), batches: fast_batches(a, s)
+        out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of()))
+    }
+    crew.each(height, .Points(job))
+    surface.Image.new(view.width, view.height, move rgb)?
+}

@@ -1,0 +1,561 @@
+/// Fuentes sin incrustar (ISO 32000, 9.6.2.2 y 9.6.6): las 14 estándar y las demás se sustituyen por LiberationSans, o
+/// por un recorte de LiberationSerif si tienen remates, con negrita y cursiva sintéticas y el glifo ajustado a su
+/// anchura. Courier y Symbol se dibujan con el diseño de LiberationSans y sus propios avances.
+///
+/// Portado de `src/fonts/standard.rs`, sin lo que toca el documento o `PdfFont`. Falta `standard::load`, que es de la
+/// pieza `pdf-fonts` y tiene que hacer, en este orden:
+///
+/// 1. Leer `BaseFont` y `FontDescriptor` y llamar a `Face.classify` (la clausura lee un número del descriptor, 0 si no
+///    está).
+/// 2. Ocupar una plaza de `MAX_SUBSTITUTES` del documento. En Rust la libera el `Drop` de la fuente; el error es
+///    `Unsupported("demasiadas fuentes sin incrustar")`.
+/// 3. Leer `/Encoding` (`load_encoding`, que construye un `Encoding`) y `/Widths` (`Declared`).
+/// 4. `Substitute.prepare`, con una clausura que dé el ancho declarado de cada código.
+/// 5. Envolver en `PdfFont` (`Mapping::Simple` con `glyph` y `advance` de cada código) y ponerle el nombre.
+///
+/// Al pintar, lo que `Substitute.missing` señala lo dibujan `system::picture` (si `pictures`) o `fallback::character`.
+///
+/// Las clausuras pueden fallar (leer el documento puede); si las dos no fallan, sobran sus `?`.
+///
+/// ```
+/// let fonts = font.StandardFonts.load(a)?
+/// let face = font.Face.classify(b"Times-Bold", { key => descriptor_number(key)? })?
+/// let sub = font.Substitute.prepare(a, fonts, face, font.Encoding.none(a), { code => declared_width(code)? })?
+/// if sub.missing(65) is .None { let path = sub.outline(65)? }
+/// ```
+namespace font
+
+priv const FIXED_PITCH: i64 = 1
+priv const SERIF: i64 = 2
+priv const SYMBOLIC: i64 = 4
+priv const ITALIC: i64 = 64
+/// Avance de Courier en todos sus glifos.
+priv const COURIER_WIDTH: f64 = 0.6
+/// Fuentes sustituidas vivas por documento como máximo (unos 12 KiB cada una).
+pub const MAX_SUBSTITUTES: u64 = 4096
+/// Avance de un glifo que solo está en las fuentes del sistema, sin `/Widths`.
+priv const MISSING_WIDTH: f64 = 0.5
+/// Cuánto puede estrecharse y ensancharse un glifo (`fallback::SQUEEZE`).
+pub const SQUEEZE_MIN: f64 = 0.3
+pub const SQUEEZE_MAX: f64 = 1.2
+
+/// Las fuentes de dibujos que solo están en el sistema (`system::Pictures`).
+@derive(Copy, Eq, Show) pub enum Pictures {
+    Wingdings
+    Wingdings2
+    Wingdings3
+    Webdings
+}
+
+/// La clase de una fuente que falta.
+@derive(Copy, Eq, Show) pub enum Family {
+    Text
+    Courier
+    /// Simbólica y desconocida: su codificación base no se sabe.
+    Symbolic
+    /// De dibujos y desconocida: ninguna codificación de texto le vale.
+    Marks
+    Symbol
+    Dingbats
+    /// Wingdings y Webdings: solo están en el sistema.
+    Pictures(Pictures)
+}
+
+/// Anchos sin `/Widths`, si no son los de la fuente incluida.
+@derive(Copy, Eq, Show) pub enum LatinWidths {
+    None
+    TimesRoman
+    TimesBold
+    TimesItalic
+    TimesBoldItalic
+    HelveticaBold
+}
+
+@derive(Copy, Eq, Show) pub struct Face {
+    pub family: Family
+    pub bold: bool
+    pub italic: bool
+    pub serif: bool
+    pub widths: LatinWidths
+}
+
+priv fn latin_widths(family: [u8], bold: bool, italic: bool) -> LatinWidths {
+    if bold && (family == b"helvetica" || family == b"arial" || family == b"arialmt") { return .HelveticaBold }
+    if family == b"times" || family == b"timesroman" || family == b"timesnewroman" || family == b"timesnewromanps"
+        || family == b"timesnewromanpsmt" {
+        return if bold { if italic { .TimesBoldItalic } else { .TimesBold } } else { if italic { .TimesItalic } else { .TimesRoman } }
+    }
+    .None
+}
+
+priv fn contains(text: [u8], part: [u8]) -> bool { std.bytes.find(text, 0, text.len(), part) < text.len() }
+
+priv fn starts(text: [u8], part: [u8]) -> bool { std.bytes.starts_with(text, part) }
+
+/// Dónde acaba `text[..end]` tras quitarle del final todas las repeticiones de `suffix`.
+priv fn trim_end(text: [u8], end: u64, suffix: [u8]) -> u64 {
+    let n = suffix.len()
+    let at = end
+    while at >= n && text[at - n..at] == suffix { at -= n }
+    at
+}
+
+/// La clase de fuente que falta, por su nombre y sus marcas.
+priv fn family_of(name: [u8], stem: [u8], flags: i64) -> Family {
+    let bare: Vec<u8> = Vec.with_capacity(stem.len())
+    for b in stem { if b != ' ' { bare.push(b) } }
+    let joined: Vec<u8> = Vec.with_capacity(name.len())
+    for b in name { if b != ' ' { joined.push(b) } }
+    // Las variantes de ITC y de otros son la misma fuente.
+    if contains(joined.view_of(), b"zapfdingbats") { return .Dingbats }
+    // Por el nombre exacto: Wingdings 2 y 3 tienen otros signos.
+    let all = bare.view_of()
+    let end = trim_end(all, trim_end(all, all.len(), b"regular"), b"mt")
+    let f = all[0..end]
+    if f == b"symbol" { return .Symbol }
+    if f == b"wingdings" { return .Pictures(.Wingdings) }
+    if f == b"wingdings2" { return .Pictures(.Wingdings2) }
+    if f == b"wingdings3" { return .Pictures(.Wingdings3) }
+    if f == b"webdings" { return .Pictures(.Webdings) }
+    if starts(f, b"courier") { return .Courier }
+    let known = starts(f, b"helvetica") || starts(f, b"arial") || starts(f, b"times")
+    // De una fuente de símbolos desconocida no se adivinan los glifos.
+    if contains(f, b"dings") || contains(f, b"dingbat") || contains(f, b"marlett") { .Marks }
+    else if !known && flags & SYMBOLIC != 0 { .Symbolic }
+    else if !known && flags & FIXED_PITCH != 0 { .Courier }
+    else { .Text }
+}
+
+/// Qué dicen `BaseFont` (vacío si no es un nombre) y `FontDescriptor` sobre la fuente que falta. `number` da un número
+/// del descriptor, 0 si no está; se llama en el mismo orden que en Rust y solo cuando hace falta.
+pub fn Face.classify(base: [u8], number: ([u8]) -> f64 fails E) -> Face fails E {
+    let text = std.text.from_utf8_lossy(base)
+    let units: [u8] = text
+    let lower: Vec<u8> = Vec.with_capacity(units.len())
+    for b in units { lower.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    let whole = lower.view_of()
+    // Prefijo de subconjunto: seis letras y un `+`.
+    let name = if whole.len() > 6 && whole[6] == '+' { whole[7..whole.len()] } else { whole }
+    let flags = number(b"Flags")?.to_i64()
+    let cut: u64 = 0
+    while cut < name.len() && name[cut] != ',' && name[cut] != '-' { cut += 1 }
+    let stem = name[0..cut]
+    let family = family_of(name, stem, flags)
+    let bold = contains(name, b"bold") || contains(name, b"black") || contains(name, b"heavy")
+    let italic = contains(name, b"italic") || contains(name, b"oblique")
+    if !bold { bold = number(b"FontWeight")? >= 600.0 }
+    if !italic { italic = flags & ITALIC != 0 }
+    if !italic { italic = number(b"ItalicAngle")? != 0.0 }
+    // Times y las desconocidas que dicen tener remates.
+    let serif = match family {
+        .Text | .Symbolic | .Marks => starts(stem, b"times") || flags & SERIF != 0 && !starts(stem, b"helvetica") && !starts(stem, b"arial")
+        _ => false
+    }
+    Face { family, bold, italic, serif, widths: latin_widths(stem, bold, italic) }
+}
+
+/// Un código de `/Differences` y el nombre de su glifo.
+@derive(Copy) pub struct Difference { pub code: u8, pub name: [u8] }
+
+/// `/Encoding` de una fuente simple o Type 3 (`load::Encoding`).
+@derive(Copy) pub struct Encoding {
+    /// Si el diccionario de la fuente trae `/Encoding`.
+    pub present: bool
+    pub base: Option<BaseEncoding>
+    pub differences: [Difference]
+}
+
+pub fn Encoding.none(a: mem.Arena) -> Encoding from {} needs { mem.Mem } {
+    Encoding { present: false, base: .None, differences: a.keep(Vec<Difference>.new()) }
+}
+
+/// Nombre que `/Differences` da al código, si da alguno.
+priv fn Encoding.difference(e: Encoding, code: u8) -> Option<u64> {
+    let differences = e.differences
+    let at = differences.len()
+    while at > 0 {
+        at -= 1
+        if differences[at].code == code { return .Some(at) }
+    }
+    .None
+}
+
+/// Nombre que el PDF da al código, si da alguno.
+pub fn Encoding.name(e: Encoding, a: mem.Arena, code: u8) -> Option<[u8]> from {} needs { mem.Mem } {
+    if e.difference(code) is .Some(at) { return .Some(a.hold(e.differences[at].name).get()) }
+    let .Some(base) = e.base else { return .None }
+    let .Some(name) = base.glyph_name(code) else { return .None }
+    let bytes: [u8] = name
+    .Some(a.hold(bytes).get())
+}
+
+/// Las dos fuentes incluidas, ya analizadas. Rust las guarda en `OnceLock`; aquí son un valor.
+/// Las dos fuentes incluidas, ya leídas, en la arena: primero la sin remates. Van en un tramo y no en dos campos porque
+/// Blood 0.0.19 no deja guardar en la arena la copia de una estructura local con tramos.
+@derive(Copy) pub struct StandardFonts { priv all: [TrueTypeFont] }
+
+pub fn StandardFonts.load(a: mem.Arena) -> StandardFonts from {} needs { mem.Mem } fails { error.Error } {
+    let both: Vec<TrueTypeFont> = Vec.with_capacity(2)
+    both.push(TrueTypeFont.parse(a, liberation_sans(a))?)
+    both.push(TrueTypeFont.parse(a, teseo_serif(a))?)
+    StandardFonts { all: a.keep(move both) }
+}
+
+pub fn StandardFonts.sans(f: StandardFonts) -> TrueTypeFont { f.all[0] }
+pub fn StandardFonts.serif(f: StandardFonts) -> TrueTypeFont { f.all[1] }
+
+priv fn glyph_for_unicode(font: TrueTypeFont, unicode: u32) -> Option<u16> {
+    let .Some(map) = font.cmaps.unicode else { return .None }
+    map.get(unicode)
+}
+
+/// Unicode de un nombre de glifo: de la lista o, si no está, el que le da la fuente incluida, que trae los nombres que
+/// el recorte con remates no lleva.
+priv fn unicode_of(fonts: StandardFonts, name: [u8]) -> Option<u32> {
+    if name_to_unicode(name) is .Some(u) { return .Some(u) }
+    let sans = fonts.sans()
+    let .Some(gid) = sans.post_names.get(name) else { return .None }
+    let .Some(map) = sans.cmaps.unicode else { return .None }
+    // Las entradas van por código: la primera es la menor.
+    for e in map.entries { if e.gid == gid { return .Some(e.code) } }
+    .None
+}
+
+priv fn glyph_for_name(fonts: StandardFonts, font: TrueTypeFont, name: [u8]) -> Option<u16> {
+    if unicode_of(fonts, name) is .Some(u) {
+        if glyph_for_unicode(font, u) is .Some(g) { return .Some(g) }
+    }
+    font.post_names.get(name)
+}
+
+/// Glifo de la fuente incluida para un código de StandardEncoding.
+pub fn standard_glyph(fonts: StandardFonts, code: u8) -> Option<u32> {
+    let .Some(name) = BaseEncoding.Standard.glyph_name(code) else { return .None }
+    let bytes: [u8] = name
+    let .Some(g) = glyph_for_name(fonts, fonts.sans(), bytes) else { return .None }
+    .Some(g.to_u32())
+}
+
+/// Contorno y avance de un carácter en la fuente incluida.
+pub struct Character { pub path: scene.PathData, pub advance: f64 }
+
+/// El carácter en la fuente incluida, si lo tiene.
+pub fn character(fonts: StandardFonts, unicode: u32) -> Option<Character> {
+    let font = fonts.sans()
+    let .Some(g) = glyph_for_unicode(font, unicode) else { return .None }
+    let gid = g.to_u64()
+    let good = true
+    let path = scene.PathData { verbs: Vec.new(), points: Vec.new() }
+    try { path = font.outline(gid)? } catch { e => good = false }
+    if !good { return .None }
+    .Some(Character { path, advance: font.advance(gid) })
+}
+
+/// Codificación propia de la fuente Symbol (anexo D.5), en Unicode. Solo los códigos que tienen un carácter Unicode
+/// inequívoco.
+pub fn symbol_unicode(code: u8) -> Option<u32> {
+    if code >= 'A' && code <= 'Z' { return .Some(SYMBOL_UPPER[(code - 'A').to_u64()].to_u32()) }
+    if code >= 'a' && code <= 'z' { return .Some(SYMBOL_LOWER[(code - 'a').to_u64()].to_u32()) }
+    let c: u32 = match code {
+        0x22 => 0x2200
+        0x24 => 0x2203
+        0x27 => 0x220b
+        0x2a => 0x2217
+        0x2d => 0x2212
+        0x40 => 0x2245
+        0x5c => 0x2234
+        0x5e => 0x22a5
+        0x7e => 0x223c
+        0xa3 => 0x2264
+        0xa5 => 0x221e
+        0xac => 0x2190
+        0xad => 0x2191
+        0xae => 0x2192
+        0xaf => 0x2193
+        0xb0 => 0x00b0
+        0xb1 => 0x00b1
+        0xb3 => 0x2265
+        0xb4 => 0x00d7
+        0xb6 => 0x2202
+        0xb7 => 0x2022
+        0xb8 => 0x00f7
+        0xb9 => 0x2260
+        0xbb => 0x2248
+        0xd5 => 0x220f
+        0xd6 => 0x221a
+        0xe5 => 0x2211
+        0xf2 => 0x222b
+        _ => {
+            if code >= 0x20 && code <= 0x3f || code == 0x5b || code == 0x5d || code == 0x5f || code >= 0x7b && code <= 0x7d {
+                code.to_u32()
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some(c)
+}
+
+priv fn latin_width(widths: LatinWidths, at: u64) -> Option<u16> {
+    match widths {
+        .None => .None
+        .TimesRoman => .Some(TIMES_ROMAN[at])
+        .TimesBold => .Some(TIMES_BOLD[at])
+        .TimesItalic => .Some(TIMES_ITALIC[at])
+        .TimesBoldItalic => .Some(TIMES_BOLD_ITALIC[at])
+        .HelveticaBold => .Some(HELVETICA_BOLD[at])
+    }
+}
+
+/// La fila de `NAMES` de un nombre.
+priv fn afm_index(name: [u8]) -> Option<u64> {
+    let low: u64 = 0
+    let high: u64 = 315
+    while low < high {
+        let mid = low + (high - low) / 2
+        let own: [u8] = NAMES[mid]
+        match compare(own, name) {
+            .Less => low = mid + 1
+            .Greater => high = mid
+            .Equal => { return .Some(mid) }
+        }
+    }
+    .None
+}
+
+/// Nombre que el PDF da al código, como texto: si no es UTF-8, vacío. `bytes` recibe el nombre.
+priv fn text_name(encoding: Encoding, code: u8, mut bytes: Vec<u8>) -> bool {
+    bytes.truncate(0)
+    if encoding.difference(code) is .Some(at) {
+        let name = encoding.differences[at].name
+        let good = true
+        try { std.bytes.validate_utf8(name)? } catch { e => good = false }
+        if good { bytes.push_bytes(name) }
+        return true
+    }
+    let .Some(base) = encoding.base else { return false }
+    let .Some(name) = base.glyph_name(code) else { return false }
+    let own: [u8] = name
+    bytes.push_bytes(own)
+    true
+}
+
+/// Avance en em según las métricas estándar, si se conocen.
+pub fn standard_width(face: Face, encoding: Encoding, code: u8) -> Option<f64> {
+    let held: Vec<u8> = Vec.new()
+    let named = text_name(encoding, code, mut held)
+    let name = held.view_of()
+    let width: u16 = 0
+    if face.family is .Symbol {
+        let found: Option<u64> = .None
+        for row in 0..190 {
+            let hit = if named {
+                let own: [u8] = SYMBOL_NAMES[row]
+                own == name
+            } else {
+                SYMBOL_CODES[row] == code.to_i16()
+            }
+            if hit { found = .Some(row); break }
+        }
+        let .Some(row) = found else { return .None }
+        width = SYMBOL_WIDTHS[row]
+    } else if face.family is .Dingbats {
+        let found = if named { dingbat_index(.Some(name), code) } else { dingbat_index(.None, code) }
+        if found is .Some(row) {
+            width = DINGBATS_WIDTHS[row]
+        } else {
+            let w = DINGBAT_CODE_WIDTHS[code.to_u64()]
+            if !(w > 0 && !named) { return .None }
+            width = w
+        }
+    } else {
+        if !named { return .None }
+        let .Some(at) = afm_index(name) else { return .None }
+        let .Some(w) = latin_width(face.widths, at) else { return .None }
+        width = w
+    }
+    .Some(width.to_f64() / 1000.0)
+}
+
+/// Lo que pide un código.
+@derive(Copy, Eq, Show) pub enum Wanted {
+    Nothing
+    /// Un carácter que la fuente incluida no tiene (0: no se sabe cuál).
+    Missing(u32)
+    Glyph(u16)
+    /// Una figura de ZapfDingbats, por su fila en `DINGBATS_NAMES`.
+    Dingbat(u64)
+}
+
+priv fn found_or(gid: Option<u16>, unicode: Option<u32>) -> Wanted {
+    match gid {
+        .Some(g) => .Glyph(g)
+        .None => .Missing(unicode.unwrap_or(0))
+    }
+}
+
+priv fn wanted_of(fonts: StandardFonts, font: TrueTypeFont, family: Family, encoding: Encoding, code: u8) -> Wanted {
+    if encoding.difference(code) is .Some(at) {
+        if encoding.differences[at].name == b".notdef" { return .Nothing }
+    } else if encoding.base is .Some(base) {
+        if base.glyph_name(code) is .Some(n) {
+            let own: [u8] = n
+            if own == b".notdef" { return .Nothing }
+        }
+    }
+    let held: Vec<u8> = Vec.new()
+    let named = text_name(encoding, code, mut held)
+    let name = held.view_of()
+    if family is .Dingbats {
+        let row = if named { dingbat_index(.Some(name), code) } else { dingbat_index(.None, code) }
+        return match row {
+            .Some(r) => .Dingbat(r)
+            .None => .Missing(dingbat_unicode(code).unwrap_or(0))
+        }
+    }
+    if family is .Pictures(_) { return .Missing(0) }
+    if named { return found_or(glyph_for_name(fonts, font, name), unicode_of(fonts, name)) }
+    if family is .Symbol {
+        let unicode = symbol_unicode(code)
+        let gid: Option<u16> = if unicode is .Some(u) { glyph_for_unicode(font, u) } else { .None }
+        return found_or(gid, unicode)
+    }
+    if family is .Symbolic || family is .Marks { .Missing(0) } else { .Nothing }
+}
+
+/// Cómo se pinta un código: glifo de la fuente incluida, estrechado y movido.
+@derive(Copy) pub struct Cell {
+    pub wanted: Wanted
+    pub scale: f64
+    pub shift: f64
+    pub width: f64
+}
+
+/// Programa de una fuente sustituida: sus glifos son los códigos.
+@derive(Copy) pub struct Substitute {
+    /// La fuente incluida de la que salen los glifos: un solo elemento.
+    priv font: [TrueTypeFont]
+    priv cells: [Cell]
+    pub bold: bool
+    pub italic: bool
+    pub pictures: Option<Pictures>
+}
+
+/// `centred`: el glifo va en medio de su celda. Si no, su origen se queda en el punto de texto, aunque la anchura pida
+/// más de lo que se puede estirar.
+priv fn cell_of(font: TrueTypeFont, wanted: Wanted, declared: Option<f64>, centred: bool) -> Cell {
+    let natural: f64 = match wanted {
+        .Glyph(gid) => font.advance(gid.to_u64())
+        .Dingbat(row) => dingbat_advance(row)
+        _ => 0.0
+    }
+    let missing = wanted is .Missing(_)
+    let width = declared.unwrap_or(if missing { MISSING_WIDTH } else { natural })
+    let scale: f64 = 1.0
+    if natural > 0.0 && width > 0.0 {
+        scale = width / natural
+        if scale < SQUEEZE_MIN { scale = SQUEEZE_MIN }
+        if scale > SQUEEZE_MAX { scale = SQUEEZE_MAX }
+    }
+    let shift = if centred && natural > 0.0 { (width - natural * scale) / 2.0 } else { 0.0 }
+    Cell { wanted, scale, shift, width }
+}
+
+/// Las celdas de los 256 códigos. `declared` da el ancho de `/Widths` (en em) de un código, o `.None` si la fuente no
+/// trae `/Widths`; se llama una vez por código y en orden.
+pub fn Substitute.prepare(a: mem.Arena, fonts: StandardFonts, face: Face, encoding: Encoding, declared: (u8) -> Option<f64> fails E)
+    -> Substitute from {} needs { mem.Mem } fails E
+{
+    let at: u64 = if face.serif { 1 } else { 0 }
+    let chosen = a.hold(fonts.all[at..at + 1]).get()
+    let font = chosen[0]
+    let base = encoding.base
+    if face.family is .Symbol || face.family is .Dingbats || face.family is .Pictures(_) || face.family is .Marks {
+        // Su codificación es la suya; una de texto no les dice nada.
+        base = .None
+    } else if base is .None && !(face.family is .Symbolic) {
+        // Una simbólica desconocida no dice qué es cada código: mejor el hueco.
+        base = .Some(.Standard)
+    }
+    let encoding = Encoding { base, ..encoding }
+    let courier = face.family is .Courier
+    let cells: Vec<Cell> = Vec.with_capacity(256)
+    for i in 0..256 {
+        let code = i.to_u8()
+        let wanted = wanted_of(fonts, font, face.family, encoding, code)
+        let width: Option<f64> = declared(code)?
+        if width is .None {
+            if courier {
+                width = .Some(COURIER_WIDTH)
+            } else if notdef(encoding, code) {
+                // `.notdef` no se pinta pero avanza como el espacio.
+                if standard_width(face, encoding, ' ') is .Some(w) {
+                    width = .Some(w)
+                } else {
+                    let space: u16 = if glyph_for_name(fonts, font, b"space") is .Some(g) { g } else { 0 }
+                    width = .Some(font.advance(space.to_u64()))
+                }
+            } else {
+                width = standard_width(face, encoding, code)
+            }
+        }
+        // Courier en su celda de 600: las letras estrechas van en medio.
+        let centred = courier && width is .Some(w) && w == COURIER_WIDTH
+        cells.push(cell_of(font, wanted, width, centred))
+    }
+    let pictures: Option<Pictures> = if face.family is .Pictures(p) { .Some(p) } else { .None }
+    Substitute { font: chosen, cells: a.keep(move cells), bold: face.bold, italic: face.italic, pictures }
+}
+
+/// Si el código se llama `.notdef`.
+priv fn notdef(encoding: Encoding, code: u8) -> bool {
+    if encoding.difference(code) is .Some(at) { return encoding.differences[at].name == b".notdef" }
+    let .Some(base) = encoding.base else { return false }
+    let .Some(name) = base.glyph_name(code) else { return false }
+    let own: [u8] = name
+    own == b".notdef"
+}
+
+pub fn Substitute.advance(s: Substitute, code: u64) -> f64 {
+    if code < s.cells.len() { s.cells[code].width } else { 0.0 }
+}
+
+/// El glifo de un código en la tabla de la fuente: el propio código, o nada si no se pinta.
+pub fn Substitute.glyph(s: Substitute, code: u64) -> Option<u32> {
+    if code >= s.cells.len() || s.cells[code].wanted is .Nothing { return .None }
+    .Some(code.to_u32())
+}
+
+pub fn Substitute.cell(s: Substitute, code: u64) -> Option<Cell> {
+    if code < s.cells.len() { .Some(s.cells[code]) } else { .None }
+}
+
+/// Si el código pide algo que la fuente incluida no tiene.
+pub fn Substitute.is_missing(s: Substitute, code: u64) -> bool {
+    code < s.cells.len() && s.cells[code].wanted is .Missing(_)
+}
+
+/// Lo que hay que buscar fuera de la fuente incluida: el carácter (0: no se sabe) y la anchura pedida.
+pub struct Missing { pub unicode: u32, pub width: f64 }
+
+pub fn Substitute.missing(s: Substitute, code: u64) -> Option<Missing> {
+    if code >= s.cells.len() { return .None }
+    let cell = s.cells[code]
+    if cell.wanted is .Missing(unicode) { return .Some(Missing { unicode, width: cell.width }) }
+    .None
+}
+
+/// El contorno de un código. Lo que `missing` señala sale vacío: lo dibuja quien tiene las fuentes del sistema.
+pub fn Substitute.outline(s: Substitute, code: u64) -> scene.PathData needs { libm.Libm } fails { error.Error } {
+    if code >= s.cells.len() { fail .Invalid("código fuera de rango") }
+    let cell = s.cells[code]
+    let path = scene.PathData { verbs: Vec.new(), points: Vec.new() }
+    match cell.wanted {
+        .Glyph(gid) => path = s.font[0].outline(gid.to_u64())?
+        .Dingbat(row) => path = dingbat_outline(row)
+        _ => { return path }
+    }
+    if s.bold { embolden(mut path) }
+    place(mut path, cell.scale, cell.shift, s.italic)
+    path
+}

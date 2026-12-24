@@ -1,0 +1,339 @@
+/// Recortes del camino rápido: cadenas resueltas una vez por banda y cobertura exacta cuando el borde no cae en píxeles
+/// enteros.
+namespace fastr
+
+/// Máscara de recorte de una banda.
+@derive(Copy) pub enum ClipMask {
+    Full
+    Empty
+    /// Rectángulo alineado con los ejes en píxeles enteros.
+    Rect(raster.Region)
+    /// Cobertura por píxel de la banda completa (un búfer de `Bufs`), con sus límites.
+    Mask { bounds: raster.Region, cov: u32 }
+    /// Rectángulo alineado con los ejes con algún borde en medio píxel: la cobertura es el área exacta del rectángulo
+    /// `[x0, y0, x1, y1]` en cada píxel, sin reservar una máscara por píxel.
+    Frac { bounds: raster.Region, rect: [f64; 4] }
+}
+
+/// Cobertura de un píxel `[p, p + 1)` por un tramo `[lo, hi]`.
+@inline
+priv fn overlap_1d(p: i32, lo: f64, hi: f64) -> f64 { unit64(geom.min((p + 1).to_f64(), hi) - geom.max(p.to_f64(), lo)) }
+
+pub fn ClipMask.is_empty(m: ClipMask) -> bool {
+    match m {
+        .Empty => true
+        .Rect(r) => r.is_empty()
+        _ => false
+    }
+}
+
+/// El búfer que usa, o `NO_BUF`.
+pub fn ClipMask.buf(m: ClipMask) -> u32 {
+    match m {
+        .Mask { cov, .. } => cov
+        _ => NO_BUF
+    }
+}
+
+pub fn ClipMask.bounds(m: ClipMask, band: raster.Region) -> Option<raster.Region> {
+    let r = match m {
+        .Full => band
+        .Empty => return .None
+        .Rect(r) => intersect(r, band)
+        .Mask { bounds, .. } => intersect(bounds, band)
+        .Frac { bounds, .. } => intersect(bounds, band)
+    }
+    if r.is_empty() { .None } else { .Some(r) }
+}
+
+@inline(always)
+priv fn inside(r: raster.Region, x: i32, y: i32) -> bool { x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1 }
+
+/// Cobertura del recorte en un píxel. `cov` es la vista de `m.buf()`.
+@inline(always) @overflow(wrap)
+pub fn ClipMask.alpha_at(m: ClipMask, cov: [f32], x: i32, row: i32, top: i32, width: u64) -> f32 {
+    match m {
+        .Full => 1.0f32
+        .Empty => 0.0f32
+        .Rect(r) => if inside(r, x, row) { 1.0f32 } else { 0.0f32 }
+        .Mask { bounds, .. } => if inside(bounds, x, row) { cov[(row - top).to_u64() * width + x.to_u64()] } else { 0.0f32 }
+        .Frac { bounds, rect } => {
+            if !inside(bounds, x, row) { return 0.0f32 }
+            (overlap_1d(x, rect[0], rect[2]) * overlap_1d(row, rect[1], rect[3])).to_f32()
+        }
+    }
+}
+
+/// Cobertura vertical de una fila y columnas sin borde.
+@derive(Copy) pub struct FracRow { pub x0: i32, pub x1: i32, pub cover: f32 }
+
+/// Para el pintado por tramos. `.None` si el recorte no es de tipo `Frac`.
+@inline
+pub fn ClipMask.frac_row(m: ClipMask, row: i32) -> Option<FracRow> {
+    match m {
+        .Frac { bounds, rect } => .Some(FracRow {
+            x0: imax(rect[0].ceil().to_i32(), bounds.x0)
+            x1: imin(rect[2].floor().to_i32(), bounds.x1)
+            cover: overlap_1d(row, rect[1], rect[3]).to_f32()
+        })
+        _ => .None
+    }
+}
+
+/// Traza las aristas de un rectángulo transformado y las recorta a `area`.
+pub fn flatten_rect_edges(r: geom.Rect, m: geom.Matrix, area: raster.Region, mut out: Vec<raster.Line>) {
+    out.truncate(0)
+    let p: [geom.Point; 4] = [
+        m.apply(geom.Point.new(r.x0(), r.y0())), m.apply(geom.Point.new(r.x1(), r.y0())),
+        m.apply(geom.Point.new(r.x1(), r.y1())), m.apply(geom.Point.new(r.x0(), r.y1())),
+    ]
+    for i in 0..4u64 { raster.emit_clipped(p[i], p[(i + 1) & 3], area, mut out) }
+}
+
+priv fn matrix_axis_aligned(m: geom.Matrix) -> bool { (m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0) }
+
+priv fn rect_of_path(s: scene.Scene, id: scene.PathId) -> Option<geom.Rect> {
+    let .Some(path) = s.paths.get(id) else { return .None }
+    let points: [geom.Point; 4] = [geom.Point.new(0.0, 0.0); 4]
+    let count: u64 = 0
+    let moves: u64 = 0
+    let segments = path.segments()
+    while segments.next() is .Some(seg) {
+        let p = match seg {
+            .Move(p) => {
+                moves += 1
+                p
+            }
+            .Line(p) => p
+            .Close => continue
+            .Cubic(_, _, _) => return .None
+        }
+        if count < 4 { points[count] = p }
+        count += 1
+    }
+    if moves != 1 || count != 4 { return .None }
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    for i in 0..4u64 {
+        min_x = geom.min(min_x, points[i].x)
+        max_x = geom.max(max_x, points[i].x)
+        min_y = geom.min(min_y, points[i].y)
+        max_y = geom.max(max_y, points[i].y)
+    }
+    if !(min_x < max_x && min_y < max_y) { return .None }
+    for i in 0..4u64 {
+        let a = points[i]
+        let b = points[(i + 1) & 3]
+        if a.x != b.x && a.y != b.y { return .None }
+    }
+    let xs: [f64; 4] = [min_x, max_x, max_x, min_x]
+    let ys: [f64; 4] = [min_y, min_y, max_y, max_y]
+    for i in 0..4u64 {
+        let found = false
+        for k in 0..4u64 { if points[k].x == xs[i] && points[k].y == ys[i] { found = true } }
+        if !found { return .None }
+    }
+    .Some(geom.Rect.new(min_x, min_y, max_x, max_y))
+}
+
+/// Lados del recorte en el dispositivo, si es un rectángulo alineado con los ejes y no desmesurado.
+priv fn device_edges(rc: ResolvedClip, s: scene.Scene) -> Option<[f64; 4]> {
+    if !matrix_axis_aligned(rc.to_device) { return .None }
+    let rect = match rc.source {
+        .Rect(r) => r
+        .Path(p) => {
+            let .Some(r) = rect_of_path(s, p) else { return .None }
+            r
+        }
+    }
+    let dev = rect.transform_bbox(rc.to_device)
+    let edges: [f64; 4] = [dev.x0(), dev.y0(), dev.x1(), dev.y1()]
+    for i in 0..4u64 { if !edges[i].is_finite() || edges[i].abs() > 1.0e9 { return .None } }
+    .Some(edges)
+}
+
+/// Rectángulo de dispositivo alineado con los ejes en píxeles enteros. Admite el ruido de las cuentas, igual que
+/// `frac_rect_mask`: a 992 px el borde de la página puede caer en 992,0000000000001.
+pub fn integer_rect(rc: ResolvedClip, s: scene.Scene, width: u32, height: u32) -> Option<raster.Region> {
+    let .Some(edges) = device_edges(rc, s) else { return .None }
+    // Lo que sobresale del lienzo no corta ningún píxel: se acota antes de mirar si los bordes son enteros.
+    let limits: [f64; 4] = [width.to_f64(), height.to_f64(), width.to_f64(), height.to_f64()]
+    let out: [i32; 4] = [0; 4]
+    for i in 0..4u64 {
+        let v = clamp64(edges[i], 0.0, limits[i])
+        if (v - v.round()).abs() >= 1e-9 { return .None }
+        out[i] = v.round().to_i32()
+    }
+    .Some(raster.Region { x0: out[0], y0: out[1], x1: out[2], y1: out[3] })
+}
+
+/// Añade los recortes del estado a `out`; falso si la cadena queda vacía.
+pub fn append_state_clips(s: scene.Scene, state: scene.State, node_to_device: geom.Matrix, mut out: Vec<ResolvedClip>) -> bool {
+    let current = state.clip
+    let from = out.len()
+    let valid = true
+    while current is .Some(id) {
+        if id.index() >= s.clips.len() { return false }
+        let clip = s.clips[id.index()]
+        if clip.to_node.invert() is .None { valid = false }
+        out.push(ResolvedClip { source: .Path(clip.path), to_device: clip.to_node.then(node_to_device), rule: clip.rule })
+        current = clip.parent
+    }
+    // Se han leído del último al primero.
+    let i = from
+    let k = out.len()
+    while i + 1 < k {
+        k -= 1
+        out.swap(i, k)
+        i += 1
+    }
+    valid
+}
+
+/// Máscara del recorte `id` del plan. Quien la recibe la devuelve con `drop_clip`.
+pub fn Band.clip_mask_plan(b: Band, mut st: BandState, id: u32) -> ClipMask needs { libm.Libm } fails { error.Error } {
+    if id == CLIP_NONE { return .Full }
+    if id == CLIP_EMPTY { return .Empty }
+    for k in 0..st.clip_cache.len() {
+        let item = st.clip_cache[k]
+        if item.id == id {
+            st.bufs.retain(item.mask.buf())
+            return item.mask
+        }
+    }
+    let clips: Vec<ResolvedClip> = Vec.new()
+    let current = id
+    while current != CLIP_NONE && current != CLIP_EMPTY {
+        if current.to_u64() >= b.plan.clip_links.len() { break }
+        let link = b.plan.clip_links[current.to_u64()]
+        clips.push(link.clip)
+        current = link.parent
+    }
+    let mask: ClipMask = if current == CLIP_EMPTY { .Empty } else { b.compute_clip_mask(mut st, clips.view_of())? }
+    if st.clip_cache.len() >= 8 {
+        let old = st.clip_cache[0]
+        st.bufs.release(old.mask.buf())
+        st.clip_cache.drop_front(1)
+    }
+    st.clip_cache.push(CachedClip { id, mask })
+    st.bufs.retain(mask.buf())
+    mask
+}
+
+pub fn Band.clip_mask_direct(b: Band, mut st: BandState, clips: [ResolvedClip]) -> ClipMask needs { libm.Libm } fails { error.Error } {
+    if clips.len() == 0 { return .Full }
+    b.compute_clip_mask(mut st, clips)?
+}
+
+/// Suelta una máscara dada por `clip_mask_plan` o `clip_mask_direct`.
+@inline
+pub fn BandState.drop_clip(mut st: BandState, m: ClipMask) { st.bufs.release(m.buf()) }
+
+/// Cadena de rectángulos alineados con los ejes y con bordes fraccionarios: se resuelve sin máscara por píxel. `.None`
+/// si no es el caso.
+priv fn Band.frac_rect_mask(b: Band, clips: [ResolvedClip]) -> Option<ClipMask> {
+    let band = b.area
+    let dev: [f64; 4] = [band.x0.to_f64(), band.y0.to_f64(), band.x1.to_f64(), band.y1.to_f64()]
+    let fractional = false
+    for rc in clips {
+        let .Some(e) = device_edges(rc, b.scene) else { return .None }
+        dev = [geom.max(dev[0], e[0]), geom.max(dev[1], e[1]), geom.min(dev[2], e[2]), geom.min(dev[3], e[3])]
+    }
+    for i in 0..4u64 {
+        let r = dev[i].round()
+        if (dev[i] - r).abs() < 1.0e-9 { dev[i] = r } else { fractional = true }
+    }
+    if !fractional { return .None }
+    let bounds = intersect(band, raster.Region {
+        x0: dev[0].floor().to_i32(), y0: dev[1].floor().to_i32(), x1: dev[2].ceil().to_i32(), y1: dev[3].ceil().to_i32()
+    })
+    if bounds.is_empty() || dev[0] >= dev[2] || dev[1] >= dev[3] { return .Some(.Empty) }
+    .Some(.Frac { bounds, rect: dev })
+}
+
+/// Rasteriza un recorte (trazado o rectángulo) sobre `area` y deja su cobertura en `st.coverage`.
+priv fn Band.rasterize_clip(b: Band, mut st: BandState, rc: ResolvedClip, area: raster.Region) needs { libm.Libm } fails { error.Error } {
+    match rc.source {
+        .Path(id) => {
+            let .Some(path) = b.scene.paths.get(id) else { fail .Invalid("trazado de recorte inexistente") }
+            raster.flatten(path, rc.to_device, area, mut st.lines)
+            st.rasterize(even_odd(rc.rule), area)
+        }
+        .Rect(r) => {
+            flatten_rect_edges(r, rc.to_device, area, mut st.lines)
+            st.rasterize(false, area)
+        }
+    }
+}
+
+
+/// Escribe en `out`, del tamaño de la banda, la cobertura `cov` de `area`, multiplicada por `prev` si lo hay. `.None` si
+/// no cubre nada.
+pub fn cover_dense(cov: raster.Coverage, area: raster.Region, width: u64, top: i32, rows: u64, prev: Option<[f32]>, mut out: [f32]) -> Option<raster.Region> {
+    let x0 = std.i32.MAX
+    let y0 = std.i32.MAX
+    let x1 = std.i32.MIN
+    let y1 = std.i32.MIN
+    let alphas = cov.alphas()
+    for span in cov.spans() {
+        let row = area.y0 + span.y.to_i32()
+        if row < top || row >= top + rows.to_i32() { continue }
+        let line = (row - top).to_u64() * width
+        let first = area.x0 + span.x.to_i32()
+        let from = imax(first, 0)
+        let to = imin(first + span.len.to_i32(), width.to_i32())
+        for col in from..to {
+            let raw: u16 = if span.is_full() { 65535 } else { alphas[span.alpha.to_u64() + (col - first).to_u64()] }
+            let alpha = raw.to_f32() / 65535.0f32
+            if alpha <= 0.0f32 { continue }
+            let at = line + col.to_u64()
+            let value = if prev is .Some(p) { p[at] * alpha } else { alpha }
+            if value > 0.0f32 {
+                out[at] = value
+                x0 = imin(x0, col)
+                x1 = imax(x1, col + 1)
+                y0 = imin(y0, row)
+                y1 = imax(y1, row + 1)
+            }
+        }
+    }
+    if x0 > x1 || y0 > y1 { .None } else { .Some(raster.Region { x0, y0, x1, y1 }) }
+}
+
+priv fn Band.compute_clip_mask(b: Band, mut st: BandState, clips: [ResolvedClip]) -> ClipMask needs { libm.Libm } fails { error.Error } {
+    if b.frac_rect_mask(clips) is .Some(mask) { return mask }
+    let area = b.area
+    let dense = NO_BUF
+    for rc in clips {
+        if area.is_empty() {
+            st.bufs.release(dense)
+            return .Empty
+        }
+        if integer_rect(rc, b.scene, b.width.to_u32(), b.height.to_u32()) is .Some(r) {
+            area = intersect(area, r)
+            continue
+        }
+        b.rasterize_clip(mut st, rc, area)?
+        if st.coverage.is_empty() {
+            st.bufs.release(dense)
+            return .Empty
+        }
+        let next = st.bufs.take(b.width * b.rows)
+        // Se saca de la lista para escribir en él mientras se lee el anterior.
+        let out = std.mem.replace(mut st.bufs.data[next.to_u64()], Vec.new())
+        let prev: Option<[f32]> = if dense == NO_BUF { .None } else { .Some(st.bufs.view(dense)) }
+        let extent = cover_dense(st.coverage, area, b.width, b.top, b.rows, prev, mut out)
+        st.bufs.data[next.to_u64()] = out
+        st.bufs.release(dense)
+        dense = next
+        let .Some(box) = extent else {
+            st.bufs.release(dense)
+            return .Empty
+        }
+        area = intersect(area, box)
+    }
+    if dense != NO_BUF { return .Mask { bounds: area, cov: dense } }
+    if area == b.area { .Full } else { .Rect(area) }
+}

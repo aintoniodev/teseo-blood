@@ -1,0 +1,424 @@
+/// Funciones de cálculo del PDF (`src/function.rs`): tipos 0, 2, 3 y 4.
+///
+/// El tipo 4 se compila a instrucciones con saltos, por segmentos de primer nivel que comparten código cuando son
+/// iguales (`program.blood`). La pila es fija (256 valores).
+///
+/// Decisiones de error: la división por cero, los tipos incorrectos, la pila corta o desbordada y los resultados no
+/// finitos devuelven `error.Error.Invalid`; nunca hay trap. Lo que se puede comprobar al compilar (tipos y
+/// profundidad de pila) se rechaza en `Program.analyze` (`analyze.blood`). `atan` de `0 0` devuelve 0.
+///
+/// El motor por lotes (`src/function/batch*`) está en el paquete `batch`, que depende de este:
+/// `batch.BatchFunction.new(a, f)` prepara `f` para evaluar muchos puntos. `Function.eval` es la semántica de referencia:
+/// cada carril que el motor no sepa dar igual, bit a bit, se recalcula con ella. Las rondas de cifrado
+/// (`src/function/rounds*`) van también en `batch` (`rounds*.blood`) y `BatchFunction` las reconoce al prepararse.
+namespace function
+
+/// Capacidad fija de la pila de evaluación.
+pub const STACK_CAP: u64 = 256
+/// Bytes del programa de una función de tipo 4 como mucho.
+pub const MAX_SOURCE_BYTES: u64 = 67108864
+
+/// Valor de la pila PostScript. Entero, real y booleano son tipos distintos.
+@derive(Copy) pub enum Value { Int(i32), Real(f64), Bool(bool) }
+
+/// Operadores de la tabla de la norma.
+@derive(Copy, Eq) pub enum Op {
+    Add, Sub, Mul, Div, Idiv, Mod, Neg, Abs, Ceiling, Floor, Round, Truncate, Sqrt, Sin, Cos, Atan, Exp, Ln, Log,
+    Cvi, Cvr, Eq, Ne, Gt, Ge, Lt, Le, And, Or, Xor, Not, Bitshift, Pop, Exch, Dup, Copy, Index, Roll,
+}
+
+/// Instrucción del programa plano. El `Push(Value)` de Rust va partido en tres: así ocupa 16 bytes y no 24.
+@derive(Copy) pub enum Instr {
+    PushInt(i32)
+    PushReal(f64)
+    PushBool(bool)
+    Op(Op)
+    Jump(u64)
+    JumpIfFalse(u64)
+}
+
+/// La instrucción que apila `v`.
+pub fn Instr.push(v: Value) -> Instr {
+    match v { .Int(n) => .PushInt(n), .Real(r) => .PushReal(r), .Bool(b) => .PushBool(b) }
+}
+
+/// Representación interna de una función ya analizada.
+@derive(Copy) pub enum FunctionKind {
+    Type2 { domain: [f64; 2], c0: [f64], c1: [f64], n: f64, range: Option<[[f64; 2]]> }
+    Type4 { program: Program, inputs: u64, outputs: u64, domain: [[f64; 2]], range: [[f64; 2]] }
+    /// Varias funciones de una salida evaluadas con la misma entrada.
+    Array { funcs: [Function], inputs: u64, outputs: u64 }
+    /// Envoltorio que convierte una salida de gris en tres componentes RGB. `inner` es un trozo de una.
+    GrayToRgb { inner: [Function] }
+    /// Las componentes de `space` que da `inner`, pasadas a RGB (`Function::converted`, para sombreados). `inner` y
+    /// `space` son trozos de uno. `device_formula`: se leyó dentro de una máscara de luminosidad (`color/cmyk.rs`).
+    /// PENDIENTE(sombreados): nadie la construye todavía (`shading/color.rs` y `shading/ramp.rs`).
+    Converted { inner: [Function], space: [color.Space], device_formula: bool }
+    /// Tipos 0 y 3. Un trozo de una.
+    Extended([Extended])
+}
+
+/// Función de cálculo ya analizada. Es `Copy` y vive en la arena: la leen todos los hilos.
+///
+/// `stacked` dice si evaluarla necesita la pila PostScript (hay un tipo 4 dentro).
+@derive(Copy) pub struct Function { pub kind: FunctionKind, pub stacked: bool }
+
+/// Lee una función PDF a partir de su objeto. `deref` resuelve las referencias indirectas y devuelve lo demás tal
+/// cual; `read` da los bytes descodificados de un flujo con su tope. Se llaman en el mismo orden que en Rust y sus
+/// errores salen sin tocar.
+pub fn Function.parse(
+    a: mem.Arena,
+    obj: syntax.Obj,
+    deref: (syntax.Obj) -> syntax.Obj from {} fails E,
+    read: (syntax.Stream, filters.Cap) -> Vec<u8> fails E,
+) -> Function from {} needs { mem.Mem } fails { error.Error, E } {
+    let resolved = deref(obj.clone())?
+    parse_resolved(a, resolved.clone(), deref, read)?
+}
+
+/// `Function.parse` con el objeto ya resuelto.
+priv fn parse_resolved(
+    a: mem.Arena,
+    resolved: syntax.Obj,
+    deref: (syntax.Obj) -> syntax.Obj from {} fails E,
+    read: (syntax.Stream, filters.Cap) -> Vec<u8> fails E,
+) -> Function from {} needs { mem.Mem } fails { error.Error, E } {
+    let .Some(dict) = resolved.as_dict() else { fail .Invalid("función sin diccionario") }
+    let type_obj = required(dict.clone(), b"FunctionType", "FunctionType", deref)?
+    let .Some(kind) = type_obj.as_i64() else { fail .Invalid("FunctionType no es entero") }
+    if kind == 2 {
+        let domain_obj = required(dict.clone(), b"Domain", "Domain", deref)?
+        let domain = parse_numbers(domain_obj.clone(), "Domain", deref)?
+        if domain.len() != 2 { fail .Invalid("Domain de tipo 2 no tiene dos valores") }
+        let c0: Vec<f64> = []
+        if optional(dict.clone(), b"C0", deref)? is .Some(o) {
+            let v = parse_numbers(o.clone(), "C0", deref)?
+            c0 = move v
+        } else { c0.push(0.0) }
+        let c1: Vec<f64> = []
+        if optional(dict.clone(), b"C1", deref)? is .Some(o) {
+            let v = parse_numbers(o.clone(), "C1", deref)?
+            c1 = move v
+        } else { c1.push(1.0) }
+        if c0.is_empty() || c0.len() != c1.len() { fail .Invalid("C0 y C1 deben tener la misma longitud") }
+        let n_obj = required(dict.clone(), b"N", "N", deref)?
+        let n = number(n_obj, "N")?
+        let range: Vec<[f64; 2]> = []
+        let has_range = false
+        if optional(dict.clone(), b"Range", deref)? is .Some(o) {
+            let vals = parse_numbers(o.clone(), "Range", deref)?
+            let found = pairs(vals[..], "Range")?
+            if found.len() != c0.len() { fail .Invalid("Range no coincide con las salidas") }
+            range = move found
+            has_range = true
+        }
+        let ends = [domain[0], domain[1]]
+        let low = a.keep(move c0)
+        let high = a.keep(move c1)
+        let kept = a.keep(move range)
+        let bounds: Option<[[f64; 2]]> = if has_range { .Some(kept) } else { .None }
+        return build_type2(a, ends, low, high, n, bounds)?
+    }
+    if kind == 4 {
+        let domain_obj = required(dict.clone(), b"Domain", "Domain", deref)?
+        let domain_vals = parse_numbers(domain_obj.clone(), "Domain", deref)?
+        let range_obj = required(dict.clone(), b"Range", "Range", deref)?
+        let range_vals = parse_numbers(range_obj.clone(), "Range", deref)?
+        let domain = pairs(domain_vals[..], "Domain")?
+        let range = pairs(range_vals[..], "Range")?
+        if domain.is_empty() || range.is_empty() { fail .Invalid("Domain y Range no pueden estar vacíos") }
+        let .Some(stream) = resolved.as_stream() else { fail .Invalid("función tipo 4 sin flujo") }
+        let data = read(stream, filters.Cap.strict(MAX_SOURCE_BYTES))?
+        // En la arena para que nada de lo que sale tome prestado el `Vec` local.
+        let text = a.keep(move data)
+        let dom = a.keep(move domain)
+        let ran = a.keep(move range)
+        return Function.from_type4(a, text, dom, ran)?
+    }
+    parse_extended(a, resolved.clone(), kind, deref, read)?
+}
+
+/// Construye una función de tipo 4 desde su programa y sus intervalos.
+pub fn Function.from_type4(a: mem.Arena, bytes: [u8], domain: [[f64; 2]], range: [[f64; 2]]) -> Function from {}
+    needs { mem.Mem } fails { error.Error }
+{
+    if domain.is_empty() || range.is_empty() { fail .Invalid("Domain y Range no pueden estar vacíos") }
+    for d in domain {
+        let lo = d[0]
+        let hi = d[1]
+        if !lo.is_finite() || !hi.is_finite() || lo > hi { fail .Invalid("Domain no válido") }
+    }
+    for r in range {
+        let lo = r[0]
+        let hi = r[1]
+        if !lo.is_finite() || !hi.is_finite() || lo > hi { fail .Invalid("Range no válido") }
+    }
+    // El programa solo pasa a la arena si se acepta.
+    let draft = Draft.parse(bytes)?
+    let _ = draft.view().analyze(domain.len(), range.len())?
+    let program = draft.freeze(a)
+    let inputs = domain.len()
+    let outputs = range.len()
+    Function {
+        kind: .Type4 { program, inputs, outputs, domain: a.dup(domain), range: a.dup(range) },
+        stacked: true,
+    }
+}
+
+/// Construye una función de tipo 2.
+pub fn Function.from_type2(a: mem.Arena, domain: [f64; 2], c0: [f64], c1: [f64], n: f64, range: Option<[[f64; 2]]>)
+    -> Function from {} needs { mem.Mem } fails { error.Error }
+{
+    build_type2(a, domain, c0, c1, n, range)?
+}
+
+/// Compone varias funciones de una salida en una sola de varias salidas.
+pub fn Function.array(a: mem.Arena, funcs: [Function]) -> Function from {} needs { mem.Mem } fails { error.Error } {
+    if funcs.is_empty() { fail .Invalid("array de funciones vacío") }
+    let inputs = funcs[0].inputs()
+    let stacked = false
+    for f in funcs {
+        if f.inputs() != inputs || f.outputs() != 1 { fail .Invalid("cada función del array debe tener una sola salida") }
+        stacked = stacked || f.stacked
+    }
+    let outputs = funcs.len()
+    Function { kind: .Array { funcs: a.dup(funcs), inputs, outputs }, stacked }
+}
+
+/// Convierte una función de una salida en otra de tres salidas grises.
+pub fn Function.gray_to_rgb(f: Function, a: mem.Arena) -> Function from {} needs { mem.Mem } fails { error.Error } {
+    if f.outputs() != 1 { fail .Invalid("el gris necesita una función de una salida") }
+    Function { kind: .GrayToRgb { inner: a.one(f) }, stacked: f.stacked }
+}
+
+/// `f` da componentes de `space`; la que sale da su RGB.
+pub fn Function.converted(f: Function, a: mem.Arena, space: color.Space, device_formula: bool) -> Function from {} needs { mem.Mem } {
+    Function { kind: .Converted { inner: a.one(f), space: a.one(space), device_formula }, stacked: f.stacked }
+}
+
+/// Número de entradas de la función.
+pub fn Function.inputs(f: Function) -> u64 {
+    match f.kind {
+        .Type2 { .. } => 1
+        .Type4 { inputs, .. } => inputs
+        .Array { inputs, .. } => inputs
+        .GrayToRgb { inner } => inner[0].inputs()
+        .Converted { inner, .. } => inner[0].inputs()
+        .Extended(inner) => inner[0].inputs()
+    }
+}
+
+/// Número de salidas de la función.
+pub fn Function.outputs(f: Function) -> u64 {
+    match f.kind {
+        .Type2 { c0, .. } => c0.len()
+        .Type4 { outputs, .. } => outputs
+        .Array { outputs, .. } => outputs
+        .GrayToRgb { .. } | .Converted { .. } => 3
+        .Extended(inner) => inner[0].outputs()
+    }
+}
+
+/// Evalúa la función sobre `input` y escribe el resultado en `output`.
+pub fn Function.eval(f: Function, input: [f64], mut output: [f64]) needs { libm.Libm } fails { error.Error } {
+    if f.stacked {
+        let stack = [Value.Int(0); 256]
+        f.eval_on(mut stack, input, mut output)?
+    } else {
+        // Sin tipo 4 dentro nadie toca la pila.
+        let none = [Value.Int(0); 1]
+        f.eval_on(mut none, input, mut output)?
+    }
+}
+
+/// `eval` con la pila del llamador, para quien evalúa muchos puntos y no quiere ponerla a cero en cada uno. `stack`
+/// tiene `STACK_CAP` valores si `f.stacked`; su contenido no importa.
+pub fn Function.eval_on(f: Function, mut stack: [Value], input: [f64], mut output: [f64]) needs { libm.Libm }
+    fails { error.Error }
+{
+    match f.kind {
+        .Extended(inner) => inner[0].eval(mut stack, input, mut output)?
+        .Type2 { domain, c0, c1, n, range } => {
+            if input.is_empty() || output.len() < c0.len() { fail .Invalid("tamaño de entrada o salida incorrecto") }
+            let x = input[0]
+            if x.is_nan() { fail .Invalid("entrada no válida") }
+            let clamped = if x < domain[0] { domain[0] } else if x > domain[1] { domain[1] } else { x }
+            let p = power(clamped, n)?
+            for i in 0..c0.len() {
+                let v = c0[i] + p * (c1[i] - c0[i])
+                if !v.is_finite() { fail .Invalid("resultado no finito") }
+                if range is .Some(r) {
+                    let lo = r[i][0]
+                    let hi = r[i][1]
+                    if v < lo { v = lo } else if v > hi { v = hi }
+                }
+                output[i] = v
+            }
+        }
+        .Type4 { program, inputs, outputs, domain, range } =>
+            eval_type4(program, inputs, outputs, domain, range, mut stack, input, mut output)?
+        .Array { funcs, inputs, outputs } => {
+            if input.len() < inputs || output.len() < outputs { fail .Invalid("tamaño de entrada o salida incorrecto") }
+            let tmp = [0.0f64; 1]
+            for i in 0..funcs.len() {
+                funcs[i].eval_on(mut stack, input, mut tmp)?
+                output[i] = tmp[0]
+            }
+        }
+        .GrayToRgb { inner } => {
+            if output.len() < 3 { fail .Invalid("salida demasiado corta") }
+            let tmp = [0.0f64; 1]
+            inner[0].eval_on(mut stack, input, mut tmp)?
+            output[0] = tmp[0]
+            output[1] = tmp[0]
+            output[2] = tmp[0]
+        }
+        // PENDIENTE(color): Rust evalúa en el modo de `device_formula`; aquí solo hay una fórmula de CMYK.
+        .Converted { inner, space, .. } => {
+            if output.len() < 3 { fail .Invalid("salida demasiado corta") }
+            let components = [0.0f64; 32]
+            inner[0].eval_on(mut stack, input, mut components)?
+            let n = space[0].components()
+            // Un espacio sin tintas no pinta; el sombreado ya lo rechaza al leerse.
+            let rgb: [f32; 3] = if space[0].to_rgb(components[0..n])? is .Some(found) { found } else { [1.0f32; 3] }
+            for i in 0..3 { output[i] = rgb[i].to_f64() }
+        }
+    }
+}
+
+priv fn build_type2(a: mem.Arena, domain: [f64; 2], c0: [f64], c1: [f64], n: f64, range: Option<[[f64; 2]]>)
+    -> Function from {} needs { mem.Mem } fails { error.Error }
+{
+    if !domain[0].is_finite() || !domain[1].is_finite() || domain[0] > domain[1] { fail .Invalid("Domain no válido") }
+    if c0.is_empty() || c0.len() != c1.len() { fail .Invalid("C0 y C1 deben tener la misma longitud") }
+    let finite = n.is_finite()
+    for v in c0 { finite = finite && v.is_finite() }
+    for v in c1 { finite = finite && v.is_finite() }
+    if !finite { fail .Invalid("valor no finito en función tipo 2") }
+    let kept: Option<[[f64; 2]]> = .None
+    if range is .Some(r) {
+        if r.len() != c0.len() { fail .Invalid("Range no coincide con las salidas") }
+        for pair in r {
+            let lo = pair[0]
+            let hi = pair[1]
+            if !lo.is_finite() || !hi.is_finite() || lo > hi { fail .Invalid("Range no válido") }
+        }
+        kept = .Some(a.dup(r))
+    }
+    Function { kind: .Type2 { domain, c0: a.dup(c0), c1: a.dup(c1), n, range: kept }, stacked: false }
+}
+
+priv fn power(x: f64, n: f64) -> f64 needs { libm.Libm } fails { error.Error } {
+    let y = if x < 0.0 {
+        if n - n.trunc() != 0.0 { fail .Invalid("potencia no real") }
+        let mag = libm.Libm.pow(-x, n)
+        if libm.Libm.fmod(n, 2.0).abs() == 1.0 { -mag } else { mag }
+    } else {
+        libm.Libm.pow(x, n)
+    }
+    if !y.is_finite() { fail .Invalid("resultado no finito") }
+    y
+}
+
+// Lectura de diccionarios de función.
+
+fn required(dict: syntax.Dict, key: [u8], what: str, deref: (syntax.Obj) -> syntax.Obj from {} fails E)
+    -> syntax.Obj from {} fails { error.Error, E }
+{
+    let .Some(v) = dict.get(key) else { fail .Missing(what.clone()) }
+    let obj = deref(v.clone())?
+    if obj is .Null { fail .Missing(what.clone()) }
+    obj
+}
+
+fn optional(dict: syntax.Dict, key: [u8], deref: (syntax.Obj) -> syntax.Obj from {} fails E)
+    -> Option<syntax.Obj> from {} fails E
+{
+    let .Some(v) = dict.get(key) else { return .None }
+    let obj = deref(v.clone())?
+    if obj is .Null { .None } else { .Some(obj) }
+}
+
+priv fn number(obj: syntax.Obj, what: str) -> f64 fails { error.Error } {
+    let .Some(v) = obj.as_f64() else { fail .Invalid("$what no es número") }
+    if !v.is_finite() { fail .Invalid("$what no finito") }
+    v
+}
+
+fn parse_numbers(obj: syntax.Obj, what: str, deref: (syntax.Obj) -> syntax.Obj from {} fails E)
+    -> Vec<f64> fails { error.Error, E }
+{
+    let .Some(arr) = obj.as_array() else { fail .Invalid("$what no es un array") }
+    let out: Vec<f64> = Vec.with_capacity(arr.len())
+    for item in arr {
+        let v = deref(item.clone())?
+        out.push(number(v, what)?)
+    }
+    out
+}
+
+fn pairs(vals: [f64], what: str) -> Vec<[f64; 2]> fails { error.Error } {
+    if vals.is_empty() || vals.len() % 2 != 0 { fail .Invalid("$what debe tener pares") }
+    let out: Vec<[f64; 2]> = Vec.with_capacity(vals.len() / 2)
+    for i in 0..vals.len() / 2 {
+        let lo = vals[2 * i]
+        let hi = vals[2 * i + 1]
+        if lo > hi { fail .Invalid("$what no está ordenado") }
+        out.push([lo, hi])
+    }
+    out
+}
+
+// La igualdad del texto de `Debug` de Rust: distingue -0.0 de 0.0 y todos los NaN son iguales.
+
+fn same_real(a: f64, b: f64) -> bool { a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()) }
+fn same_reals(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_real(a[i], b[i]) { return false } }
+    true
+}
+fn same_pairs(a: [[f64; 2]], b: [[f64; 2]]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_real(a[i][0], b[i][0]) || !same_real(a[i][1], b[i][1]) { return false } }
+    true
+}
+
+fn same_list(a: [Function], b: [Function]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].same(b[i]) { return false } }
+    true
+}
+
+/// Si dos funciones tienen el mismo texto de `Debug` en Rust, que es como `scene.same_scene` compara sombreados.
+pub fn Function.same(a: Function, b: Function) -> bool {
+    match a.kind {
+        .Type2 { domain, c0, c1, n, range } => {
+            let .Type2 { domain: d, c0: e0, c1: e1, n: m, range: s } = b.kind else { return false }
+            let ranges = match range {
+                .None => s is .None
+                .Some(x) => { if s is .Some(y) { same_pairs(x, y) } else { false } }
+            }
+            same_reals(domain[0..2], d[0..2]) && same_reals(c0, e0) && same_reals(c1, e1) && same_real(n, m) && ranges
+        }
+        .Type4 { program, inputs, outputs, domain, range } => {
+            let .Type4 { program: p, inputs: i, outputs: o, domain: d, range: r } = b.kind else { return false }
+            inputs == i && outputs == o && program.same(p) && same_pairs(domain, d) && same_pairs(range, r)
+        }
+        .Array { funcs, inputs, outputs } => {
+            let .Array { funcs: g, inputs: i, outputs: o } = b.kind else { return false }
+            inputs == i && outputs == o && same_list(funcs, g)
+        }
+        .GrayToRgb { inner } => {
+            let .GrayToRgb { inner: other } = b.kind else { return false }
+            same_list(inner, other)
+        }
+        .Converted { inner, space, device_formula } => {
+            let .Converted { inner: other, space: s, device_formula: d } = b.kind else { return false }
+            device_formula == d && space[0].same(s[0]) && same_list(inner, other)
+        }
+        .Extended(inner) => {
+            let .Extended(other) = b.kind else { return false }
+            inner[0].same(other[0])
+        }
+    }
+}

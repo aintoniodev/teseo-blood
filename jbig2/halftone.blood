@@ -1,0 +1,160 @@
+/// Diccionarios de patrones y regiones de semitonos (6.6, 6.7 y anexo C).
+namespace jbig2
+
+/// Patrones de un diccionario como mucho.
+priv const MAX_PATTERNS: u64 = 65536
+/// Celdas de una rejilla como mucho.
+priv const MAX_CELLS: u64 = 67108864
+
+/// Un diccionario de patrones (7.4.4). Los deja al final de `pool`; si falla, `pool` queda como estaba o con los ya
+/// hechos, que el que llama recorta.
+priv fn decode_patterns(data: [u8], mut pool: Vec<Bitmap>, mut budget: Budget) fails { error.Error } {
+    let reader = Reader { at: 0 }
+    let flags = rd_u8(mut reader, data)?
+    let width = rd_u8(mut reader, data)?.to_u64()
+    let height = rd_u8(mut reader, data)?.to_u64()
+    let count = rd_u32(mut reader, data)?.to_u64() + 1
+    if width == 0 || height == 0 || count > MAX_PATTERNS { fail bad("diccionario de patrones no válido") }
+    // Cada patrón es un objeto, por pequeño que sea.
+    budget.spend(64 * count)?
+    let strip_width = count * width
+    let body = rest(reader, data)
+    let strip = Bitmap.empty()
+    if flags & 1 != 0 {
+        let decoded = decode_mmr_region(body, strip_width, height, mut budget)?
+        std.mem.swap(mut strip, mut decoded.bitmap)
+    } else {
+        let template = (flags >> 1) & 3
+        let adaptive = nominal(template)
+        // El ancho viene en un byte: cabe de sobra.
+        adaptive[0] = At { x: -(width.to_i64()), y: 0 }
+        let params = GenericParams { width: strip_width, height, template, typical: false, adaptive, has_skip: false }
+        let contexts = Vec.filled(GENERIC_CONTEXTS, 0u8)
+        let mq = Mq.new(body)
+        strip = decode_generic(body, mut mq, mut contexts.items.slice_mut(0, GENERIC_CONTEXTS), params, b"", mut budget)?
+    }
+    for i in 0..count {
+        let piece = strip.columns(i * width, width, mut budget)?
+        pool.push(move piece)
+    }
+}
+
+/// La rejilla de una región de semitonos.
+@derive(Copy) priv struct Grid {
+    columns: u64
+    rows: u64
+    x: i64
+    y: i64
+    step_x: i64
+    step_y: i64
+}
+
+/// La esquina del patrón de la celda `(column, row)`.
+@overflow(wrap)
+fn Grid.at(g: Grid, column: u64, row: u64) -> At {
+    let n = column.to_i64()
+    let m = row.to_i64()
+    At { x: (g.x + m * g.step_y + n * g.step_x) >> 8, y: (g.y + m * g.step_x - n * g.step_y) >> 8 }
+}
+
+@derive(Copy) priv struct HalftoneHeader {
+    width: u64
+    height: u64
+    flags: u8
+    grid: Grid
+}
+
+priv fn read_halftone_header(mut reader: Reader, data: [u8], width: u64, height: u64) -> HalftoneHeader fails { error.Error } {
+    let flags = rd_u8(mut reader, data)?
+    let columns = rd_u32(mut reader, data)?.to_u64()
+    let rows = rd_u32(mut reader, data)?.to_u64()
+    let x = rd_u32(mut reader, data)?.to_i32().to_i64()
+    let y = rd_u32(mut reader, data)?.to_i32().to_i64()
+    let step_x = rd_u16(mut reader, data)?.to_i64()
+    let step_y = rd_u16(mut reader, data)?.to_i64()
+    if std.u64.saturating_mul(columns, rows) > MAX_CELLS || columns > MAX_CELLS || rows > MAX_CELLS {
+        fail bad("rejilla de semitonos demasiado grande")
+    }
+    let grid = Grid { columns, rows, x, y, step_x, step_y }
+    HalftoneHeader { width, height, flags, grid }
+}
+
+/// Una región de semitonos de `width` por `height`, con los datos que siguen a la información de región. Los patrones
+/// son los de `pool` que nombra `patterns`.
+priv fn decode_halftone(data: [u8], width: u64, height: u64, patterns: [u64], pool: [Bitmap], mut budget: Budget) -> Bitmap fails { error.Error } {
+    if patterns.is_empty() { fail bad("semitonos sin patrones") }
+    let reader = Reader { at: 0 }
+    let header = read_halftone_header(mut reader, data, width, height)?
+    let op = Op.from_code((header.flags >> 4) & 7)
+    let fill = header.flags >> 7
+    let out = Bitmap.new(header.width, header.height, fill, mut budget)?
+    let grid = header.grid
+    budget.spend(grid.rows * grid.columns)?
+    let has_skip = header.flags & 8 != 0
+    let skip = Bitmap.empty()
+    if has_skip { skip = skipped(header, pool[patterns[0]].width, pool[patterns[0]].height, mut budget)? }
+    let values = gray(header, rest(reader, data), patterns.len(), has_skip, skip.data, mut budget)?
+    let last = patterns.len() - 1
+    for row in 0..grid.rows {
+        for column in 0..grid.columns {
+            let value = values[row * grid.columns + column].to_u64()
+            let index = patterns[std.num.min<u64>(value, last)]
+            let at = grid.at(column, row)
+            // Se cobra el que se pinta: pueden no medir todos lo mismo.
+            budget.spend(pool[index].width * pool[index].height + 8)?
+            out.combine(pool[index], at.x, at.y, op)
+        }
+    }
+    out
+}
+
+/// Las celdas cuyo patrón cae entero fuera (6.6.5.1).
+@overflow(wrap)
+priv fn skipped(header: HalftoneHeader, pattern_width: u64, pattern_height: u64, mut budget: Budget) -> Bitmap fails { error.Error } {
+    let grid = header.grid
+    let skip = Bitmap.new(grid.columns, grid.rows, 0, mut budget)?
+    let width = header.width.to_i64()
+    let height = header.height.to_i64()
+    for row in 0..grid.rows {
+        for column in 0..grid.columns {
+            let at = grid.at(column, row)
+            let out = at.x + pattern_width.to_i64() <= 0 || at.x >= width || at.y + pattern_height.to_i64() <= 0 || at.y >= height
+            let i = row * grid.columns + column
+            skip.data[i] = if out { 1u8 } else { 0 }
+        }
+    }
+    skip
+}
+
+/// La imagen de grises de la rejilla, plano a plano en código Gray (C.5).
+priv fn gray(header: HalftoneHeader, data: [u8], count: u64, has_skip: bool, skip: [u8], mut budget: Budget) -> Vec<u32> fails { error.Error } {
+    let grid = header.grid
+    let planes = std.num.max<u64>(64 - (count - 1).leading_zeros(), 1)
+    let template = (header.flags >> 1) & 3
+    let adaptive = nominal(template)
+    adaptive[0] = At { x: if template <= 1 { 3i64 } else { 2 }, y: -1 }
+    let params = GenericParams { width: grid.columns, height: grid.rows, template, typical: false, adaptive, has_skip }
+    let cells = grid.columns * grid.rows
+    let values = Vec.filled(cells, 0u32)
+    let previous = Vec.filled(cells, 0u8)
+    let mq = Mq.new(data)
+    let contexts = Vec.filled(GENERIC_CONTEXTS, 0u8)
+    let used: u64 = 0
+    for k in 0..planes {
+        let plane = planes - 1 - k
+        let bitmap = Bitmap.empty()
+        if header.flags & 1 != 0 {
+            let decoded = decode_mmr_region(data[used..], grid.columns, grid.rows, mut budget)?
+            used += decoded.used
+            std.mem.swap(mut bitmap, mut decoded.bitmap)
+        } else {
+            bitmap = decode_generic(data, mut mq, mut contexts.items.slice_mut(0, GENERIC_CONTEXTS), params, skip, mut budget)?
+        }
+        for i in 0..cells {
+            let bit = bitmap.data[i] ^ previous[i]
+            previous[i] = bit
+            values[i] |= bit.to_u32() << plane.to_u32()
+        }
+    }
+    values
+}

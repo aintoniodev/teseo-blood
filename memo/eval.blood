@@ -1,0 +1,127 @@
+/// Evaluación puntual de las operaciones compiladas y de las máscaras (`memo/eval.rs`).
+namespace memo
+
+/// Memoria de trabajo reutilizable, una por hilo.
+pub struct Scratch {
+    pub geom: exact.Scratch
+    pub ranges: Vec<exact.Span>
+    pub temp: Vec<exact.Span>
+    /// Pila de las funciones de color.
+    pub stack: Vec<function.Value>
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { geom: exact.Scratch.new(), ranges: Vec.new(), temp: Vec.new(), stack: std.Vec.filled(256, function.Value.Int(0)) }
+}
+
+/// Lo que se lee al evaluar: la escena, el plan y las texturas ya hechas, una por nodo.
+@derive(Copy) pub struct View { pub scene: scene.Scene, pub plan: NodesPlan, pub built: [Texture] }
+
+@inline(always)
+pub fn rect_contains(r: geom.Rect, p: geom.Point) -> bool { p.x >= r.x0() && p.x <= r.x1() && p.y >= r.y0() && p.y <= r.y1() }
+
+/// Color de un sombreado en un punto, con su caja `/BBox` si la tiene.
+pub fn shade_color(s: scene.Scene, eval: ShadeEval, p: geom.Point, mut stack: [function.Value]) -> Option<[f32; 3]> needs { libm.Libm } {
+    if eval.bbox is .Some(bbox) {
+        if !bbox.contains(eval.to_shade.apply(p)) { return .None }
+    }
+    s.shadings[eval.shading].color_on(mut stack, eval.to_domain.apply(p))
+}
+
+/// La serie de un solo punto `p`: sobre la horizontal de su altura.
+@inline
+priv fn covers_fill(shape: exact.FillRef, rule: scene.FillRule, p: geom.Point, mut g: exact.Scratch, mut out: Vec<exact.Span>) -> bool {
+    let t: [f64; 1] = [p.x]
+    shape.cover(exact.Run { origin: geom.Point.new(0.0, p.y), dir: geom.Point.new(1.0, 0.0), t: t[0..1] }, rule, mut g, mut out)
+    out.len() != 0
+}
+
+@inline
+priv fn covers_stroke(shape: exact.StrokeRef, p: geom.Point, mut g: exact.Scratch, mut out: Vec<exact.Span>) -> bool {
+    let t: [f64; 1] = [p.x]
+    shape.cover(exact.Run { origin: geom.Point.new(0.0, p.y), dir: geom.Point.new(1.0, 0.0), t: t[0..1] }, mut g, mut out)
+    out.len() != 0
+}
+
+priv fn clips_contain(clips: [ClipData], p: geom.Point, mut x: Scratch) -> bool {
+    for clip in clips {
+        if clip.shape.len() == 0 { return false }
+        if !covers_fill(clip.shape[0], clip.rule, clip.inv.apply(p), mut x.geom, mut x.temp) { return false }
+    }
+    true
+}
+
+/// Evalúa la máscara de luminosidad en un punto del sistema del nodo destino.
+pub fn View.eval_mask(v: View, use: MaskUse, p: geom.Point, mut x: Scratch) -> f32 needs { libm.Libm } {
+    let at = use.inv.apply(p)
+    if use.mask >= v.plan.masks.len() { return 0.0f32 }
+    let mask = v.plan.masks[use.mask]
+    if mask.bbox is .Some(bbox) {
+        if !rect_contains(bbox, at) { return 0.0f32 }
+    }
+    if mask.simple is .Some(simple) {
+        let n = x.stack.len()
+        let .Some(color) = shade_color(v.scene, simple.eval, at, mut x.stack.slice_mut(0, n)) else { return 0.0f32 }
+        let a = unit(simple.alpha)
+        return unit(0.30f32 * unit(color[0]) * a + 0.59f32 * unit(color[1]) * a + 0.11f32 * unit(color[2]) * a)
+    }
+    luminance(v.eval_ops(mask.ops, at, mut x))
+}
+
+@inline
+pub fn View.mask_at(v: View, state: CompiledState, p: geom.Point, mut x: Scratch) -> f32 needs { libm.Libm } {
+    if state.mask is .Some(m) { v.eval_mask(m, p, mut x) } else { 1.0f32 }
+}
+
+priv fn View.apply_op(v: View, op: CompiledOp, p: geom.Point, canvas: [f32; 4], mut x: Scratch) -> [f32; 4] needs { libm.Libm } {
+    let state = op.state
+    let source: [f32; 3] = [0.0f32; 3]
+    let own = 1.0f32
+    match op.kind {
+        .Child { child, inv, placed } => {
+            if !rect_contains(placed, p) || state.alpha <= 0.0f32 || !clips_contain(state.clips, p, mut x) { return canvas }
+            let sample = v.eval_node(child, inv.apply(p), mut x)
+            if sample[3] <= 0.0f32 { return canvas }
+            source = [sample[0], sample[1], sample[2]]
+            own = sample[3]
+        }
+        .Fill { shape, inv, rule, color } => {
+            if state.alpha <= 0.0f32 || !covers_fill(shape[0], rule, inv.apply(p), mut x.geom, mut x.ranges) { return canvas }
+            if !clips_contain(state.clips, p, mut x) { return canvas }
+            source = color
+        }
+        .Stroke { shape, inv, color } => {
+            if state.alpha <= 0.0f32 || !covers_stroke(shape[0], inv.apply(p), mut x.geom, mut x.ranges) { return canvas }
+            if !clips_contain(state.clips, p, mut x) { return canvas }
+            source = color
+        }
+        .Shade(eval) => {
+            if state.alpha <= 0.0f32 || !clips_contain(state.clips, p, mut x) { return canvas }
+            let n = x.stack.len()
+            let .Some(color) = shade_color(v.scene, eval, p, mut x.stack.slice_mut(0, n)) else { return canvas }
+            source = color
+        }
+    }
+    let mask = v.mask_at(state, p, mut x)
+    let alpha = own * state.alpha * mask
+    if alpha > 0.0f32 { composite(canvas, source, alpha, state.blend) } else { canvas }
+}
+
+/// Las operaciones en orden sobre un lienzo transparente.
+pub fn View.eval_ops(v: View, ops: [CompiledOp], p: geom.Point, mut x: Scratch) -> [f32; 4] needs { libm.Libm } {
+    let canvas: [f32; 4] = [0.0f32; 4]
+    for i in 0..ops.len() {
+        // La mayoría de los hijos quedan fuera: se mira su caja antes de preparar la llamada.
+        if ops[i].kind is .Child { placed, .. } { if !rect_contains(placed, p) { continue } }
+        canvas = v.apply_op(ops[i], p, canvas, mut x)
+    }
+    canvas
+}
+
+/// Evalúa un nodo de grupo en un punto; usa su textura si ya está construida.
+pub fn View.eval_node(v: View, at: u64, p: geom.Point, mut x: Scratch) -> [f32; 4] needs { libm.Libm } {
+    if v.built[at].is_built() { return v.built[at].lookup(p) }
+    let node = v.plan.nodes[at]
+    if !rect_contains(node.bbox, p) { return [0.0f32; 4] }
+    v.eval_ops(node.ops, p, mut x)
+}

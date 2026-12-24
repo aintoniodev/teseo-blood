@@ -1,0 +1,350 @@
+/// El camino antiguo: barre las fronteras por subfilas y promedia las fases en el toro (`hatch/mod.rs`, desde `render`).
+/// Sigue dibujando lo que no cumplen los otros modelos: franjas de menos de un píxel, trazos continuos con una o dos
+/// familias y patrones de varios guiones.
+namespace hatch
+
+/// Subfilas posibles: potencias de dos hasta 256.
+priv const SUBROWS_MAX: u64 = 256
+priv const SUBROWS_ERROR_TARGET: f64 = 3.2
+priv const SPAN_AVERAGE_LIMIT: f64 = 0.05
+
+/// Lo que leen los hilos.
+@derive(Copy) pub struct Sweep {
+    pub width: u64
+    pub height: u64
+    pub subrows: u64
+    pub families: [Lines]
+    pub relation: Option<Relation>
+}
+
+@derive(Copy) priv struct Cursor { inv_nx: f64, offset: f64, index: i64, step: i64, active: u32, next_x: f64 }
+
+/// Dibuja las filas `from..to` en `out`, que empieza en la fila `from`.
+pub fn Sweep.render_rows(s: Sweep, from: u64, to: u64, mut out: Vec<u8>) {
+    let cache = ColorCache.with_capacity(std.num.max((to - from) * s.width / 3, 256))
+    let sums: Vec<f32> = std.Vec.filled(s.width * 3, 0.0f32)
+    for row in from..to {
+        s.render_row(row, mut sums, mut cache)
+        finish_row(sums.view_of(), mut out, (row - from) * s.width * 3)
+    }
+}
+
+priv fn finish_row(sums: [f32], mut out: Vec<u8>, base: u64) {
+    for i in 0..sums.len() {
+        let v = sums[i].to_f64().round()
+        out[base + i] = if v >= 255.0 { 255 } else if v > 0.0 { v.to_u8() } else { 0 }
+    }
+}
+
+priv fn Sweep.render_row(s: Sweep, row: u64, mut sums: Vec<f32>, mut cache: ColorCache) {
+    std.slice.fill(mut sums, 0.0f32)
+    let scale = 255.0f32 / s.subrows.to_f32()
+    let height = 1.0 / s.subrows.to_f64()
+    for k in 0..s.subrows { s.render_subrow(row.to_f64() + (k.to_f64() + 0.5) * height, scale, mut sums, mut cache) }
+}
+
+priv fn Sweep.render_subrow(s: Sweep, y: f64, scale: f32, mut sums: Vec<f32>, mut cache: ColorCache) {
+    let count = std.num.min(s.families.len(), MAX_FAMILIES)
+    let idle = Cursor { inv_nx: 0.0, offset: 0.0, index: 0, step: 0, active: NO_STRIP, next_x: 0.0 }
+    let cursors: [Cursor; 3] = [idle; 3]
+    for f in 0..count { cursors[f] = init_cursor(s.families[f], y) }
+    let width = s.width.to_f64()
+    let x: f64 = 0.0
+    loop {
+        let best = MAX_FAMILIES
+        let next = width
+        for f in 0..count {
+            if cursors[f].next_x < next {
+                next = cursors[f].next_x
+                best = f
+            }
+        }
+        let active: [u32; 3] = [cursors[0].active, cursors[1].active, cursors[2].active]
+        if best == MAX_FAMILIES {
+            if x < width { s.add_span(x, width, active, y, scale, mut sums, mut cache) }
+            return
+        }
+        if next > x {
+            s.add_span(x, next, active, y, scale, mut sums, mut cache)
+            x = next
+        }
+        cursors[best] = advance_cursor(cursors[best], s.families[best])
+    }
+}
+
+@inline(always)
+priv fn add_color(mut sums: Vec<f32>, pixel: u64, weight: f32, color: [f32; 3]) {
+    let at = pixel * 3
+    sums[at] += weight * color[0]
+    sums[at + 1] += weight * color[1]
+    sums[at + 2] += weight * color[2]
+}
+
+@inline @overflow(wrap)
+priv fn Sweep.add_span(s: Sweep, x0: f64, x1: f64, active: [u32; 3], y: f64, scale: f32, mut sums: Vec<f32>, mut cache: ColorCache) {
+    let color = s.span_color(x0, x1, active, y, mut cache)
+    let width = s.width
+    // `x0` no es negativo: el recorrido empieza en 0.
+    let first = x0.to_u64()
+    if first >= width { return }
+    let last = std.num.min(x1.ceil().to_u64().saturating_sub(1), width - 1)
+    if first > last { return }
+    if first == last {
+        add_color(mut sums, first, (x1 - x0).to_f32() * scale, color)
+        return
+    }
+    add_color(mut sums, first, ((first + 1).to_f64() - x0).to_f32() * scale, color)
+    for p in first + 1..last { add_color(mut sums, p, scale, color) }
+    add_color(mut sums, last, (x1 - last.to_f64()).to_f32() * scale, color)
+}
+
+@inline
+priv fn Sweep.span_color(s: Sweep, x0: f64, x1: f64, active: [u32; 3], y: f64, mut cache: ColorCache) -> [f32; 3] {
+    if s.relation is .Some(relation) {
+        if active[0] != NO_STRIP && active[1] != NO_STRIP && active[2] != NO_STRIP {
+            return s.related_color(relation, x0, x1, active, y, mut cache)
+        }
+    }
+    let key = color_key(active[0], active[1], active[2], 0)
+    if cache.get(key) is .Some(color) { return color }
+    let color = color32(constant_color(s.families, active))
+    cache.insert(key, color)
+    color
+}
+
+/// El color de un tramo con franja en las tres familias y sus fases relacionadas.
+priv fn Sweep.related_color(s: Sweep, relation: Relation, x0: f64, x1: f64, active: [u32; 3], y: f64, mut cache: ColorCache) -> [f32; 3] {
+    let rx = relation.residual.x
+    let ry = relation.residual.y
+    let span = rx * (x1 - x0)
+    let trio = trio_of(s.families, active, relation.coeff)
+    if span.abs() <= SPAN_AVERAGE_LIMIT {
+        let xm = 0.5 * (x0 + x1)
+        let raw = rx * xm + ry * y
+        let delta = raw - raw.floor()
+        let bin = std.num.min((delta * DELTA_BINS.to_f64()).to_u64(), DELTA_BINS - 1)
+        let key = color_key(active[0], active[1], active[2], bin)
+        if cache.get(key) is .Some(color) { return color }
+        let center = (bin.to_f64() + 0.5) / DELTA_BINS.to_f64()
+        let color = color32(trio.color_at(center))
+        cache.insert(key, color)
+        return color
+    }
+    color32(trio.color(trio.covariation(rx * x0 + ry * y, span)))
+}
+
+/// El color de unas franjas sin relación entre sus fases: cada una compone sobre las anteriores.
+priv fn constant_color(families: [Lines], active: [u32; 3]) -> [f64; 3] {
+    let color: [f64; 3] = [1.0; 3]
+    for f in 0..std.num.min(families.len(), MAX_FAMILIES) {
+        if active[f] == NO_STRIP { continue }
+        let strip = families[f].strips[active[f].to_u64()]
+        let rest = 1.0 - strip.ink
+        for c in 0..3u64 { color[c] = color[c] * rest + strip.color[c] * strip.ink }
+    }
+    color
+}
+
+/// Una franja de cada familia, con los tramos pintados de su periodo.
+@derive(Copy) priv struct Trio { strips: [Strip; 3], pieces: [[Piece]; 3], coeff: [i8; 3] }
+
+priv fn trio_of(families: [Lines], active: [u32; 3], coeff: [i8; 3]) -> Trio {
+    Trio {
+        strips: [families[0].strips[active[0].to_u64()], families[1].strips[active[1].to_u64()], families[2].strips[active[2].to_u64()]]
+        pieces: [families[0].pieces, families[1].pieces, families[2].pieces], coeff
+    }
+}
+
+priv fn Trio.count(t: Trio, f: u64) -> u64 { std.num.max(t.strips[f].piece_count.to_u64(), 1) }
+
+/// Longitud del tramo `i` de la familia `f` y lo que desplaza la fase común.
+priv fn Trio.piece(t: Trio, f: u64, i: u64) -> (f64, f64) {
+    let s = t.strips[f]
+    let p = if s.piece_count == 0 { Piece { start: s.start, len: s.ink } } else { t.pieces[f][s.piece_from + i] }
+    (p.len, if t.coeff[f] < 0 { p.start + p.len } else { -p.start })
+}
+
+/// El color cuando las fases difieren en `delta`.
+priv fn Trio.color_at(t: Trio, delta: f64) -> [f64; 3] {
+    let total: f64 = 0.0
+    for a in 0..t.count(0) {
+        let (len0, shift0) = t.piece(0, a)
+        for b in 0..t.count(1) {
+            let (len1, shift1) = t.piece(1, b)
+            for c in 0..t.count(2) {
+                let (len2, shift2) = t.piece(2, c)
+                total += torus_intersection(len0, len1, len2, delta + shift0 + shift1 + shift2)
+            }
+        }
+    }
+    t.color(total - t.strips[0].ink * t.strips[1].ink * t.strips[2].ink)
+}
+
+/// La covariación media cuando la fase recorre `span` desde `from`.
+priv fn Trio.covariation(t: Trio, from: f64, span: f64) -> f64 {
+    let total: f64 = 0.0
+    for a in 0..t.count(0) {
+        let (len0, shift0) = t.piece(0, a)
+        for b in 0..t.count(1) {
+            let (len1, shift1) = t.piece(1, b)
+            for c in 0..t.count(2) {
+                let (len2, shift2) = t.piece(2, c)
+                total += torus_covariation_average(len0, len1, len2, from + shift0 + shift1 + shift2, span)
+            }
+        }
+    }
+    total
+}
+
+/// El color con la covariación `d`.
+priv fn Trio.color(t: Trio, d: f64) -> [f64; 3] {
+    let p0 = t.strips[0].ink
+    let p1 = t.strips[1].ink
+    let p2 = t.strips[2].ink
+    let out: [f64; 3] = [0.0; 3]
+    for c in 0..3u64 {
+        let base = t.strips[2].color[c] * p2
+            + t.strips[1].color[c] * p1 * (1.0 - p2)
+            + t.strips[0].color[c] * p0 * (1.0 - p1) * (1.0 - p2)
+            + (1.0 - p0) * (1.0 - p1) * (1.0 - p2)
+        out[c] = base + d * (t.strips[0].color[c] - 1.0)
+    }
+    out
+}
+
+@inline
+priv fn next_x_of(c: Cursor, strips: [Strip]) -> f64 {
+    if c.step == 0 || c.index < 0 || c.index.to_u64() >= 2 * strips.len() { return std.f64.INFINITY }
+    let x = bound_at(strips, c.index.to_u64()) * c.inv_nx + c.offset
+    if !x.is_finite() { std.f64.INFINITY } else if x > 0.0 { x } else { 0.0 }
+}
+
+@inline
+priv fn init_cursor(f: Lines, y: f64) -> Cursor {
+    let nx = f.normal.x
+    let strips = f.strips
+    let b0 = f.normal.y * y
+    let probe = b0 + nx * 1e-12 * (1.0 + b0.abs())
+    let count = 2 * strips.len()
+    let index: i64 = 0
+    let step: i64 = 0
+    if nx > 0.0 {
+        index = partition(count, { k => bound_at(strips, k) <= b0 }).to_i64()
+        step = 1
+    } else if nx < 0.0 {
+        index = partition(count, { k => bound_at(strips, k) < b0 }).to_i64() - 1
+        step = -1
+    }
+    let c = Cursor { inv_nx: f.inv_nx, offset: -b0 * f.inv_nx, index, step, active: find_active(strips, probe), next_x: 0.0 }
+    Cursor { next_x: next_x_of(c, strips), ..c }
+}
+
+@inline
+priv fn advance_cursor(c: Cursor, f: Lines) -> Cursor {
+    if c.step == 0 { return Cursor { next_x: std.f64.INFINITY, ..c } }
+    let k = c.index.to_u64()
+    let enter = (k & 1 == 0) == (c.step > 0)
+    let moved = Cursor { active: if enter { (k >> 1).to_u32() } else { NO_STRIP }, index: c.index + c.step, ..c }
+    Cursor { next_x: next_x_of(moved, f.strips), ..moved }
+}
+
+/// Las subfilas que hacen falta para que el error estimado no pase de `SUBROWS_ERROR_TARGET` niveles.
+pub fn choose_subrows(families: [Lines], relation: Option<Relation>, width: u32, height: u32) -> u64 {
+    let count = std.num.min(families.len(), MAX_FAMILIES)
+    let jumps: [f64; 3] = [0.0; 3]
+    for f in 0..count { jumps[f] = estimate_jump(families, relation, width, height, f) * 1.3 }
+    let subrows: u64 = 2
+    while subrows < SUBROWS_MAX {
+        let n = subrows.to_f64()
+        let step = 0.5 / n
+        let error: f64 = 0.0
+        for f in 0..count {
+            let normal = families[f].normal
+            let factor = if normal.x.abs() < 1e-12 { step } else {
+                let slope = (normal.y / normal.x).abs()
+                if slope == std.f64.INFINITY { step } else { geom.min(slope / (4.0 * n * n), step) }
+            }
+            error += jumps[f] * factor
+        }
+        if error * 255.0 <= SUBROWS_ERROR_TARGET { return subrows }
+        subrows *= 2
+    }
+    SUBROWS_MAX
+}
+
+/// La franja con menos tinta.
+priv fn representative_strip(strips: [Strip]) -> u32 {
+    if strips.len() == 0 { return NO_STRIP }
+    let best: u64 = 0
+    for i in 0..strips.len() { if strips[i].ink < strips[best].ink { best = i } }
+    best.to_u32()
+}
+
+priv fn has_gap_in_view(f: Lines, width: u32, height: u32) -> bool {
+    let (min_n, max_n) = reach(f.normal, width, height)
+    let covered = min_n
+    for i in 0..f.strips.len() {
+        let s = f.strips[i]
+        if s.hi < min_n || s.lo > max_n { continue }
+        if s.lo > covered + 1e-7 { return true }
+        covered = geom.max(covered, s.hi)
+        if covered >= max_n { return false }
+    }
+    covered < max_n - 1e-7
+}
+
+/// Desfases de muestra para comparar colores.
+priv fn delta_samples(relation: Option<Relation>, width: u32, height: u32) -> Vec<f64> {
+    let samples: Vec<f64> = Vec.new()
+    let .Some(r) = relation else {
+        samples.push(0.0)
+        return samples
+    }
+    let (min, max) = reach(r.residual, width, height)
+    let span = max - min
+    if span >= 1.0 {
+        for i in 0..8u64 { samples.push(i.to_f64() / 8.0) }
+        return samples
+    }
+    let count: u64 = if span < 1e-9 { 1 } else if span < 0.05 { 3 } else { 5 }
+    for i in 0..count {
+        let t = if count == 1 { 0.0 } else { i.to_f64() / (count - 1).to_f64() }
+        samples.push(turn(min + span * t))
+    }
+    samples
+}
+
+priv fn eval_active(families: [Lines], relation: Option<Relation>, active: [u32; 3], delta: f64) -> [f64; 3] {
+    if relation is .Some(r) {
+        if families.len() == MAX_FAMILIES && active[0] != NO_STRIP && active[1] != NO_STRIP && active[2] != NO_STRIP {
+            return trio_of(families, active, r.coeff).color_at(delta)
+        }
+    }
+    constant_color(families, active)
+}
+
+/// El mayor salto de color entre dos franjas vecinas de la familia `target`, o entre una franja y un hueco.
+priv fn estimate_jump(families: [Lines], relation: Option<Relation>, width: u32, height: u32, target: u64) -> f64 {
+    let n = families[target].strips.len()
+    if n == 0 { return 0.0 }
+    let base: [u32; 3] = [NO_STRIP; 3]
+    for f in 0..std.num.min(families.len(), MAX_FAMILIES) {
+        if f != target { base[f] = representative_strip(families[f].strips) }
+    }
+    let samples = delta_samples(relation, width, height)
+    let jump: f64 = 0.0
+    let gaps = has_gap_in_view(families[target], width, height)
+    // Primero cada franja con la siguiente; después, si hay huecos a la vista, cada franja con ninguna.
+    for i in 1..(if gaps { 2 * n } else { n }) {
+        let a = base
+        let b = base
+        a[target] = (if i < n { i - 1 } else { i - n }).to_u32()
+        b[target] = if i < n { i.to_u32() } else { NO_STRIP }
+        for k in 0..samples.len() {
+            let ca = eval_active(families, relation, a, samples[k])
+            let cb = eval_active(families, relation, b, samples[k])
+            for c in 0..3u64 { jump = geom.max(jump, (ca[c] - cb[c]).abs()) }
+        }
+    }
+    jump
+}

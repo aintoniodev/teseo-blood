@@ -1,0 +1,132 @@
+/// Tramas de líneas con guiones mucho más finos que el píxel (`src/render/fast/hatch/`).
+///
+/// Reconoce una escena formada por trazos rectos opacos y paralelos en una, dos o tres familias, con guiones de periodo
+/// subpíxel. La imagen se obtiene barriendo las fronteras de las franjas por subfilas y promediando las fases rápidas en
+/// el toro (`legacy`), o por coberturas exactas (`fast`, `fallback`). Cuando todas las franjas llevan guiones y miden un
+/// píxel o más, se dibuja con el modelo de la referencia de la arena: el tono de la franja que contiene el centro de cada
+/// píxel (`center`).
+///
+/// La raíz da lo que pide `hatch.Render`:
+///
+///     provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, hatch.Jobs } {
+///         let pool = par.Pool.open()
+///         let a = mem.Arena.open()
+///         if hatch.recognize_and_render(pool, a, scene, view) is .Some(image) { .. }
+///         a.close()
+///         pool.close()
+///     } }
+namespace hatch
+
+pub const MAX_FAMILIES: u64 = 3
+/// Sin franja (el `None` de Rust): nunca hay tantas.
+pub const NO_STRIP: u32 = 4294967295
+/// Atenuación leve del término de correlación entre familias: mantiene el error frente al modo exacto muy por debajo de
+/// la tolerancia y acerca el resultado a la referencia sin correlación.
+pub const COVARIANCE_SCALE: f32 = 0.99
+
+/// Lo que necesitan `recognize_and_render` y `Hatch.render`.
+pub bundle Render = { par.Par, mem.Sys, libm.Libm, Jobs }
+
+/// Un tramo pintado del periodo: dónde empieza y cuánto mide, en vueltas.
+@derive(Copy) pub struct Piece { pub start: f64, pub len: f64 }
+
+/// Una franja: sus bordes sobre la normal, su fase, su tinta y su color.
+@derive(Copy) pub struct Strip {
+    pub lo: f64
+    pub hi: f64
+    pub start: f64
+    pub ink: f64
+    pub color: [f64; 3]
+    pub relation_shift: f64
+    /// Con varios guiones por periodo, sus tramos en `pieces` de la familia; con uno, `piece_count` es 0.
+    pub piece_from: u64
+    pub piece_count: u32
+    /// La línea lleva guiones (`false`: trazo continuo).
+    pub dashed: bool
+}
+
+/// Una familia de franjas paralelas ya ordenadas. La frontera `2·i` es el `lo` de la franja `i` y la `2·i + 1`, su `hi`:
+/// Rust las guarda aparte en `bounds`.
+pub struct Family {
+    pub normal: geom.Point
+    pub inv_nx: f64
+    pub g: Option<geom.Point>
+    pub strips: Vec<Strip>
+    pub pieces: Vec<Piece>
+}
+
+@derive(Copy) pub struct Relation { pub coeff: [i8; 3], pub residual: geom.Point }
+
+/// Trama reconocida, lista para dibujar.
+pub struct Hatch {
+    pub width: u32
+    pub height: u32
+    /// Subfilas del camino antiguo, o 0. Se eligen al usarlas: elegirlas costaba casi la mitad del reconocimiento y el
+    /// camino rápido no las necesita. Una vez elegidas no cambian, aunque cambien los colores (`render_over`).
+    pub subrows: u64
+    pub families: Vec<Family>
+    pub relation: Option<Relation>
+    pub fast: bool
+    /// Se dibuja por el centro de cada píxel (`center`).
+    pub center: bool
+}
+
+/// Una familia para leer desde los hilos.
+@derive(Copy) pub struct Lines { pub normal: geom.Point, pub inv_nx: f64, pub strips: [Strip], pub pieces: [Piece] }
+
+/// La posición de la frontera `k`.
+@inline(always)
+pub fn bound_at(strips: [Strip], k: u64) -> f64 { if k & 1 == 0 { strips[k >> 1].lo } else { strips[k >> 1].hi } }
+
+/// `partition_point` de Rust con sus mismos pasos: tras juntar los bordes de franjas de milésimas de píxel la lista puede
+/// no quedar ordenada, y entonces la respuesta depende de qué posiciones se miran. (`std.slice.partition_point` mira
+/// otras.)
+@inline(always)
+pub fn partition(n: u64, before: |u64| -> bool) -> u64 {
+    if n == 0 { return 0 }
+    let base: u64 = 0
+    let size = n
+    // Una sola llamada a `before`: así se integra.
+    loop {
+        let half = if size > 1 { size / 2 } else { 0 }
+        let yes = before(base + half)
+        if size <= 1 { return if yes { base + 1 } else { base } }
+        if yes { base += half }
+        size -= half
+    }
+}
+
+/// La franja que contiene la posición `b`, o `NO_STRIP`.
+@inline
+pub fn find_active(strips: [Strip], b: f64) -> u32 {
+    let index = partition(strips.len(), { i => strips[i].lo <= b })
+    if index > 0 && b < strips[index - 1].hi { (index - 1).to_u32() } else { NO_STRIP }
+}
+
+/// `rem_euclid(1.0)`.
+@inline
+pub fn turn(x: f64) -> f64 {
+    let r = x % 1.0
+    if r < 0.0 { r + 1.0 } else { r }
+}
+
+@inline(always)
+pub fn color32(c: [f64; 3]) -> [f32; 3] { [c[0].to_f32(), c[1].to_f32(), c[2].to_f32()] }
+
+/// `(v * 255.0 + 0.5) as u8`.
+@inline(always)
+pub fn quantize(v: f32) -> u8 { (v * 255.0f32 + 0.5f32).to_u8() }
+
+/// CDF de una suma de uniformes de anchos 1 y `dx` (con `dx < 1`), centrada.
+@inline(always)
+pub fn unit_cdf(delta: f64, dx: f64, inv_dx: f64) -> f64 {
+    let total = 1.0 + dx
+    let t = delta + 0.5 * total
+    let q_low = 0.5 * t * t * inv_dx
+    let q_mid = t - 0.5 * dx
+    let rest = total - t
+    let q_high = 1.0 - 0.5 * rest * rest * inv_dx
+    // Selecciones en vez de multiplicar por 0 o 1: mismo valor y se vectoriza.
+    let low_value = if t <= dx { q_low } else { q_mid }
+    if t <= 1.0 { low_value } else { q_high }
+}

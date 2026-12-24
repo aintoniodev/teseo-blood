@@ -1,0 +1,202 @@
+/// Relleno, trazo y recorte de un trazado, con color liso, mosaico o patrón de sombreado (`PatternType 2`). Portado de
+/// `src/content/interp.rs` y `src/content/interp/shading_pattern.rs`.
+///
+/// El relleno recorta el sombreado con el trazado. El trazo no se puede recortar así: se pinta el sombreado a través de
+/// una máscara de luminosidad que es el mismo trazo en blanco.
+namespace builder
+
+@derive(Copy) enum ResolvedPaint {
+    Paint(scene.Paint)
+    Shading(gstate.PatternDefId)
+}
+
+/// Qué parte del trazado se pinta.
+@derive(Copy) priv enum Target {
+    Fill(scene.FillRule)
+    Stroke(scene.StrokeId)
+}
+
+/// El estado actual en la escena.
+fn Builder.state_id(mut b: Builder, exec: Exec) -> scene.StateId needs { mem.Mem } {
+    if b.spec.on { return b.spec_state(exec) }
+    b.intern_state(exec.state.scene_state())
+}
+
+/// El estilo de trazo actual en la escena.
+fn Builder.stroke_id(mut b: Builder, exec: Exec) -> scene.StrokeId needs { mem.Mem } {
+    if b.spec.on { return b.spec_stroke(exec) }
+    b.intern_stroke(exec.state.stroke_style())
+}
+
+fn Builder.resolve_paint(mut b: Builder, value: gstate.ColorValue, depth: u64) -> ResolvedPaint needs { Io } fails { error.Error } {
+    match value {
+        .Rgb(rgb) => .Paint(.Rgb(rgb))
+        .Pattern { def, color } => {
+            let .Tiling(info) = b.patterns.get(def.id.to_u64()) else { return .Shading(def) }
+            let header = info[0].header
+            let cell = b.build_pattern_cell(def, color, depth + 1)?
+            .Paint(.Tiling(b.intern_tiling(scene.Tiling { cell, to_node: header.matrix, bbox: header.bbox, x_step: header.x_step, y_step: header.y_step })))
+        }
+        _ => fail .Invalid("color de patrón sin seleccionar")
+    }
+}
+
+/// La pintura del texto, que no puede ser un sombreado.
+fn Builder.text_paint(mut b: Builder, exec: Exec, fill: bool) -> scene.PaintId needs { Io } fails { error.Error } {
+    if b.spec.on { return b.spec_paint(exec, fill)? }
+    let value = if fill { exec.state.fill_color } else { exec.state.stroke_color }
+    let .Paint(paint) = b.resolve_paint(value, exec.depth)? else { fail .Unsupported("patrón de sombreado con texto") }
+    b.intern_paint(paint)
+}
+
+/// Pinta el camino, salvo lo que esté en una capa oculta o sin tinta: el recorte pendiente se aplica igual.
+fn Builder.finish_paint(mut b: Builder, mut exec: Exec, fill: bool, stroke: bool, rule: scene.FillRule) needs { Io } fails { error.Error } {
+    let shows_fill = fill && exec.shows_fill()
+    let shows_stroke = stroke && exec.shows_stroke()
+    let path = b.keep_path(mut exec)
+    if (shows_fill || shows_stroke) && !(exec.path.builder.verbs.len() == 0) {
+        if path != NO_PATH { b.paint_path(mut exec, scene.PathId.of(path), exec.path.ctm, shows_fill, shows_stroke, rule)? }
+    }
+    b.finish_path(mut exec, path)
+}
+
+/// `n`: solo recorta.
+fn Builder.finish_no_paint(mut b: Builder, mut exec: Exec) {
+    let path = b.keep_path(mut exec)
+    b.finish_path(mut exec, path)
+}
+
+priv const NO_PATH: u32 = 0xffffffff
+
+/// Guarda el trazado en curso si se va a pintar o a recortar con él, aunque esté vacío.
+priv fn Builder.keep_path(mut b: Builder, mut exec: Exec) -> u32 {
+    let p = exec.path.builder.path_ref()
+    if p.verbs.len() == 0 && !exec.path.pending_nonzero && !exec.path.pending_evenodd { return NO_PATH }
+    b.scene.paths.add_slice(p.verbs, p.points).id
+}
+
+/// Aplica el recorte pendiente y deja el trazado como nuevo.
+priv fn Builder.finish_path(mut b: Builder, mut exec: Exec, path: u32) {
+    if path != NO_PATH {
+        let id = scene.PathId.of(path)
+        let ctm = exec.path.ctm.clone()
+        if exec.path.pending_nonzero {
+            let clip = b.intern_clip(exec.state.clip.clone(), id, ctm, .NonZero)
+            exec.state.clip = .Some(clip)
+        }
+        if exec.path.pending_evenodd {
+            let clip = b.intern_clip(exec.state.clip.clone(), id, ctm, .EvenOdd)
+            exec.state.clip = .Some(clip)
+        }
+    }
+    exec.path.reset()
+}
+
+/// Rellena y traza un trazado ya guardado, con el estado actual.
+fn Builder.paint_path(mut b: Builder, mut exec: Exec, path: scene.PathId, ctm: geom.Matrix, fill: bool, stroke: bool, rule: scene.FillRule) needs { Io } fails { error.Error } {
+    if fill && stroke {
+        if !exec.is_opaque() { fail .Unsupported("B/b con transparencia: ISO 32000 11.7.4.4 forma un grupo knockout") }
+        let inside = b.resolve_paint(exec.state.fill_color, exec.depth)?
+        let line = b.resolve_paint(exec.state.stroke_color, exec.depth)?
+        b.push_fill(mut exec, path, ctm, rule, inside)?
+        b.push_stroke(mut exec, path, ctm, line)?
+    } else if fill {
+        let inside = b.resolve_paint(exec.state.fill_color, exec.depth)?
+        b.push_fill(mut exec, path, ctm, rule, inside)?
+    } else {
+        let line = b.resolve_paint(exec.state.stroke_color, exec.depth)?
+        b.push_stroke(mut exec, path, ctm, line)?
+    }
+}
+
+priv fn Builder.push_fill(mut b: Builder, mut exec: Exec, path: scene.PathId, ctm: geom.Matrix, rule: scene.FillRule, resolved: ResolvedPaint) needs { Io } fails { error.Error } {
+    match resolved {
+        .Paint(paint) => {
+            let state = b.state_id(exec)
+            let kept = b.intern_paint(paint)
+            exec.ops.push(.Fill { path, to_node: b.intern_matrix(ctm), rule, paint: kept, state })
+        }
+        .Shading(def) => b.paint_shading_pattern(mut exec, path, ctm, .Fill(rule), def)?
+    }
+}
+
+priv fn Builder.push_stroke(mut b: Builder, mut exec: Exec, path: scene.PathId, ctm: geom.Matrix, resolved: ResolvedPaint) needs { Io } fails { error.Error } {
+    let style = b.stroke_id(exec)
+    match resolved {
+        .Paint(paint) => {
+            let state = b.state_id(exec)
+            let kept = b.intern_paint(paint)
+            exec.ops.push(.Stroke { path, to_node: b.intern_matrix(ctm), style, paint: kept, state })
+        }
+        .Shading(def) => b.paint_shading_pattern(mut exec, path, ctm, .Stroke(style), def)?
+    }
+}
+
+priv fn Builder.paint_shading_pattern(mut b: Builder, mut exec: Exec, path: scene.PathId, ctm: geom.Matrix, target: Target, def: gstate.PatternDefId) needs { Io } fails { error.Error } {
+    let .Shading { ext_gstate, shading, matrix } = b.patterns.get(def.id.to_u64()) else { fail .Invalid("el patrón no es de sombreado") }
+    // Estado con el que se pinta el patrón: el actual, con el alfa de la operación y lo que cambie su `/ExtGState`.
+    let changed = exec.state.clone()
+    if target is .Stroke(_) { changed.fill_alpha = changed.stroke_alpha }
+    if ext_gstate is .Some(found) {
+        let ext = found[0]
+        b.scene.alpha_is_shape = b.scene.alpha_is_shape || ext.ais_true
+        if ext.fill_alpha is .Some(v) { changed.fill_alpha = v }
+        if ext.blend is .Some(v) { changed.blend = v }
+        if ext.soft_mask is .Some(action) {
+            // La máscara hereda el estado de la página, no el del patrón.
+            let inherited = exec.state
+            b.apply_soft_mask(mut inherited, exec.scope, action, matrix, exec.depth + 1)?
+            changed.soft_mask = inherited.soft_mask
+        }
+    }
+    let held = boxed(context(b.held).a, changed.scene_state())
+    let background: Option<[f32; 3]> = b.scene.shadings.get(shading.index()).background
+    if background is .Some(rgb) { b.push_background(mut exec, path, ctm, target, rgb, held.get()[0]) }
+    let id = b.shaped_state(path, ctm, target, held)
+    exec.ops.push(.Shade { shading, to_node: b.intern_matrix(matrix), state: id })
+}
+
+/// `/Background` se pinta debajo, en toda la figura (solo con patrón, no con `sh`).
+priv fn Builder.push_background(mut b: Builder, mut exec: Exec, path: scene.PathId, ctm: geom.Matrix, target: Target, rgb: [f32; 3], state: scene.State) needs { mem.Mem } {
+    let paint = b.intern_paint(.Rgb(rgb))
+    let to_node = b.intern_matrix(ctm)
+    match target {
+        .Fill(rule) => exec.ops.push(.Fill { path, to_node, rule, paint, state: b.intern_state(state) })
+        .Stroke(style) => exec.ops.push(.Stroke { path, to_node, style, paint, state: b.intern_state(scene.State { stroke_alpha: state.fill_alpha, ..state }) })
+    }
+}
+
+/// Guarda el estado limitado a la figura: recorte en el relleno, máscara en el trazo.
+priv fn Builder.shaped_state(mut b: Builder, path: scene.PathId, ctm: geom.Matrix, target: Target, held: mem.Held<scene.State>) -> scene.StateId needs { mem.Mem } {
+    let state = held.get()[0]
+    match target {
+        .Fill(rule) => {
+            let clip = b.intern_clip(state.clip, path, ctm, rule)
+            b.intern_state(scene.State { clip: .Some(clip), ..state })
+        }
+        .Stroke(style) => {
+            let node = b.stroke_mask(path, ctm, style, state.soft_mask)
+            b.intern_state(scene.State { soft_mask: .Some(scene.SoftMask { node, to_node: geom.Matrix.identity(), params: .None }), ..state })
+        }
+    }
+}
+
+/// Máscara con el trazo en blanco; la máscara anterior, si la hay, lo atenúa.
+priv fn Builder.stroke_mask(mut b: Builder, path: scene.PathId, ctm: geom.Matrix, style: scene.StrokeId, outer: Option<scene.SoftMask>) -> scene.NodeId needs { mem.Mem } {
+    let state = b.intern_state(scene.State { soft_mask: outer, ..scene.State.new() })
+    let paint = b.intern_paint(.Rgb([1.0f32, 1.0f32, 1.0f32]))
+    let to_node = b.intern_matrix(ctm)
+    b.scene.add_node(scene.NodeBuf { bbox: .None, group: .None, ops: [.Stroke { path, to_node, style, paint, state }] })
+}
+
+/// `sh`.
+fn Builder.paint_shading(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>]) needs { document.Io, libm.Libm } fails { error.Error } {
+    exec.operands.require(1, "sh")?
+    let raw = exec.operands.name(0, "sh")?
+    let scratch: Vec<u8> = []
+    let name = content.decode_name(raw.bytes(chunks), mut scratch)?
+    if exec.hidden() { return }
+    let shading = b.get_shading(exec.scope, name)?
+    let state = b.state_id(exec)
+    exec.ops.push(.Shade { shading, to_node: b.intern_matrix(exec.state.ctm), state })
+}

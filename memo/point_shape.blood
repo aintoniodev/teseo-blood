@@ -1,0 +1,329 @@
+/// Consulta puntual acelerada de relleno con la geometría del modo exacto (`memo/point_shape.rs`).
+///
+/// Las aristas son las del modo exacto (misma tolerancia y misma subdivisión), para que los vértices coincidan. Sobre
+/// ellas se añade una rejilla de celdas con las aristas locales y el número de vueltas de las que quedan a la izquierda,
+/// para responder «¿está este punto dentro?» con la misma aritmética.
+namespace memo
+
+@derive(Copy) pub struct FillEdge { a: geom.Point, b: geom.Point }
+
+/// Una arista vista desde el centro de su celda.
+@derive(Copy) pub struct FastEdge { ax: f64, ay: f64, dx: f64, dy: f64, o1: f64, acx: f64, acy: f64, bcx: f64, bcy: f64, adxdy: f64 }
+
+/// Vueltas en el centro de la celda y sus aristas: `fast_edges[start..start + len]`.
+@derive(Copy) pub struct FillCell { base: i32, start: u32, len: u32 }
+
+/// Límites del número de celdas de la rejilla de aristas de un `FastRef`.
+@derive(Copy) pub struct Cells { pub min: u64, pub max: u64 }
+
+/// Rejilla para formas que se consultan muchas veces a buen tamaño.
+pub const DEFAULT_CELLS: Cells = Cells { min: 4096, max: 65536 }
+
+/// Relleno puntual con rejilla uniforme: vueltas en el centro de cada celda y aristas locales para corregir el cambio de
+/// vueltas hasta el punto.
+@derive(Copy) pub struct FastRef {
+    edges: [FillEdge]
+    x_min: f64
+    x_max: f64
+    y_min: f64
+    y_max: f64
+    nx: u64
+    ny: u64
+    dx: f64
+    dy: f64
+    inv_dx: f64
+    inv_dy: f64
+    cells: [FillCell]
+    fast_edges: [FastEdge]
+    degenerate: bool
+}
+
+@inline priv fn moved(p: geom.Point, q: geom.Point) -> bool { p.x != q.x || p.y != q.y }
+
+/// Las aristas del trazado, aplanado con al menos `min_tolerance`; los subtrazados abiertos se cierran.
+priv fn fill_edges(path: scene.PathRef, min_tolerance: f64) -> Vec<FillEdge> needs { libm.Libm } {
+    let tolerance = geom.max(exact.flatten_tolerance(exact.path_bbox(path.segments())), min_tolerance)
+    let edges: Vec<FillEdge> = Vec.new()
+    let points: Vec<geom.Point> = Vec.new()
+    let active = false
+    let pending = false
+    let start = geom.Point.new(0.0, 0.0)
+    let current = start
+    let closed_at = start
+    let it = path.segments()
+    while it.next() is .Some(segment) {
+        match segment {
+            .Move(p) => {
+                if active && moved(current, start) { edges.push(FillEdge { a: current, b: start }) }
+                pending = false
+                active = true
+                start = p
+                current = p
+            }
+            .Line(p) => {
+                if !active {
+                    start = if pending { closed_at } else { p }
+                    current = start
+                    pending = false
+                    active = true
+                }
+                if moved(current, p) {
+                    edges.push(FillEdge { a: current, b: p })
+                    current = p
+                }
+            }
+            .Cubic(c1, c2, p) => {
+                if !active {
+                    start = if pending { closed_at } else { p }
+                    current = start
+                    pending = false
+                    active = true
+                }
+                points.truncate(0)
+                exact.flatten_cubic_points(current, c1, c2, p, tolerance, mut points)
+                for q in points {
+                    if moved(q, current) {
+                        edges.push(FillEdge { a: current, b: q })
+                        current = q
+                    }
+                }
+            }
+            .Close => {
+                if active {
+                    if moved(current, start) { edges.push(FillEdge { a: current, b: start }) }
+                    active = false
+                    pending = true
+                    closed_at = start
+                }
+            }
+        }
+    }
+    if active && moved(current, start) { edges.push(FillEdge { a: current, b: start }) }
+    edges
+}
+
+priv fn cell_at(pos: f64, origin: f64, inv_step: f64, cells: u64) -> u64 {
+    if cells <= 1 || inv_step == 0.0 { return 0 }
+    let scaled = ((pos - origin) * inv_step).floor()
+    if scaled <= 0.0 { 0 } else if scaled >= (cells - 1).to_f64() { cells - 1 } else { scaled.to_u64() }
+}
+
+/// Lado de la rejilla: un NaN pasa y da cero, como en Rust.
+priv fn side_of(value: f64) -> u64 {
+    let s = value.sqrt().round()
+    (if s < 8.0 { 8.0 } else if s > 512.0 { 512.0 } else { s }).to_u64()
+}
+
+/// La clave de `f64::total_cmp`.
+priv fn order_key(x: f64) -> i64 {
+    let bits = x.to_bits()
+    if bits >> 63 != 0 { (bits ^ 0x7FFFFFFFFFFFFFFF).to_i64() } else { bits.to_i64() }
+}
+
+@derive(Copy) priv struct Crossing { x: f64, sign: i32 }
+
+/// Vueltas en el centro de cada celda, fila a fila.
+priv fn base_winding(edges: [FillEdge], x_min: f64, y_min: f64, nx: u64, ny: u64, dx: f64, dy: f64) -> Vec<i32> {
+    let base: Vec<i32> = std.Vec.filled(nx * ny, 0i32)
+    let events: Vec<Crossing> = Vec.new()
+    for iy in 0..ny {
+        let y_ref = y_min + (iy.to_f64() + 0.5) * dy
+        events.truncate(0)
+        for edge in edges {
+            let sa = edge.a.y - y_ref
+            let sb = edge.b.y - y_ref
+            let up = sa >= 0.0
+            if up == (sb >= 0.0) { continue }
+            let s = sa / (sa - sb)
+            events.push(Crossing { x: edge.a.x + s * (edge.b.x - edge.a.x), sign: if up { 1 } else { -1 } })
+        }
+        let n = events.len()
+        std.slice.sort_by_key(mut events.slice_mut(0, n), { e => order_key(e.x) })
+        // Los centros van en orden: cada cruce se suma al pasar por él.
+        let k: u64 = 0
+        let winding: i32 = 0
+        for ix in 0..nx {
+            let x_ref = x_min + (ix.to_f64() + 0.5) * dx
+            while k < n && events[k].x < x_ref {
+                winding += events[k].sign
+                k += 1
+            }
+            base[iy * nx + ix] = winding
+        }
+    }
+    base
+}
+
+@derive(Copy) priv struct Reach { ix0: u64, ix1: u64, iy0: u64, iy1: u64 }
+
+/// La rejilla de `path` para consultar puntos. Aplana con al menos `min_tolerance` (unidades del trazado) y reparte las
+/// aristas en una rejilla de `limits` celdas como mucho.
+pub fn FastRef.build(a: mem.Arena, path: scene.PathRef, min_tolerance: f64, limits: Cells) -> FastRef from {} needs { mem.Mem, libm.Libm } {
+    let edges = a.keep(fill_edges(path, min_tolerance))
+    let x_min = std.f64.INFINITY
+    let x_max = -std.f64.INFINITY
+    let y_min = std.f64.INFINITY
+    let y_max = -std.f64.INFINITY
+    for edge in edges {
+        x_min = geom.min(geom.min(x_min, edge.a.x), edge.b.x)
+        x_max = geom.max(geom.max(x_max, edge.a.x), edge.b.x)
+        y_min = geom.min(geom.min(y_min, edge.a.y), edge.b.y)
+        y_max = geom.max(geom.max(y_max, edge.a.y), edge.b.y)
+    }
+    let width = x_max - x_min
+    let height = y_max - y_min
+    if edges.len() == 0 || width <= 0.0 || height <= 0.0 {
+        return FastRef {
+            edges, x_min: 0.0, x_max: 0.0, y_min: 0.0, y_max: 0.0, nx: 0, ny: 0, dx: 0.0, dy: 0.0, inv_dx: 0.0, inv_dy: 0.0
+            cells: a.keep(Vec.new()), fast_edges: a.keep(Vec.new()), degenerate: true
+        }
+    }
+    let target = std.num.min(std.num.max(edges.len() * 4, limits.min), limits.max).to_f64()
+    let nx = side_of(target * width / height)
+    let ny = side_of(target * height / width)
+    let dx = width / nx.to_f64()
+    let dy = height / ny.to_f64()
+    let inv_dx = nx.to_f64() / width
+    let inv_dy = ny.to_f64() / height
+    let total = nx * ny
+    let counts: Vec<u32> = std.Vec.filled(total, 0u32)
+    let reaches: Vec<Reach> = Vec.with_capacity(edges.len())
+    for edge in edges {
+        let p = cell_at(geom.min(edge.a.x, edge.b.x), x_min, inv_dx, nx)
+        let q = cell_at(geom.max(edge.a.x, edge.b.x), x_min, inv_dx, nx)
+        let r = cell_at(geom.min(edge.a.y, edge.b.y), y_min, inv_dy, ny)
+        let t = cell_at(geom.max(edge.a.y, edge.b.y), y_min, inv_dy, ny)
+        let reach = Reach { ix0: std.num.min(p, q), ix1: std.num.max(p, q), iy0: std.num.min(r, t), iy1: std.num.max(r, t) }
+        for iy in reach.iy0..reach.iy1 + 1 {
+            for cell in iy * nx + reach.ix0..iy * nx + reach.ix1 + 1 { counts[cell] += 1 }
+        }
+        reaches.push(reach)
+    }
+    let base = base_winding(edges, x_min, y_min, nx, ny, dx, dy)
+    let cells: Vec<FillCell> = Vec.with_capacity(total)
+    let cursor: Vec<u32> = Vec.with_capacity(total)
+    let sum: u32 = 0
+    for cell in 0..total {
+        cells.push(FillCell { base: base[cell], start: sum, len: counts[cell] })
+        cursor.push(sum)
+        sum += counts[cell]
+    }
+    let blank = FastEdge { ax: 0.0, ay: 0.0, dx: 0.0, dy: 0.0, o1: 0.0, acx: 0.0, acy: 0.0, bcx: 0.0, bcy: 0.0, adxdy: 0.0 }
+    let fast: Vec<FastEdge> = std.Vec.filled(sum.to_u64(), blank)
+    for raw in 0..edges.len() {
+        let reach = reaches[raw]
+        let edge = edges[raw]
+        let edx = edge.b.x - edge.a.x
+        let edy = edge.b.y - edge.a.y
+        let adxdy = edx.abs() + edy.abs()
+        for iy in reach.iy0..reach.iy1 + 1 {
+            let cy = y_min + (iy.to_f64() + 0.5) * dy
+            for ix in reach.ix0..reach.ix1 + 1 {
+                let cx = x_min + (ix.to_f64() + 0.5) * dx
+                let slot = iy * nx + ix
+                let o1 = edx * (cy - edge.a.y) - edy * (cx - edge.a.x)
+                fast[cursor[slot].to_u64()] = FastEdge {
+                    ax: edge.a.x, ay: edge.a.y, dx: edx, dy: edy, o1, acx: edge.a.x - cx, acy: edge.a.y - cy
+                    bcx: edge.b.x - cx, bcy: edge.b.y - cy, adxdy
+                }
+                cursor[slot] += 1
+            }
+        }
+    }
+    FastRef {
+        edges, x_min, x_max, y_min, y_max, nx, ny, dx, dy, inv_dx, inv_dy, cells: a.keep(move cells), fast_edges: a.keep(move fast)
+        degenerate: false
+    }
+}
+
+@inline(always)
+priv fn wound(winding: i32, rule: scene.FillRule) -> bool { if rule == .NonZero { winding != 0 } else { winding & 1 != 0 } }
+
+/// Vueltas contadas arista a arista.
+fn FastRef.direct_contains(f: FastRef, p: geom.Point, rule: scene.FillRule) -> bool {
+    let winding: i32 = 0
+    for edge in f.edges {
+        let sa = edge.a.y - p.y
+        let sb = edge.b.y - p.y
+        let up = sa >= 0.0
+        if up == (sb >= 0.0) { continue }
+        let s = sa / (sa - sb)
+        if edge.a.x + s * (edge.b.x - edge.a.x) < p.x { winding += if up { 1 } else { -1 } }
+    }
+    wound(winding, rule)
+}
+
+/// Un punto de la caja: las vueltas del centro de su celda, corregidas con las aristas que cruza el camino hasta él.
+@inline(always) @overflow(wrap)
+priv fn FastRef.settle(f: FastRef, p: geom.Point, rule: scene.FillRule) -> bool {
+    let ix = std.num.min<u64>(((p.x - f.x_min) * f.inv_dx).to_u64(), f.nx - 1)
+    let iy = std.num.min<u64>(((p.y - f.y_min) * f.inv_dy).to_u64(), f.ny - 1)
+    let cell = f.cells[iy * f.nx + ix]
+    if cell.len == 0 { return wound(cell.base, rule) }
+    let winding = cell.base
+    let vx = p.x - (f.x_min + (ix.to_f64() + 0.5) * f.dx)
+    let vy = p.y - (f.y_min + (iy.to_f64() + 0.5) * f.dy)
+    let near = f.fast_edges[cell.start.to_u64()..cell.start.to_u64() + cell.len.to_u64()]
+    for i in 0..near.len() {
+        let edge = near[i]
+        let o2 = edge.dx * (p.y - edge.ay) - edge.dy * (p.x - edge.ax)
+        let scale = edge.adxdy * ((p.x - edge.ax).abs() + (p.y - edge.ay).abs() + 1.0)
+        if edge.o1 == 0.0 || o2.abs() <= 1e-12 * scale { return f.direct_contains(p, rule) }
+        if (edge.o1 > 0.0) == (o2 > 0.0) { continue }
+        let q1 = vx * edge.acy - vy * edge.acx
+        let q2 = vx * edge.bcy - vy * edge.bcx
+        if (q1 > 0.0) == (q2 > 0.0) || q1 == 0.0 || q2 == 0.0 { continue }
+        winding -= if vx * edge.dy - vy * edge.dx > 0.0 { 1 } else { -1 }
+    }
+    wound(winding, rule)
+}
+
+/// ¿Está el punto dentro?
+@inline(always)
+pub fn FastRef.contains(f: FastRef, p: geom.Point, rule: scene.FillRule) -> bool {
+    if f.degenerate { return f.edges.len() != 0 && f.direct_contains(p, rule) }
+    if p.y <= f.y_min || p.y > f.y_max || p.x < f.x_min || p.x > f.x_max { return false }
+    f.settle(p, rule)
+}
+
+/// Consulta puntual de los primeros `points.len()` carriles, contiguos: un bit por punto que cae dentro.
+@overflow(wrap)
+pub fn FastRef.contains_all(f: FastRef, points: [geom.Point], rule: scene.FillRule) -> [u64; 2] {
+    let out: [u64; 2] = [0, 0]
+    if f.edges.len() == 0 { return out }
+    for lane in 0..points.len() {
+        let p = points[lane]
+        let hit = if f.degenerate { f.direct_contains(p, rule) } else {
+            p.x >= f.x_min && p.x <= f.x_max && p.y <= f.y_max && p.y > f.y_min && f.settle(p, rule)
+        }
+        if hit { out[lane >> 6] |= 1u64 << (lane & 63) }
+    }
+    out
+}
+
+/// Consulta puntual de todos los carriles activos de `mask` con la misma aritmética.
+@overflow(wrap)
+pub fn FastRef.contains_mask(f: FastRef, points: [geom.Point], mask: [u64; 2], rule: scene.FillRule) -> [u64; 2] {
+    let out: [u64; 2] = [0, 0]
+    if f.edges.len() == 0 { return out }
+    for word in 0..2u64 {
+        let m = mask[word]
+        while m != 0 {
+            let bit = m.trailing_zeros()
+            m &= m - 1
+            if f.contains(points[word * 64 + bit], rule) { out[word] |= 1u64 << bit }
+        }
+    }
+    out
+}
+
+/// Caja de las aristas; `.None` si no hay área.
+pub fn FastRef.bounds(f: FastRef) -> Option<geom.Rect> {
+    if f.edges.len() == 0 || f.degenerate { .None } else { .Some(geom.Rect.new(f.x_min, f.y_min, f.x_max, f.y_max)) }
+}
+
+/// Un punto de una arista, para las pruebas.
+fn FastRef.edge_point(f: FastRef, i: u64, t: f64) -> geom.Point {
+    let e = f.edges[i % f.edges.len()]
+    geom.Point.new(e.a.x + (e.b.x - e.a.x) * t, e.a.y + (e.b.y - e.a.y) * t)
+}

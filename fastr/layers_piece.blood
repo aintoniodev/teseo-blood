@@ -1,0 +1,261 @@
+/// La escena mínima de unas operaciones de la raíz: solo lo que usan, sin tocar el resto de la escena. Portado de `Piece` y
+/// `Cloner` de `src/render/fast/layers.rs`.
+namespace fastr
+
+/// Largo de cadena de recortes desde el que se copia como un solo rectángulo.
+priv const DEEP_CLIPS: u64 = 32
+
+/// `std::f64::consts::SQRT_2`.
+priv const ROOT_TWO: f64 = 1.4142135623730951
+
+/// Escena mínima con unas operaciones de la raíz, y la caja de píxeles que pueden tocar (`.None` si no se sabe acotarla).
+@derive(Copy) struct LayerPiece {
+    scene: scene.Scene
+    area: Option<geom.Rect>
+    /// Alguna operación no se sabe acotar: vale la página entera.
+    unbounded: bool
+}
+
+/// Lo que se sabe de la cadena de recortes que acaba en un recorte.
+@derive(Copy) priv struct ClipInfo {
+    depth: u64
+    /// Intersección de toda la cadena, si todos son rectángulos.
+    rect: Option<(f64, f64, f64, f64)>
+}
+
+/// Lo ya copiado, por identificador de la escena de origen.
+priv struct Cloner {
+    dst: scene.SceneBuf
+    paths: std.Map<u32, u32>
+    states: std.Map<u32, u32>
+    matrices: std.Map<u32, u32>
+    paints: std.Map<u32, u32>
+    clips: std.Map<u32, u32>
+    infos: std.Map<u32, ClipInfo>
+    area: Option<geom.Rect>
+    bounded: bool
+    to_pixel: geom.Matrix
+}
+
+/// Copia a una escena nueva solo lo que usan las operaciones. `.None` si alguna usa algo que no se sabe copiar.
+fn piece_scene(a: mem.Arena, src: scene.Scene, ops: [scene.Op], to_pixel: geom.Matrix) -> Option<LayerPiece> from { src } needs { mem.Mem, libm.Libm } {
+    let copy = Cloner {
+        dst: scene.SceneBuf.new(), paths: std.Map.new(), states: std.Map.new(), matrices: std.Map.new(), paints: std.Map.new()
+        clips: std.Map.new(), infos: std.Map.new(), area: .None, bounded: true, to_pixel
+    }
+    let out: Vec<scene.Op> = Vec.with_capacity(ops.len())
+    for op in ops {
+        let .Some(copied) = copy.op(src, op) else { return .None }
+        out.push(copied)
+    }
+    let Cloner { dst, area, bounded, .. } = move copy
+    dst.nodes[0] = scene.NodeBuf { bbox: .None, group: .None, ops: move out }
+    .Some(LayerPiece { area: if bounded { area } else { .None }, unbounded: !bounded, scene: dst.freeze(a) })
+}
+
+/// Intersección de dos cajas; vacía si no se tocan.
+priv fn box_intersect(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let (a0, a1, a2, a3) = a
+    let (b0, b1, b2, b3) = b
+    (geom.max(a0, b0), geom.max(a1, b1), geom.min(a2, b2), geom.min(a3, b3))
+}
+
+priv fn Cloner.path(mut c: Cloner, src: scene.Scene, id: scene.PathId) -> Option<scene.PathId> {
+    if c.paths.get_cloned(id.id) is .Some(done) { return .Some(scene.PathId.of(done)) }
+    let .Some(path) = src.paths.get(id) else { return .None }
+    let new = c.dst.add_path_slice(path.verbs, path.points)
+    c.paths.insert(id.id, new.id)
+    .Some(new)
+}
+
+priv fn Cloner.matrix(mut c: Cloner, src: scene.Scene, id: scene.MatrixId) -> Option<scene.MatrixId> {
+    if c.matrices.get_cloned(id.id) is .Some(done) { return .Some(scene.MatrixId.of(done)) }
+    if id.index() >= src.matrices.len() { return .None }
+    let new = c.dst.add_matrix(src.matrices[id.index()])
+    c.matrices.insert(id.id, new.id)
+    .Some(new)
+}
+
+priv fn Cloner.paint(mut c: Cloner, src: scene.Scene, id: scene.PaintId) -> Option<scene.PaintId> {
+    if c.paints.get_cloned(id.id) is .Some(done) { return .Some(scene.PaintId.of(done)) }
+    if id.index() >= src.paints.len() { return .None }
+    let new = c.dst.add_paint(src.paints[id.index()])
+    c.paints.insert(id.id, new.id)
+    .Some(new)
+}
+
+priv fn Cloner.state(mut c: Cloner, src: scene.Scene, id: scene.StateId) -> Option<scene.StateId> {
+    if c.states.get_cloned(id.id) is .Some(done) { return .Some(scene.StateId.of(done)) }
+    if id.index() >= src.states.len() { return .None }
+    let old = src.states[id.index()]
+    let clip: Option<scene.ClipId> = .None
+    if old.clip is .Some(wanted) {
+        let .Some(copied) = c.clip(src, wanted) else { return .None }
+        clip = .Some(copied)
+    }
+    let new = c.dst.add_state(scene.State { clip, soft_mask: .None, ..old })
+    c.states.insert(id.id, new.id)
+    .Some(new)
+}
+
+/// Copia la cadena de recortes, del más viejo al más nuevo. Sin recursión y con memoria por recorte: cada uno se mira y se
+/// copia una sola vez.
+priv fn Cloner.clip(mut c: Cloner, src: scene.Scene, id: scene.ClipId) -> Option<scene.ClipId> {
+    if !c.describe(src, id) { return .None }
+    // Se sube hasta un recorte ya copiado o que se copia como un rectángulo.
+    let pending: Vec<scene.ClipId> = Vec.new()
+    let base: Option<scene.ClipId> = .None
+    let at: Option<scene.ClipId> = .Some(id)
+    while at is .Some(clip) {
+        if c.clips.get_cloned(clip.id) is .Some(done) {
+            base = .Some(scene.ClipId.of(done))
+            break
+        }
+        let .Some(info) = c.infos.get_cloned(clip.id) else { return .None }
+        if info.depth > DEEP_CLIPS && info.rect is .Some(_) {
+            let .Some(rect) = info.rect else { return .None }
+            let new = c.rect_clip(rect)
+            c.clips.insert(clip.id, new.id)
+            base = .Some(new)
+            break
+        }
+        pending.push(clip)
+        if clip.index() >= src.clips.len() { return .None }
+        at = src.clips[clip.index()].parent
+    }
+    let left = pending.len()
+    while left > 0 {
+        left -= 1
+        let clip = pending[left]
+        if clip.index() >= src.clips.len() { return .None }
+        let old = src.clips[clip.index()]
+        let .Some(path) = c.path(src, old.path) else { return .None }
+        let new = c.dst.add_clip(scene.Clip { parent: base, path, ..old })
+        c.clips.insert(clip.id, new.id)
+        base = .Some(new)
+    }
+    base
+}
+
+/// Anota, de la raíz de la cadena hacia `id`, el largo de cada cadena y la intersección de sus recortes si todos son
+/// rectángulos alineados con los ejes. Cada recorte se anota una sola vez.
+priv fn Cloner.describe(mut c: Cloner, src: scene.Scene, id: scene.ClipId) -> bool {
+    let chain: Vec<scene.ClipId> = Vec.new()
+    let at: Option<scene.ClipId> = .Some(id)
+    while at is .Some(clip) {
+        if c.infos.get_cloned(clip.id) is .Some(_) { break }
+        chain.push(clip)
+        if clip.index() >= src.clips.len() { return false }
+        at = src.clips[clip.index()].parent
+    }
+    let left = chain.len()
+    while left > 0 {
+        left -= 1
+        let clip = chain[left]
+        if clip.index() >= src.clips.len() { return false }
+        let above: Option<ClipInfo> = .None
+        if src.clips[clip.index()].parent is .Some(parent) {
+            let .Some(info) = c.infos.get_cloned(parent.id) else { return false }
+            above = .Some(info)
+        }
+        let own = paper.clip_rect(src, clip, geom.Matrix.identity())
+        let rect: Option<(f64, f64, f64, f64)> = .None
+        let depth: u64 = 1
+        match above {
+            .None => rect = own
+            .Some(info) => {
+                depth = info.depth + 1
+                if own is .Some(mine) {
+                    if info.rect is .Some(outer) { rect = .Some(box_intersect(outer, mine)) }
+                }
+            }
+        }
+        c.infos.insert(clip.id, ClipInfo { depth, rect })
+    }
+    true
+}
+
+priv fn Cloner.rect_clip(mut c: Cloner, rect: (f64, f64, f64, f64)) -> scene.ClipId {
+    // Una intersección vacía es un recorte vacío, no un rectángulo al revés.
+    let (a, b, d, e) = rect
+    let full = a < d && b < e
+    let x0 = if full { a } else { 0.0 }
+    let y0 = if full { b } else { 0.0 }
+    let x1 = if full { d } else { 0.0 }
+    let y1 = if full { e } else { 0.0 }
+    let builder = scene.PathBuilder.new()
+    builder.move_to(geom.Point.new(x0, y0))
+    builder.line_to(geom.Point.new(x1, y0))
+    builder.line_to(geom.Point.new(x1, y1))
+    builder.line_to(geom.Point.new(x0, y1))
+    builder.close()
+    let path = c.dst.add_path(builder.finish())
+    c.dst.add_clip(scene.Clip { parent: .None, path, to_node: geom.Matrix.identity(), rule: .NonZero })
+}
+
+/// Une a la caja de píxeles la de un trazado ensanchado en `pad`.
+priv fn Cloner.grow(mut c: Cloner, src: scene.Scene, path: scene.PathId, to_node: scene.MatrixId, pad: f64) needs { libm.Libm } {
+    let bounds: Option<geom.Rect> = .None
+    if src.paths.get(path) is .Some(data) { bounds = data.bbox() }
+    if bounds is .None || to_node.index() >= src.matrices.len() {
+        c.bounded = false
+        return
+    }
+    let .Some(found) = bounds else { return }
+    let to_pixel = src.matrices[to_node.index()].then(c.to_pixel)
+    let scale = geom.max(libm.Libm.hypot(to_pixel.a, to_pixel.b), libm.Libm.hypot(to_pixel.c, to_pixel.d))
+    let corners: [geom.Point; 4] = [
+        geom.Point.new(found.x0(), found.y0()), geom.Point.new(found.x1(), found.y0())
+        geom.Point.new(found.x1(), found.y1()), geom.Point.new(found.x0(), found.y1())
+    ]
+    for i in 0..4u64 {
+        let p = to_pixel.apply(corners[i])
+        let reach = pad * scale
+        let point = geom.Rect.new(p.x - reach, p.y - reach, p.x + reach, p.y + reach)
+        match c.area {
+            .None => c.area = .Some(point)
+            .Some(area) => c.area = .Some(geom.Rect.new(
+                geom.min(area.x0(), point.x0()), geom.min(area.y0(), point.y0()),
+                geom.max(area.x1(), point.x1()), geom.max(area.y1(), point.y1()),
+            ))
+        }
+    }
+}
+
+priv fn Cloner.op(mut c: Cloner, src: scene.Scene, op: scene.Op) -> Option<scene.Op> needs { libm.Libm } {
+    match op {
+        .Fill { path, to_node, rule, paint, state } => {
+            c.grow(src, path, to_node, 0.0)
+            let .Some(new_path) = c.path(src, path) else { return .None }
+            let .Some(matrix) = c.matrix(src, to_node) else { return .None }
+            let .Some(new_paint) = c.paint(src, paint) else { return .None }
+            let .Some(new_state) = c.state(src, state) else { return .None }
+            .Some(.Fill { path: new_path, to_node: matrix, rule, paint: new_paint, state: new_state })
+        }
+        .Stroke { path, to_node, style, paint, state } => {
+            if style.index() >= src.strokes.len() { return .None }
+            let stroke = src.strokes[style.index()]
+            let reach = 0.5 * stroke.width * geom.max(stroke.miter_limit, ROOT_TWO)
+            c.grow(src, path, to_node, reach)
+            let new_style = c.dst.add_stroke(stroke)
+            let .Some(new_path) = c.path(src, path) else { return .None }
+            let .Some(matrix) = c.matrix(src, to_node) else { return .None }
+            let .Some(new_paint) = c.paint(src, paint) else { return .None }
+            let .Some(new_state) = c.state(src, state) else { return .None }
+            .Some(.Stroke { path: new_path, to_node: matrix, style: new_style, paint: new_paint, state: new_state })
+        }
+        .Glyphs { run, state } => {
+            c.bounded = false
+            if run.index() >= src.runs.len() { return .None }
+            let old = src.runs[run.index()]
+            let start = c.dst.glyphs.len().to_u32()
+            if old.first > old.end || old.end.to_u64() > src.glyphs.len() { return .None }
+            for i in old.first.to_u64()..old.end.to_u64() { c.dst.glyphs.push(src.glyphs[i]) }
+            let .Some(new_paint) = c.paint(src, old.paint) else { return .None }
+            let new_run = c.dst.add_run(scene.GlyphRun { paint: new_paint, first: start, end: c.dst.glyphs.len().to_u32(), ..old })
+            let .Some(new_state) = c.state(src, state) else { return .None }
+            .Some(.Glyphs { run: new_run, state: new_state })
+        }
+        _ => .None
+    }
+}

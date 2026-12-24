@@ -1,0 +1,214 @@
+/// Lo que el intérprete directo guarda del estado gráfico y de lo dibujado, sin trozos prestados.
+///
+/// Aquí un estado solo puede llevar espacios de dispositivo y colores RGB: todo lo demás hace que el bloque no se admita.
+/// Los guiones son un tramo de la tabla del bloque, o de la sesión.
+namespace directo
+
+/// Un tramo de la tabla de guiones.
+@derive(Copy, Eq) struct Dash { from: u64, len: u64 }
+
+const NO_FONT: u32 = 0xffffffff
+
+/// `GraphicsState` del intérprete directo: lo que puede cambiar un bloque que él admite.
+@derive(Copy) struct Gs {
+    ctm: geom.Matrix
+    line_width: f64
+    line_cap: scene.LineCap
+    line_join: scene.LineJoin
+    miter_limit: f64
+    dash: Dash
+    dash_phase: f64
+    fill_space: gstate.DeviceSpace
+    fill_color: [f32; 3]
+    stroke_space: gstate.DeviceSpace
+    stroke_color: [f32; 3]
+    char_spacing: f64
+    word_spacing: f64
+    horizontal_scale: f64
+    leading: f64
+    /// Posición en la tabla de fuentes de la página, o `NO_FONT`.
+    font: u32
+    font_size: f64
+    render_mode: i64
+    rise: f64
+    text_matrix: geom.Matrix
+    text_line_matrix: geom.Matrix
+}
+
+/// `GraphicsState::default()`.
+fn Gs.new() -> Gs {
+    Gs {
+        ctm: geom.Matrix.identity(), line_width: 1.0, line_cap: .Butt, line_join: .Miter, miter_limit: 10.0, dash: Dash { from: 0, len: 0 }
+        dash_phase: 0.0, fill_space: .Gray, fill_color: [0.0f32, 0.0f32, 0.0f32], stroke_space: .Gray
+        stroke_color: [0.0f32, 0.0f32, 0.0f32], char_spacing: 0.0, word_spacing: 0.0, horizontal_scale: 100.0, leading: 0.0
+        font: NO_FONT, font_size: 0.0, render_mode: 0, rise: 0.0, text_matrix: geom.Matrix.identity()
+        text_line_matrix: geom.Matrix.identity()
+    }
+}
+
+/// El mismo estado como lo lee el intérprete general, con sus guiones en `a`. La fuente va aparte, por su nombre.
+priv fn Gs.graphics(s: Gs, dashes: [f64], a: mem.Arena) -> gstate.GraphicsState from {} needs { mem.Mem } {
+    gstate.GraphicsState {
+        ctm: s.ctm, line_width: s.line_width, line_cap: s.line_cap, line_join: s.line_join, miter_limit: s.miter_limit
+        dash: a.dup(dashes[s.dash.from..s.dash.from + s.dash.len]), dash_phase: s.dash_phase
+        fill_space: .Device(s.fill_space), fill_color: .Rgb(s.fill_color), stroke_space: .Device(s.stroke_space)
+        stroke_color: .Rgb(s.stroke_color), char_spacing: s.char_spacing, word_spacing: s.word_spacing
+        horizontal_scale: s.horizontal_scale, leading: s.leading, font_size: s.font_size, render_mode: s.render_mode, rise: s.rise
+        text_matrix: s.text_matrix, text_line_matrix: s.text_line_matrix, ..gstate.GraphicsState.new(a)
+    }
+}
+
+fn hold_graphics(s: Gs, dashes: [f64], a: mem.Arena) -> mem.Held<gstate.GraphicsState> needs { mem.Mem } { a.hold(a.one(s.graphics(dashes, a))) }
+
+/// Un estilo de trazo con los guiones en la tabla del bloque.
+@derive(Copy) struct StrokeRow { width: f64, cap: scene.LineCap, join: scene.LineJoin, miter_limit: f64, dash: Dash, dash_phase: f64 }
+
+fn Gs.stroke(s: Gs) -> StrokeRow {
+    StrokeRow { width: s.line_width, cap: s.line_cap, join: s.line_join, miter_limit: s.miter_limit, dash: s.dash, dash_phase: s.dash_phase }
+}
+
+/// Igualdad de reales, como `==` de Rust sobre la matriz.
+fn same_matrix(m: geom.Matrix, n: geom.Matrix) -> bool { m.a == n.a && m.b == n.b && m.c == n.c && m.d == n.d && m.e == n.e && m.f == n.f }
+fn same_rgb(p: [f32; 3], q: [f32; 3]) -> bool { p[0] == q[0] && p[1] == q[1] && p[2] == q[2] }
+
+/// Las tablas de la escena mínima de un bloque. Se reutilizan de un bloque a otro (`Depot`).
+struct Sheet {
+    /// Verbos y puntos de todos los trazados; detrás del último tramo de `spans` va el que se está construyendo.
+    path: scene.PathBuilder
+    spans: Vec<scene.PathSpan>
+    /// La primera es la identidad.
+    matrices: Vec<geom.Matrix>
+    paints: Vec<scene.Paint>
+    strokes: Vec<StrokeRow>
+    dashes: Vec<f64>
+    runs: Vec<scene.GlyphRun>
+    glyphs: Vec<scene.RunGlyph>
+    ops: Vec<scene.Op>
+    /// Si alguna operación usa el único estado, el de por defecto.
+    has_state: bool
+}
+
+fn Sheet.new() -> Sheet {
+    Sheet {
+        path: scene.PathBuilder.new(), spans: [], matrices: [], paints: [], strokes: [], dashes: [], runs: [], glyphs: [], ops: []
+        has_state: false
+    }
+}
+
+/// La vacía y conserva su memoria.
+fn Sheet.clear(mut s: Sheet) {
+    s.path.clear()
+    s.spans.clear()
+    s.matrices.clear()
+    s.paints.clear()
+    s.strokes.clear()
+    s.dashes.clear()
+    s.runs.clear()
+    s.glyphs.clear()
+    s.ops.clear()
+    s.has_state = false
+}
+
+/// Tablas que guarda como mucho un depósito, y elementos a partir de los que una tabla suelta su memoria: un bloque raro y
+/// enorme no la deja cogida hasta el final.
+priv const KEPT_SHEETS: u64 = 4
+priv const KEPT_LARGE: u64 = 1048576
+priv const KEPT_SMALL: u64 = 65536
+
+priv fn slim<T: std.Copy>(mut v: Vec<T>, most: u64) { if v.len() > most { v = Vec.new() } }
+
+/// Depósito de tablas vacías que comparten los intérpretes, que las toman, y quien acaba de usar un bloque, que las
+/// devuelve (`Chunk.release`). Vive más que la lectura.
+pub linear struct Depot { priv cells: Vec<std.sync.Mutex<Vec<Sheet>>> }
+
+pub fn Depot.new() -> Depot {
+    let none: Vec<Sheet> = []
+    let cells: Vec<std.sync.Mutex<Vec<Sheet>>> = Vec.new_linear()
+    cells.push_linear(std.sync.Mutex.new(move none))
+    Depot { cells }
+}
+
+pub fn Depot.close(move d: Depot) {
+    let Depot { cells } = move d
+    for m in move cells { let _ = std.sync.Mutex.into_inner(move m) }
+}
+
+/// El depósito como lo ven los hilos.
+@derive(Copy) pub struct Shelf { priv cell: [std.sync.Mutex<Vec<Sheet>>] }
+
+pub fn Depot.shelf(d: Depot) -> Shelf from { d } { Shelf { cell: d.cells.view_of() } }
+
+/// El mismo para guardarlo donde lo vean otros hilos: quien llama responde de que dure.
+pub fn Shelf.kept_in(s: Shelf, a: mem.Arena) -> Shelf from {} needs { mem.Mem } { Shelf { cell: lasting(a, s.cell) } }
+
+fn Shelf.take(s: Shelf) -> Sheet {
+    let slot: Vec<Sheet> = []
+    s.cell[0].with { mut v => if v.try_pop() is .Some(t) { slot.push(t) } }
+    slot.try_pop() ?? Sheet.new()
+}
+
+fn Shelf.give(s: Shelf, move used: Sheet) {
+    let t = move used
+    slim(mut t.path.verbs, KEPT_LARGE)
+    slim(mut t.path.points, KEPT_LARGE)
+    slim(mut t.glyphs, KEPT_LARGE)
+    slim(mut t.ops, KEPT_LARGE)
+    slim(mut t.spans, KEPT_LARGE)
+    slim(mut t.matrices, KEPT_SMALL)
+    slim(mut t.paints, KEPT_SMALL)
+    slim(mut t.strokes, KEPT_SMALL)
+    slim(mut t.dashes, KEPT_SMALL)
+    slim(mut t.runs, KEPT_SMALL)
+    t.clear()
+    let slot: Vec<Sheet> = [move t]
+    s.cell[0].with { mut v => if v.len() < KEPT_SHEETS { if slot.try_pop() is .Some(one) { v.push(one) } } }
+}
+
+/// Un bloque ya aceptado, con sus tablas. Lo recibe quien dibuja, que al acabar llama a `release`.
+pub struct Chunk {
+    priv sheet: Sheet
+    /// El trazado del bloque que seguía el abierto antes, entero: ninguno o uno, y su número.
+    pub joined: Vec<scene.PathData>
+    pub joined_id: scene.PathId
+    /// Estado tras el bloque, sus guardados por `q` y sus guiones, para los comparadores.
+    priv after: Gs
+    priv depth: u64
+}
+
+pub fn Chunk.ops(k: Chunk) -> [scene.Op] from { k } { k.sheet.ops.view_of() }
+
+/// La escena del bloque, con un solo nodo que lleva sus operaciones. Presta las tablas, y vale hasta `release`; en `a`
+/// quedan el nodo y los estilos de trazo. El trazado `joined_id` se cambia por el de `joined`, si lo hay.
+pub fn Chunk.scene(k: Chunk, a: mem.Arena) -> scene.Scene from {} needs { mem.Mem } {
+    let strokes: Vec<scene.StrokeStyle> = Vec.with_capacity(k.sheet.strokes.len())
+    for i in 0..k.sheet.strokes.len() {
+        let r = k.sheet.strokes[i]
+        let dash = k.sheet.dashes.view_of()[r.dash.from..r.dash.from + r.dash.len]
+        strokes.push(scene.StrokeStyle { width: r.width, cap: r.cap, join: r.join, miter_limit: r.miter_limit, dash: a.hold(dash).get(), dash_phase: r.dash_phase })
+    }
+    let states: Vec<scene.State> = []
+    if k.sheet.has_state { states.push(scene.State.new()) }
+    scene.Scene {
+        root: scene.NodeId.of(0), nodes: a.one(scene.Node { bbox: .None, group: .None, ops: a.hold(k.sheet.ops.view_of()).get() })
+        paths: scene.PathStore { verbs: a.hold(k.sheet.path.verbs.view_of()).get(), points: a.hold(k.sheet.path.points.view_of()).get(), spans: a.hold(k.sheet.spans.view_of()).get() }
+        states: a.keep(move states), clips: a.keep(Vec.new()), shadings: a.keep(Vec.new()), images: a.keep(Vec.new())
+        strokes: a.keep(move strokes), matrices: a.hold(k.sheet.matrices.view_of()).get(), paints: a.hold(k.sheet.paints.view_of()).get()
+        tilings: a.keep(Vec.new()), runs: a.hold(k.sheet.runs.view_of()).get(), glyphs: a.hold(k.sheet.glyphs.view_of()).get()
+        alpha_is_shape: false, skipped: 0
+        lost: a.one(scene.LostText.new())
+    }
+}
+
+/// El estado gráfico tras el bloque y cuántos guarda la pila, sin la fuente. Es para los comparadores.
+pub fn Chunk.state_after(k: Chunk, a: mem.Arena) -> mem.Held<gstate.GraphicsState> needs { mem.Mem } { hold_graphics(k.after, k.sheet.dashes.view_of(), a) }
+pub fn Chunk.saved_after(k: Chunk) -> u64 { k.depth }
+pub fn Chunk.font_after(k: Chunk) -> Option<u32> { if k.after.font == NO_FONT { .None } else { .Some(k.after.font) } }
+
+pub fn Chunk.release(move k: Chunk, shelf: Shelf) {
+    let Chunk { sheet, .. } = move k
+    shelf.give(move sheet)
+}
+
+fn Chunk.of(move sheet: Sheet, move joined: Vec<scene.PathData>, joined_id: scene.PathId, after: Gs, depth: u64) -> Chunk {
+    Chunk { sheet, joined, joined_id, after, depth }
+}

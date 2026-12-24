@@ -1,0 +1,294 @@
+/// Descompresión Flate especulativa en paralelo. Portado de `src/flate/parallel/`.
+///
+/// El flujo comprimido se parte en trozos por posición comprimida. Cada hilo busca en su trozo un comienzo de bloque
+/// creíble y decodifica desde ahí sin conocer los 32 KiB anteriores: en esa primera fase la salida se guarda en `u16`,
+/// con marcas para los bytes de la ventana desconocida. Cuando los últimos 32 KiB ya no tienen marcas, se pasa al
+/// decodificador normal de bytes. Al encadenar los trozos en orden, un trozo vale solo si empieza en el bit exacto en
+/// que acaba el anterior; si no, se rehace desde la posición correcta con la ventana ya conocida.
+///
+/// La cadena avanza en orden y solo calcula la ventana de 32 KiB de cada trozo; la entrega (resolver marcas, Adler y dar
+/// los bytes a quien los pide) la hace preferentemente el hilo que acaba de decodificar su trozo. La memoria en vuelo se
+/// acota limitando cuántos trozos van por delante de la cadena y el tamaño máximo de salida de cada trozo: al pasar ese
+/// límite, el trozo para en la siguiente frontera de bloque y su continuación la decodifica el mismo hilo
+/// especulativamente, en paralelo con las demás cadenas de segmentos.
+///
+/// Archivos: `marker` (salida con marcas), `search` (comienzos de bloque), `chunk` (un trozo), `chain` (el estado y sus
+/// reglas), `worker` (los hilos y la entrega), `api` (lo que se llama desde fuera) y `ordered` (lectura en orden).
+///
+/// **Uso.** La raíz abre un `Engine` con el pool del proceso y reparte su `Flate`, que son bits corrientes:
+///
+/// ```
+/// let engine = inflate.Engine.open(pool)
+/// let fl = engine.flate()
+/// let whole = fl.inflate(datos, .Some(pista))?
+/// engine.close()
+/// ```
+namespace inflate
+
+/// Lo que esta pieza pide a C.
+pub shareable extern service Sys {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(at: u64) = "free";
+    fn copy(to: u64, from: [u8]) -> u64 = "memcpy";
+    fn address(@ptr s: [u8], from: u64, len: u64) -> u64 = "memmove";
+    fn thread_self() -> u64 = "pthread_self";
+    @c_symbol("inflate_worker") fn worker() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("inflate_body") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Lo que escribe en `needs` quien infla. Una raíz provee
+/// `provide { std.Unsafe } { provide { inflate.Sys, par.Threads, par.Indirect, source.Sys } { .. } }`.
+pub bundle Io = { Sys, par.Threads, par.Indirect, source.Sys, std.Unsafe }
+
+/// Memoria que conservan los grupos de búferes reutilizables entre llamadas para que las arenas del asignador no
+/// acumulen reservas nuevas en cada flujo.
+priv const U16_POOL_BUDGET: u64 = 314572800
+priv const U8_POOL_BUDGET: u64 = 16777216
+priv const POOL_ITEMS: u64 = 16
+/// Tablas sueltas que se guardan: una por hilo que infle a la vez, unos 90 KiB cada una.
+priv const TABLE_ITEMS: u64 = 64
+
+/// Una lectura en orden abierta: el hilo que la consume y con qué se para y se espera a los suyos.
+@derive(Copy) struct Open { thread: u64, job: u64 }
+
+/// Grupos compartidos entre llamadas, acotados por los presupuestos de memoria. En Rust son un `static` del proceso.
+struct Pools {
+    wide: std.sync.Mutex<Vec<Vec<u8>>>
+    bytes: std.sync.Mutex<Vec<Vec<u8>>>
+    tables: std.sync.Mutex<Vec<Vec<flate.DecodeTables>>>
+    readers: std.sync.Mutex<Vec<Open>>
+}
+
+/// Lo que dura tanto como el proceso: los búferes que se reutilizan. Es de la raíz, que lo cierra.
+pub linear struct Engine { priv pools: Vec<Pools>, priv head: u64, priv pool: par.Pool }
+
+/// El acceso a un `Engine`: bits corrientes, se copia a donde haga falta. Vale hasta `Engine.close`.
+///
+/// `Flate.none()` no tiene ni hilos ni búferes: todo va en serie y nada se reutiliza.
+@derive(Copy) pub struct Flate {
+    /// Rebanada con los grupos, o 0.
+    priv head: u64
+    priv pool: Option<par.Pool>
+    /// El archivo del que salen los flujos, para leer los enormes por ventanas; 0 si no se sabe.
+    priv file: u64
+}
+
+@derive(Copy) @repr(C) priv struct RawSlice { addr: u64, len: u64 }
+
+/// La misma rebanada sin origen: promete, sin que nadie lo compruebe, que vive lo bastante.
+fn detach<T: ?Discard>(xs: [T]) -> [T] from {} needs { Sys, std.Unsafe } {
+    let at = Sys.calloc(1, 16)
+    assert at != 0
+    std.ffi.MutPtr.from_raw<[T]>(at).write(xs.clone())
+    let out = std.ffi.Ptr.from_raw<[T]>(at).read()
+    Sys.free(at)
+    out
+}
+
+/// Los búferes del proceso para inflar con los hilos de `pool`, que tiene que cerrarse después.
+pub fn Engine.open(pool: par.Pool) -> Engine needs { Io } {
+    let head = Sys.calloc(1, 16)
+    assert head != 0
+    let pools: Vec<Pools> = Vec.new_linear()
+    pools.push_linear(Pools { wide: std.sync.Mutex.new([]), bytes: std.sync.Mutex.new([]), tables: std.sync.Mutex.new([]), readers: std.sync.Mutex.new([]) })
+    std.ffi.MutPtr.from_raw<[Pools]>(head).write(pools[0..1].clone())
+    Engine { pools, head, pool }
+}
+
+pub fn Engine.flate(e: Engine) -> Flate from {} { Flate { head: e.head, pool: .Some(e.pool), file: 0 } }
+
+/// Libera los búferes. Nadie puede estar inflando; las lecturas en orden que un trap dejó abiertas se paran.
+pub fn Engine.close(move e: Engine) needs { Io } {
+    stop_readers(e.pools[0].readers, .None)
+    let Engine { pools, head, .. } = move e
+    Sys.free(head)
+    for p in move pools {
+        let Pools { wide, bytes, tables, readers } = move p
+        let _ = std.sync.Mutex.into_inner(move wide)
+        let _ = std.sync.Mutex.into_inner(move bytes)
+        let _ = std.sync.Mutex.into_inner(move tables)
+        let _ = std.sync.Mutex.into_inner(move readers)
+    }
+}
+
+pub fn Flate.none() -> Flate { Flate { head: 0, pool: .None, file: 0 } }
+
+/// El mismo acceso, sabiendo que los flujos son trozos de `src`: de los de 32 MiB o más lee con `pread` solo el tramo
+/// que va a decodificar, y sus páginas mapeadas no quedan residentes. `src` tiene que vivir tanto como este valor.
+pub fn Flate.over(fl: Flate, src: [source.Source]) -> Flate needs { Sys, std.Unsafe } {
+    let at = Sys.calloc(1, 16)
+    if at == 0 { return fl }
+    std.ffi.MutPtr.from_raw<[source.Source]>(at).write(src.clone())
+    Flate { file: at, ..fl }
+}
+
+/// Suelta lo que reservó `over`.
+pub fn Flate.forget_file(fl: Flate) needs { Sys } { if fl.file != 0 { Sys.free(fl.file) } }
+
+fn Flate.source(fl: Flate) -> [source.Source] from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<[source.Source]>(fl.file).read() }
+
+/// El pool del `Engine`, o `None` si es `Flate.none()`.
+pub fn Flate.pool(fl: Flate) -> Option<par.Pool> { if fl.head == 0 { .None } else { fl.pool } }
+
+/// Los hilos entre los que reparte, contando el que llama.
+pub fn Flate.threads(fl: Flate) -> u64 { if fl.pool is .Some(p) && fl.head != 0 { p.threads() } else { 1 } }
+
+@inline
+fn Flate.pools(fl: Flate) -> [Pools] from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<[Pools]>(fl.head).read() }
+
+priv fn pop_buffer(m: std.sync.Mutex<Vec<Vec<u8>>>) -> Vec<u8> { m.with { mut v => v.try_pop() } ?? [] }
+
+/// Guarda `buf` si no se pasa del presupuesto; si se pasa, se libera ya fuera del cerrojo.
+priv fn push_buffer(m: std.sync.Mutex<Vec<Vec<u8>>>, move buf: Vec<u8>, budget: u64) {
+    if buf.cap() == 0 || buf.cap() > budget { return }
+    let slot: Vec<Vec<u8>> = []
+    slot.push(move buf)
+    m.with { mut v => store_buffer(mut v, mut slot, budget) }
+}
+priv fn store_buffer(mut v: Vec<Vec<u8>>, mut slot: Vec<Vec<u8>>, budget: u64) {
+    let used: u64 = 0
+    for i in 0..v.len() { used += v[i].cap() }
+    if v.len() < POOL_ITEMS && used + slot[0].cap() <= budget { if slot.try_pop() is .Some(b) { v.push(move b) } }
+}
+
+fn Flate.take_wide(fl: Flate) -> Vec<u8> needs { std.Unsafe } { if fl.head == 0 { [] } else { pop_buffer(fl.pools()[0].wide) } }
+fn Flate.take_bytes(fl: Flate) -> Vec<u8> needs { std.Unsafe } { if fl.head == 0 { [] } else { pop_buffer(fl.pools()[0].bytes) } }
+fn Flate.give_wide(fl: Flate, move b: Vec<u8>) needs { std.Unsafe } {
+    if fl.head == 0 { return }
+    let p = fl.pools()
+    push_buffer(p[0].wide, move b, U16_POOL_BUDGET)
+}
+fn Flate.give_bytes(fl: Flate, move b: Vec<u8>) needs { std.Unsafe } {
+    if fl.head == 0 { return }
+    let p = fl.pools()
+    push_buffer(p[0].bytes, move b, U8_POOL_BUDGET)
+}
+
+/// Unas tablas ya usadas o, si no quedan, nuevas. Quien las toma las devuelve con `give_tables`.
+pub fn Flate.take_tables(fl: Flate) -> Vec<flate.DecodeTables> needs { std.Unsafe } {
+    let kept: Vec<Vec<flate.DecodeTables>> = Vec.with_capacity(1)
+    if fl.head != 0 {
+        let p = fl.pools()
+        swap_tables(p[0].tables, mut kept, false)
+    }
+    if kept.try_pop() is .Some(t) { return move t }
+    flate.new_tables()
+}
+/// Mete en el grupo lo que lleve `slot` o, si no, saca unas tablas a él.
+priv fn swap_tables(m: std.sync.Mutex<Vec<Vec<flate.DecodeTables>>>, mut slot: Vec<Vec<flate.DecodeTables>>, store: bool) {
+    if store { m.with { mut v => store_tables(mut v, mut slot) } } else { m.with { mut v => store_tables(mut slot, mut v) } }
+}
+priv fn store_tables(mut v: Vec<Vec<flate.DecodeTables>>, mut slot: Vec<Vec<flate.DecodeTables>>) {
+    if v.len() < TABLE_ITEMS { if slot.try_pop() is .Some(t) { v.push(move t) } }
+}
+pub fn Flate.give_tables(fl: Flate, move t: Vec<flate.DecodeTables>) needs { std.Unsafe } {
+    if fl.head == 0 || t.len() == 0 { return }
+    let slot: Vec<Vec<flate.DecodeTables>> = Vec.with_capacity(1)
+    slot.push(move t)
+    let p = fl.pools()
+    swap_tables(p[0].tables, mut slot, true)
+}
+
+/// Para y espera las lecturas en orden que este hilo abrió y no cerró. Solo pasa si acabó en un trap: lo llama quien lo
+/// contuvo (`Pool.guard`), antes de soltar la entrada, porque los hilos de esas lecturas aún la leen.
+pub fn Flate.stop_abandoned(fl: Flate) needs { Io } {
+    if fl.head == 0 { return }
+    let p = fl.pools()
+    stop_readers(p[0].readers, .Some(Sys.thread_self()))
+}
+priv fn stop_readers(m: std.sync.Mutex<Vec<Open>>, thread: Option<u64>) needs { Io } {
+    loop {
+        let found = m.with { mut v => take_open(mut v, thread) }
+        if found is .Some(o) {
+            let j = job_at(o.job)
+            j.flags[STOP].store(1, .Release)
+            j.sig.notify()
+            loop {
+                let seen = j.sig.epoch()
+                if j.flags[RUNNING].load(.Acquire) == 0 { break }
+                j.sig.park(seen)
+            }
+        } else {
+            return
+        }
+    }
+}
+priv fn take_open(mut v: Vec<Open>, thread: Option<u64>) -> Option<Open> {
+    for i in 0..v.len() {
+        let o = v[i].clone()
+        if o.thread == (thread ?? o.thread) {
+            let _ = try v.remove_copy(i)
+            return .Some(o)
+        }
+    }
+    .None
+}
+fn Flate.enlist(fl: Flate, o: Open) needs { std.Unsafe } {
+    let p = fl.pools()
+    let one: Vec<Open> = [o]
+    push_open(p[0].readers, mut one)
+}
+priv fn push_open(m: std.sync.Mutex<Vec<Open>>, mut one: Vec<Open>) { m.with { mut v => v.push(one[0].clone()) } }
+/// Una lectura cerrada como es debido.
+fn Flate.dismiss(fl: Flate, job: u64) needs { std.Unsafe } {
+    let p = fl.pools()
+    dismiss_from(p[0].readers, job)
+}
+priv fn dismiss_from(m: std.sync.Mutex<Vec<Open>>, job: u64) { m.with { mut v => forget_open(mut v, job) } }
+priv fn forget_open(mut v: Vec<Open>, job: u64) {
+    for i in 0..v.len() {
+        if v[i].job == job {
+            let _ = try v.remove_copy(i)
+            return
+        }
+    }
+}
+
+priv fn drop_buffers(m: std.sync.Mutex<Vec<Vec<u8>>>) {
+    let old: Vec<Vec<u8>> = []
+    m.with { mut v => std.mem.swap(mut v, mut old) }
+}
+
+/// Suelta los búferes reutilizables acumulados tras una lectura enorme. Las tablas, que ocupan poco, se quedan.
+pub fn Flate.clear_pools(fl: Flate) needs { std.Unsafe } {
+    if fl.head == 0 { return }
+    drop_buffers(fl.pools()[0].wide)
+    drop_buffers(fl.pools()[0].bytes)
+}
+
+/// Cuánto guardan los grupos: bytes y búferes de `u16`, y bytes y búferes de bytes.
+pub fn Flate.pooled(fl: Flate) -> (u64, u64, u64, u64) needs { std.Unsafe } {
+    if fl.head == 0 { return (0, 0, 0, 0) }
+    let (a, b) = held_by(fl.pools()[0].wide)
+    let (c, d) = held_by(fl.pools()[0].bytes)
+    (a, b, c, d)
+}
+priv fn held_by(m: std.sync.Mutex<Vec<Vec<u8>>>) -> (u64, u64) { m.with { mut v => weigh(v) } }
+priv fn weigh(v: Vec<Vec<u8>>) -> (u64, u64) {
+    let n: u64 = 0
+    for i in 0..v.len() { n += v[i].cap() }
+    (n, v.len())
+}
+
+/// Como `flate.inflate_limited`, en serie y con las tablas de este acceso: así miles de flujos pequeños no pagan unas
+/// nuevas cada uno.
+pub fn Flate.serial(fl: Flate, input: [u8], size_hint: Option<u64>, limit: u64) -> Vec<u8> needs { std.Unsafe } fails { error.Error } {
+    let tables = fl.take_tables()
+    let out = try flate.inflate_limited_with(mut tables[0], input, size_hint, limit)
+    fl.give_tables(move tables)
+    match move out {
+        .Ok(v) => v
+        .Err(e) => { fail e }
+    }
+}
+
+/// Como `flate.inflate_reusing`, con las tablas de este acceso.
+pub fn Flate.serial_reusing(fl: Flate, input: [u8], mut buf: Vec<u8>) -> u64 needs { std.Unsafe } fails { error.Error } {
+    let tables = fl.take_tables()
+    let n = try flate.inflate_reusing_with(mut tables[0], input, mut buf)
+    fl.give_tables(move tables)
+    match move n {
+        .Ok(v) => v
+        .Err(e) => { fail e }
+    }
+}

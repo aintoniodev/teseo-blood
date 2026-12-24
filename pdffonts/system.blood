@@ -1,0 +1,200 @@
+/// Letra del sistema como último recurso, para lo que ni el PDF ni la fuente incluida traen. Cada fichero se busca y se
+/// lee la primera vez que una página pide un carácter suyo; si no está, se deja el hueco. Portado de
+/// `src/fonts/system.rs`.
+///
+/// Diferencias: los ficheros se mapean en vez de leerse; los nombres que no son UTF-8 se cuentan pero no se entra en
+/// ellos (en macOS no los hay).
+namespace pdffonts
+
+/// Bytes máximos de un fichero de fuente del sistema.
+priv const MAX_FILE: u64 = 134217728
+/// Caracteres sin glifo que se recuerdan.
+priv const MAX_UNKNOWN: u64 = 65536
+/// Cuánto se baja por las subcarpetas.
+priv const DEPTH: u64 = 3
+/// Ficheros que se miran como mucho al buscar.
+priv const MAX_ENTRIES: u64 = 8192
+/// Fuentes con repertorio amplio y fuentes de dibujos.
+priv const GENERAL_COUNT: u64 = 9
+priv const FACES: u64 = 13
+
+/// De más a menos completa.
+priv fn general_name(index: u64) -> str {
+    match index {
+        0 => "Arial Unicode.ttf"
+        1 => "DejaVuSans.ttf"
+        2 => "NotoSansCJK-Regular.ttc"
+        3 => "DroidSansFallbackFull.ttf"
+        4 => "wqy-zenhei.ttc"
+        5 => "Hiragino Sans GB.ttc"
+        6 => "AppleSDGothicNeo.ttc"
+        7 => "Apple Symbols.ttf"
+        _ => "NotoSansSymbols2-Regular.ttf"
+    }
+}
+
+priv fn picture_name(pictures: font.Pictures) -> str {
+    match pictures {
+        .Wingdings => "Wingdings.ttf"
+        .Wingdings2 => "Wingdings 2.ttf"
+        .Wingdings3 => "Wingdings 3.ttf"
+        .Webdings => "Webdings.ttf"
+    }
+}
+
+/// Las letras del sistema de un proceso.
+@derive(Copy) struct System {
+    /// Carpetas donde se buscan, con sus subcarpetas.
+    roots: [[u8]]
+    /// Un tramo de un programa, o vacío si no está.
+    faces: [mem.Once<mem.Held<Program>>]
+    /// Un carácter que no está en ninguna no se vuelve a buscar: tabla de sondeo de 131072 huecos.
+    unknown: Sparse<u32>
+    unknown_count: [Atomic<u64>]
+}
+
+fn System.new(a: mem.Arena, roots: [[u8]]) -> System from {} needs { mem.Mem } {
+    let faces: Vec<mem.Once<mem.Held<Program>>> = Vec.with_capacity(FACES)
+    for i in 0..FACES { faces.push(a.once()) }
+    System { roots: a.hold(roots).get(), faces: a.keep(move faces), unknown: Sparse.new(a, 512), unknown_count: a.zeroed(1) }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        return st.kind is .File
+    } catch { _ => return false }
+    false
+}
+
+priv fn join(dir: str, name: str) -> str { std.path.join(dir, name) }
+
+/// Busca `name` en `dir` y sus subcarpetas; `left` son las entradas que quedan por mirar.
+priv fn search(dir: str, name: str, depth: u64, mut left: u64) -> Option<str> needs { std.sys.Fs } {
+    let direct = join(dir, name)
+    if is_file(direct) { return .Some(direct) }
+    let folders: Vec<str> = []
+    try {
+        let listing = std.sys.Fs.list_lossless(dir)?
+        for i in 0..listing.invalid.len() {
+            if left == 0 { return .None }
+            left -= 1
+        }
+        for i in 0..listing.entries.len() {
+            if left == 0 { return .None }
+            left -= 1
+            if listing.entries[i].kind is .Dir { folders.push(join(dir, listing.entries[i].name)) }
+        }
+    } catch { _ => return .None }
+    // El orden del directorio no está fijado.
+    folders.sort_by_key({ f => f.clone() })
+    if depth == 0 { return .None }
+    for i in 0..folders.len() {
+        if search(folders[i], name, depth - 1, mut left) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn System.locate(s: System, name: str) -> Option<str> needs { std.sys.Fs } {
+    let left = MAX_ENTRIES
+    for root in s.roots {
+        let path = std.text.from_utf8_lossy(root)
+        if search(path, name, DEPTH, mut left) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// Una fuente del sistema leída de disco, como tramo de uno o vacío si no está o no se puede leer.
+priv fn System.load(s: System, a: mem.Arena, name: str) -> mem.Held<Program> needs { pdffonts.Io } {
+    let found: Vec<Program> = Vec.new()
+    if s.locate(name) is .Some(path) {
+        let bytes: [u8] = path
+        try {
+            let file = source.Source.open(a, bytes)?
+            if file.len() <= MAX_FILE { found.push(parse_program(a, file.bytes)?) }
+        } catch { _ => {} }
+    }
+    a.hold(a.keep(move found))
+}
+
+priv fn System.face(s: System, a: mem.Arena, index: u64, name: str) -> Option<Program> from {} needs { pdffonts.Io } {
+    let held = s.faces[index].get_or(a, { => s.load(a, name) })
+    let found = held.get()
+    if found.len() == 0 { return .None }
+    .Some(found[0])
+}
+
+priv fn cmaps_of(face: Program) -> Option<font.Cmaps> from { face } {
+    match face {
+        .TrueType(f) => .Some(f[0].cmaps)
+        .Cff(f) => .Some(f[0].cmaps)
+        _ => .None
+    }
+}
+
+/// Contorno (en em) y avance de un glifo de una fuente del sistema.
+priv fn drawn(shared: Shared, face: Program, gid: u64) -> Option<Drawn> needs { pdffonts.Io } {
+    let out = Drawn { path: empty_path(), advance: 0.0 }
+    try {
+        out.path = face.outline(shared, gid)?
+        out.advance = face.advance(shared, gid)?
+    } catch { _ => return .None }
+    .Some(out)
+}
+
+/// Un contorno y su avance.
+pub struct Drawn { pub path: scene.PathData, pub advance: f64 }
+
+priv fn System.is_unknown(s: System, unicode: u32) -> bool {
+    let at = mix(unicode.to_u64()) % 131072
+    loop {
+        let .Some(seen) = s.unknown.get(at) else { return false }
+        if seen == unicode { return true }
+        at = (at + 1) % 131072
+    }
+    false
+}
+
+priv fn System.remember(s: System, a: mem.Arena, unicode: u32) needs { mem.Mem } {
+    if s.unknown_count[0].load(.Relaxed) >= MAX_UNKNOWN { return }
+    let at = mix(unicode.to_u64()) % 131072
+    loop {
+        if s.unknown.put(a, at, unicode) == unicode { break }
+        at = (at + 1) % 131072
+    }
+    let _ = s.unknown_count[0].fetch_add(1, .Relaxed)
+}
+
+/// Contorno (en em) y avance de un carácter en alguna fuente del sistema.
+pub fn Shared.system_glyph(shared: Shared, unicode: u32) -> Option<Drawn> needs { pdffonts.Io } {
+    let s = shared.system
+    if unicode == 0 || s.is_unknown(unicode) { return .None }
+    for i in 0..GENERAL_COUNT {
+        let .Some(face) = s.face(shared.a, i, general_name(i)) else { continue }
+        let .Some(cmaps) = cmaps_of(face) else { continue }
+        let .Some(map) = cmaps.unicode else { continue }
+        let .Some(gid) = map.get(unicode) else { continue }
+        if drawn(shared, face, gid.to_u64()) is .Some(found) { return .Some(found) }
+    }
+    s.remember(shared.a, unicode)
+    .None
+}
+
+/// Lo mismo para un código de una fuente de dibujos.
+pub fn Shared.system_picture(shared: Shared, pictures: font.Pictures, code: u8) -> Option<Drawn> needs { pdffonts.Io } {
+    let at: u64 = match pictures {
+        .Wingdings => 0
+        .Wingdings2 => 1
+        .Wingdings3 => 2
+        .Webdings => 3
+    }
+    let s = shared.system
+    let .Some(face) = s.face(shared.a, GENERAL_COUNT + at, picture_name(pictures)) else { return .None }
+    // Fuentes de símbolos: el código va en la página `F000` de su `cmap`.
+    let .Some(cmaps) = cmaps_of(face) else { return .None }
+    let .Some(map) = cmaps.symbol else { return .None }
+    let gid: u16 = if map.get(0xf000 + code.to_u32()) is .Some(g) { g }
+        else if map.get(code.to_u32()) is .Some(g) { g }
+        else { return .None }
+    drawn(shared, face, gid.to_u64())
+}

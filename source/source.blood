@@ -1,0 +1,171 @@
+/// Bytes inmutables del archivo, compartidos sin copiar.
+///
+/// `Source` son bits corrientes: se copia a donde haga falta y sus bytes (`bytes`) se leen desde cualquier hilo sin
+/// `needs`. Vive hasta `close`; en el programa, lo que dure el proceso. No hay registro global de archivos abiertos:
+/// quien necesite saber de qué archivo sale un trozo (`Source::backing_of` en Rust) guarda el `Source` y pregunta
+/// `offset_of`.
+namespace source
+
+/// Consejo de acceso para el sistema operativo.
+@derive(Copy, Eq) pub enum Advice {
+    /// Acceso en orden.
+    Sequential
+    /// Acceso aleatorio.
+    Random
+    /// El rango se usará pronto.
+    WillNeed
+    /// El rango no se usará en breve.
+    DontNeed
+}
+
+/// Contenido de un PDF, mapeado o en memoria.
+@derive(Copy) pub struct Source {
+    /// Los bytes del archivo.
+    pub bytes: [u8]
+    priv at: u64
+    /// El archivo, que sigue abierto para leer rangos sin tocar el mapeo; -1 si los bytes están en memoria.
+    priv fd: i32
+}
+
+@derive(Copy) @repr(C) priv struct Header { addr: u64, len: u64 }
+
+/// `len` bytes en `addr` como rebanada sin origen.
+priv fn slice_of(a: mem.Arena, addr: u64, len: u64) -> [u8] from {} needs { mem.Mem } {
+    let via = mem.address(a, a.zeroed<u64>(2))
+    std.ffi.MutPtr.from_raw<Header>(via).write(Header { addr, len })
+    std.ffi.Ptr.from_raw<[u8]>(via).read()
+}
+
+/// Abre `path` mapeado en memoria en solo lectura. Un archivo vacío no se mapea.
+pub fn Source.open(a: mem.Arena, path: [u8]) -> Source from {} needs { Io } fails { error.Error } {
+    for b in path { if b == 0 { fail error.Error.Io("file name contained an unexpected NUL byte") } }
+    let name: Vec<u8> = Vec.with_capacity(path.len() + 1)
+    name.push_bytes(path)
+    name.push(0)
+    let fd = open_read(name)?
+    errdefer discard(fd)
+    let len = length(fd)?
+    if len == 0 { return Source { bytes: b"", at: 0, fd } }
+    // `PROT_READ`, `MAP_PRIVATE`.
+    let addr = map(len, fd)?
+    Source { bytes: slice_of(a, addr, len), at: addr, fd }
+}
+
+priv fn discard(fd: i32) needs { Sys } { let _ = Sys.close(fd) }
+
+priv fn open_read(name: [u8]) -> i32 needs { Sys } fails { error.Error } {
+    // `O_RDONLY | O_CLOEXEC`.
+    let flags: i32 = if std.os.target() is .Linux { 0x80000 } else { 0x1000000 }
+    loop {
+        try { return Sys.open(name, flags)? } catch {
+            std.os.Errno { code } => { if code != 4 { fail failure(code) } }
+        }
+    }
+}
+
+priv fn length(fd: i32) -> u64 needs { Sys } fails { error.Error } {
+    let st = Stat { words: [0; 32] }
+    try { let _ = Sys.fstat(fd, mut st)? } catch { std.os.Errno { code } => { fail failure(code) } }
+    // `st_size` está en el byte 96 en macOS y en el 48 en Linux.
+    st.words[if std.os.target() is .MacOs { 12u64 } else { 6 }]
+}
+
+priv fn map(len: u64, fd: i32) -> u64 needs { Sys } fails { error.Error } {
+    try { Sys.map(0, len, 1, 2, fd, 0)?.to_u64() } catch { std.os.Errno { code } => { fail failure(code) } }
+}
+
+/// Bytes que ya están en memoria. `data` tiene que vivir tanto como el `Source`: es de la arena o un literal.
+pub fn Source.of(a: mem.Arena, data: [u8]) -> Source from {} needs { Io } {
+    let at = Sys.address(data, 0, 0)
+    Source { bytes: a.hold(data).get(), at, fd: -1 }
+}
+
+/// `From<Vec<u8>>`: se queda con los bytes en la arena.
+pub fn Source.owned(a: mem.Arena, move bytes: Vec<u8>) -> Source from {} needs { Io } {
+    let data = a.keep(move bytes)
+    Source { bytes: data, at: Sys.address(data, 0, 0), fd: -1 }
+}
+
+@inline pub fn Source.len(s: Source) -> u64 { s.bytes.len() }
+
+/// Deshace el mapeo y cierra el archivo. Leer después cualquier trozo es un fallo de segmentación.
+pub fn Source.close(s: Source) needs { Sys } {
+    if s.fd < 0 { return }
+    if s.bytes.len() != 0 { let _ = Sys.unmap(s.at, s.bytes.len()) }
+    let _ = Sys.close(s.fd)
+}
+
+/// Desplazamiento de `slice` dentro de estos bytes, si sale de ellos.
+pub fn Source.offset_of(s: Source, slice: [u8]) -> Option<u64> needs { Sys } {
+    let p = Sys.address(slice, 0, 0)
+    if s.at == 0 || p < s.at { return .None }
+    let start = p - s.at
+    if start <= s.bytes.len() && slice.len() <= s.bytes.len() - start { .Some(start) } else { .None }
+}
+
+/// Lee bytes desde `offset` sin pasar por el mapeo, y dice cuántos. Leer del archivo no cuenta como memoria
+/// residente del proceso, y las páginas mapeadas sí.
+pub fn Source.read_at(s: Source, offset: u64, mut out: [u8]) -> u64 needs { Sys } fails { error.Error } {
+    if offset > s.bytes.len() { fail error.Error.Invalid("lectura fuera del archivo") }
+    let n = std.num.min(out.len(), s.bytes.len() - offset)
+    if s.fd < 0 {
+        for i in 0..n { out[i] = s.bytes[offset + i] }
+        return n
+    }
+    // Como Rust, que no pide en macOS más de `INT_MAX - 1` de una vez.
+    let ask = std.num.min(n, 2147483646)
+    try { Sys.pread(s.fd, mut out[0..ask], offset.to_i64())?.to_u64() } catch { std.os.Errno { code } => { fail failure(code) } }
+}
+
+priv fn page_bytes() -> u64 needs { Sys } {
+    let p = Sys.page_size()
+    if p > 4096 { p.to_u64() } else { 4096 }
+}
+
+/// Saca del proceso las páginas enteras de `[from, to)`, que dejan de contar en su memoria residente: vuelve a mapear
+/// el mismo trozo del archivo encima, así que los bytes son los mismos. En memoria no hace nada. Es un ahorro: si el
+/// sistema no puede, los bytes siguen ahí.
+pub fn Source.release(s: Source, from: u64, to: u64) needs { Sys } {
+    if s.fd < 0 { return }
+    let page = page_bytes()
+    let len = s.bytes.len()
+    if from > len { return }
+    let start = (from + page - 1) & ~(page - 1)
+    let end = std.num.min(to, len) & ~(page - 1)
+    if start >= end { return }
+    // `MAP_PRIVATE | MAP_FIXED`.
+    try { let _ = Sys.map(s.at + start, end - start, 1, 0x12, s.fd, start.to_i64())? } catch { std.os.Errno { .. } => {} }
+}
+
+/// Pide al sistema que vaya trayendo el archivo entero a su caché, sin mapearlo ni copiarlo. En memoria no hace nada.
+pub fn Source.read_ahead(s: Source) needs { Sys } {
+    if s.fd < 0 { return }
+    let len = s.bytes.len()
+    if std.os.target() is .MacOs {
+        // `ra_count` es un `int`: tramos de 1 GiB. `F_RDADVISE` es 44.
+        let offset: u64 = 0
+        while offset < len {
+            let count = std.num.min(len - offset, 1073741824)
+            let advisory = ReadAdvisory { offset: offset.to_i64(), count: count.to_i32() }
+            if Sys.read_advise(s.fd, 44, mut advisory) != 0 { return }
+            offset += count
+        }
+    } else {
+        // `POSIX_FADV_WILLNEED`.
+        let _ = Sys.fadvise(s.fd, 0, len.to_i64(), 3)
+    }
+}
+
+/// Da un consejo al sistema sobre `[from, to)`, redondeado a páginas. En memoria no hace nada.
+pub fn Source.advise(s: Source, advice: Advice, from: u64, to: u64) needs { Sys } fails { error.Error } {
+    if s.fd < 0 { return }
+    let len = s.bytes.len()
+    if from > to || to > len { fail error.Error.Invalid("rango fuera del mapeo: $from..$to de $len") }
+    if from == to { return }
+    let page = page_bytes()
+    let start = from & ~(page - 1)
+    let end = std.num.min((to + page - 1) & ~(page - 1), (len + page - 1) & ~(page - 1))
+    if end <= start { return }
+    let code: i32 = match advice { .Random => 1, .Sequential => 2, .WillNeed => 3, .DontNeed => 4 }
+    try { let _ = Sys.madvise(s.at + start, end - start, code)? } catch { std.os.Errno { code } => { fail failure(code) } }
+}

@@ -1,0 +1,351 @@
+/// El ajuste del despertar (`sys::threads` de Rust). Despertar a un hilo dormido puede costar milisegundos en algunas
+/// máquinas; si es así, las esperas giran antes de dormir. Ese coste se mide en el propio proceso: si es pequeño no
+/// se gira nada, y tampoco cuando no quedan núcleos libres (congestión).
+///
+/// Nada de esto sincroniza datos: son pistas. Quien gira acaba siempre volviendo a mirar el estado con un cerrojo y
+/// duerme solo desde allí, así que un valor equivocado cuesta tiempo, no un aviso.
+namespace par
+
+/// Despertar que no compensa esperar girando: el pool no gira.
+pub const CHEAP_WAKE_NS: u64 = 400000
+/// Tope de lo que gira cualquier espera, por mucho que cueste despertar.
+pub const MAX_SPIN_NS: u64 = 20000000
+/// Tiempo máximo de la calibración al arrancar.
+pub const CALIBRATION_LIMIT_NS: u64 = 60000000
+/// Lo que se deja dormir al hilo de la calibración antes de cada aviso, en microsegundos.
+priv const DWELL_US: u32 = 2000
+/// Pila del hilo de la calibración.
+priv const SLEEPER_STACK_BYTES: u64 = 262144
+
+/// Un hilo que gira y no vuelve a correr en este tiempo es que el sistema lo sacó del núcleo para dar paso a otro: hay
+/// más trabajo que núcleos.
+pub const PREEMPTED_NS: u64 = 200000
+/// Tres de esas expulsiones seguidas, con menos de 10 ms entre ellas, apagan el giro durante 200 ms: girar entonces solo
+/// le quita el núcleo a quien trabaja.
+pub const CONGESTION_WINDOW_NS: u64 = 10000000
+pub const CONGESTION_HOLD_NS: u64 = 200000000
+
+// Palabras del ajuste.
+/// Lo que cuesta despertar a un hilo dormido: la mediana de las recientes. Cero hasta saberlo: no se gira.
+priv const U_COST: u64 = 0
+priv const U_MEASURED: u64 = 1
+priv const U_RECENT_AT: u64 = 2
+/// Última orden de `rouse`. Los hilos que giran alargan con ella su presupuesto sin ninguna llamada al sistema.
+priv const U_ROUSED: u64 = 3
+/// Hilos girando ahora mismo.
+priv const U_SPINNING: u64 = 4
+/// Cuántos hilos pueden girar a la vez: tantos como núcleos (los del pool más el que lanza la región).
+priv const U_CAP: u64 = 5
+priv const U_PREEMPTIONS: u64 = 6
+priv const U_LAST_PREEMPTION: u64 = 7
+priv const U_CONGESTED_UNTIL: u64 = 8
+/// Con el coste fijado a mano (pruebas), los despertares reales no lo cambian.
+priv const U_FROZEN: u64 = 9
+/// Los cinco últimos despertares. Con la mediana, un despertar suelto que llega tarde no enciende el giro; una máquina
+/// donde todos tardan sí, en cuanto lo hacen tres.
+priv const U_RECENT: u64 = 10
+priv const RECENT: u64 = 5
+priv const U_LEN: u64 = 15
+
+/// El ajuste de un pool: bits corrientes. Rust lo guarda en `static`; aquí va con el pool, que es uno por proceso.
+@derive(Copy) pub struct Tuning { priv at: u64 }
+
+/// Sin nada medido, con sitio para `cap` hilos girando.
+pub fn Tuning.new(cap: u64) -> Tuning needs { Threads, std.Unsafe } {
+    let at = block(U_LEN)
+    set(words(at), U_CAP, cap)
+    Tuning { at }
+}
+
+pub fn Tuning.close(tu: Tuning) needs { Threads } { Threads.free(tu.at) }
+
+/// Lo que cuesta ahora despertar a un hilo dormido.
+pub fn Tuning.wake_cost_ns(tu: Tuning) -> u64 needs { std.Unsafe } { get(words(tu.at), U_COST) }
+
+/// Lo que midió la calibración inicial (0: sin calibrar).
+pub fn Tuning.measured_ns(tu: Tuning) -> u64 needs { std.Unsafe } { get(words(tu.at), U_MEASURED) }
+
+/// La mediana de cinco.
+pub fn median5(values: [u64; 5]) -> u64 {
+    let v = values
+    for i in 1..5u64 {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x { v[j] = v[j - 1]; j -= 1 }
+        v[j] = x
+    }
+    v[2]
+}
+
+/// Anota lo que tardó un hilo en volver tras un aviso.
+pub fn Tuning.learn_wake(tu: Tuning, ns: u64) needs { std.Unsafe } {
+    let w = words(tu.at)
+    if get(w, U_FROZEN) != 0 { return }
+    // Son pistas; una carrera entre dos hilos pierde una muestra.
+    let at = w[U_RECENT_AT].fetch_add(1, .Relaxed) % RECENT
+    set(w, U_RECENT + at, std.num.min(ns, MAX_SPIN_NS))
+    let recent: [u64; 5] = [0; 5]
+    for i in 0..RECENT { recent[i] = get(w, U_RECENT + i) }
+    set(w, U_COST, median5(recent))
+}
+
+/// Cuánto gira una espera antes de dormir: nada si despertar es barato (girar solo le quita el núcleo a quien trabaja)
+/// y, si no, el doble de lo que cuesta despertar, con tope: dormir solo compensa si el trabajo tarda más que eso y
+/// nunca cuesta más del doble que acertar.
+pub fn budget_for(cost_ns: u64) -> u64 {
+    if cost_ns < CHEAP_WAKE_NS { 0 } else { std.num.min(cost_ns.saturating_mul(2), MAX_SPIN_NS) }
+}
+
+/// Lo que gira una espera que empieza en `now`: sin núcleos libres, nada.
+pub fn Tuning.budget_at(tu: Tuning, now: u64) -> u64 needs { std.Unsafe } {
+    if tu.congested(now) { 0 } else { budget_for(tu.wake_cost_ns()) }
+}
+
+pub fn Tuning.spin_budget(tu: Tuning) -> u64 needs { std.Unsafe } { tu.budget_at(std.perf.now_ns()) }
+
+/// Fija el coste a mano (pruebas) hasta `unfreeze`.
+pub fn Tuning.freeze_cost(tu: Tuning, ns: u64) needs { std.Unsafe } {
+    let w = words(tu.at)
+    set(w, U_FROZEN, 1)
+    set(w, U_COST, ns)
+}
+
+pub fn Tuning.unfreeze(tu: Tuning) needs { std.Unsafe } { set(words(tu.at), U_FROZEN, 0) }
+
+/// Lo que se hace con lo medido por la calibración.
+pub fn Tuning.apply_calibration(tu: Tuning, ns: u64) needs { std.Unsafe } {
+    let w = words(tu.at)
+    let value = std.num.max(ns, 1)
+    set(w, U_MEASURED, value)
+    // Lo que pasa del tope de giro no es el coste de despertar sino una máquina sin núcleos libres: girar allí
+    // estorba. El coste se queda sin saber y lo fijan los despertares reales.
+    if ns < MAX_SPIN_NS {
+        for i in 0..RECENT { set(w, U_RECENT + i, value) }
+        set(w, U_COST, value)
+    }
+}
+
+pub fn Tuning.congested(tu: Tuning, now: u64) -> bool needs { std.Unsafe } { now < get(words(tu.at), U_CONGESTED_UNTIL) }
+
+/// Un hilo que giraba ha estado fuera del núcleo; `now` es cuando ha vuelto.
+pub fn Tuning.note_preemption(tu: Tuning, now: u64) needs { std.Unsafe } {
+    let w = words(tu.at)
+    let last = w[U_LAST_PREEMPTION].swap(now, .Relaxed)
+    let count: u64 = 1
+    if now.saturating_sub(last) < CONGESTION_WINDOW_NS {
+        count = w[U_PREEMPTIONS].fetch_add(1, .Relaxed) + 1
+    } else {
+        set(w, U_PREEMPTIONS, 1)
+    }
+    if count >= 3 { set(w, U_CONGESTED_UNTIL, now.saturating_add(CONGESTION_HOLD_NS)) }
+}
+
+/// Se ha pedido girar de nuevo a partir de `now`.
+pub fn Tuning.set_roused(tu: Tuning, now: u64) needs { std.Unsafe } { set(words(tu.at), U_ROUSED, now) }
+
+/// Si una espera que empezó en `start` y lleva hasta `now` deja ya de girar. Las que admiten `rouse` cuentan desde la
+/// última orden.
+pub fn Tuning.spin_over(tu: Tuning, start: u64, now: u64, budget: u64, rousable: bool) -> bool needs { std.Unsafe } {
+    let from = if rousable { std.num.max(start, get(words(tu.at), U_ROUSED)) } else { start }
+    now >= from.saturating_add(budget) || tu.congested(now)
+}
+
+/// `std::hint::spin_loop`. Fuera de macOS no hay cómo pedir la instrucción sin atarse a una arquitectura (Blood no
+/// tiene `cfg` por arquitectura): se gasta una vuelta corta.
+@inline(always)
+fn relax() needs { Threads } {
+    if std.os.target() is .MacOs { Threads.isb(15) } else { let _ = std.u8.black_box(0u8) }
+}
+
+/// Gira hasta que `flag[i]` no sea cero o pase `budget` desde que empezó (o desde el último `rouse`). Cada vuelta mira
+/// el reloj, así que acaba siempre. Con muchos más hilos que núcleos cede el turno de vez en cuando.
+fn Tuning.spin_loop_until(tu: Tuning, budget: u64, rousable: bool, flag: [Atomic<u64>], i: u64) -> bool needs { Threads, std.Unsafe } {
+    let start = std.perf.now_ns()
+    let last = start
+    let rounds: u64 = 0
+    loop {
+        for _ in 0..32u64 {
+            if flag[i].load(.Acquire) != 0 { return true }
+            relax()
+        }
+        let now = std.perf.now_ns()
+        if now - last > PREEMPTED_NS { tu.note_preemption(now) }
+        last = now
+        if tu.spin_over(start, now, budget, rousable) { return false }
+        rounds += 1
+        if rounds % 64 == 0 {
+            let _ = Threads.sched_yield()
+            // Ceder el turno ya puede tardar: no cuenta como expulsión.
+            last = std.perf.now_ns()
+        }
+    }
+    false
+}
+
+/// Como `spin_loop_until`, sin dejar que giren más hilos que núcleos: los que sobran le quitan el núcleo al que sí
+/// trabaja. Con `budget` cero, o sin cupo, mira una sola vez.
+fn Tuning.spin_until(tu: Tuning, budget: u64, rousable: bool, flag: [Atomic<u64>], i: u64) -> bool needs { Threads, std.Unsafe } {
+    if budget == 0 { return flag[i].load(.Acquire) != 0 }
+    let w = words(tu.at)
+    let taken = w[U_SPINNING].fetch_add(1, .Relaxed)
+    let found = if taken < get(w, U_CAP) {
+        tu.spin_loop_until(budget, rousable, flag, i)
+    } else {
+        flag[i].load(.Acquire) != 0
+    }
+    sub(w, U_SPINNING, 1)
+    found
+}
+
+/// Para esperas cortas de un hilo a otro: gira lo que toque y dice si `flag[i]` dejó de ser cero.
+fn Tuning.spin_wait(tu: Tuning, flag: [Atomic<u64>], i: u64) -> bool needs { Threads, std.Unsafe } {
+    tu.spin_until(tu.spin_budget(), false, flag, i)
+}
+
+fn Tuning.cap(tu: Tuning) -> u64 needs { std.Unsafe } { get(words(tu.at), U_CAP) }
+
+/// `Condvar::wait` que apunta cuánto durmió el hilo. Para las esperas de un hilo a otro dentro de una página, no para
+/// los hilos libres del pool.
+fn counted_wait(pool_at: u64, c: u64, m: u64) needs { Threads, std.Unsafe } {
+    let from = std.perf.now_ns()
+    pause_at(pool_at, .Sleep)
+    let _ = Threads.wait(c, m)
+    count_wait(pool_at, from)
+}
+
+priv fn count_wait(pool_at: u64, from: u64) needs { std.Unsafe } {
+    let p = words(pool_at)
+    add(p, P_WAITS, 1)
+    add(p, P_WAIT_NS, std.perf.now_ns() - from)
+}
+
+// La calibración.
+
+// Palabras que comparten quien calibra y el hilo que duerme. Las libera este al salir.
+priv const C_MUTEX: u64 = 0
+priv const C_COND: u64 = 1
+priv const C_TURN: u64 = 2
+priv const C_BACK: u64 = 3
+priv const C_POOL: u64 = 4
+/// Un `timespec`.
+priv const C_SEC: u64 = 5
+priv const C_NSEC: u64 = 6
+priv const C_LEN: u64 = 7
+priv const TURN_END: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Dónde empiezan las palabras de un `block`.
+priv const BLOCK_HEADER: u64 = 16
+
+@c_fn("par_sleeper") pub fn sleeper_entry(at: u64) -> u64 {
+    provide { std.Unsafe } { provide { Threads } { sleep_and_answer(at) } }
+    0
+}
+
+/// Duerme hasta que cambia el turno y apunta cuándo volvió. El último turno libera lo compartido: quien calibra no lo
+/// toca después de soltar el cerrojo en el que lo escribió.
+priv fn sleep_and_answer(at: u64) needs { Threads, std.Unsafe } {
+    let s = words(at)
+    let m = get(s, C_MUTEX)
+    let c = get(s, C_COND)
+    lock(m)
+    let handled: u64 = 0
+    loop {
+        while get(s, C_TURN) == handled {
+            let from = std.perf.now_ns()
+            let _ = Threads.wait(c, m)
+            // Con la calibración acabada el pool puede estar ya cerrado: no se cuenta en él.
+            if get(s, C_TURN) != TURN_END { count_wait(get(s, C_POOL), from) }
+        }
+        let turn = get(s, C_TURN)
+        if turn == TURN_END { break }
+        handled = turn
+        set(s, C_BACK, std.perf.now_ns())
+        let _ = Threads.broadcast(c)
+    }
+    unlock(m)
+    let _ = Threads.cond_destroy(c)
+    Threads.free(c)
+    let _ = Threads.mutex_destroy(m)
+    Threads.free(m)
+    Threads.free(at)
+}
+
+/// Espera en `c` como mucho `ns`, o hasta un aviso. `ts` son las dos palabras de un `timespec`.
+priv fn wait_at_most(s: [Atomic<u64>], at: u64, ns: u64) needs { Threads, std.Unsafe } {
+    let ts = at + BLOCK_HEADER + C_SEC * 8
+    let _ = Threads.clock_gettime(0, ts)
+    let nanos = get(s, C_NSEC) + ns % 1000000000
+    set(s, C_SEC, get(s, C_SEC) + ns / 1000000000 + nanos / 1000000000)
+    set(s, C_NSEC, nanos % 1000000000)
+    let _ = Threads.timedwait(get(s, C_COND), get(s, C_MUTEX), ts)
+}
+
+/// La mediana de las muestras (la de arriba con un número par), o `.None` sin ninguna.
+pub fn median_sample(move samples: Vec<u64>) -> Option<u64> {
+    let samples = move samples
+    for i in 1..samples.len() {
+        let x = samples[i]
+        let j = i
+        while j > 0 && samples[j - 1] > x { samples[j] = samples[j - 1]; j -= 1 }
+        samples[j] = x
+    }
+    if samples.len() == 0 { .None } else { .Some(samples[samples.len() / 2]) }
+}
+
+/// Duerme un hilo de verdad y lo despierta `rounds` veces, dejándolo dormir `dwell_us` antes de cada aviso. Da lo que
+/// tardó en volver (la mediana de las veces que cupieron en `limit_ns`), o `.None` si no hay hilo.
+fn measure_wake(pool_at: u64, dwell_us: u32, rounds: u64, limit_ns: u64) -> Option<u64> needs { Threads, std.Unsafe } {
+    let deadline = std.perf.now_ns() + limit_ns
+    let at = block(C_LEN)
+    let s = words(at)
+    let m = new_mutex()
+    let c = new_cond()
+    set(s, C_MUTEX, m)
+    set(s, C_COND, c)
+    set(s, C_POOL, pool_at)
+    let attr = Threads.calloc(32, 8)
+    assert attr != 0 && Threads.attr_init(attr) == 0 && Threads.attr_stack(attr, SLEEPER_STACK_BYTES) == 0
+    let id: u64 = 0
+    let rc = Threads.create(mut id, attr, Threads.sleeper(), at)
+    let _ = Threads.attr_destroy(attr)
+    Threads.free(attr)
+    if rc != 0 {
+        let _ = Threads.cond_destroy(c)
+        Threads.free(c)
+        let _ = Threads.mutex_destroy(m)
+        Threads.free(m)
+        Threads.free(at)
+        return .None
+    }
+    let _ = Threads.detach(id)
+    let samples: Vec<u64> = Vec.with_capacity(rounds)
+    for round in 1..rounds + 1 {
+        let _ = Threads.usleep(dwell_us)
+        lock(m)
+        let sent = std.perf.now_ns()
+        set(s, C_TURN, round)
+        set(s, C_BACK, 0)
+        let _ = Threads.broadcast(c)
+        // Si no vuelve a tiempo, cuenta lo esperado y se acaba.
+        while get(s, C_BACK) == 0 {
+            let now = std.perf.now_ns()
+            if now >= deadline { break }
+            wait_at_most(s, at, deadline - now)
+        }
+        let back = get(s, C_BACK)
+        samples.push((if back != 0 { back } else { std.perf.now_ns() }) - sent)
+        unlock(m)
+        if back == 0 || std.perf.now_ns() >= deadline { break }
+    }
+    lock(m)
+    set(s, C_TURN, TURN_END)
+    let _ = Threads.broadcast(c)
+    unlock(m)
+    median_sample(move samples)
+}
+
+/// Mide lo que cuesta despertar un hilo y fija con ello el coste inicial. Dura como mucho 60 ms. Va antes de poner el
+/// reloj.
+pub fn Pool.calibrate_wake(pool: Pool) needs { Threads, std.Unsafe } {
+    if measure_wake(pool.at, DWELL_US, 7, CALIBRATION_LIMIT_NS) is .Some(ns) { pool.tuning().apply_calibration(ns) }
+}

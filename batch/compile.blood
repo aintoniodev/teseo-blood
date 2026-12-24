@@ -1,0 +1,466 @@
+/// Del programa a `Compiled`: plantillas por segmento, repeticiones enrolladas en bucles y el programa exterior
+/// (`src/function/batch/compile.rs`).
+namespace batch
+
+/// Instrucciones distintas que como mucho se compilan por lotes.
+priv const MAX_CODE: u64 = 100000
+/// Vueltas desde las que un bucle usa el núcleo general de iteración.
+priv const KERNEL_LAPS: u32 = 32
+/// Mayor número de segmentos distintos que se repiten juntos.
+priv const MAX_PERIOD_SEGMENTS: u64 = 8
+
+/// Analiza el programa y devuelve el programa por lotes, o `.None` si hay que evaluarlo punto a punto.
+pub fn compile(a: mem.Arena, f: function.Function, options: Options) -> Option<Compiled> from {} needs { mem.Mem, libm.Libm } {
+    let .Type4 { program, inputs, outputs, domain: held_domain, range: held_range } = f.kind else { return .None }
+    // La función vive en la arena, así que sus intervalos se comparten sin copiarlos.
+    let domain = a.hold(held_domain).get()
+    let range = a.hold(held_range).get()
+    if !options.symbolic || too_large(program) { return .None }
+    let interner = Interner { templates: [], hashes: Buckets.new(), raw: [], exact_zero: zero_sign_unused(program) }
+    let ops: Vec<OuterOp> = []
+    let vars: Vec<Ty> = []
+    let last: Vec<u32> = []
+    try {
+        let segs = segment_templates(program, inputs, mut interner)?
+        let out = OuterCompiler { vars: Vec.filled(inputs, Ty.Real), ops: [], stack: [i.to_u32() for i in 0..inputs] }
+        out.compile_segments(a, program, segs[..], mut interner, options)?
+        if out.stack.len() < outputs { fail Refused.Unsupported }
+        for i in out.stack.len() - outputs..out.stack.len() {
+            if out.vars[out.stack[i].to_u64()] == Ty.Bool { fail Refused.Unsupported }
+            last.push(out.stack[i])
+        }
+        let OuterCompiler { vars: v, ops: o, .. } = move out
+        vars = move v
+        ops = move o
+    } catch { Refused.Unsupported => return .None }
+    let steps = a.keep(move ops)
+    let types = a.keep(move vars)
+    let seen = a.keep(move last)
+    if options.fixed_point && options.cycles && has_trap(steps) {
+        // Funde los tramos con trampa y marca los estados que nadie lee.
+        steps = mark_dead_state(a, fuse_loops(a, steps), types.len(), seen)
+    }
+    let mandelbrot = detect_mandelbrot_plan(steps, types, seen, inputs, outputs, domain, range)
+    .Some(Compiled {
+        inputs, outputs, domain, range, vars: types, ops: steps, output_vars: seen, mandelbrot,
+    })
+}
+
+priv fn has_trap(ops: [OuterOp]) -> bool {
+    for op in ops { if op is .Loop { body, .. } { if body[0].trap is .Some(_) { return true } } }
+    false
+}
+
+/// Cada nodo lleva su propio bloque de carriles: un programa enorme sin repeticiones gastaría gigabytes. Ese se evalúa
+/// punto a punto.
+priv fn too_large(p: function.Program) -> bool { p.code.len() > MAX_CODE }
+
+/// El signo de un cero solo llega a verse si es divisor (`div`) o argumento de `atan`: sin `atan` y con todos los
+/// divisores constantes y no nulos, no.
+priv fn zero_sign_unused(p: function.Program) -> bool {
+    for form in p.forms {
+        for at in form.from..form.to {
+            if p.code[at] is .Op(op) {
+                if op == function.Op.Atan { return false }
+                if op == function.Op.Div {
+                    if at == form.from { return false }
+                    let plain = match p.code[at - 1] { .PushInt(v) => v != 0, .PushReal(v) => v != 0.0, _ => false }
+                    if !plain { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Plantillas ya compiladas de una forma de segmento, por tipos de entrada.
+priv struct Known { types: Vec<Ty>, id: u32 }
+
+/// Plantilla de cada segmento de primer nivel. Los segmentos de la misma forma con los mismos tipos de entrada comparten
+/// plantilla sin volver a leer su código.
+priv fn segment_templates(p: function.Program, inputs: u64, mut interner: Interner) -> Vec<u32>
+    needs { libm.Libm } fails { Refused }
+{
+    let types: Vec<Ty> = Vec.filled(inputs, Ty.Real)
+    let segs: Vec<u32> = Vec.with_capacity(p.segment_count())
+    let by_form: Vec<Vec<Known>> = []
+    for _i in 0..p.forms.len() { by_form.push([]) }
+    for index in 0..p.segment_count() {
+        let form = p.segment_form(index).to_u64()
+        let id = NONE
+        for i in 0..by_form[form].len() {
+            if same_types(by_form[form][i].types[..], types[..]) {
+                id = by_form[form][i].id
+                break
+            }
+        }
+        if id == NONE {
+            id = interner.template_for_code(p.segment(index), types[..])?
+            by_form[form].push(Known { types: types.clone(), id })
+        }
+        if segs.is_empty() || segs[segs.len() - 1] != id { types = interner.templates[id.to_u64()].output_types.clone() }
+        segs.push(id)
+    }
+    segs
+}
+
+// Caché de plantillas.
+
+@derive(Copy) priv struct RawEntry { h1: u64, h2: u64, id: u32 }
+
+priv struct Interner {
+    templates: Vec<Template>
+    hashes: Buckets
+    raw: Vec<RawEntry>
+    /// El programa no puede distinguir `-0.0` de `0.0` (ver `canon.blood`).
+    exact_zero: bool
+}
+
+/// Dos hashes del código. Dos códigos con el mismo par se dan por iguales, como en Rust.
+@overflow(wrap)
+priv fn hash_code(code: [function.Instr], input_types: [Ty]) -> (u64, u64) {
+    let h1: u64 = 0xcbf2_9ce4_8422_2325 ^ code.len()
+    let h2: u64 = 0x8422_2325_cbf2_9ce4 ^ input_types.len()
+    for ty in input_types {
+        h1 = (h1 ^ (ty.tag() + 100)) * 0x0000_0100_0000_01b3
+        h2 = (h2 + ty.tag() + 7) ^ h1
+    }
+    for instr in code {
+        let (tag, payload): (u64, u64) = match instr {
+            .PushInt(x) => (10, x.to_u32().to_u64())
+            .PushReal(x) => (2, x.to_bits())
+            .PushBool(b) => (3, if b { 1 } else { 0 })
+            .Op(op) => (11, function.op_number(op))
+            .Jump(t) => (12, t)
+            .JumpIfFalse(t) => (13, t)
+        }
+        h1 = (h1 ^ (tag | (payload << 4))) * 0x0000_0100_0000_01b3
+        h2 = (h2 ^ payload.rotate_left(29) ^ tag) * 0x9e37_79b9_7f4a_7c15
+    }
+    (h1, h2)
+}
+
+@overflow(wrap)
+priv fn template_hash(t: Template) -> u64 {
+    let h: u64 = t.nodes.len() * 31 + t.outputs.len()
+    for n in t.nodes {
+        let (tag, bits): (u64, u64) = match n.op {
+            .ConstInt(v) => (0, v.to_u32().to_u64())
+            .ConstReal(v) => (1, v.to_bits())
+            .ConstBool(v) => (2, if v { 1 } else { 0 })
+            .Unary(o, _) => (3, function.op_number(o))
+            .Binary(o, _, _) => (4, function.op_number(o))
+            _ => (5, 0)
+        }
+        h = (h ^ bits ^ (tag << 60)) * 0x9e37_79b9_7f4a_7c15
+        h ^= h >> 29
+    }
+    h
+}
+
+priv fn Interner.template_for_code(mut n: Interner, code: [function.Instr], input_types: [Ty]) -> u32
+    needs { libm.Libm } fails { Refused }
+{
+    let (h1, h2) = hash_code(code, input_types)
+    for i in 0..n.raw.len() {
+        let e = n.raw[i]
+        if e.h1 == h1 && e.h2 == h2 && same_types(n.templates[e.id.to_u64()].input_types[..], input_types) { return e.id }
+    }
+    let draft = compile_template(code, input_types)?
+    let template = canonicalize(draft, n.exact_zero)
+    let hash = template_hash(template)
+    let id = n.hashes.first(hash)
+    while id != NONE && !n.templates[id.to_u64()].same(template) { id = n.hashes.after(id) }
+    if id == NONE {
+        id = n.hashes.add(hash)
+        n.templates.push(move template)
+    }
+    n.raw.push(RawEntry { h1, h2, id })
+    id
+}
+
+// Programa exterior: plantillas en línea y bucles.
+
+priv struct OuterCompiler { vars: Vec<Ty>, ops: Vec<OuterOp>, stack: Vec<u32> }
+
+/// El menor número de segmentos que se repite desde `at`, y cuántas veces, o `(0, 0)`.
+priv fn repetition(segs: [u32], at: u64) -> (u64, u64) {
+    let left = segs.len() - at
+    for p in 1..=std.num.min<u64>(MAX_PERIOD_SEGMENTS, left) {
+        if at + p >= segs.len() { break }
+        if segs[at + p] != segs[at] { continue }
+        let same = p
+        while at + same < segs.len() && segs[at + same] == segs[at + same - p] { same += 1 }
+        let count = same / p
+        if count >= 2 { return (p, count) }
+    }
+    (0, 0)
+}
+
+priv fn OuterCompiler.compile_segments(
+    mut c: OuterCompiler, a: mem.Arena, p: function.Program, segs: [u32], mut interner: Interner, options: Options,
+) needs { mem.Mem, libm.Libm } fails { Refused } {
+    let at: u64 = 0
+    while at < segs.len() {
+        let (period, count) = repetition(segs, at)
+        if options.rolling && period > 0 {
+            let id = segs[at]
+            if period > 1 {
+                let code = p.flat_range(at, at + period)
+                let types = interner.templates[id.to_u64()].input_types.clone()
+                id = interner.template_for_code(code[..], types[..])?
+            }
+            let step = interner.templates[id.to_u64()].clone()
+            if same_types(step.output_types[..], step.input_types[..]) && step.input_types.len() == c.stack.len() {
+                c.push_loop(a, make_loop_body(a, count.to_u32(), move step, options, interner.exact_zero))
+                at += count * period
+                continue
+            }
+        }
+        c.inline_template(interner.templates[segs[at].to_u64()])?
+        at += 1
+    }
+}
+
+priv fn OuterCompiler.push_loop(mut c: OuterCompiler, a: mem.Arena, body: LoopBody) needs { mem.Mem } {
+    let dest = c.vars.len().to_u32()
+    let read = std.mem.take(mut c.stack)
+    c.ops.push(.Loop { dest, input_vars: a.keep(move read), body: a.one(body) })
+    for k in 0..body.input_types.len() {
+        c.stack.push(dest + k.to_u32())
+        c.vars.push(body.input_types[k])
+    }
+}
+
+priv fn OuterCompiler.inline_template(mut c: OuterCompiler, t: Template) fails { Refused } {
+    if t.input_types.len() != c.stack.len() || t.outputs.len() != t.output_types.len() { fail .Unsupported }
+    // El nodo `i` de la plantilla es la variable `base + i`.
+    let base = c.vars.len().to_u32()
+    for node in t.nodes {
+        let args = node.op.args()
+        let at = args.at
+        for i in 0..args.n { at[i] = outer_name(args.at[i], c.stack[..], base) }
+        let guard: Option<Operand> = if node.guard is .Some(g) { .Some(outer_name(g, c.stack[..], base)) } else { .None }
+        c.ops.push(.Node { dest: c.vars.len().to_u32(), op: node.op.with(at), guard })
+        c.vars.push(node.ty)
+    }
+    let stack: Vec<u32> = Vec.with_capacity(t.outputs.len())
+    for o in t.outputs { stack.push(outer_var(outer_name(o, c.stack[..], base))) }
+    c.stack = move stack
+}
+
+priv fn outer_name(op: Operand, stack: [u32], base: u32) -> Operand {
+    match op { .Slot(i) => .Node(stack[i.to_u64()]), .Node(i) => .Node(base + i) }
+}
+
+/// La variable de un operando del programa exterior, que nunca es una ranura.
+@inline fn outer_var(op: Operand) -> u32 { match op { .Node(v) => v, .Slot(v) => v } }
+
+// Fusión de operadores.
+
+priv fn is_f64_operand(op: Operand, t: Template) -> bool {
+    match op { .Slot(i) => t.input_types[i.to_u64()].is_f64(), .Node(id) => t.nodes[id.to_u64()].ty.is_f64() }
+}
+
+priv fn count_use(op: Operand, mut uses: [u32]) { if op is .Node(id) { uses[id.to_u64()] += 1 } }
+
+priv fn is_ring(op: function.Op) -> bool { op is .Add | .Sub | .Mul }
+priv fn commutes(op: function.Op) -> bool { op is .Add | .Mul }
+
+/// La fusión del nodo `inner` dentro de `outer`, si se puede. `is_left`: el interior es el operando izquierdo.
+priv fn fusion(t: Template, inner: IrNode, outer: function.Op, other: Operand, is_left: bool) -> Option<IrOp> {
+    if inner.op is .Binary(iop, a, b) {
+        if !is_ring(iop) || !is_f64_operand(a, t) || !is_f64_operand(b, t) { return .None }
+        return .Some(.Fused { outer, inner: iop, a, b, other, inner_left: is_left })
+    }
+    if inner.op is .Fused { outer: mid, inner: first, a, b, other: z, inner_left } {
+        if !is_ring(outer) || !is_ring(mid) || !is_ring(first) { return .None }
+        if !is_f64_operand(a, t) || !is_f64_operand(b, t) || !is_f64_operand(z, t) { return .None }
+        // El interior va siempre a la izquierda: solo se le da la vuelta a los conmutativos.
+        if !inner_left && !commutes(mid) { return .None }
+        if !is_left && !commutes(outer) { return .None }
+        return .Some(.Fused3 { outer, mid, inner: first, x: a, y: b, z, w: other })
+    }
+    .None
+}
+
+/// Funde un operador binario f64 con otro que sólo usa él, para ahorrar un recorrido de carriles. Conserva el orden
+/// exacto de las operaciones.
+priv fn fuse_template(mut t: Template) {
+    let n = t.nodes.len()
+    let uses: Vec<u32> = Vec.filled(n, 0)
+    for node in t.nodes {
+        let args = node.op.args()
+        for i in 0..args.n { count_use(args.at[i], mut uses[..]) }
+        if node.guard is .Some(g) { count_use(g, mut uses[..]) }
+    }
+    for o in t.outputs { count_use(o, mut uses[..]) }
+    if t.fixed is .Some(f) {
+        count_use(f.cond, mut uses[..])
+        for o in f.continue_outs { count_use(o, mut uses[..]) }
+    }
+    for id in 0..n {
+        let node = t.nodes[id]
+        let .Binary(outer, a, b) = node.op else { continue }
+        if !(outer is .Add | .Sub | .Mul | .Lt | .Le) || node.ty == Ty.Int { continue }
+        for side in 0..2u64 {
+            let is_left = side == 0
+            let picked: Operand = if is_left { a } else { b }
+            let other: Operand = if is_left { b } else { a }
+            let .Node(at) = picked else { continue }
+            let inner = t.nodes[at.to_u64()]
+            if uses[at.to_u64()] != 1 || !inner.can_error || !same_guard(inner.guard, node.guard) { continue }
+            if !inner.ty.is_f64() || !is_f64_operand(other, t) { continue }
+            if fusion(t, inner, outer, other, is_left) is .Some(op) {
+                t.nodes[id] = IrNode { op, can_error: true, ..node }
+                t.nodes[at.to_u64()] = IrNode { can_error: false, ..inner }
+                break
+            }
+        }
+    }
+}
+
+// Cuerpo de un bucle.
+
+priv fn is_mandelbrot(t: Template) -> bool {
+    if t.fixed is .Some(f) { match_template_mandelbrot(t, f) } else { false }
+}
+
+/// El paso para el núcleo general de iteración, si el bucle no es ya el de Mandelbrot y da vueltas suficientes. La
+/// plantilla va sin fundir.
+priv fn general_kernel(a: mem.Arena, t: Template, zero_unseen: bool) -> Option<mem.Held<Kernel>> needs { mem.Mem } {
+    let .Some(k) = Kernel.build(a, t.input_types[..], t.outputs[..], t.nodes[..], zero_unseen) else { return .None }
+    .Some(a.hold(a.one(k)))
+}
+
+priv fn make_loop_body(a: mem.Arena, count: u32, move template: Template, options: Options, zero_unseen: bool) -> LoopBody from {}
+    needs { mem.Mem, libm.Libm }
+{
+    let t = move template
+    let mandelbrot = options.fixed_point && is_mandelbrot(t)
+    let trap: Option<Trap> = if options.fixed_point { match_body(t) } else { .None }
+    let general = options.cycles && options.fixed_point && !mandelbrot && count >= KERNEL_LAPS
+    let kernel: Option<mem.Held<Kernel>> = if general { general_kernel(a, t, zero_unseen) } else { .None }
+    if options.fuse { fuse_template(mut t) }
+    let fixed_cond: Option<Operand> = .None
+    let continue_outputs: Vec<Operand> = []
+    let cycle: Option<mem.Held<CycleInfo>> = .None
+    if options.fixed_point {
+        if t.fixed is .Some(f) {
+            fixed_cond = .Some(f.cond)
+            continue_outputs = f.continue_outs.clone()
+            if options.cycles { cycle = analyze_cycle(a, t, f) }
+        }
+    }
+    let exec_nodes = needed_nodes(t, fixed_cond, continue_outputs[..])
+    let Template { input_types, outputs, nodes, .. } = move t
+    LoopBody {
+        count, input_types: a.keep(move input_types), outputs: a.keep(move outputs), nodes: a.keep(move nodes), fixed_cond,
+        exec_nodes: a.keep(move exec_nodes), continue_outputs: a.keep(move continue_outputs),
+        cycle: if cycle is .Some(h) { .Some(h.get()[0]) } else { .None }, mandelbrot, trap,
+        kernel: if kernel is .Some(h) { .Some(h.get()) } else { .None },
+    }
+}
+
+/// Se necesitan todos los nodos que pueden fallar y los que alimentan las salidas (y la condición o camino verdadero si
+/// hay punto fijo).
+priv fn needed_nodes(t: Template, fixed_cond: Option<Operand>, continue_outs: [Operand]) -> Vec<u32> {
+    let n = t.nodes.len()
+    let from: Vec<Operand> = []
+    for i in 0..n { if t.nodes[i].can_error { from.push(.Node(i.to_u32())) } }
+    if fixed_cond is .Some(c) {
+        from.push(c)
+        for o in continue_outs { from.push(o) }
+    } else {
+        for o in t.outputs { from.push(o) }
+    }
+    let needed = reachable(t, from[..])
+    let out: Vec<u32> = []
+    for i in 0..n { if needed[i] { out.push(i.to_u32()) } }
+    out
+}
+
+/// Los nodos de los que depende alguna de las raíces, contando las guardas.
+fn reachable(t: Template, from: [Operand]) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(t.nodes.len(), false)
+    let work: Vec<Operand> = Vec.with_capacity(from.len())
+    for o in from { work.push(o) }
+    while work.try_pop() is .Some(op) {
+        let .Node(id) = op else { continue }
+        if seen[id.to_u64()] { continue }
+        seen[id.to_u64()] = true
+        let node = t.nodes[id.to_u64()]
+        if node.guard is .Some(g) { work.push(g) }
+        let args = node.op.args()
+        for i in 0..args.n { work.push(args.at[i]) }
+    }
+    seen
+}
+
+// Ciclos: de qué ranuras depende cada nodo, un conjunto de bits por nodo.
+
+priv struct Deps { words: u64, sets: Vec<u64> }
+
+/// Une a `into` las ranuras de las que depende `op`.
+priv fn Deps.collect(d: Deps, op: Operand, mut into: [u64]) {
+    match op {
+        .Slot(i) => into[i.to_u64() / 64] |= 1 << (i.to_u64() % 64)
+        .Node(id) => for w in 0..d.words { into[w] |= d.sets[id.to_u64() * d.words + w] }
+    }
+}
+
+@inline priv fn has_bit(set: [u64], i: u64) -> bool { set[i / 64] >> (i % 64) & 1 != 0 }
+@inline priv fn is_slot_at(op: Operand, i: u64) -> bool { if op is .Slot(k) { k.to_u64() == i } else { false } }
+
+priv fn const_int_operand(op: Operand, nodes: [IrNode]) -> Option<i32> {
+    let .Node(id) = op else { return .None }
+    if nodes[id.to_u64()].op is .ConstInt(v) { .Some(v) } else { .None }
+}
+
+priv fn analyze_cycle(a: mem.Arena, t: Template, fixed: FixedMeta) -> Option<mem.Held<CycleInfo>> needs { mem.Mem } {
+    let d = t.input_types.len()
+    if fixed.continue_outs.len() != d { return .None }
+    let n = t.nodes.len()
+    let words = d / 64 + 1
+    let deps = Deps { words, sets: Vec.with_capacity(n * words) }
+    let set: Vec<u64> = Vec.filled(words, 0)
+    for node in t.nodes {
+        for w in 0..words { set[w] = 0 }
+        let args = node.op.args()
+        for i in 0..args.n { deps.collect(args.at[i], mut set[..]) }
+        for w in 0..words { deps.sets.push(set[w]) }
+    }
+    // `q`: lo que decide la condición, cerrado por el camino verdadero.
+    let q: Vec<u64> = Vec.filled(words, 0)
+    deps.collect(fixed.cond, mut q[..])
+    loop {
+        let before = q.clone()
+        for i in 0..d { if has_bit(q[..], i) { deps.collect(fixed.continue_outs[i], mut q[..]) } }
+        if q == before { break }
+    }
+    let r = q.clone()
+    for i in 0..d { if is_slot_at(fixed.continue_outs[i], i) { r[i / 64] |= 1 << (i % 64) } }
+    let counters: Vec<Counter> = []
+    for i in 0..d {
+        if has_bit(r[..], i) { continue }
+        for w in 0..words { set[w] = 0 }
+        deps.collect(fixed.continue_outs[i], mut set[..])
+        let inside = true
+        for w in 0..words { if set[w] & ~r[w] != 0 { inside = false } }
+        if inside { continue }
+        let .Node(id) = fixed.continue_outs[i] else { return .None }
+        let node = t.nodes[id.to_u64()]
+        if node.ty != Ty.Int || t.input_types[i] != Ty.Int { return .None }
+        let .Binary(.Add, x, y) = node.op else { return .None }
+        let step: Operand = if is_slot_at(x, i) { y } else if is_slot_at(y, i) { x } else { return .None }
+        let .Some(delta) = const_int_operand(step, t.nodes[..]) else { return .None }
+        for j in 0..n {
+            if j == id.to_u64() || !t.nodes[j].can_error { continue }
+            if deps.sets[j * words + i / 64] >> (i % 64) & 1 != 0 { return .None }
+        }
+        counters.push(Counter { slot: i.to_u32(), delta })
+    }
+    let q_slots: Vec<u32> = []
+    for i in 0..d { if has_bit(q[..], i) && !is_slot_at(fixed.continue_outs[i], i) { q_slots.push(i.to_u32()) } }
+    .Some(a.hold(a.one(CycleInfo { q_slots: a.keep(move q_slots), counters: a.keep(move counters) })))
+}

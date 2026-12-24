@@ -1,0 +1,578 @@
+/// Núcleos vectoriales del evaluador por lotes (`src/function/batch/kernels.rs`).
+///
+/// Cada valor es un vector de `BLOCK` carriles (puntos) de un mismo tipo. Las funciones de este módulo recorren siempre
+/// `0..BLOCK`, con un cuerpo simple por operador para que LLVM lo convierta a NEON sin reasociar ni usar `mul_add`. Las
+/// fórmulas son las de `function.exec_op`, escritas una a una, para que el resultado sea idéntico bit a bit.
+namespace batch
+
+/// Bancos de registros, uno por tipo. El registro `r` vive en el banco de su tipo; en los otros dos está vacío. Cada uno
+/// tiene los mismos bloques de `BLOCK` carriles.
+struct Regs { types: Vec<Ty>, f: Vec<Vec<[f64; 128]>>, i: Vec<Vec<[i32; 128]>>, b: Vec<Vec<[bool; 128]>> }
+
+fn Regs.new(types: [Ty], blocks: u64) -> Regs {
+    let r = Regs { types: types.to_vec(), f: Vec.with_capacity(types.len()), i: Vec.with_capacity(types.len()), b: Vec.with_capacity(types.len()) }
+    for t in types {
+        r.f.push(if t.is_f64() { Vec.filled(blocks, [0.0; 128]) } else { [] })
+        r.i.push(if t == Ty.Int { Vec.filled(blocks, [0; 128]) } else { [] })
+        r.b.push(if t == Ty.Bool { Vec.filled(blocks, [false; 128]) } else { [] })
+    }
+    r
+}
+
+/// Rellena un registro con una constante.
+fn Regs.fill(mut r: Regs, reg: u64, blocks: u64, op: IrOp) {
+    for k in 0..blocks {
+        match op {
+            .ConstInt(v) => r.i[reg][k] = [v; 128]
+            .ConstReal(v) => r.f[reg][k] = [v; 128]
+            .ConstBool(v) => r.b[reg][k] = [v; 128]
+            _ => {}
+        }
+    }
+}
+
+/// El carril `k` de un registro. Aparte porque leer `r.f[reg][b][l]` de un tirón copia antes el bloque entero (1 KiB).
+@inline(always) fn lane_of<T: Copy>(blocks: Vec<[T; 128]>, k: u64) -> T { blocks[k / 128][k % 128] }
+
+/// El valor de un carril como `f64`; los booleanos no se piden.
+@inline fn Regs.real(r: Regs, reg: u64, k: u64) -> f64 {
+    if r.types[reg] == Ty.Int { lane_of(r.i[reg], k).to_f64() } else { lane_of(r.f[reg], k) }
+}
+
+/// Copia el carril `from` del registro `src` de otro banco en el carril `to` de `dest`.
+@inline fn Regs.copy_lane(mut r: Regs, dest: u64, to: u64, other: Regs, src: u64, from: u64) {
+    match r.types[dest] {
+        .Int => r.i[dest][to / 128][to % 128] = lane_of(other.i[src], from)
+        .Bool => r.b[dest][to / 128][to % 128] = lane_of(other.b[src], from)
+        _ => r.f[dest][to / 128][to % 128] = lane_of(other.f[src], from)
+    }
+}
+
+@inline(always)
+priv fn put_masked<T: Copy>(mut o: [T; 128], a: [T; 128], mask: [bool; 128]) {
+    for i in 0..128u64 { o[i] = if mask[i] { a[i] } else { o[i] } }
+}
+
+/// Copia el primer bloque de `src` en el de `dest`, solo en los carriles de `mask`.
+fn Regs.copy_block(mut r: Regs, dest: u64, other: Regs, src: u64, mask: [bool; 128]) {
+    match r.types[dest] {
+        .Int => put_masked(mut r.i[dest][0], other.i[src][0], mask)
+        .Bool => put_masked(mut r.b[dest][0], other.b[src][0], mask)
+        _ => put_masked(mut r.f[dest][0], other.f[src][0], mask)
+    }
+}
+
+/// Como `copy_block`, dentro del mismo banco (`dest != src`).
+fn Regs.move_block(mut r: Regs, dest: u64, src: u64, mask: [bool; 128]) {
+    match r.types[dest] {
+        .Int => { let a = r.i[src][0]; put_masked(mut r.i[dest][0], a, mask) }
+        .Bool => { let a = r.b[src][0]; put_masked(mut r.b[dest][0], a, mask) }
+        _ => { let a = r.f[src][0]; put_masked(mut r.f[dest][0], a, mask) }
+    }
+}
+
+/// Intercambia dos registros del mismo tipo sin mover los carriles.
+fn Regs.swap(mut r: Regs, p: u64, q: u64) {
+    match r.types[p] {
+        .Int => r.i.swap(p, q)
+        .Bool => r.b.swap(p, q)
+        _ => r.f.swap(p, q)
+    }
+}
+
+/// Máscara de los nodos sin guarda.
+const EVERY: [bool; 128] = [true; 128]
+const NO_LANE: [bool; 128] = [false; 128]
+
+@inline(always)
+priv fn put2(mut o: [f64; 128], mut bad: [bool; 128], g: [bool; 128], a: [f64; 128], b: [f64; 128], f: (f64, f64) -> f64) {
+    for i in 0..128u64 {
+        let v = f(a[i], b[i])
+        o[i] = v
+        bad[i] = bad[i] || (!v.is_finite() && g[i])
+    }
+}
+
+@inline(always)
+priv fn put1(mut o: [f64; 128], mut bad: [bool; 128], g: [bool; 128], a: [f64; 128], f: f64 -> f64) {
+    for i in 0..128u64 {
+        let v = f(a[i])
+        o[i] = v
+        bad[i] = bad[i] || (!v.is_finite() && g[i])
+    }
+}
+
+@inline(always)
+priv fn compare(mut o: [bool; 128], a: [f64; 128], b: [f64; 128], f: (f64, f64) -> bool) {
+    for i in 0..128u64 { o[i] = f(a[i], b[i]) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn ints(mut o: [i32; 128], mut bad: [bool; 128], g: [bool; 128], a: [i32; 128], b: [i32; 128], f: (i64, i64) -> i64) {
+    for i in 0..128u64 {
+        let v = f(a[i].to_i64(), b[i].to_i64())
+        o[i] = wrap_i32(v)
+        bad[i] = bad[i] || ((v < -2147483648 || v > 2147483647) && g[i])
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn bits(mut o: [i32; 128], a: [i32; 128], b: [i32; 128], f: (i32, i32) -> i32) {
+    for i in 0..128u64 { o[i] = f(a[i], b[i]) }
+}
+
+@inline(always)
+priv fn flags(mut o: [bool; 128], a: [bool; 128], b: [bool; 128], f: (bool, bool) -> bool) {
+    for i in 0..128u64 { o[i] = f(a[i], b[i]) }
+}
+
+/// Los 32 bits bajos.
+@inline(always) @overflow(wrap) priv fn wrap_i32(v: i64) -> i32 { v.to_i32() }
+
+@inline(always) priv fn cvi_ok(t: f64) -> bool { t.is_finite() && t >= -2147483648.0 && t <= 2147483647.0 }
+
+/// Dos operadores en un solo recorrido. `zero`: un cero también obliga a recalcular.
+@inline(always)
+priv fn pair(
+    mut o: [f64; 128], mut bad: [bool; 128], g: [bool; 128], zero: bool, a: [f64; 128], b: [f64; 128], z: [f64; 128],
+    inner: (f64, f64) -> f64, outer: (f64, f64) -> f64,
+) {
+    for i in 0..128u64 {
+        let p = inner(a[i], b[i])
+        let v = outer(p, z[i])
+        o[i] = v
+        bad[i] = bad[i] || ((!p.is_finite() || !v.is_finite() || (zero && (v == 0.0))) && g[i])
+    }
+}
+
+@inline(always)
+priv fn pair_test(
+    mut o: [bool; 128], mut bad: [bool; 128], g: [bool; 128], a: [f64; 128], b: [f64; 128], z: [f64; 128],
+    inner: (f64, f64) -> f64, test_of: (f64, f64) -> bool,
+) {
+    for i in 0..128u64 {
+        let p = inner(a[i], b[i])
+        o[i] = test_of(p, z[i])
+        bad[i] = bad[i] || (!p.is_finite() && g[i])
+    }
+}
+
+/// Tres operadores en cadena, cada resultado a la izquierda del siguiente, en un solo recorrido.
+@inline(always)
+priv fn chain(
+    mut o: [f64; 128], mut bad: [bool; 128], g: [bool; 128], zero: bool, x: [f64; 128], y: [f64; 128], z: [f64; 128],
+    w: [f64; 128], inner: (f64, f64) -> f64, mid: (f64, f64) -> f64, outer: (f64, f64) -> f64,
+) {
+    for i in 0..128u64 {
+        let p = inner(x[i], y[i])
+        let q = mid(p, z[i])
+        let v = outer(q, w[i])
+        o[i] = v
+        bad[i] = bad[i] || ((!p.is_finite() || !q.is_finite() || !v.is_finite() || (zero && (v == 0.0))) && g[i])
+    }
+}
+
+priv fn unary_real(op: function.Op, w: Work, mut o: [f64; 128], mut bad: [bool; 128], g: [bool; 128], a: [f64; 128])
+    needs { libm.Libm }
+{
+    if w.fast_trig && op is .Sin | .Cos {
+        if op is .Sin { kernels.sin_block(a[..], mut o[..]) } else { kernels.cos_block(a[..], mut o[..]) }
+        for i in 0..128u64 { bad[i] = bad[i] || (!o[i].is_finite() && g[i]) }
+        return
+    }
+    let zero = w.num
+    match op {
+        .Neg => {
+            for i in 0..128u64 {
+                let v = -a[i]
+                o[i] = v
+                bad[i] = bad[i] || ((!v.is_finite() || (zero && (v == 0.0))) && g[i])
+            }
+        }
+        .Abs => put1(mut o, mut bad, g, a, { x => x.abs() })
+        .Ceiling => put1(mut o, mut bad, g, a, { x => x.ceil() })
+        .Floor => put1(mut o, mut bad, g, a, { x => x.floor() })
+        .Truncate => put1(mut o, mut bad, g, a, { x => x.trunc() })
+        .Round => put1(mut o, mut bad, g, a, { x => half_up(x) })
+        .Sqrt => put1(mut o, mut bad, g, a, { x => x.sqrt() })
+        .Sin => put1(mut o, mut bad, g, a, { x => libm.Libm.sin(x * 0.017453292519943295) })
+        .Cos => put1(mut o, mut bad, g, a, { x => libm.Libm.cos(x * 0.017453292519943295) })
+        .Ln => put1(mut o, mut bad, g, a, { x => libm.Libm.ln(x) })
+        .Log => put1(mut o, mut bad, g, a, { x => libm.Libm.log10(x) })
+        _ => o = a
+    }
+}
+
+@inline(always)
+priv fn half_up(x: f64) -> f64 {
+    let low = x.floor()
+    if x - low < 0.5 { low } else { low + 1.0 }
+}
+
+@overflow(wrap)
+priv fn unary_int(op: function.Op, mut o: [i32; 128], mut bad: [bool; 128], g: [bool; 128], a: [i32; 128]) {
+    match op {
+        .Neg | .Abs => {
+            let always = op is .Neg
+            for i in 0..128u64 {
+                let x = a[i]
+                o[i] = if always || (x < 0) { 0 - x } else { x }
+                bad[i] = bad[i] || ((x == std.i32.MIN) && g[i])
+            }
+        }
+        .Not => { for i in 0..128u64 { o[i] = -1 - a[i] } }
+        _ => o = a
+    }
+}
+
+priv fn to_int(mut o: [i32; 128], mut bad: [bool; 128], g: [bool; 128], a: [f64; 128]) {
+    for i in 0..128u64 {
+        let t = a[i].trunc()
+        let ok = cvi_ok(t)
+        o[i] = if ok { t.to_i32() } else { 0 }
+        bad[i] = bad[i] || (!ok && g[i])
+    }
+}
+
+/// `y.atan2(x)` en grados, entre 0 y 360.
+priv fn atan_deg(y: f64, x: f64) -> f64 needs { libm.Libm } {
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    let d = libm.Libm.atan2(y, x) * 57.29577951308232
+    if d < 0.0 { d += 360.0 }
+    if d >= 360.0 || d == 0.0 { 0.0 } else { d }
+}
+
+/// `zero`: producto de números que quizá son enteros, donde `-0.0` sería `0` en `eval`.
+priv fn binary_real(op: function.Op, zero: bool, mut o: [f64; 128], mut bad: [bool; 128], g: [bool; 128], a: [f64; 128], b: [f64; 128])
+    needs { libm.Libm }
+{
+    match op {
+        .Add => put2(mut o, mut bad, g, a, b, { x, y => x + y })
+        .Sub => put2(mut o, mut bad, g, a, b, { x, y => x - y })
+        .Mul => {
+            if !zero {
+                put2(mut o, mut bad, g, a, b, { x, y => x * y })
+                return
+            }
+            for i in 0..128u64 {
+                let v = a[i] * b[i]
+                o[i] = v
+                bad[i] = bad[i] || ((!v.is_finite() || (v.to_bits() == 0x8000_0000_0000_0000)) && g[i])
+            }
+        }
+        .Div => put2(mut o, mut bad, g, a, b, { x, y => x / y })
+        .Atan => put2(mut o, mut bad, g, a, b, { y, x => atan_deg(y, x) })
+        _ => put2(mut o, mut bad, g, a, b, { x, y => libm.Libm.pow(x, y) })
+    }
+}
+
+priv fn binary_test(op: function.Op, mut o: [bool; 128], a: [f64; 128], b: [f64; 128]) {
+    match op {
+        .Gt => compare(mut o, a, b, { x, y => x > y })
+        .Ge => compare(mut o, a, b, { x, y => x >= y })
+        .Lt => compare(mut o, a, b, { x, y => x < y })
+        .Le => compare(mut o, a, b, { x, y => x <= y })
+        .Eq => compare(mut o, a, b, { x, y => x == y })
+        _ => compare(mut o, a, b, { x, y => x != y })
+    }
+}
+
+@overflow(wrap)
+priv fn binary_int(op: function.Op, mut o: [i32; 128], mut bad: [bool; 128], g: [bool; 128], a: [i32; 128], b: [i32; 128]) {
+    match op {
+        .Add => ints(mut o, mut bad, g, a, b, { x, y => x + y })
+        .Sub => ints(mut o, mut bad, g, a, b, { x, y => x - y })
+        .Mul => ints(mut o, mut bad, g, a, b, { x, y => x * y })
+        .Idiv | .Mod => {
+            for i in 0..128u64 {
+                let x = a[i]
+                let y = b[i]
+                let over = x == std.i32.MIN && y == -1
+                let ok = y != 0 && !over
+                o[i] = if !ok { 0 } else if op is .Idiv { x / y } else { x % y }
+                bad[i] = bad[i] || ((y == 0 || (over && op is .Idiv)) && g[i])
+            }
+        }
+        .And => bits(mut o, a, b, { x, y => x & y })
+        .Or => bits(mut o, a, b, { x, y => x | y })
+        .Xor => bits(mut o, a, b, { x, y => x ^ y })
+        _ => {
+            for i in 0..128u64 {
+                let x = a[i]
+                let s = b[i]
+                o[i] = if s == 0 { x } else if s >= 32 || s <= -32 { 0 }
+                    else if s > 0 { (x.to_u32() << s.to_u32()).to_i32() } else { (x.to_u32() >> (0i32 - s).to_u32()).to_i32() }
+            }
+        }
+    }
+}
+
+priv fn binary_bool(op: function.Op, mut o: [bool; 128], a: [bool; 128], b: [bool; 128]) {
+    match op {
+        .Eq => flags(mut o, a, b, { x, y => x == y })
+        .Ne | .Xor => flags(mut o, a, b, { x, y => x != y })
+        .And => flags(mut o, a, b, { x, y => x && y })
+        _ => flags(mut o, a, b, { x, y => x || y })
+    }
+}
+
+/// Dos operadores binarios f64 fundidos. `left`: el interior es el operando izquierdo del exterior; en la suma y el
+/// producto da igual.
+priv fn fused(
+    outer: function.Op, inner: function.Op, left: bool, zero: bool, mut o: [f64; 128], mut bad: [bool; 128], g: [bool; 128],
+    a: [f64; 128], b: [f64; 128], z: [f64; 128],
+) {
+    match outer {
+        .Add => {
+            match inner {
+                .Add => pair(mut o, mut bad, g, zero, a, b, z, { x, y => x + y }, { p, q => p + q })
+                .Sub => pair(mut o, mut bad, g, zero, a, b, z, { x, y => x - y }, { p, q => p + q })
+                _ => pair(mut o, mut bad, g, zero, a, b, z, { x, y => x * y }, { p, q => p + q })
+            }
+        }
+        .Sub => {
+            match inner {
+                .Add => if left { pair(mut o, mut bad, g, zero, a, b, z, { x, y => x + y }, { p, q => p - q }) }
+                    else { pair(mut o, mut bad, g, zero, a, b, z, { x, y => x + y }, { p, q => q - p }) }
+                .Sub => if left { pair(mut o, mut bad, g, zero, a, b, z, { x, y => x - y }, { p, q => p - q }) }
+                    else { pair(mut o, mut bad, g, zero, a, b, z, { x, y => x - y }, { p, q => q - p }) }
+                _ => if left { pair(mut o, mut bad, g, zero, a, b, z, { x, y => x * y }, { p, q => p - q }) }
+                    else { pair(mut o, mut bad, g, zero, a, b, z, { x, y => x * y }, { p, q => q - p }) }
+            }
+        }
+        _ => {
+            match inner {
+                .Add => pair(mut o, mut bad, g, zero, a, b, z, { x, y => x + y }, { p, q => p * q })
+                .Sub => pair(mut o, mut bad, g, zero, a, b, z, { x, y => x - y }, { p, q => p * q })
+                _ => pair(mut o, mut bad, g, zero, a, b, z, { x, y => x * y }, { p, q => p * q })
+            }
+        }
+    }
+}
+
+/// Una operación fundida con la comparación que la usa (`lt` o `le`).
+priv fn fused_test(
+    outer: function.Op, inner: function.Op, left: bool, mut o: [bool; 128], mut bad: [bool; 128], g: [bool; 128], a: [f64; 128],
+    b: [f64; 128], z: [f64; 128],
+) {
+    let strict = outer is .Lt
+    match inner {
+        .Add => {
+            if strict && left { pair_test(mut o, mut bad, g, a, b, z, { x, y => x + y }, { p, q => p < q }) }
+            else if strict { pair_test(mut o, mut bad, g, a, b, z, { x, y => x + y }, { p, q => q < p }) }
+            else if left { pair_test(mut o, mut bad, g, a, b, z, { x, y => x + y }, { p, q => p <= q }) }
+            else { pair_test(mut o, mut bad, g, a, b, z, { x, y => x + y }, { p, q => q <= p }) }
+        }
+        .Sub => {
+            if strict && left { pair_test(mut o, mut bad, g, a, b, z, { x, y => x - y }, { p, q => p < q }) }
+            else if strict { pair_test(mut o, mut bad, g, a, b, z, { x, y => x - y }, { p, q => q < p }) }
+            else if left { pair_test(mut o, mut bad, g, a, b, z, { x, y => x - y }, { p, q => p <= q }) }
+            else { pair_test(mut o, mut bad, g, a, b, z, { x, y => x - y }, { p, q => q <= p }) }
+        }
+        _ => {
+            if strict && left { pair_test(mut o, mut bad, g, a, b, z, { x, y => x * y }, { p, q => p < q }) }
+            else if strict { pair_test(mut o, mut bad, g, a, b, z, { x, y => x * y }, { p, q => q < p }) }
+            else if left { pair_test(mut o, mut bad, g, a, b, z, { x, y => x * y }, { p, q => p <= q }) }
+            else { pair_test(mut o, mut bad, g, a, b, z, { x, y => x * y }, { p, q => q <= p }) }
+        }
+    }
+}
+
+/// Tres operadores binarios f64 en cadena.
+priv fn fused3(
+    outer: function.Op, mid: function.Op, inner: function.Op, zero: bool, mut o: [f64; 128], mut bad: [bool; 128], g: [bool; 128],
+    x: [f64; 128], y: [f64; 128], z: [f64; 128], w: [f64; 128],
+) {
+    match outer {
+        .Add => {
+            match mid {
+                .Add => {
+                    match inner {
+                        .Add => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p + q }, { p, q => p + q }, { p, q => p + q })
+                        .Sub => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p - q }, { p, q => p + q }, { p, q => p + q })
+                        _ => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p * q }, { p, q => p + q }, { p, q => p + q })
+                    }
+                }
+                .Sub => {
+                    match inner {
+                        .Add => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p + q }, { p, q => p - q }, { p, q => p + q })
+                        .Sub => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p - q }, { p, q => p - q }, { p, q => p + q })
+                        _ => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p * q }, { p, q => p - q }, { p, q => p + q })
+                    }
+                }
+                _ => {
+                    match inner {
+                        .Add => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p + q }, { p, q => p * q }, { p, q => p + q })
+                        .Sub => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p - q }, { p, q => p * q }, { p, q => p + q })
+                        _ => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p * q }, { p, q => p * q }, { p, q => p + q })
+                    }
+                }
+            }
+        }
+        .Sub => {
+            match mid {
+                .Add => {
+                    match inner {
+                        .Add => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p + q }, { p, q => p + q }, { p, q => p - q })
+                        .Sub => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p - q }, { p, q => p + q }, { p, q => p - q })
+                        _ => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p * q }, { p, q => p + q }, { p, q => p - q })
+                    }
+                }
+                .Sub => {
+                    match inner {
+                        .Add => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p + q }, { p, q => p - q }, { p, q => p - q })
+                        .Sub => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p - q }, { p, q => p - q }, { p, q => p - q })
+                        _ => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p * q }, { p, q => p - q }, { p, q => p - q })
+                    }
+                }
+                _ => {
+                    match inner {
+                        .Add => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p + q }, { p, q => p * q }, { p, q => p - q })
+                        .Sub => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p - q }, { p, q => p * q }, { p, q => p - q })
+                        _ => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p * q }, { p, q => p * q }, { p, q => p - q })
+                    }
+                }
+            }
+        }
+        _ => {
+            match mid {
+                .Add => {
+                    match inner {
+                        .Add => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p + q }, { p, q => p + q }, { p, q => p * q })
+                        .Sub => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p - q }, { p, q => p + q }, { p, q => p * q })
+                        _ => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p * q }, { p, q => p + q }, { p, q => p * q })
+                    }
+                }
+                .Sub => {
+                    match inner {
+                        .Add => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p + q }, { p, q => p - q }, { p, q => p * q })
+                        .Sub => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p - q }, { p, q => p - q }, { p, q => p * q })
+                        _ => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p * q }, { p, q => p - q }, { p, q => p * q })
+                    }
+                }
+                _ => {
+                    match inner {
+                        .Add => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p + q }, { p, q => p * q }, { p, q => p * q })
+                        .Sub => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p - q }, { p, q => p * q }, { p, q => p * q })
+                        _ => chain(mut o, mut bad, g, zero, x, y, z, w, { p, q => p * q }, { p, q => p * q }, { p, q => p * q })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Enteros como reales.
+@inline priv fn widen(a: [i32; 128]) -> [f64; 128] {
+    let out: [f64; 128] = [0.0; 128]
+    for i in 0..128u64 { out[i] = a[i].to_f64() }
+    out
+}
+
+@inline(always) priv fn choose_real(mut o: [f64; 128], c: [bool; 128], a: [f64; 128], b: [f64; 128]) {
+    for i in 0..128u64 { o[i] = if c[i] { a[i] } else { b[i] } }
+}
+
+/// Presta a `f` los dos operandos como reales; los enteros se convierten antes.
+priv fn Regs.reals(r: Regs, a: u64, b: u64, k: u64, f: ([f64; 128], [f64; 128]) -> ()) {
+    let ia = r.types[a] == Ty.Int
+    let ib = r.types[b] == Ty.Int
+    if !ia && !ib { f(r.f[a][k], r.f[b][k]) }
+    else if !ia { f(r.f[a][k], widen(r.i[b][k])) }
+    else if !ib { f(widen(r.i[a][k]), r.f[b][k]) }
+    else { f(widen(r.i[a][k]), widen(r.i[b][k])) }
+}
+
+/// Un nodo listo para ejecutar: sus operandos son registros. `guard` es un registro, o `NO_REG`; `num`: el resultado es un
+/// número de tipo variable (`Ty.Num`).
+@derive(Copy) struct Work { op: IrOp, at: [u32; 4], dest: u32, guard: u32, num: bool, fast_trig: bool }
+
+/// Ejecuta un nodo sobre `bad.len()` bloques y marca en `bad` los carriles que hay que recalcular. El destino se saca de su
+/// banco mientras se escribe.
+fn Regs.exec(mut r: Regs, w: Work, mut bad: [[bool; 128]]) needs { libm.Libm } {
+    let dest = w.dest.to_u64()
+    let ty = r.types[dest]
+    let a = w.at[0].to_u64()
+    let b = w.at[1].to_u64()
+    let c = w.at[2].to_u64()
+    let d = w.at[3].to_u64()
+    if ty.is_f64() {
+        let out = std.mem.take(mut r.f[dest])
+        for k in 0..bad.len() {
+            let g = guard_of(r.b, w.guard, k)
+            match w.op {
+                .Unary(op, _) => {
+                    // Como en Rust, donde `trig_fast` no admite un ángulo entero: `{ cvi sin }` aborta con `fast_trig`.
+                    assert !(w.fast_trig && op is .Sin | .Cos && r.types[a] == Ty.Int)
+                    if r.types[a] == Ty.Int { unary_real(op, w, mut out[k], mut bad[k], g, widen(r.i[a][k])) }
+                    else { unary_real(op, w, mut out[k], mut bad[k], g, r.f[a][k]) }
+                }
+                .Binary(op, x, y) => {
+                    let zero = w.num && !(x == y)
+                    r.reals(a, b, k, { p, q => binary_real(op, zero, mut out[k], mut bad[k], g, p, q) })
+                }
+                .Fused { outer, inner, inner_left, .. } => {
+                    let zero = w.num && (outer is .Mul || inner is .Mul)
+                    fused(outer, inner, inner_left, zero, mut out[k], mut bad[k], g, r.f[a][k], r.f[b][k], r.f[c][k])
+                }
+                .Fused3 { outer, mid, inner, .. } => {
+                    let zero = w.num && (outer is .Mul || mid is .Mul || inner is .Mul)
+                    fused3(outer, mid, inner, zero, mut out[k], mut bad[k], g, r.f[a][k], r.f[b][k], r.f[c][k], r.f[d][k])
+                }
+                .Select { .. } => r.reals(b, c, k, { p, q => choose_real(mut out[k], r.b[a][k], p, q) })
+                _ => {}
+            }
+        }
+        r.f[dest] = move out
+    } else if ty == Ty.Int {
+        let out = std.mem.take(mut r.i[dest])
+        for k in 0..bad.len() {
+            let g = guard_of(r.b, w.guard, k)
+            match w.op {
+                .Unary(op, _) => {
+                    if r.types[a] == Ty.Int { unary_int(op, mut out[k], mut bad[k], g, r.i[a][k]) }
+                    else { to_int(mut out[k], mut bad[k], g, r.f[a][k]) }
+                }
+                .Binary(op, _, _) => binary_int(op, mut out[k], mut bad[k], g, r.i[a][k], r.i[b][k])
+                .Select { .. } => {
+                    let picks = r.b[a]
+                    let yes = r.i[b]
+                    let no = r.i[c]
+                    for i in 0..128u64 { out[k][i] = if picks[k][i] { yes[k][i] } else { no[k][i] } }
+                }
+                _ => {}
+            }
+        }
+        r.i[dest] = move out
+    } else {
+        let out = std.mem.take(mut r.b[dest])
+        for k in 0..bad.len() {
+            match w.op {
+                .Unary(_, _) => {
+                    let of = r.b[a]
+                    for i in 0..128u64 { out[k][i] = !of[k][i] }
+                }
+                .Binary(op, _, _) => {
+                    if r.types[a] == Ty.Bool { binary_bool(op, mut out[k], r.b[a][k], r.b[b][k]) }
+                    else { r.reals(a, b, k, { p, q => binary_test(op, mut out[k], p, q) }) }
+                }
+                .Fused { outer, inner, inner_left, .. } => {
+                    let g = guard_of(r.b, w.guard, k)
+                    fused_test(outer, inner, inner_left, mut out[k], mut bad[k], g, r.f[a][k], r.f[b][k], r.f[c][k])
+                }
+                .Select { .. } => {
+                    let picks = r.b[a]
+                    let yes = r.b[b]
+                    let no = r.b[c]
+                    for i in 0..128u64 { out[k][i] = if picks[k][i] { yes[k][i] } else { no[k][i] } }
+                }
+                _ => {}
+            }
+        }
+        r.b[dest] = move out
+    }
+}
+
+@inline priv fn guard_of(b: Vec<Vec<[bool; 128]>>, guard: u32, k: u64) -> [bool; 128] {
+    if guard == NO_REG { EVERY } else { b[guard.to_u64()][k] }
+}

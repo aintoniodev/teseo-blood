@@ -1,0 +1,272 @@
+/// Remuestreo de la página original al lienzo de salida: giro, escala y desplazamiento en una sola pasada, con
+/// núcleos intercambiables.
+namespace pliego_motor
+
+/// Núcleo de interpolación.
+@derive(Copy, Eq) pub enum Resample {
+    /// Bilineal: 2x2 muestras.
+    Bilinear
+    /// Mitchell-Netravali (B = C = 1/3): suave, sin rebotes apreciables.
+    Mitchell
+    /// Catmull-Rom (B = 0, C = 1/2): interpolante y nítido.
+    CatmullRom
+    /// Lanczos de orden 3.
+    Lanczos3
+}
+
+priv fn kernel_radius(kind: Resample) -> f64 {
+    match kind {
+        .Bilinear => 1.0
+        .Mitchell => 2.0
+        .CatmullRom => 2.0
+        .Lanczos3 => 3.0
+    }
+}
+
+priv fn kernel(kind: Resample, at: f64) -> f64 needs { libm.Libm } {
+    let x = at.abs()
+    match kind {
+        .Bilinear => rmax(1.0 - x, 0.0)
+        .Mitchell => cubic(x, 1.0 / 3.0, 1.0 / 3.0)
+        .CatmullRom => cubic(x, 0.0, 0.5)
+        .Lanczos3 => {
+            if x < 1e-9 {
+                1.0
+            } else if x >= 3.0 {
+                0.0
+            } else {
+                let a = std.f64.PI * x
+                3.0 * libm.Libm.sin(a) * libm.Libm.sin(a / 3.0) / (a * a)
+            }
+        }
+    }
+}
+
+priv fn cubic(x: f64, b: f64, c: f64) -> f64 {
+    if x < 1.0 {
+        ((12.0 - 9.0 * b - 6.0 * c) * x * x * x + (-18.0 + 12.0 * b + 6.0 * c) * x * x + (6.0 - 2.0 * b)) / 6.0
+    } else if x < 2.0 {
+        ((-b - 6.0 * c) * x * x * x + (6.0 * b + 30.0 * c) * x * x + (-12.0 * b - 48.0 * c) * x + (8.0 * b + 24.0 * c)) / 6.0
+    } else {
+        0.0
+    }
+}
+
+/// Fondo para el papel recién expuesto: color liso o grano en un mosaico de 112 x 112, como en el original.
+pub struct Backdrop {
+    priv paper: [f64; 3]
+    /// Vacío sin grano.
+    priv tile: Vec<u8>
+}
+
+pub fn Backdrop.new(paper: [f64; 3], grain: Option<f64>) -> Backdrop {
+    let tile: Vec<u8> = []
+    if grain is .Some(g) {
+        if g > 0.3 {
+            tile = std.Vec.filled(112 * 112 * 3, 0u8)
+            for i in 0..12544u64 {
+                let n = texture((i % 112).to_i32(), (i / 112).to_i32(), g * 0.52)
+                for c in 0..3u64 { tile[3 * i + c] = clamped(paper[c] + n) }
+            }
+        }
+    }
+    Backdrop { paper, tile }
+}
+
+/// El color del fondo en un píxel del lienzo.
+priv fn backdrop_at(b: Backdrop, x: u64, y: u64) -> [u8; 3] {
+    if b.tile.len() > 0 {
+        let i = 3 * ((y % 112) * 112 + x % 112)
+        [b.tile[i], b.tile[i + 1], b.tile[i + 2]]
+    } else {
+        [clamped(b.paper[0]), clamped(b.paper[1]), clamped(b.paper[2])]
+    }
+}
+
+/// Transformación del lienzo: trasladar al centro, escalar y girar.
+@derive(Copy) pub struct Warp {
+    pub width: u64
+    pub height: u64
+    pub dx: f64
+    pub dy: f64
+    pub sx: f64
+    pub sy: f64
+    /// Radianes, positivo en sentido horario.
+    pub angle: f64
+}
+
+@derive(Copy) pub struct Sampler {
+    priv src_w: u64
+    priv src_h: u64
+    priv warp: Warp
+    priv kind: Resample
+    priv scale_x: f64
+    priv scale_y: f64
+    priv cos: f64
+    priv sin: f64
+    priv minify: f64
+    /// Desplazamiento entero cuando la transformación es una traslación.
+    priv copy: Option<[i64; 2]>
+}
+
+/// Si el número es un entero salvo error de redondeo.
+priv fn integral(v: f64) -> bool { (v - v.round()).abs() < 1e-9 }
+
+pub fn Sampler.new(src_w: u64, src_h: u64, warp: Warp, kind: Resample) -> Sampler needs { libm.Libm } {
+    let scale_x = warp.width.to_f64() / src_w.to_f64() * warp.sx
+    let scale_y = warp.height.to_f64() / src_h.to_f64() * warp.sy
+    let turn = libm.Libm.sincos(warp.angle)
+    // Al reducir, el núcleo se ensancha para promediar los píxeles de origen.
+    let shrink = rclamp(1.0 / rmin(scale_x.abs(), scale_y.abs()), 1.0, 16.0)
+    let minify = if shrink.is_finite() { shrink } else { 1.0 }
+    // Una traslación entera copia los píxeles: ningún núcleo debe suavizarlos.
+    let ox = (src_w.to_f64() - warp.width.to_f64()) / 2.0 - warp.dx
+    let oy = (src_h.to_f64() - warp.height.to_f64()) / 2.0 - warp.dy
+    let copy: Option<[i64; 2]> = .None
+    if warp.angle == 0.0
+        && (scale_x - 1.0).abs() < 1e-12
+        && (scale_y - 1.0).abs() < 1e-12
+        && integral(ox)
+        && integral(oy)
+        && ox.abs() < 1e9
+        && oy.abs() < 1e9 {
+        copy = .Some([ox.round().to_i64(), oy.round().to_i64()])
+    }
+    Sampler { src_w, src_h, warp, kind, scale_x, scale_y, cos: turn.cos, sin: turn.sin, minify, copy }
+}
+
+/// Escribe la fila `y` del lienzo (RGBA). `data` son los píxeles del origen.
+@overflow(wrap)
+pub fn Sampler.row(s: Sampler, data: [u8], backdrop: Backdrop, y: u64, mut out: [u8]) needs { libm.Libm } {
+    let width = s.warp.width
+    let height = s.warp.height
+    let src_w = s.src_w
+    let src_h = s.src_h
+    if s.copy is .Some(shift) {
+        let sy = y.to_i64() + shift[1]
+        for x in 0..width {
+            let sx = x.to_i64() + shift[0]
+            let i = x * 4
+            if sx >= 0 && sy >= 0 && sx.to_u64() < src_w && sy.to_u64() < src_h {
+                let p = (sy.to_u64() * src_w + sx.to_u64()) * 4
+                out[i] = data[p]
+                out[i + 1] = data[p + 1]
+                out[i + 2] = data[p + 2]
+                out[i + 3] = 255
+            } else {
+                let bg = backdrop_at(backdrop, x, y)
+                out[i] = bg[0]
+                out[i + 1] = bg[1]
+                out[i + 2] = bg[2]
+                out[i + 3] = 255
+            }
+        }
+        return
+    }
+    let sw = src_w.to_f64()
+    let sh = src_h.to_f64()
+    let cy = height.to_f64() / 2.0 + s.warp.dy
+    let cx = width.to_f64() / 2.0 + s.warp.dx
+    let ydest = y.to_f64() + 0.5 - cy
+    let m = s.minify
+    let r = kernel_radius(s.kind) * m
+    // Con el núcleo más ancho (3) y la reducción máxima (16) salen 98 muestras.
+    let max_taps = (2.0 * r).ceil().to_u64() + 2
+    let wx: [f64; 100] = [0.0; 100]
+    let wy: [f64; 100] = [0.0; 100]
+    let last_x = src_w.to_i64() - 1
+    let last_y = src_h.to_i64() - 1
+    let stride = src_w * 4
+    for x in 0..width {
+        let xd = (x.to_f64() + 0.5 - cx) / s.scale_x
+        let yd = ydest / s.scale_y
+        // Coordenadas continuas del origen (el píxel i cubre [i, i + 1)).
+        let u = xd * s.cos + yd * s.sin + sw / 2.0
+        let v = -xd * s.sin + yd * s.cos + sh / 2.0
+        let i = x * 4
+        let cover = edge_cover(u, sw) * edge_cover(v, sh)
+        if !cover.is_finite() || cover <= 0.0 {
+            let bg = backdrop_at(backdrop, x, y)
+            out[i] = bg[0]
+            out[i + 1] = bg[1]
+            out[i + 2] = bg[2]
+            out[i + 3] = 255
+            continue
+        }
+        let fx = u - 0.5
+        let fy = v - 0.5
+        let across = taps(s.kind, fx, m, r, mut wx[0..max_taps])
+        let down = taps(s.kind, fy, m, r, mut wy[0..max_taps])
+        let ar: f64 = 0.0
+        let ag: f64 = 0.0
+        let ab: f64 = 0.0
+        for ty in 0..down.count {
+            let wyv = wy[ty]
+            let sy = std.num.clamp(down.first + ty.to_i64(), 0, last_y).to_u64()
+            let row: [u8] = data[sy * stride..(sy + 1) * stride]
+            let lr: f64 = 0.0
+            let lg: f64 = 0.0
+            let lb: f64 = 0.0
+            for tx in 0..across.count {
+                let wxv = wx[tx]
+                let p = std.num.clamp(across.first + tx.to_i64(), 0, last_x).to_u64() * 4
+                let px: [u8] = row[p..p + 3]
+                lr += wxv * px[0].to_f64()
+                lg += wxv * px[1].to_f64()
+                lb += wxv * px[2].to_f64()
+            }
+            ar += wyv * lr
+            ag += wyv * lg
+            ab += wyv * lb
+        }
+        if cover >= 1.0 {
+            out[i] = clamped(ar)
+            out[i + 1] = clamped(ag)
+            out[i + 2] = clamped(ab)
+            out[i + 3] = 255
+        } else {
+            let bg = backdrop_at(backdrop, x, y)
+            out[i] = blend(bg[0], cover, ar)
+            out[i + 1] = blend(bg[1], cover, ag)
+            out[i + 2] = blend(bg[2], cover, ab)
+            out[i + 3] = 255
+        }
+    }
+}
+
+priv fn blend(bg: u8, cover: f64, acc: f64) -> u8 {
+    let under = bg.to_f64()
+    clamped(under + cover * (rclamp(acc, 0.0, 255.0) - under))
+}
+
+/// Cobertura del borde de la imagen: rampa de un píxel centrada en el borde.
+@inline
+priv fn edge_cover(u: f64, size: f64) -> f64 {
+    rclamp(u + 0.5, 0.0, 1.0) * rclamp(size - u + 0.5, 0.0, 1.0)
+}
+
+@derive(Copy) pub struct Taps {
+    pub first: i64
+    pub count: u64
+}
+
+/// Pesos normalizados de las muestras alrededor de `f`. Devuelve el primer índice y el número de muestras.
+@overflow(wrap)
+pub fn taps(kind: Resample, f: f64, m: f64, r: f64, mut w: [f64]) -> Taps needs { libm.Libm } {
+    let first = (f - r).floor().to_i64() + 1
+    let last = (f + r).floor().to_i64()
+    let n = std.num.min(std.num.max(last - first + 1, 1).to_u64(), w.len())
+    let sum: f64 = 0.0
+    for k in 0..n {
+        let wv = kernel(kind, ((first + k.to_i64()).to_f64() - f) / m)
+        w[k] = wv
+        sum += wv
+    }
+    if sum.abs() > 1e-12 {
+        for k in 0..n { w[k] = w[k] / sum }
+    } else {
+        w[0] = 1.0
+        return Taps { first: f.round().to_i64(), count: 1 }
+    }
+    Taps { first, count: n }
+}

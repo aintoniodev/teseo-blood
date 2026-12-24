@@ -1,0 +1,314 @@
+/// División de triángulos y parches en triángulos de Gouraud (`src/shading/tessellate.rs`).
+///
+/// La división se hace al leer el sombreado, sin conocer la escala de la página: la tolerancia geométrica es una
+/// fracción del tamaño de la malla.
+namespace shading
+
+/// Error geométrico admitido: la extensión de la malla dividida por esto.
+priv const FLATNESS: f64 = 4000.0
+/// Máximo de divisiones de un lado.
+priv const MAX_DIVISIONS: u64 = 64
+/// Triángulos que puede producir una malla.
+priv const TRIANGLE_BUDGET: u64 = 1048576
+
+/// Vértice antes de dividir. Con función, `color[0]` es el parámetro `t`.
+@derive(Copy) pub struct Vertex { pub point: geom.Point, pub color: [f64; 3] }
+
+/// Parche tensor: rejilla de control `[i][j]` y colores en `[u][v]`.
+@derive(Copy) pub struct Patch { pub grid: [[geom.Point; 4]; 4], pub corners: [[[f64; 3]; 2]; 2] }
+
+/// Acumula tiras de triángulos en una retícula de dos columnas.
+///
+/// La retícula une cada fila con la siguiente mediante dos triángulos. Para saltar de una tira a otra se repiten
+/// vértices, y todos los triángulos del salto tienen área cero: no pintan nada.
+pub struct Strips {
+    priv vertices: Vec<MeshVertex>
+    priv gray: bool
+    /// Vacío o una sola.
+    priv function: [function.Function]
+    /// Anchura del intervalo de `t` en `Decode`.
+    priv parameter_span: f64
+    /// La pila de la función, para no ponerla a cero en cada vértice.
+    priv stack: Vec<function.Value>
+}
+
+pub fn Strips.new(gray: bool, shade_fn: [function.Function], decode: [[f64; 2]]) -> Strips from { shade_fn } {
+    let parameter_span = if decode.len() > 2 {
+        let lo = decode[2][0]
+        let hi = decode[2][1]
+        (hi - lo).abs()
+    } else {
+        1.0
+    }
+    let stack: Vec<function.Value> = Vec.filled(function.STACK_CAP, function.Value.Int(0))
+    Strips { vertices: [], gray, function: shade_fn, parameter_span, stack }
+}
+
+priv fn Strips.shade(mut s: Strips, v: Vertex) -> MeshVertex needs { libm.Libm } fails { error.Error } {
+    let rgb: [f64; 3] = [0.0; 3]
+    if !s.function.is_empty() {
+        // La pila sale mientras evalúa: el compilador no presta dos campos a la vez. Tras un error no hace falta.
+        let stack = std.mem.replace(mut s.stack, [])
+        rgb = eval_rgb(s.function, mut stack.slice_mut(0, function.STACK_CAP), v.color[0])?
+        s.stack = move stack
+    } else if s.gray {
+        rgb = [v.color[0]; 3]
+    } else {
+        rgb = v.color
+    }
+    MeshVertex {
+        x: v.point.x.to_f32(),
+        y: v.point.y.to_f32(),
+        color: [byte_color(rgb[0]), byte_color(rgb[1]), byte_color(rgb[2])],
+    }
+}
+
+priv fn eval_rgb(shade_fn: [function.Function], mut stack: [function.Value], t: f64) -> [f64; 3] needs { libm.Libm }
+    fails { error.Error }
+{
+    let input: [f64; 1] = [t]
+    let out: [f64; 3] = [0.0; 3]
+    shade_fn[0].eval_on(mut stack, input[0..1], mut out[0..3])?
+    out
+}
+
+/// Divisiones para que la función se siga de cerca entre los colores dados.
+priv fn Strips.function_divisions(s: Strips, colors: [[f64; 3]]) -> u64 {
+    if s.function.is_empty() || s.parameter_span <= 0.0 { return 1 }
+    let lo = std.f64.MAX
+    let hi = -std.f64.MAX
+    for c in colors {
+        lo = geom.min(lo, c[0])
+        hi = geom.max(hi, c[0])
+    }
+    divisions((hi - lo) / s.parameter_span * MAX_DIVISIONS.to_f64())
+}
+
+/// Empieza una tira, con el salto desde la anterior.
+priv fn Strips.start(mut s: Strips, a: MeshVertex, b: MeshVertex) {
+    if !s.vertices.is_empty() {
+        let last = s.vertices[s.vertices.len() - 1]
+        s.vertices.push(last)
+        s.vertices.push(last)
+        s.vertices.push(a)
+        s.vertices.push(a)
+    }
+    s.vertices.push(a)
+    s.vertices.push(b)
+}
+
+pub fn Strips.triangles(mut s: Strips, triangles: [[Vertex; 3]]) needs { libm.Libm } fails { error.Error } {
+    let limit = budget_divisions(triangles.len(), 1)
+    for triangle in triangles {
+        let va = triangle[0]
+        let vb = triangle[1]
+        let vc = triangle[2]
+        let colors: [[f64; 3]; 3] = [va.color, vb.color, vc.color]
+        let n = std.num.min<u64>(s.function_divisions(colors[0..3]), limit)
+        s.triangle(va, vb, vc, n)?
+    }
+}
+
+priv fn mix(p: f64, q: f64, r: f64, s: f64, t: f64) -> f64 { p * (1.0 - s - t) + q * s + r * t }
+
+/// El vértice `(i, j)` del triángulo `abc` dividido en `n²`.
+priv fn inside(a: Vertex, b: Vertex, c: Vertex, i: u64, j: u64, n: u64) -> Vertex {
+    let s = i.to_f64() / n.to_f64()
+    let t = j.to_f64() / n.to_f64()
+    let color: [f64; 3] = [0.0; 3]
+    for k in 0..3 { color[k] = mix(a.color[k], b.color[k], c.color[k], s, t) }
+    Vertex {
+        point: geom.Point.new(mix(a.point.x, b.point.x, c.point.x, s, t), mix(a.point.y, b.point.y, c.point.y, s, t)),
+        color,
+    }
+}
+
+/// Divide el triángulo en `n²` iguales, en `n` tiras paralelas a `ab`.
+priv fn Strips.triangle(mut s: Strips, a: Vertex, b: Vertex, c: Vertex, n: u64) needs { libm.Libm }
+    fails { error.Error }
+{
+    for j in 0..n {
+        for i in 0..n - j + 1 {
+            let above = inside(a, b, c, std.num.min<u64>(i, n - j - 1), j + 1, n)
+            let low = s.shade(inside(a, b, c, i, j, n))?
+            let high = s.shade(above)?
+            if i == 0 {
+                s.start(low, high)
+            } else {
+                s.vertices.push(low)
+                s.vertices.push(high)
+            }
+        }
+    }
+}
+
+/// Divide todos los parches con las mismas divisiones: así los lados compartidos coinciden y no quedan rendijas.
+pub fn Strips.patches(mut s: Strips, patches: [Patch]) needs { libm.Libm } fails { error.Error } {
+    let tolerance = extent(patches) / FLATNESS
+    let n: u64 = 1
+    for patch in patches {
+        let c = patch.corners
+        let colors: [[f64; 3]; 4] = [c[0][0], c[0][1], c[1][0], c[1][1]]
+        n = std.num.max<u64>(n, patch.geometry_divisions(tolerance))
+        n = std.num.max<u64>(n, s.function_divisions(colors[0..4]))
+        n = std.num.max<u64>(n, patch.color_divisions())
+    }
+    n = std.num.min<u64>(n, budget_divisions(patches.len(), 2))
+    for patch in patches { s.patch(patch, n)? }
+}
+
+/// Tiras de `v` creciente, cada una con `u` creciente: si el parche se pliega, gana lo de `v` mayor y, a igual `v`, lo
+/// de `u` mayor.
+priv fn Strips.patch(mut s: Strips, patch: Patch, n: u64) needs { libm.Libm } fails { error.Error } {
+    for j in 0..n {
+        for i in 0..n + 1 {
+            let u = i.to_f64() / n.to_f64()
+            let low = patch.at(u, j.to_f64() / n.to_f64())
+            let high = patch.at(u, (j + 1).to_f64() / n.to_f64())
+            let first = s.shade(low)?
+            let second = s.shade(high)?
+            if i == 0 {
+                s.start(first, second)
+            } else {
+                s.vertices.push(first)
+                s.vertices.push(second)
+            }
+        }
+    }
+}
+
+pub fn Strips.into_mesh(move s: Strips, a: mem.Arena) -> ShadingKind from {} needs { mem.Mem } fails { error.Error } {
+    let Strips { vertices, gray, function, parameter_span, stack } = move s
+    if vertices.is_empty() { fail .Invalid("malla de sombreado sin datos") }
+    let half = vertices.len() / 2
+    if half > std.u32.MAX.to_u64() { fail .Unsupported("malla demasiado grande") }
+    .LatticeMesh { columns: 2, rows: half.to_u32(), vertices: .Decoded(a.keep(move vertices)) }
+}
+
+priv fn Patch.at(p: Patch, u: f64, v: f64) -> Vertex {
+    let bu = bernstein(u)
+    let bv = bernstein(v)
+    let x = 0.0
+    let y = 0.0
+    for i in 0..4 {
+        for j in 0..4 {
+            let q = p.grid[i][j]
+            x += bu[i] * bv[j] * q.x
+            y += bu[i] * bv[j] * q.y
+        }
+    }
+    let color: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        let low = p.corners[0][0][k] * (1.0 - v) + p.corners[0][1][k] * v
+        let high = p.corners[1][0][k] * (1.0 - v) + p.corners[1][1][k] * v
+        color[k] = low * (1.0 - u) + high * u
+    }
+    Vertex { point: geom.Point.new(x, y), color }
+}
+
+priv fn bend(a: geom.Point, b: geom.Point, c: geom.Point) -> f64 needs { libm.Libm } {
+    libm.Libm.hypot(a.x - 2.0 * b.x + c.x, a.y - 2.0 * b.y + c.y)
+}
+
+/// Divisiones según las segundas diferencias y el alabeo de la rejilla.
+priv fn Patch.geometry_divisions(p: Patch, tolerance: f64) -> u64 needs { libm.Libm } {
+    let g = p.grid
+    let worst = 0.0
+    for i in 0..4 {
+        for j in 0..2 {
+            worst = geom.max(worst, bend(g[i][j], g[i][j + 1], g[i][j + 2]))
+            worst = geom.max(worst, bend(g[j][i], g[j + 1][i], g[j + 2][i]))
+        }
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            let a = g[i][j]
+            let b = g[i + 1][j]
+            let c = g[i][j + 1]
+            let d = g[i + 1][j + 1]
+            worst = geom.max(worst, libm.Libm.hypot(a.x - b.x - c.x + d.x, a.y - b.y - c.y + d.y))
+        }
+    }
+    if tolerance > 0.0 { divisions((0.75 * worst / tolerance).sqrt()) } else { 1 }
+}
+
+/// Divisiones para que el color bilineal no se desvíe más de medio nivel. Con función lo decide `function_divisions`,
+/// que es más exigente.
+priv fn Patch.color_divisions(p: Patch) -> u64 {
+    let c = p.corners
+    let twist = 0.0
+    for k in 0..3 { twist = geom.max(twist, (c[0][0][k] - c[0][1][k] - c[1][0][k] + c[1][1][k]).abs()) }
+    divisions((geom.min(twist, 2.0) * 127.5).sqrt())
+}
+
+/// El punto `(a, b)` de la rejilla contado desde la esquina más cercana al punto interior `(i, j)`.
+priv fn from_corner(g: [[geom.Point; 4]; 4], i: u64, j: u64, a: u64, b: u64) -> geom.Point {
+    g[if i == 1 { a } else { 3 - a }][if j == 1 { b } else { 3 - b }]
+}
+
+priv fn coons_value(p00: f64, p01: f64, p10: f64, p03: f64, p30: f64, p31: f64, p13: f64, p33: f64) -> f64 {
+    (-4.0 * p00 + 6.0 * (p01 + p10) - 2.0 * (p03 + p30) + 3.0 * (p31 + p13) - p33) / 9.0
+}
+
+/// Puntos interiores de un parche de Coons visto como tensor (ISO 32000, 8.7.4.5.7).
+pub fn fill_coons_interior(mut g: [[geom.Point; 4]; 4]) {
+    let cells: [(u64, u64); 4] = [(1, 1), (1, 2), (2, 1), (2, 2)]
+    for c in 0..4 {
+        let (i, j) = cells[c]
+        let p00 = from_corner(g, i, j, 0, 0)
+        let p01 = from_corner(g, i, j, 0, 1)
+        let p10 = from_corner(g, i, j, 1, 0)
+        let p03 = from_corner(g, i, j, 0, 3)
+        let p30 = from_corner(g, i, j, 3, 0)
+        let p31 = from_corner(g, i, j, 3, 1)
+        let p13 = from_corner(g, i, j, 1, 3)
+        let p33 = from_corner(g, i, j, 3, 3)
+        g[i][j] = geom.Point.new(
+            coons_value(p00.x, p01.x, p10.x, p03.x, p30.x, p31.x, p13.x, p33.x),
+            coons_value(p00.y, p01.y, p10.y, p03.y, p30.y, p31.y, p13.y, p33.y),
+        )
+    }
+}
+
+priv fn bernstein(t: f64) -> [f64; 4] {
+    let s = 1.0 - t
+    [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]
+}
+
+/// Redondea hacia arriba a un número de divisiones válido.
+priv fn divisions(wanted: f64) -> u64 {
+    std.num.min<u64>(std.num.max<u64>(wanted.ceil().to_u64(), 1), MAX_DIVISIONS)
+}
+
+/// La raíz cuadrada entera.
+priv fn integer_sqrt(n: u64) -> u64 {
+    let r = n.to_f64().sqrt().to_u64()
+    while r * r > n { r -= 1 }
+    while (r + 1) * (r + 1) <= n { r += 1 }
+    r
+}
+
+/// Divisiones que caben en el presupuesto: cada pieza da `per_square · n²`.
+priv fn budget_divisions(pieces: u64, per_square: u64) -> u64 {
+    std.num.max<u64>(integer_sqrt(TRIANGLE_BUDGET / (std.num.max<u64>(pieces, 1) * per_square)), 1)
+}
+
+/// Lado mayor de la caja de todos los puntos de control.
+priv fn extent(patches: [Patch]) -> f64 {
+    let lx = std.f64.MAX
+    let ly = std.f64.MAX
+    let hx = -std.f64.MAX
+    let hy = -std.f64.MAX
+    for patch in patches {
+        for i in 0..4 {
+            for j in 0..4 {
+                let p = patch.grid[i][j]
+                lx = geom.min(lx, p.x)
+                ly = geom.min(ly, p.y)
+                hx = geom.max(hx, p.x)
+                hy = geom.max(hy, p.y)
+            }
+        }
+    }
+    geom.max(geom.max(hx - lx, hy - ly), 0.0)
+}

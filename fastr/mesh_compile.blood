@@ -1,0 +1,253 @@
+/// Reconoce las páginas formadas solo por mallas y grupos y compila su programa (`fast/mesh/accel.rs`).
+namespace fastr
+
+/// Página reconocida como solo de mallas.
+@derive(Copy) pub struct MeshPage { pub program: MeshProgram, pub specs: [GeomSpec] }
+
+/// Nodos que se compilan como mucho, contando cada vez que se usan.
+priv const MESH_BUDGET: u64 = 20000
+priv const MESH_DEPTH: u64 = 300
+
+/// Una malla ya vista con la misma matriz.
+@derive(Copy, Eq, Hash) priv struct GeomKey { shading: u32, matrix: [u64; 6] }
+
+/// Las tablas del programa mientras se llenan. No lleva trozos: la escena va aparte.
+priv struct MeshCompiler {
+    nodes: Vec<MeshNode>
+    ops: Vec<MeshOp>
+    shades: Vec<MeshShade>
+    groups: Vec<MeshGroup>
+    clips: Vec<RectClip>
+    specs: Vec<GeomSpec>
+    seen: std.Map<GeomKey, u64>
+    budget: u64
+    has_shade: bool
+}
+
+/// Qué queda de una operación: nada que dibujar, algo, o que la página no es de este camino.
+priv enum Compiled<T> { Nothing, Some(T), Declined }
+
+/// Reconoce una escena de solo mallas, o un tramo de las operaciones de la raíz. Da `.None` si debe seguir por el camino
+/// general.
+pub fn recognize_meshes(a: mem.Arena, s: scene.Scene, ops: Option<[scene.Op]>, view: surface.View) -> Option<MeshPage> from { s } needs { mem.Mem } fails { error.Error } {
+    validate_meshes(s)?
+    let root_node = s.nodes[s.root.index()]
+    if root_node.group is .Some(g) { if g.knockout { return .None } }
+    let c = MeshCompiler {
+        nodes: Vec.new(), ops: Vec.new(), shades: Vec.new(), groups: Vec.new(), clips: Vec.new(), specs: Vec.new()
+        seen: std.Map.new(), budget: MESH_BUDGET, has_shade: false
+    }
+    let root = c.node(s, s.root, ops, view.page_to_pixel, 0)
+    if root == NO_MESH || !c.has_shade { return .None }
+    let flat = c.is_flat(root)
+    let colors: Vec<MeshColors> = Vec.with_capacity(c.specs.len())
+    for spec in c.specs {
+        let .LatticeMesh { vertices, .. } = s.shadings[spec.shading.index()].kind else { fail .Invalid("sombreado no es malla") }
+        colors.push(MeshColors { cols: spec.cols, inv_device: spec.inv_device, vertices })
+    }
+    let MeshCompiler { nodes, ops, shades, groups, clips, specs, .. } = move c
+    let program = MeshProgram {
+        nodes: a.keep(move nodes), ops: a.keep(move ops), shades: a.keep(move shades), groups: a.keep(move groups), clips: a.keep(move clips)
+        geoms: a.keep(move colors), root, flat, simple: false, backdrop: .None
+    }
+    .Some(MeshPage { program, specs: a.keep(move specs) })
+}
+
+/// La raíz es una lista de sombreados sin recortes, sin máscaras de más de un sombreado, y no tiene caja.
+priv fn MeshCompiler.is_flat(c: MeshCompiler, root: u64) -> bool {
+    let node = c.nodes[root]
+    if node.bbox is .Some(_) { return false }
+    for i in node.from..node.to {
+        let .Shade(at) = c.ops[i] else { return false }
+        let shade = c.shades[at]
+        if shade.clip_from != shade.clip_to || shade.mask.node != NO_MESH && shade.mask.single == NO_MESH { return false }
+    }
+    true
+}
+
+/// Compila un nodo y da su posición, o `NO_MESH` si la página no es de este camino.
+priv fn MeshCompiler.node(mut c: MeshCompiler, s: scene.Scene, id: scene.NodeId, given: Option<[scene.Op]>, to_device: geom.Matrix, depth: u64) -> u64 {
+    if depth > MESH_DEPTH || c.budget == 0 { return NO_MESH }
+    c.budget -= 1
+    let node = s.nodes[id.index()]
+    let .Some(inv_device) = to_device.invert() else { return NO_MESH }
+    let list = if given is .Some(g) { g } else { node.ops }
+    // Los nodos de dentro añaden sus operaciones mientras tanto: las de este van seguidas al acabar.
+    let ops: Vec<MeshOp> = Vec.new()
+    for op in list {
+        match op {
+            .Shade { shading, to_node, state } => match c.shade(s, shading, to_node, s.states[state.index()], to_device, depth) {
+                .Nothing => {}
+                .Some(shade) => {
+                    ops.push(.Shade(c.shades.len()))
+                    c.shades.push(shade)
+                }
+                .Declined => return NO_MESH
+            }
+            .Child { node: child, to_node, state } => match c.child(s, child, to_node, s.states[state.index()], to_device, depth) {
+                .Nothing => {}
+                .Some(group) => {
+                    ops.push(.Group(c.groups.len()))
+                    c.groups.push(group)
+                }
+                .Declined => return NO_MESH
+            }
+            _ => return NO_MESH
+        }
+    }
+    let from = c.ops.len()
+    for op in ops { c.ops.push(op) }
+    c.nodes.push(MeshNode { bbox: node.bbox, inv_device, from, to: c.ops.len() })
+    c.nodes.len() - 1
+}
+
+/// Añade la cadena de recortes y da dónde empieza; acaba donde acabe la tabla.
+priv fn MeshCompiler.clip_chain(mut c: MeshCompiler, s: scene.Scene, clip: Option<scene.ClipId>, to_device: geom.Matrix) -> Compiled<u64> {
+    let from = c.clips.len()
+    let current = clip
+    let steps: u64 = 0
+    while current is .Some(id) {
+        steps += 1
+        if steps > s.clips.len() + 1 { return .Declined }
+        let item = s.clips[id.index()]
+        if item.to_node.invert() is .None { return .Nothing }
+        let .Some(rect) = rectangle_path(s, item.path) else { return .Declined }
+        if rect.width() <= 0.0 || rect.height() <= 0.0 { return .Nothing }
+        let .Some(inv) = item.to_node.then(to_device).invert() else { return .Nothing }
+        c.clips.push(RectClip { inv, rect })
+        current = item.parent
+    }
+    .Some(from)
+}
+
+/// La máscara de un estado. `.Nothing` si no deja pasar nada.
+priv fn MeshCompiler.mask(mut c: MeshCompiler, s: scene.Scene, given: Option<scene.SoftMask>, to_device: geom.Matrix, depth: u64) -> Compiled<MeshMask> {
+    let .Some(mask) = given else { return .Some(MeshMask { node: NO_MESH, single: NO_MESH }) }
+    // `/BC`, `/TR` y `/Alpha` quedan para el camino general.
+    if mask.params is .Some(_) { return .Declined }
+    if mask.to_node.invert() is .None { return .Nothing }
+    if s.nodes[mask.node.index()].group is .Some(g) { if g.knockout { return .Declined } }
+    let at = c.node(s, mask.node, .None, mask.to_node.then(to_device), depth + 1)
+    if at == NO_MESH { return .Declined }
+    let node = c.nodes[at]
+    let single = NO_MESH
+    if node.to - node.from == 1 {
+        if c.ops[node.from] is .Shade(i) {
+            let shade = c.shades[i]
+            if shade.mask.node == NO_MESH && shade.clip_from == shade.clip_to && shade.blend == .Normal { single = i }
+        }
+    }
+    .Some(MeshMask { node: at, single })
+}
+
+priv fn MeshCompiler.shade(
+    mut c: MeshCompiler, s: scene.Scene, id: scene.ShadingId, to_node: scene.MatrixId, state: scene.State, node_to_device: geom.Matrix, depth: u64,
+) -> Compiled<MeshShade> {
+    let shade = s.shadings[id.index()]
+    let .LatticeMesh { columns, rows, .. } = shade.kind else { return .Declined }
+    let clip_from: u64 = 0
+    match c.clip_chain(s, state.clip, node_to_device) {
+        .Nothing => return .Nothing
+        .Some(from) => clip_from = from
+        .Declined => return .Declined
+    }
+    let clip_to = c.clips.len()
+    let to_mat = s.matrices[to_node.index()]
+    if to_mat.invert() is .None { return .Nothing }
+    let device = to_mat.then(node_to_device)
+    let .Some(inv_device) = device.invert() else { return .Declined }
+    // La máscara se compila antes de mirar el alfa: sus mallas cuentan aunque este sombreado no pinte.
+    let mask = MeshMask { node: NO_MESH, single: NO_MESH }
+    match c.mask(s, state.soft_mask, node_to_device, depth) {
+        .Nothing => return .Nothing
+        .Some(m) => mask = m
+        .Declined => return .Declined
+    }
+    if state.fill_alpha <= 0.0f32 { return .Nothing }
+    let key = GeomKey { shading: id.id, matrix: matrix_bits(device) }
+    let geom = c.specs.len()
+    if c.seen.get_cloned(key) is .Some(at) {
+        geom = at
+    } else {
+        c.specs.push(GeomSpec { shading: id, device, inv_device, cols: columns.to_u64(), rows: rows.to_u64() })
+        c.seen.insert(key, geom)
+    }
+    c.has_shade = true
+    .Some(MeshShade { geom, alpha: state.fill_alpha, blend: state.blend, clip_from, clip_to, bbox: shade.bbox, inv: inv_device, mask })
+}
+
+priv fn MeshCompiler.child(
+    mut c: MeshCompiler, s: scene.Scene, id: scene.NodeId, to_node: scene.MatrixId, state: scene.State, node_to_device: geom.Matrix, depth: u64,
+) -> Compiled<MeshGroup> {
+    let to_mat = s.matrices[to_node.index()]
+    if to_mat.invert() is .None { return .Nothing }
+    let group = s.nodes[id.index()].group
+    let isolated = false
+    if group is .Some(g) {
+        if g.knockout { return .Declined }
+        if state.fill_alpha <= 0.0f32 { return .Nothing }
+        isolated = g.isolated
+    } else if state.blend != .Normal || state.fill_alpha != 1.0f32 || state.stroke_alpha != 1.0f32 || state.soft_mask is .Some(_) {
+        return .Declined
+    }
+    let clip_from: u64 = 0
+    match c.clip_chain(s, state.clip, node_to_device) {
+        .Nothing => return .Nothing
+        .Some(from) => clip_from = from
+        .Declined => return .Declined
+    }
+    let clip_to = c.clips.len()
+    let mask = MeshMask { node: NO_MESH, single: NO_MESH }
+    match c.mask(s, state.soft_mask, node_to_device, depth) {
+        .Nothing => return .Nothing
+        .Some(m) => mask = m
+        .Declined => return .Declined
+    }
+    let child = c.node(s, id, .None, to_mat.then(node_to_device), depth + 1)
+    if child == NO_MESH { return .Declined }
+    .Some(MeshGroup { child, alpha: state.fill_alpha, blend: state.blend, clip_from, clip_to, mask, has_group: group is .Some(_), isolated })
+}
+
+/// Rectángulo de un trazado con cuatro esquinas alineadas con los ejes.
+fn rectangle_path(s: scene.Scene, id: scene.PathId) -> Option<geom.Rect> {
+    let .Some(data) = s.paths.get(id) else { return .None }
+    let segments = data.segments()
+    let .Some(first) = segments.next() else { return .None }
+    let .Move(p0) = first else { return .None }
+    let points: [geom.Point; 4] = [p0; 4]
+    for i in 1..4u64 {
+        let .Some(next) = segments.next() else { return .None }
+        let .Line(p) = next else { return .None }
+        points[i] = p
+    }
+    if segments.next() is .Some(last) {
+        if !(last is .Close) || segments.next() is .Some(_) { return .None }
+    }
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = -std.f64.INFINITY
+    let y1 = -std.f64.INFINITY
+    for p in points {
+        if !p.x.is_finite() || !p.y.is_finite() { return .None }
+        x0 = geom.min(x0, p.x)
+        x1 = geom.max(x1, p.x)
+        y0 = geom.min(y0, p.y)
+        y1 = geom.max(y1, p.y)
+    }
+    let eps = 1e-9 * (1.0 + geom.max(x1.abs(), y1.abs()))
+    let matched: [bool; 4] = [false; 4]
+    let corners: [u64; 4] = [0; 4]
+    for i in 0..4u64 {
+        let p = points[i]
+        let left = (p.x - x0).abs() <= eps
+        let low = (p.y - y0).abs() <= eps
+        if !(left || (p.x - x1).abs() <= eps) || !(low || (p.y - y1).abs() <= eps) { return .None }
+        let corner = (if left { 0u64 } else { 2u64 }) + (if low { 0u64 } else { 1u64 })
+        if matched[corner] { return .None }
+        matched[corner] = true
+        corners[i] = corner
+    }
+    // Las cuatro esquinas en cruz (una pajarita) no son un rectángulo: la primera y la tercera tienen que ser opuestas.
+    if (corners[0] ^ corners[2]) != 3 { return .None }
+    .Some(geom.Rect.new(x0, y0, x1, y1))
+}

@@ -1,0 +1,247 @@
+/// Forma canónica de una plantilla de tipo 4 (`src/function/canon.rs`): se compara lo que se calcula, no cómo está
+/// escrito. Dos bloques que hacen la misma cuenta (`2 mul` o `dup add`, `exch sub` o `sub neg`, `lt` o `ge not`, `add` o
+/// `exch add`) dan la misma plantilla, nodo a nodo, y así se ve la repetición.
+///
+/// Solo hay reescrituras exactas en coma flotante. Aquí nunca circula un NaN: un resultado no finito es un error
+/// (`Function.eval`), y el carril que lo produce se recalcula punto a punto. La única que no conserva el signo del cero,
+/// `-(b - a) = a - b`, se aplica solo si el programa entero no puede observarlo (sin `atan` y con divisores constantes y
+/// no nulos).
+namespace batch
+
+/// Nodos reescritos, con un número de valor estructural por nodo.
+priv struct Graph {
+    nodes: Vec<IrNode>
+    /// `by_hash.hashes` es el valor estructural de cada nodo.
+    by_hash: Buckets
+    exact_zero: bool
+    /// Condiciones de los `Select` que se han fundido: ya no las lee nadie, pero sus errores se tienen que seguir viendo.
+    dropped: Vec<Operand>
+}
+
+priv fn Graph.hash_of(g: Graph, op: Operand) -> u64 {
+    match op {
+        .Slot(i) => i.to_u64()
+        .Node(id) => g.by_hash.hashes[id.to_u64()]
+    }
+}
+
+/// Clave de orden de un operando conmutativo: las constantes, a la derecha.
+priv fn Graph.rank(g: Graph, op: Operand) -> u64 {
+    match op {
+        .Slot(_) => 0
+        .Node(id) => if g.nodes[id.to_u64()].op.is_const() { 2 } else { 1 }
+    }
+}
+
+/// Si `a` va detrás de `b`.
+priv fn Graph.goes_after(g: Graph, a: Operand, b: Operand) -> bool {
+    let p = g.rank(a)
+    let q = g.rank(b)
+    p > q || (p == q && g.hash_of(a) > g.hash_of(b))
+}
+
+priv fn Graph.structural_hash(g: Graph, op: IrOp, ty: Ty) -> u64 {
+    let h = Sip.new()
+    h.write(ty.tag(), 1)
+    // El discriminante del enum se escribe como un entero de 8 bytes.
+    match op {
+        .ConstInt(v) => { h.write(0, 8); h.write(v.to_u32().to_u64(), 4) }
+        .ConstReal(v) => { h.write(1, 8); h.write(v.to_bits(), 8) }
+        .ConstBool(v) => { h.write(2, 8); h.write(if v { 1 } else { 0 }, 1) }
+        .Unary(o, _) => { h.write(3, 8); h.write(function.op_number(o), 1) }
+        .Binary(o, _, _) => { h.write(4, 8); h.write(function.op_number(o), 1) }
+        .Fused { .. } => h.write(5, 8)
+        .Fused3 { .. } => h.write(6, 8)
+        .Select { .. } => h.write(7, 8)
+    }
+    let kids = children(op)
+    for i in 0..kids.n { h.write(g.hash_of(kids.at[i]), 8) }
+    h.finish()
+}
+
+/// Añade el nodo o devuelve el que ya calcula lo mismo bajo la misma guarda (o sin ninguna).
+priv fn Graph.intern(mut g: Graph, op: IrOp, ty: Ty, asked: Option<Operand>) -> Operand {
+    let can_error = op_can_error(op)
+    let guard: Option<Operand> = if can_error { asked } else { .None }
+    let hash = g.structural_hash(op, ty)
+    let id = g.by_hash.first(hash)
+    while id != NONE {
+        let n = g.nodes[id.to_u64()]
+        if n.op.same(op) && n.ty == ty && (n.guard is .None || same_guard(n.guard, guard)) { return .Node(id) }
+        id = g.by_hash.after(id)
+    }
+    g.nodes.push(IrNode { op, ty, guard, can_error })
+    .Node(g.by_hash.add(hash))
+}
+
+/// `-(b - a)` es `a - b`, y `-(b + k)` es `-k - b`, salvo por el signo del cero.
+priv fn Graph.negation(mut g: Graph, inner: Operand, ty: Ty, guard: Option<Operand>) -> Option<IrOp> {
+    let .Node(id) = inner else { return .None }
+    let node = g.nodes[id.to_u64()]
+    if !(g.exact_zero && ty.is_f64() && node.ty == ty && same_guard(node.guard, guard)) { return .None }
+    match node.op {
+        .Binary(.Sub, b, a) => .Some(.Binary(.Sub, a, b))
+        // `b - 1` se compila como `b + (-1)`.
+        .Binary(.Add, b, k) => {
+            let .Node(at) = k else { return .None }
+            let .ConstReal(value) = g.nodes[at.to_u64()].op else { return .None }
+            let negated = g.intern(.ConstReal(-value), .Real, .None)
+            .Some(.Binary(.Sub, negated, b))
+        }
+        _ => .None
+    }
+}
+
+/// `not` de una comparación es la comparación contraria (no hay NaN).
+priv fn Graph.complement(g: Graph, inner: Operand) -> Option<IrOp> {
+    let .Node(id) = inner else { return .None }
+    let .Binary(op, a, b) = g.nodes[id.to_u64()].op else { return .None }
+    match op {
+        .Lt => .Some(.Binary(.Le, b, a))
+        .Le => .Some(.Binary(.Lt, b, a))
+        .Eq => .Some(.Binary(.Ne, a, b))
+        .Ne => .Some(.Binary(.Eq, a, b))
+        _ => .None
+    }
+}
+
+priv fn Graph.rewrite(mut g: Graph, asked: IrOp, ty: Ty, guard: Option<Operand>) -> Operand {
+    let op = asked
+    match asked {
+        .Unary(.Neg, a) => { if g.negation(a, ty, guard) is .Some(x) { op = x } }
+        .Unary(.Not, a) => { if ty == Ty.Bool { if g.complement(a) is .Some(x) { op = x } } }
+        // `x + x` es `2 x`, bit a bit.
+        .Binary(.Add, a, b) => {
+            if a == b {
+                let two = if ty == Ty.Int { g.intern(.ConstInt(2), .Int, .None) } else { g.intern(.ConstReal(2.0), .Real, .None) }
+                op = .Binary(.Mul, a, two)
+            }
+        }
+        .Select { cond, then_v, else_v } => {
+            if then_v == else_v {
+                g.dropped.push(cond)
+                return then_v
+            }
+        }
+        _ => {}
+    }
+    if op is .Binary(o, a, b) {
+        if o is .Add | .Mul | .And | .Or | .Xor | .Eq | .Ne {
+            if g.goes_after(a, b) { op = .Binary(o, b, a) }
+        }
+    }
+    g.intern(op, ty, guard)
+}
+
+/// Los operandos de un nodo sin fundir: las plantillas llegan aquí sin fundir.
+priv fn children(op: IrOp) -> Args {
+    if op is .Fused { .. } | .Fused3 { .. } { return Args { n: 0, ..op.args() } }
+    op.args()
+}
+
+priv fn renamed(o: Operand, to: [Operand]) -> Operand {
+    match o { .Slot(_) => o, .Node(i) => to[i.to_u64()] }
+}
+
+priv fn renamed_all(xs: [Operand], to: [Operand]) -> Vec<Operand> {
+    let out: Vec<Operand> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(renamed(x, to)) }
+    out
+}
+
+priv fn renamed_guard(guard: Option<Operand>, to: [Operand]) -> Option<Operand> {
+    if guard is .Some(o) { .Some(renamed(o, to)) } else { .None }
+}
+
+priv fn renamed_op(op: IrOp, to: [Operand]) -> IrOp {
+    let kids = children(op)
+    if kids.n == 0 { return op }
+    let at = kids.at
+    for i in 0..kids.n { at[i] = renamed(kids.at[i], to) }
+    op.with(at)
+}
+
+priv fn roots(outputs: [Operand], fixed: Option<FixedMeta>) -> Vec<Operand> {
+    let out: Vec<Operand> = []
+    for o in outputs { out.push(o) }
+    if fixed is .Some(f) {
+        out.push(f.cond)
+        for o in f.continue_outs { out.push(o) }
+    }
+    out
+}
+
+/// Orden de ejecución que solo depende de las raíces: recorrido en profundidad (guarda y operandos antes que el nodo),
+/// sin recursión. Los nodos que no alcanza ninguna raíz se quedan fuera.
+priv fn order(nodes: [IrNode], from: [Operand]) -> Vec<u32> {
+    let seen: Vec<bool> = Vec.filled(nodes.len(), false)
+    let out: Vec<u32> = Vec.with_capacity(nodes.len())
+    let work: Vec<(u32, bool)> = []
+    for root in from {
+        if root is .Node(start) { work.push((start, false)) }
+        while work.try_pop() is .Some((id, expanded)) {
+            if expanded {
+                out.push(id)
+                continue
+            }
+            if seen[id.to_u64()] { continue }
+            seen[id.to_u64()] = true
+            work.push((id, true))
+            let node = nodes[id.to_u64()]
+            let kids = children(node.op)
+            for k in 0..kids.n {
+                if kids.at[kids.n - 1 - k] is .Node(dep) { work.push((dep, false)) }
+            }
+            if node.guard is .Some(.Node(dep)) { work.push((dep, false)) }
+        }
+    }
+    out
+}
+
+/// Lleva una plantilla sin fundir a su forma canónica. `exact_zero` dice que el programa no puede distinguir `-0.0` de
+/// `0.0`.
+pub fn canonicalize(t: Template, exact_zero: bool) -> Template {
+    let reached: Vec<bool> = Vec.filled(t.nodes.len(), false)
+    let tops = roots(t.outputs[..], t.fixed)
+    for id in order(t.nodes[..], tops[..]) { reached[id.to_u64()] = true }
+    let g = Graph { nodes: [], by_hash: Buckets.new(), exact_zero, dropped: [] }
+    let to: Vec<Operand> = Vec.with_capacity(t.nodes.len())
+    // Cálculos que pueden fallar aunque nadie use su resultado.
+    let orphans: Vec<Operand> = []
+    for id in 0..t.nodes.len() {
+        let node = t.nodes[id]
+        let new = g.rewrite(renamed_op(node.op, to[..]), node.ty, renamed_guard(node.guard, to[..]))
+        if node.can_error && !reached[id] { orphans.push(new) }
+        to.push(new)
+    }
+    for id in order(g.nodes[..], g.dropped[..]) {
+        if g.nodes[id.to_u64()].can_error { orphans.push(.Node(id)) }
+    }
+    let keyed: Vec<(u64, Operand)> = []
+    for o in orphans { keyed.push((g.hash_of(o), o)) }
+    keyed.sort_by_key { p => p.0 }
+
+    let outputs = renamed_all(t.outputs[..], to[..])
+    let fixed: Option<FixedMeta> = .None
+    if t.fixed is .Some(f) {
+        fixed = .Some(FixedMeta { cond: renamed(f.cond, to[..]), continue_outs: renamed_all(f.continue_outs[..], to[..]) })
+    }
+    let last = roots(outputs[..], fixed)
+    for p in keyed { last.push(p.1) }
+    let sequence = order(g.nodes[..], last[..])
+    let place: Vec<Operand> = Vec.filled(g.nodes.len(), Operand.Node(0))
+    for new in 0..sequence.len() { place[sequence[new].to_u64()] = .Node(new.to_u32()) }
+    let nodes: Vec<IrNode> = Vec.with_capacity(sequence.len())
+    for old in sequence {
+        let node = g.nodes[old.to_u64()]
+        nodes.push(IrNode { op: renamed_op(node.op, place[..]), guard: renamed_guard(node.guard, place[..]), ..node })
+    }
+    let done: Option<FixedMeta> = .None
+    if fixed is .Some(f) {
+        done = .Some(FixedMeta { cond: renamed(f.cond, place[..]), continue_outs: renamed_all(f.continue_outs[..], place[..]) })
+    }
+    Template {
+        input_types: t.input_types.clone(), output_types: t.output_types.clone(), outputs: renamed_all(outputs[..], place[..]),
+        nodes, fixed: done,
+    }
+}

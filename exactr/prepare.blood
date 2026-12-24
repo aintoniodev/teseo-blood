@@ -1,0 +1,250 @@
+/// Lo que se calcula una vez por página antes de dibujar filas.
+namespace exactr
+
+/// Formas, índices y cajas de la escena, en la arena.
+@derive(Copy) pub struct Prepared {
+    pub hairlines: exact.HairlineCache
+    pub fill_shapes: [Option<exact.FillRef>]
+    pub stroke_map: IdMap
+    pub strokes: [exact.StrokeRef]
+    pub glyph_map: IdMap
+    pub glyphs: [PreparedGlyph]
+    pub meshes: [Option<exact.MeshRef>]
+    pub plans: [NodePlan]
+}
+
+@derive(Copy) pub struct PreparedGlyph { pub shape: exact.FillRef, pub bbox: Option<geom.Rect> }
+
+/// Índice de cajas de un nodo con muchos elementos.
+@derive(Copy) pub struct NodePlan { pub index: Option<exact.BoxView>, pub box_ops: [u32], pub unbounded: [u32] }
+
+/// Clave de 64 bits a posición: direccionamiento abierto sobre una tabla de tamaño potencia de dos.
+@derive(Copy) pub struct IdMap { keys: [u64], values: [u32] }
+
+@overflow(wrap)
+priv fn spread(key: u64) -> u64 {
+    let h = key * 0x9E3779B97F4A7C15
+    h ^ (h >> 32)
+}
+
+/// La posición `i` de `keys` queda bajo `keys[i]`. Las claves no se repiten.
+pub fn IdMap.build(a: mem.Arena, keys: [u64]) -> IdMap from {} needs { mem.Mem } {
+    let size: u64 = 8
+    while size < keys.len() * 2 { size = size * 2 }
+    let table: Vec<u64> = std.Vec.filled(size, 0u64)
+    let values: Vec<u32> = std.Vec.filled(size, 0u32)
+    for i in 0..keys.len() {
+        let at = spread(keys[i]) & (size - 1)
+        while values[at] != 0 { at = (at + 1) & (size - 1) }
+        table[at] = keys[i]
+        values[at] = (i + 1).to_u32()
+    }
+    IdMap { keys: a.keep(move table), values: a.keep(move values) }
+}
+
+pub fn IdMap.get(m: IdMap, key: u64) -> Option<u64> {
+    let mask = m.keys.len() - 1
+    let at = spread(key) & mask
+    loop {
+        let value = m.values[at]
+        if value == 0 { return .None }
+        if m.keys[at] == key { return .Some(value.to_u64() - 1) }
+        at = (at + 1) & mask
+    }
+}
+
+@inline pub fn stroke_key(path: scene.PathId, style: scene.StrokeId) -> u64 { (path.id.to_u64() << 32) | style.id.to_u64() }
+
+pub fn prepare(a: mem.Arena, s: scene.Scene) -> Prepared from {} needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let path_count = s.paths.len()
+    let needed_fill: Vec<bool> = std.Vec.filled(path_count, false)
+    for node in s.nodes {
+        for op in node.ops {
+            if op is .Fill { path, .. } {
+                if path.index() >= path_count { fail .Invalid("trazado inexistente") }
+                needed_fill[path.index()] = true
+            }
+        }
+    }
+    for clip in s.clips {
+        if clip.path.index() >= path_count { fail .Invalid("trazado de recorte inexistente") }
+        needed_fill[clip.path.index()] = true
+    }
+    // Cada forma va al trozo de la arena siguiente: cada uno topa en 1 GiB y una página real puede pedir varios en
+    // formas, que Rust reparte en el montón sin más límite que la memoria.
+    let kept: u64 = 0
+    let fill_shapes: Vec<Option<exact.FillRef>> = Vec.with_capacity(path_count)
+    for i in 0..path_count {
+        if needed_fill[i] {
+            let .Some(path) = s.paths.get(scene.PathId.of(i.to_u32())) else { fail .Invalid("trazado inexistente") }
+            fill_shapes.push(.Some(exact.FillShape.new(path.segments()).keep(a.on(kept))))
+            kept += 1
+        } else {
+            fill_shapes.push(.None)
+        }
+    }
+
+    let glyph_keys: Vec<u64> = Vec.new()
+    let glyphs: Vec<PreparedGlyph> = Vec.new()
+    prepare_glyphs(a, s, mut glyph_keys, mut glyphs)?
+
+    let stroke_keys: Vec<u64> = Vec.new()
+    let strokes: Vec<exact.StrokeRef> = Vec.new()
+    let seen: std.Set<u64> = std.Set.new()
+    for node in s.nodes {
+        for op in node.ops {
+            if op is .Stroke { path, style, .. } {
+                let key = stroke_key(path, style)
+                if seen.contains(key) { continue }
+                let .Some(data) = s.paths.get(path) else { fail .Invalid("trazado inexistente") }
+                if style.index() >= s.strokes.len() { fail .Invalid("estilo de trazo inexistente") }
+                let stroke_style = s.strokes[style.index()]
+                if stroke_style.width == 0.0 { continue }
+                let shape = match exact.StrokeShape.new_for_cover(data.segments(), stroke_style) {
+                    .Ok(shape) => shape.keep(a.on(kept))
+                    .Err(e) => fail e
+                }
+                kept += 1
+                let _ = seen.insert(key)
+                stroke_keys.push(key)
+                strokes.push(shape)
+            }
+        }
+    }
+
+    let meshes: Vec<Option<exact.MeshRef>> = Vec.with_capacity(s.shadings.len())
+    for shade in s.shadings {
+        if shade.kind is .LatticeMesh { columns, rows, vertices } {
+            meshes.push(.Some(exact.MeshShape.new(columns, rows, vertices)?.keep(a)))
+        } else {
+            meshes.push(.None)
+        }
+    }
+
+    let kept_fills = a.keep(move fill_shapes)
+    let glyph_map = IdMap.build(a, a.keep(move glyph_keys))
+    let kept_glyphs = a.keep(move glyphs)
+
+    let plans: Vec<NodePlan> = Vec.with_capacity(s.nodes.len())
+    for node in s.nodes {
+        let count = node.ops.len()
+        if count > 16 {
+            let boxes: Vec<geom.Rect> = Vec.new()
+            let box_ops: Vec<u32> = Vec.new()
+            let unbounded: Vec<u32> = Vec.new()
+            for i in 0..count {
+                if op_bbox(s, glyph_map, kept_glyphs, node.ops[i])? is .Some(rect) {
+                    boxes.push(inflate_rect(rect))
+                    box_ops.push(i.to_u32())
+                } else {
+                    unbounded.push(i.to_u32())
+                }
+            }
+            let index: Option<exact.BoxView> = .None
+            if boxes.len() != 0 { index = .Some(exact.BoxIndex.new(boxes.view_of()).keep(a)) }
+            plans.push(NodePlan { index, box_ops: a.keep(move box_ops), unbounded: a.keep(move unbounded) })
+        } else {
+            plans.push(NodePlan { index: .None, box_ops: a.zeroed<u32>(0), unbounded: a.zeroed<u32>(0) })
+        }
+    }
+    let hairlines = exact.HairlineCache.new(a)
+    let kept_stroke_map = IdMap.build(a, a.keep(move stroke_keys))
+    let kept_strokes = a.keep(move strokes)
+    let kept_meshes = a.keep(move meshes)
+    let kept_plans = a.keep(move plans)
+    Prepared {
+        hairlines
+        fill_shapes: kept_fills
+        stroke_map: kept_stroke_map
+        strokes: kept_strokes
+        glyph_map
+        glyphs: kept_glyphs
+        meshes: kept_meshes
+        plans: kept_plans
+    }
+}
+
+/// Las formas de las letras que se dibujan, en el orden de los elementos. La letra de reserva solo se carga si hace falta.
+priv fn prepare_glyphs(a: mem.Arena, s: scene.Scene, mut keys: Vec<u64>, mut glyphs: Vec<PreparedGlyph>) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let builtin: Option<font.Builtin> = .None
+    let seen: std.Set<u64> = std.Set.new()
+    for node in s.nodes {
+        for op in node.ops {
+            if op is .Glyphs { run, .. } {
+                let glyph_run = s.runs[run.index()]
+                for i in glyph_run.first.to_u64()..glyph_run.end.to_u64() {
+                    let glyph = s.glyphs[i].glyph
+                    let key = glyph.id.to_u64()
+                    if seen.contains(key) { continue }
+                    if builtin is .None { builtin = .Some(font.Builtin.load(a)?) }
+                    let .Some(f) = builtin else { fail .Invalid("sin letra de reserva") }
+                    let path = f.outline(glyph)?
+                    let bbox = path.bbox()
+                    let shape = exact.FillShape.new(path.segments()).keep(a)
+                    let _ = seen.insert(key)
+                    keys.push(key)
+                    glyphs.push(PreparedGlyph { shape, bbox })
+                }
+            }
+        }
+    }
+}
+
+@inline
+pub fn glyph_matrix(run_to_node: geom.Matrix, x: f32) -> geom.Matrix { geom.Matrix.translate(x.to_f64(), 0.0).then(run_to_node) }
+
+priv fn inflate_rect(rect: geom.Rect) -> geom.Rect {
+    let pad = 1e-9 * (1.0 + rect.x0().abs() + rect.y0().abs() + rect.x1().abs() + rect.y1().abs())
+    geom.Rect.new(rect.x0() - pad, rect.y0() - pad, rect.x1() + pad, rect.y1() + pad)
+}
+
+priv fn op_bbox(s: scene.Scene, glyph_map: IdMap, glyphs: [PreparedGlyph], op: scene.Op) -> Option<geom.Rect> fails { error.Error } {
+    match op {
+        .Fill { path, to_node, .. } => {
+            let .Some(data) = s.paths.get(path) else { fail .Invalid("trazado inexistente") }
+            let m = s.matrices[to_node.index()]
+            if data.bbox() is .Some(r) { .Some(r.transform_bbox(m)) } else { .None }
+        }
+        .Stroke { path, to_node, style, .. } => {
+            let .Some(data) = s.paths.get(path) else { fail .Invalid("trazado inexistente") }
+            let .Some(rect) = data.bbox() else { return .None }
+            let m = s.matrices[to_node.index()]
+            if style.index() >= s.strokes.len() { fail .Invalid("estilo de trazo inexistente") }
+            let stroke = s.strokes[style.index()]
+            if stroke.width == 0.0 { return .None }
+            // `f64::max` de Rust: un límite NaN deja el 2.
+            let margin = stroke.width.abs() * (geom.max(stroke.miter_limit.abs(), 2.0) + 1.0)
+            let expanded = geom.Rect.new(rect.x0() - margin, rect.y0() - margin, rect.x1() + margin, rect.y1() + margin)
+            .Some(expanded.transform_bbox(m))
+        }
+        .Shade { shading, to_node, .. } => {
+            let m = s.matrices[to_node.index()]
+            if shading.index() >= s.shadings.len() { fail .Invalid("sombreado inexistente") }
+            let shade = s.shadings[shading.index()]
+            let local: Option<geom.Rect> = shade.bbox
+            if local is .None {
+                if shade.kind is .LatticeMesh { vertices, .. } { local = vertices.bounds() }
+            }
+            if local is .Some(r) { .Some(r.transform_bbox(m)) } else { .None }
+        }
+        .Image { to_node, .. } => .Some(geom.Rect.new(0.0, 0.0, 1.0, 1.0).transform_bbox(s.matrices[to_node.index()]))
+        .Glyphs { run, .. } => {
+            let glyph_run = s.runs[run.index()]
+            let bbox: Option<geom.Rect> = .None
+            for i in glyph_run.first.to_u64()..glyph_run.end.to_u64() {
+                let item = s.glyphs[i]
+                let .Some(at) = glyph_map.get(item.glyph.id.to_u64()) else { fail .Invalid("glifo no preparado") }
+                if glyphs[at].bbox is .Some(rect) {
+                    let transformed = rect.transform_bbox(glyph_matrix(glyph_run.to_node, item.x))
+                    bbox = .Some(if bbox is .Some(current) { current.join(transformed) } else { transformed })
+                }
+            }
+            bbox
+        }
+        .Child { node, to_node, .. } => {
+            if node.index() >= s.nodes.len() { fail .Invalid("nodo hijo inexistente") }
+            let child = s.nodes[node.index()]
+            if child.bbox is .Some(r) { .Some(r.transform_bbox(s.matrices[to_node.index()])) } else { .None }
+        }
+    }
+}

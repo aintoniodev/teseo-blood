@@ -1,0 +1,175 @@
+/// Texto de una página con su posición, y búsqueda (ISO 32000, 9.10). Portado de `src/text/mod.rs`.
+///
+/// `page_text` recorre el contenido siguiendo solo el texto: no dibuja, no decodifica imágenes ni evalúa sombreados.
+/// Cada carácter sale con su caja en puntos, en el espacio de `view`: origen arriba a la izquierda, `y` hacia abajo, con
+/// `/Rotate` y `/UserUnit` aplicados. Para pasar a píxeles de una imagen de lado `side`, multiplica por
+/// `side / max(ancho, alto)`.
+///
+/// El orden es el del contenido; los espacios y saltos de línea que el PDF no escribe se deducen de las posiciones
+/// (`TextChar.synthetic`).
+///
+/// Los caracteres son `u32` (un valor escalar Unicode).
+///
+/// ```
+/// let shared = texto.Shared.new(a, pdffonts.Shared.open(a))   // una vez, en la arena del documento
+/// let page_arena = mem.Arena.open()
+/// defer page_arena.close()
+/// let page = tree.page(d, page_arena, 1)?
+/// let text = texto.page_text(page_arena, d, shared, page)?
+/// for found in texto.search(page_arena, text, "canon") {
+///     for r in found.rects { .. }
+/// }
+/// ```
+namespace texto
+
+/// Lo que dura lo que el proceso o el documento y comparten todas las páginas: lo que en Rust son estáticos. Es `Copy`
+/// y lo leen todos los hilos; su arena tiene que durar más que las páginas.
+@derive(Copy) pub struct Shared {
+    priv a: mem.Arena
+    /// Las de `pdffonts`, en un tramo de uno.
+    priv typefaces: mem.Held<pdffonts.Shared>
+    /// Los textos de las codificaciones de base, en un tramo de uno.
+    priv tables: mem.Held<Bases>
+    /// La fuente incluida, leída la primera vez que se pide.
+    priv sans: mem.Once<mem.Held<font.Builtin>>
+}
+
+pub fn Shared.new(a: mem.Arena, fonts: pdffonts.Shared) -> Shared from {} needs { mem.Mem } {
+    let tables = Bases.build(a)
+    Shared { a, typefaces: a.hold(a.one(fonts.clone())), tables: a.hold(a.one(tables.clone())), sans: a.once() }
+}
+
+priv fn load_sans(a: mem.Arena) -> mem.Held<font.Builtin> needs { mem.Mem } fails { error.Error } {
+    let sans = font.Builtin.load(a)?
+    a.hold(a.one(sans.clone()))
+}
+
+/// Las fuentes con que se creó.
+pub fn Shared.fonts(s: Shared) -> pdffonts.Shared from {} needs { mem.Mem } { s.typefaces.get()[0] }
+
+fn Shared.bases(s: Shared) -> Bases from {} needs { mem.Mem } { s.tables.get()[0] }
+
+fn Shared.builtin(s: Shared) -> font.Builtin from {} needs { mem.Mem } fails { error.Error } {
+    let held = s.sans.get_or(s.a, { => load_sans(s.a)? })?
+    held.get()[0]
+}
+
+/// Un carácter de la página.
+@derive(Copy, Eq) pub struct TextChar {
+    pub ch: u32
+    /// Caja en puntos; para texto girado, la que envuelve al glifo.
+    pub rect: geom.Rect
+    /// Espacio o salto de línea deducido de las posiciones, no escrito.
+    pub synthetic: bool
+}
+
+/// Texto de una página, en orden de lectura.
+@derive(Copy) pub struct PageText {
+    pub chars: [TextChar]
+    /// Tamaño de la página en puntos.
+    pub width: f64
+    pub height: f64
+}
+
+/// El texto sin las cajas; los saltos de línea salen como `\n`.
+pub fn PageText.text(t: PageText) -> str {
+    let out: str = ""
+    for c in t.chars { std.text.push_char(mut out, std.text.Char(c.ch)) }
+    out
+}
+
+/// Una coincidencia de `search`.
+@derive(Copy) pub struct Match {
+    /// Primer carácter y el siguiente al último, como índices de `chars`.
+    pub start: u64
+    pub end: u64
+    /// Una caja por línea cubierta.
+    pub rects: [geom.Rect]
+}
+
+/// Extrae el texto de `page` con la posición de cada carácter. El resultado queda en `a`, la arena de la página; lo que
+/// se use de paso va en arenas propias que se cierran al volver.
+pub fn page_text(a: mem.Arena, d: document.Document, shared: Shared, page: pages.PageInfo) -> PageText from {}
+    needs { pdffonts.Io } fails { error.Error }
+{
+    let (width, height) = view.page_size_pt(page)
+    let side: u32 = 1000
+    let max_pt = geom.max(width, height)
+    let scale = if max_pt > 0.0 { max_pt / side.to_f64() } else { 1.0 }
+    let window = view.View.new(page, side)
+    let to_page = window.page_to_pixel.then(geom.Matrix.scale(scale, scale))
+    let work = mem.Arena.open()
+    defer work.close()
+    let ctx = Ctx.open(d, work, shared)
+    defer ctx.close()
+    let walker = Walker.new(to_page, width, height)
+    walker.run_page(ctx, page)?
+    let chars = assemble(walker.glyphs.view_of(), walker.chars.view_of())
+    PageText { chars: a.keep(move chars), width, height }
+}
+
+priv fn bbox(a: geom.Point, b: geom.Point, c: geom.Point, d: geom.Point) -> geom.Rect {
+    geom.Rect.new(least(a.x, b.x, c.x, d.x), least(a.y, b.y, c.y, d.y), most(a.x, b.x, c.x, d.x), most(a.y, b.y, c.y, d.y))
+}
+
+/// Caja del tramo `t0..t1` del avance del glifo.
+priv fn slice_rect(g: Placed, t0: f64, t1: f64) -> geom.Rect {
+    let a = geom.Point.new(g.origin.x + (g.end.x - g.origin.x) * t0, g.origin.y + (g.end.y - g.origin.y) * t0)
+    let b = geom.Point.new(g.origin.x + (g.end.x - g.origin.x) * t1, g.origin.y + (g.end.y - g.origin.y) * t1)
+    bbox(a.add(g.bottom), a.add(g.top), b.add(g.bottom), b.add(g.top))
+}
+
+@derive(Copy) priv enum Gap {
+    None
+    Space
+    Line
+}
+
+/// Qué separa a `prev` de `next` según dónde cae el origen del segundo.
+priv fn gap(prev: Placed, next: Placed) -> Gap {
+    let (dx, dy) = (next.origin.x - prev.end.x, next.origin.y - prev.end.y)
+    let along = dx * prev.dir.x + dy * prev.dir.y
+    let across = -dx * prev.dir.y + dy * prev.dir.x
+    let em = geom.max(prev.em, 1e-6)
+    let same_direction = prev.dir.x * next.dir.x + prev.dir.y * next.dir.y > 0.9
+    if !same_direction || across.abs() > 0.6 * em || along < -em {
+        .Line
+    } else if along > 0.2 * em {
+        .Space
+    } else {
+        .None
+    }
+}
+
+priv fn assemble(glyphs: [Placed], chars: [u32]) -> Vec<TextChar> {
+    let out: Vec<TextChar> = Vec.with_capacity(glyphs.len() + glyphs.len() / 4)
+    let previous: u64 = 0
+    let started = false
+    for i in 0..glyphs.len() {
+        let g = glyphs[i]
+        if g.from == g.to { continue }
+        if started {
+            let prev = glyphs[previous]
+            let blank = out.len() > 0 && is_whitespace(out[out.len() - 1].ch) || is_whitespace(chars[g.from])
+            match gap(prev, g) {
+                .Line => out.push(TextChar { ch: '\n', rect: slice_rect(prev, 1.0, 1.0), synthetic: true })
+                .Space => {
+                    if !blank {
+                        let rect = bbox(prev.end.add(prev.bottom), prev.end.add(prev.top), g.origin.add(g.bottom),
+                            g.origin.add(g.top))
+                        out.push(TextChar { ch: ' ', rect, synthetic: true })
+                    }
+                }
+                .None => {}
+            }
+        }
+        let n = (g.to - g.from).to_f64()
+        for k in 0..g.to - g.from {
+            let rect = slice_rect(g, k.to_f64() / n, (k + 1).to_f64() / n)
+            out.push(TextChar { ch: chars[g.from + k], rect, synthetic: false })
+        }
+        previous = i
+        started = true
+    }
+    out
+}

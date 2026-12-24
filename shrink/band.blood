@@ -1,0 +1,597 @@
+/// Una banda: recorte vigente por subfila y acumulación de lo que ya no cambia (`src/render/fast/shrink/band.rs`).
+///
+/// Mientras la banda tiene un solo color, un intervalo por subfila y ningún recorte guardado, basta con dos vectores
+/// (`Simple`); con varios intervalos, con una lista plana (`Multi`). Cualquier otra cosa pasa a tramos de color por fila
+/// (`General`), y ya no vuelve.
+namespace shrink
+
+/// Alto de banda en píxeles.
+const BAND_ROWS: u64 = 16
+/// Tramos de color o de recorte guardados como mucho por banda.
+priv const MAX_PIECES: u64 = 2097152
+
+/// Color acumulado de cada píxel de la banda.
+struct Pixels {
+    sums: Vec<[f32; 4]>
+    width: u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn put(mut line: [[f32; 4]], x: u64, color: [f32; 3], len: f32) {
+    let sum = line[x]
+    line[x] = [sum[0] + color[0] * len, sum[1] + color[1] * len, sum[2] + color[2] * len, sum[3] + 0.0 * len]
+}
+
+/// Suma a la subfila `row` el color entre `a` y `b`, por su longitud.
+@inline
+fn Pixels.add(mut p: Pixels, row: u64, a: f32, b: f32, color: [f32; 3]) {
+    if b <= a { return }
+    let width = p.width
+    let start = (row / SUBROWS) * width
+    let line = p.sums.slice_mut(start, start + width)
+    let first = a.to_u64()
+    let last = std.num.min(b.to_u64(), width - 1)
+    if first >= last {
+        put(mut line, last, color, b - a)
+        return
+    }
+    put(mut line, first, color, (first + 1).to_f32() - a)
+    for x in first + 1..last { put(mut line, x, color, 1.0) }
+    put(mut line, last, color, b - last.to_f32())
+}
+
+priv fn Pixels.write(p: Pixels, mut out: [u8]) {
+    let scale: f32 = 255.0 / 4.0
+    let n = std.num.min(p.sums.len(), out.len() / 3)
+    for i in 0..n {
+        let sum = p.sums[i]
+        // `to_u8` trunca y satura, y un NaN da 0: lo mismo que `clamp` y `as u8`.
+        out[3 * i] = (sum[0] * scale + 0.5).to_u8()
+        out[3 * i + 1] = (sum[1] * scale + 0.5).to_u8()
+        out[3 * i + 2] = (sum[2] * scale + 0.5).to_u8()
+    }
+}
+
+/// Un intervalo por subfila (vacío si `lo >= hi`) y un color para todos.
+struct Simple {
+    lo: Vec<f32>
+    hi: Vec<f32>
+    next_lo: Vec<f32>
+    next_hi: Vec<f32>
+    color: [f32; 3]
+    // Caja de lo que queda vivo: columnas y subfilas.
+    left: f32
+    right: f32
+    first: u64
+    end: u64
+}
+
+priv fn Simple.new(count: u64, width: f32, paper: [f32; 3]) -> Simple {
+    Simple {
+        lo: std.Vec.filled(count, 0.0f32), hi: std.Vec.filled(count, width), next_lo: std.Vec.filled(count, 0.0f32), next_hi: std.Vec.filled(count, 0.0f32)
+        color: paper, left: 0.0, right: width, first: 0, end: count
+    }
+}
+
+@inline
+priv fn Simple.is_empty(s: Simple) -> bool { s.first >= s.end }
+
+/// Indica si la figura contiene todo lo vivo y no puede recortar nada.
+@inline
+priv fn Simple.covered_by(s: Simple, shape: Shape, top: u64) -> bool {
+    let y0 = sample_y(top, s.first)
+    let y1 = sample_y(top, s.end - 1)
+    contains(shape, s.left, s.right, y0, y1)
+}
+
+/// El bucle de `circle_bounds`, sin saltos, que se vectoriza.
+@overflow(wrap)
+priv fn circle_loop(lo: [f32], hi: [f32], mut next_lo: [f32], mut next_hi: [f32], from: u64, base: f32, cx: f32, r2: f32) {
+    let n = lo.len()
+    if hi.len() < n || next_lo.len() < n || next_hi.len() < n { return }
+    let step: f32 = 1.0 / 4.0
+    for i in 0..n {
+        let dy = base + (from + i).to_u32().to_f32() * step
+        let square = r2 - dy * dy
+        // Ni `lo` ni `hi` son NaN: con ellos como segundo valor, el NaN se descarta como en `max` y `min`.
+        let half = (if square > 0.0 { square } else { 0.0 }).sqrt()
+        let l = cx - half
+        let h = cx + half
+        let a = if l > lo[i] { l } else { lo[i] }
+        let b = if h < hi[i] { h } else { hi[i] }
+        next_lo[i] = a
+        next_hi[i] = if square > 0.0 { b } else { a }
+    }
+}
+
+/// Nuevos extremos con un círculo.
+priv fn Simple.circle_bounds(mut s: Simple, cx: f64, cy: f64, r: f64, top: u64) {
+    let x = cx.to_f32()
+    let r2 = (r * r).to_f32()
+    let base = (sample_y(top, 0) - cy).to_f32()
+    let from = s.first
+    let to = std.num.max(s.end, s.first)
+    circle_loop(s.lo.view_of()[from..to], s.hi.view_of()[from..to], mut s.next_lo.slice_mut(from, to), mut s.next_hi.slice_mut(from, to), from, base, x, r2)
+}
+
+/// Nuevos extremos a partir de intervalos ya calculados; falso si alguna subfila quedaría partida en varios trozos.
+priv fn Simple.span_bounds(mut s: Simple, spans: Spans) -> bool {
+    for i in s.first..s.end {
+        let lo = s.lo[i]
+        let hi = s.hi[i]
+        let found: u64 = 0
+        let a = lo
+        let b = lo
+        for piece in spans.row(i) {
+            if !(piece.b > lo && piece.a < hi) { continue }
+            found += 1
+            if found > 1 { return false }
+            a = max32(piece.a, lo)
+            b = min32(piece.b, hi)
+        }
+        s.next_lo[i] = a
+        s.next_hi[i] = b
+    }
+    true
+}
+
+/// Aplica los extremos nuevos y acumula lo que queda fuera.
+fn Simple.commit(mut s: Simple, mut pixels: Pixels) {
+    let left = std.f32.MAX
+    let right = -std.f32.MAX
+    let first = s.end
+    let end = s.first
+    // Sin ninguna viva, `first` queda detrás de `end`.
+    let from = s.first
+    let to = std.num.max(s.end, s.first)
+    let color = s.color
+    for i in from..to {
+        let lo = s.lo[i]
+        let hi = s.hi[i]
+        if lo >= hi { continue }
+        let a = s.next_lo[i]
+        let b = s.next_hi[i]
+        if a >= b {
+            pixels.add(i, lo, hi, color)
+            s.lo[i] = 0.0
+            s.hi[i] = 0.0
+            continue
+        }
+        if a > lo { pixels.add(i, lo, a, color) }
+        if b < hi { pixels.add(i, b, hi, color) }
+        s.lo[i] = a
+        s.hi[i] = b
+        left = min32(left, a)
+        right = max32(right, b)
+        first = std.num.min(first, i)
+        end = i + 1
+    }
+    s.left = left
+    s.right = right
+    s.first = first
+    s.end = end
+}
+
+/// Indica si un rectángulo o un círculo contiene la caja de columnas `left..right` y alturas `y0..y1`.
+@inline
+fn contains(shape: Shape, left: f32, right: f32, y0: f64, y1: f64) -> bool {
+    match shape {
+        .Rect { x0, y0: top, x1, y1: bottom } => x0 <= left && x1 >= right && top.to_f64() <= y0 && bottom.to_f64() > y1
+        .Circle { cx, cy, r } => {
+            let dx = geom.max((cx - left.to_f64()).abs(), (right.to_f64() - cx).abs())
+            let dy = geom.max((cy - y0).abs(), (y1 - cy).abs())
+            dx * dx + dy * dy < r * r
+        }
+        _ => false
+    }
+}
+
+/// Indica si un rectángulo no toca la caja viva.
+priv fn rect_misses(shape: Shape, live: LiveBox) -> bool {
+    let .Rect { x0, y0, x1, y1 } = shape else { return false }
+    x0 >= live.right || x1 <= live.left || y0 > live.bottom || y1 <= live.top
+}
+
+/// Tramo de color: empieza en `x` y llega hasta el siguiente.
+@derive(Copy) priv struct Stop { x: f32, color: [f32; 3] }
+
+priv struct Row {
+    clip: Vec<Span>
+    paint: Vec<Stop>
+}
+
+/// Un recorte guardado.
+priv struct Saved { mark: u32, clips: Vec<Vec<Span>> }
+
+struct General {
+    rows: Vec<Row>
+    saved: Vec<Saved>
+    scratch: Vec<Span>
+    removed: Vec<Span>
+}
+
+priv fn intersect(a: [Span], b: [Span], mut out: Vec<Span>) {
+    out.truncate(0)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let lo = max32(a[i].a, b[j].a)
+        let hi = min32(a[i].b, b[j].b)
+        if lo < hi { out.push(Span { a: lo, b: hi }) }
+        if a[i].b < b[j].b { i += 1 } else { j += 1 }
+    }
+}
+
+/// `a` menos `inner`, que está contenido en `a`.
+priv fn subtract(a: [Span], inner: [Span], mut out: Vec<Span>) {
+    out.truncate(0)
+    let j: u64 = 0
+    for piece in a {
+        let from = piece.a
+        while j < inner.len() && inner[j].a < piece.b {
+            if inner[j].a > from { out.push(Span { a: from, b: inner[j].a }) }
+            from = inner[j].b
+            j += 1
+        }
+        if from < piece.b { out.push(Span { a: from, b: piece.b }) }
+    }
+}
+
+/// Cuántos tramos empiezan antes de `x` (o en `x`, con `or_equal`).
+priv fn stops_before(paint: Vec<Stop>, x: f32, or_equal: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = paint.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let s = paint[mid].x
+        if s < x || (or_equal && s == x) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Posición del tramo que empieza en `x`, partiendo el que lo contiene.
+priv fn split_at(mut paint: Vec<Stop>, x: f32) -> u64 {
+    let i = stops_before(paint, x, false)
+    if i == paint.len() || paint[i].x != x {
+        let color = paint[i - 1].color
+        paint.push(Stop { x, color })
+        let j = paint.len() - 1
+        while j > i {
+            paint[j] = paint[j - 1]
+            j -= 1
+        }
+        paint[i] = Stop { x, color }
+    }
+    i
+}
+
+priv fn same_color(a: [f32; 3], b: [f32; 3]) -> bool { a[0] == b[0] && a[1] == b[1] && a[2] == b[2] }
+
+priv fn paint_over(mut paint: Vec<Stop>, a: f32, b: f32, color: [f32; 3], alpha: f32) {
+    let end_before = split_at(mut paint, b)
+    let count = paint.len()
+    let start = split_at(mut paint, a)
+    let end = end_before + (paint.len() - count)
+    if alpha >= 1.0 {
+        paint[start] = Stop { x: paint[start].x, color }
+        // `drain(start + 1..end)`.
+        if end > start + 1 {
+            let gap = end - (start + 1)
+            let n = paint.len()
+            for k in end..n { paint[k - gap] = paint[k] }
+            paint.truncate(n - gap)
+        }
+    } else {
+        for k in start..end {
+            let s = paint[k]
+            let c = s.color
+            paint[k] = Stop { x: s.x, color: [c[0] + (color[0] - c[0]) * alpha, c[1] + (color[1] - c[1]) * alpha, c[2] + (color[2] - c[2]) * alpha] }
+        }
+    }
+    // `dedup_by` de colores iguales seguidos.
+    let kept: u64 = 1
+    for k in 1..paint.len() {
+        if same_color(paint[k].color, paint[kept - 1].color) { continue }
+        paint[kept] = paint[k]
+        kept += 1
+    }
+    if kept < paint.len() { paint.truncate(kept) }
+}
+
+/// Acumula el color de la fila sobre los intervalos dados.
+priv fn flush(mut pixels: Pixels, row: u64, paint: Vec<Stop>, pieces: [Span]) {
+    for piece in pieces {
+        let i = stops_before(paint, piece.a, true) - 1
+        let from = piece.a
+        while from < piece.b {
+            let to = if i + 1 < paint.len() { min32(paint[i + 1].x, piece.b) } else { piece.b }
+            pixels.add(row, from, to, paint[i].color)
+            from = to
+            i += 1
+        }
+    }
+}
+
+priv fn assign(mut dst: Vec<Span>, src: [Span]) {
+    dst.truncate(0)
+    for s in src { dst.push(s) }
+}
+
+priv fn same_spans(a: [Span], b: [Span]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !(a[i].a == b[i].a && a[i].b == b[i].b) { return false } }
+    true
+}
+
+priv fn General.with_rows(move rows: Vec<Row>) -> General { General { rows, saved: [], scratch: [], removed: [] } }
+
+priv fn General.from_multi(multi: Multi, count: u64) -> General {
+    let rows: Vec<Row> = Vec.with_capacity(count)
+    for _ in 0..count { rows.push(Row { clip: [], paint: [Stop { x: 0.0, color: multi.color }] }) }
+    for i in 0..multi.len() {
+        let row = multi.live.row[i].to_u64()
+        rows[row].clip.push(Span { a: multi.live.lo[i], b: multi.live.hi[i] })
+    }
+    General.with_rows(move rows)
+}
+
+priv fn General.from_simple(simple: Simple) -> General {
+    let rows: Vec<Row> = Vec.with_capacity(simple.lo.len())
+    for i in 0..simple.lo.len() {
+        let lo = simple.lo[i]
+        let hi = simple.hi[i]
+        let clip: Vec<Span> = []
+        if lo < hi { clip.push(Span { a: lo, b: hi }) }
+        rows.push(Row { clip, paint: [Stop { x: 0.0, color: simple.color }] })
+    }
+    General.with_rows(move rows)
+}
+
+priv fn General.clip(mut g: General, shape: Spans, mut pixels: Pixels) {
+    let n = std.num.min(g.rows.len(), shape.len())
+    for i in 0..n {
+        if g.rows[i].clip.len() == 0 { continue }
+        intersect(g.rows[i].clip.view_of(), shape.row(i), mut g.scratch)
+        // Con un recorte guardado, lo que sale puede volver a pintarse.
+        if g.saved.len() == 0 {
+            subtract(g.rows[i].clip.view_of(), g.scratch.view_of(), mut g.removed)
+            flush(mut pixels, i, g.rows[i].paint, g.removed.view_of())
+        }
+        assign(mut g.rows[i].clip, g.scratch.view_of())
+    }
+}
+
+priv fn General.fill(mut g: General, shape: Spans, color: [f32; 3], alpha: f32) {
+    let n = std.num.min(g.rows.len(), shape.len())
+    for i in 0..n {
+        if g.rows[i].clip.len() == 0 { continue }
+        intersect(g.rows[i].clip.view_of(), shape.row(i), mut g.scratch)
+        // Sin recortes guardados, lo de fuera del recorte ya está acumulado: si el relleno cubre todo lo vivo, sobran
+        // los tramos.
+        if alpha >= 1.0 && g.saved.len() == 0 && same_spans(g.scratch.view_of(), g.rows[i].clip.view_of()) {
+            g.rows[i].paint.truncate(0)
+            g.rows[i].paint.push(Stop { x: 0.0, color })
+            continue
+        }
+        for k in 0..g.scratch.len() {
+            let piece = g.scratch[k]
+            paint_over(mut g.rows[i].paint, piece.a, piece.b, color, alpha)
+        }
+    }
+}
+
+priv fn General.save(mut g: General, mark: u32) {
+    let clips: Vec<Vec<Span>> = Vec.with_capacity(g.rows.len())
+    for i in 0..g.rows.len() {
+        let one: Vec<Span> = Vec.with_capacity(g.rows[i].clip.len())
+        for s in g.rows[i].clip { one.push(s) }
+        clips.push(move one)
+    }
+    g.saved.push(Saved { mark, clips })
+}
+
+priv fn General.restore(mut g: General, mark: u32) {
+    while g.saved.len() > 0 && g.saved[g.saved.len() - 1].mark != mark {
+        let _ = g.saved.try_pop()
+    }
+    if g.saved.len() == 0 { return }
+    let last = g.saved.len() - 1
+    let n = std.num.min(g.rows.len(), g.saved[last].clips.len())
+    for i in 0..n { assign(mut g.rows[i].clip, g.saved[last].clips[i].view_of()) }
+}
+
+priv fn General.pieces(g: General) -> u64 {
+    let total: u64 = 0
+    for i in 0..g.rows.len() { total += g.rows[i].paint.len() }
+    for i in 0..g.saved.len() {
+        for j in 0..g.saved[i].clips.len() { total += g.saved[i].clips[j].len() + 1 }
+    }
+    total
+}
+
+/// Lo que nunca salió del recorte más amplio toma su color.
+priv fn General.finish(g: General, mut pixels: Pixels) {
+    for i in 0..g.rows.len() {
+        if g.saved.len() > 0 { flush(mut pixels, i, g.rows[i].paint, g.saved[0].clips[i].view_of()) }
+        else { flush(mut pixels, i, g.rows[i].paint, g.rows[i].clip.view_of()) }
+    }
+}
+
+/// Lo que ven los hilos de un programa.
+@derive(Copy) struct Drawing {
+    paths: scene.PathStore
+    steps: [Step]
+    shapes: [Shape]
+    edges: [Edge]
+}
+
+struct Band {
+    area: raster.Region
+    pixels: Pixels
+    /// Altura de cada subfila de la banda.
+    ys: [f32; 64]
+    simple: Simple
+    /// Si `multi` manda; antes de la primera subfila partida no se usa.
+    split: bool
+    multi: Multi
+    /// Si `general` manda.
+    rowwise: bool
+    general: General
+    spans: Spans
+    work: Scratch
+}
+
+/// Pasa a tramos de color por fila desde donde estuviera.
+priv fn Band.widen(mut b: Band) {
+    if b.rowwise { return }
+    b.general = if b.split { General.from_multi(b.multi, b.simple.lo.len()) } else { General.from_simple(b.simple) }
+    b.rowwise = true
+}
+
+priv fn Band.compute(mut b: Band, d: Drawing, shape: Shape) needs { libm.Libm } {
+    b.spans.compute(d.paths, d.edges, shape, b.area)
+}
+
+@inline
+priv fn Band.clip(mut b: Band, d: Drawing, shape: Shape) needs { libm.Libm } {
+    if !b.rowwise {
+        let done = if b.split { b.clip_multi(d, shape) } else { b.clip_simple(d, shape) }
+        if done { return }
+    }
+    b.compute(d, shape)
+    b.widen()
+    b.general.clip(b.spans, mut b.pixels)
+}
+
+/// Recorte sobre un intervalo por subfila; falso si hay que ir por filas.
+@inline
+priv fn Band.clip_simple(mut b: Band, d: Drawing, shape: Shape) -> bool needs { libm.Libm } {
+    let top = b.area.y0.to_u64()
+    if b.simple.is_empty() || b.simple.covered_by(shape, top) { return true }
+    match shape {
+        .Circle { cx, cy, r } => {
+            b.simple.circle_bounds(cx, cy, r, top)
+            b.simple.commit(mut b.pixels)
+            return true
+        }
+        .Polygon(polygon) => {
+            if b.simple.polygon_clip(polygon, d.edges, b.ys, mut b.work, mut b.pixels) { return true }
+        }
+        _ => {}
+    }
+    b.compute(d, shape)
+    if b.simple.span_bounds(b.spans) {
+        b.simple.commit(mut b.pixels)
+        return true
+    }
+    b.multi = Multi.from_simple(b.simple, b.ys)
+    b.multi.clip_rows(b.spans, mut b.work, mut b.pixels)
+    b.split = true
+    true
+}
+
+/// Recorte sobre la lista de tramos, que ya no vuelve a filas completas.
+priv fn Band.clip_multi(mut b: Band, d: Drawing, shape: Shape) -> bool needs { libm.Libm } {
+    if b.multi.live_box() is .Some(live) {
+        if contains(shape, live.left, live.right, live.top.to_f64(), live.bottom.to_f64()) { return true }
+    }
+    if !b.multi.clip(shape, d.edges, mut b.work, mut b.pixels) {
+        b.spans.compute(d.paths, d.edges, shape, b.area)
+        b.multi.clip_rows(b.spans, mut b.work, mut b.pixels)
+    }
+    true
+}
+
+/// Relleno sobre una banda de un solo color: verdadero si se resuelve sin pasar a tramos, porque lo cubre todo o no toca
+/// nada vivo.
+priv fn Band.fill_uniform(mut b: Band, d: Drawing, shape: Shape, color: [f32; 3], alpha: f32) -> bool {
+    let top = b.area.y0.to_u64()
+    // El caso de casi todos los rellenos, sin preparar la caja.
+    if !b.split {
+        if b.simple.is_empty() { return true }
+        if alpha >= 1.0 && b.simple.covered_by(shape, top) {
+            b.simple.color = color
+            return true
+        }
+    }
+    let live = if b.split {
+        let .Some(live) = b.multi.live_box() else { return true }
+        live
+    } else {
+        if b.simple.is_empty() { return true }
+        b.simple.live_box(b.ys)
+    }
+    let covers = false
+    match shape {
+        .Polygon(polygon) => {
+            let relation = b.work.relate(polygon, d.edges, live)
+            if relation == .Misses { return true }
+            covers = relation == .Covers
+        }
+        _ => {
+            if rect_misses(shape, live) { return true }
+            covers = if b.split { contains(shape, live.left, live.right, live.top.to_f64(), live.bottom.to_f64()) }
+                else { b.simple.covered_by(shape, top) }
+        }
+    }
+    if !covers || alpha < 1.0 { return false }
+    if b.split { b.multi.color = color } else { b.simple.color = color }
+    true
+}
+
+@inline
+priv fn Band.fill(mut b: Band, d: Drawing, shape: Shape, color: [f32; 3], alpha: f32) needs { libm.Libm } {
+    if !b.rowwise && b.fill_uniform(d, shape, color, alpha) { return }
+    b.compute(d, shape)
+    b.widen()
+    b.general.fill(b.spans, color, alpha)
+}
+
+/// Tramos guardados, para el tope de memoria.
+priv fn Band.pieces(b: Band) -> u64 { if b.rowwise { b.general.pieces() } else if b.split { b.multi.len() } else { 0 } }
+
+priv fn Band.finish(mut b: Band, mut out: [u8]) {
+    if b.rowwise {
+        b.general.finish(mut b.pixels)
+    } else if b.split {
+        for i in 0..b.multi.len() {
+            b.pixels.add(b.multi.live.row[i].to_u64(), b.multi.live.lo[i], b.multi.live.hi[i], b.multi.color)
+        }
+    } else {
+        for i in 0..b.simple.lo.len() { b.pixels.add(i, b.simple.lo[i], b.simple.hi[i], b.simple.color) }
+    }
+    b.pixels.write(mut out)
+}
+
+/// Dibuja la banda que empieza en la fila `top` en `out`; falso si se pasa de memoria.
+fn draw(d: Drawing, top: u64, width: u64, mut out: [u8], paper: [f32; 3]) -> bool needs { libm.Libm } {
+    let rows = std.num.min(out.len() / (width * 3), BAND_ROWS)
+    let count = rows * SUBROWS
+    let ys: [f32; 64] = [0.0; 64]
+    for i in 0..64u64 { ys[i] = sample_y(top, i).to_f32() }
+    let band = Band {
+        area: raster.Region { x0: 0, y0: top.to_i32(), x1: width.to_i32(), y1: (top + rows).to_i32() }
+        pixels: Pixels { sums: std.Vec.filled(width * rows, [0.0f32; 4]), width }
+        ys
+        simple: Simple.new(count, width.to_f32(), paper)
+        split: false, multi: Multi.empty(), rowwise: false, general: General { rows: [], saved: [], scratch: [], removed: [] }
+        spans: Spans.new(), work: Scratch.new()
+    }
+    for index in 0..d.steps.len() {
+        match d.steps[index] {
+            .Save(mark) => {
+                band.widen()
+                band.general.save(mark)
+            }
+            .Restore(mark) => {
+                band.widen()
+                band.general.restore(mark)
+            }
+            .Clip(shape) => band.clip(d, d.shapes[shape.to_u64()])
+            .Fill { shape, color, alpha } => band.fill(d, d.shapes[shape.to_u64()], color, alpha)
+        }
+        if index % 1024 == 0 && band.pieces() > MAX_PIECES { return false }
+    }
+    band.finish(mut out)
+    true
+}

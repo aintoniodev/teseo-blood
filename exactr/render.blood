@@ -1,0 +1,199 @@
+/// Modo exacto: evalúa la página punto a punto sin aceleraciones.
+///
+/// Las filas se reparten en un `par.Pool`. La raíz tiene que dar lo de este ejemplo:
+///
+///     provide { std.Unsafe } { provide {
+///         mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, exactr.Jobs
+///     } {
+///         let pool = par.Pool.open()
+///         let image = exactr.render(pool, inflate.Flate.none(), scene, view, surface.Options.exact(4, 0))
+///         pool.close()
+///     } }
+namespace exactr
+
+/// El trabajo que reparte el renderizador.
+pub shareable extern service Jobs {
+    @c_symbol("exactr_rows") fn rows() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("exactr_pixels") fn pixels() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Lo que necesita `render`.
+pub bundle Render = { par.Par, mem.Sys, libm.Libm, Jobs, inflate.Io, filters.PredictorJobs }
+
+pub const MAX_DEPTH: u64 = 300
+priv const DEVICE_BYTE_SCALE: f64 = 255.0
+
+/// Lo que no cambia mientras se dibuja: lo leen todos los hilos.
+@derive(Copy) pub struct Ctx {
+    pub scene: scene.Scene
+    pub prepared: Prepared
+    pub a: mem.Arena
+    pub occlusion: bool
+    pub tiling_choice: Option<bool>
+    pub page_to_pixel: geom.Matrix
+}
+
+/// Dibuja la escena en modo exacto. `fl` infla las imágenes que siguen comprimidas.
+pub fn render(pool: par.Pool, fl: inflate.Flate, s: scene.Scene, view: surface.View, options: surface.Options) -> surface.Image
+    needs { Render } fails { error.Error }
+{
+    render_internal(pool, fl, s, view, options, true, .None)?
+}
+
+/// `render` eligiendo si se ocultan los elementos tapados y el recorrido de los mosaicos; para las pruebas.
+pub fn render_internal(
+    pool: par.Pool, fl: inflate.Flate, s: scene.Scene, view: surface.View, options: surface.Options, occlusion: bool, tiling_choice: Option<bool>,
+) -> surface.Image needs { Render } fails { error.Error } {
+    let (samples, seed) = match options.mode {
+        .Exact { samples, seed } => (samples, seed)
+        .Fast => fail .Invalid("render::exact necesita Mode::Exact")
+    }
+    if samples == 0 { fail .Invalid("el número de muestras debe ser mayor que cero") }
+    s.validate()?
+    if view.width == 0 || view.height == 0 { return surface.Image.new(view.width, view.height, Vec.new())? }
+    let width = view.width.to_u64()
+    let height = view.height.to_u64()
+    let total = width * height * 3
+    let .Some(page_to_pixel_inv) = view.page_to_pixel.invert() else {
+        return surface.Image.new(view.width, view.height, std.Vec.filled(total, 255u8))?
+    }
+    // La escena preparada vive en su propia arena.
+    let a = mem.Arena.open()
+    defer a.close()
+    let materialized = materialize_exact(a, fl, s)?
+    let prepared = prepare(a, materialized)?
+    let c = Ctx { scene: materialized, prepared, a, occlusion, tiling_choice, page_to_pixel: view.page_to_pixel }
+
+    let rgb: Vec<u8> = std.Vec.filled(total, 0u8)
+    let workers = std.num.min(std.num.max(pool.threads(), 1), height)
+    let job = Job {
+        c
+        page_to_pixel_inv
+        width
+        height
+        samples
+        seed
+        out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of()))
+        next: a.zeroed<Atomic<u64>>(1)
+        first_failed: a.zeroed<Atomic<u64>>(1)
+    }
+    job.first_failed[0].store(std.u64.MAX, .Relaxed)
+    // En hilos del pool, también con uno solo: tienen la pila grande que piden 300 niveles.
+    pool.run(workers, Jobs.rows(), job)
+    let failed = job.first_failed[0].load(.Relaxed)
+    if failed != std.u64.MAX {
+        // Un error no se puede pasar entre hilos (su texto no es `Copy`): se vuelve a dibujar aquí la primera fila que
+        // falló, que da el mismo.
+        let w = Worker.new(a, 0)
+        let sums: Vec<f64> = std.Vec.filled(width * 3, 0.0)
+        let t_values: Vec<f64> = std.Vec.filled(width, 0.0)
+        render_row(job, mut w, failed, mut sums, mut t_values)?
+        assert false
+    }
+    surface.Image.new(view.width, view.height, move rgb)?
+}
+
+@derive(Copy) priv struct Job {
+    c: Ctx
+    page_to_pixel_inv: geom.Matrix
+    width: u64
+    height: u64
+    samples: u32
+    seed: u32
+    out: std.ffi.MutPtr<u8>
+    next: [Atomic<u64>]
+    first_failed: [Atomic<u64>]
+}
+
+@c_fn("exactr_rows") pub fn exactr_rows(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm } {
+        let t = par.Task.of(arg)
+        let job = t.context<Job>()
+        render_rows(job, t.index)
+    } }
+    1
+}
+
+/// Toma filas hasta que no quedan. Las que van detrás de una que ya falló no se calculan.
+priv fn render_rows(job: Job, worker_index: u64) needs { mem.Mem, libm.Libm } {
+    let w = Worker.new(job.c.a, worker_index)
+    let sums: Vec<f64> = std.Vec.filled(job.width * 3, 0.0)
+    let t_values: Vec<f64> = std.Vec.filled(job.width, 0.0)
+    loop {
+        let row = job.next[0].fetch_add(1, .Relaxed)
+        if row >= job.height { break }
+        if row > job.first_failed[0].load(.Relaxed) { continue }
+        try {
+            render_row(job, mut w, row, mut sums, mut t_values)?
+        } catch { _ => lower(job.first_failed, row) }
+    }
+}
+
+priv fn lower(first: [Atomic<u64>], row: u64) {
+    let seen = first[0].load(.Relaxed)
+    while row < seen {
+        let (now, done) = first[0].compare_exchange(seen, row, .Relaxed, .Relaxed)
+        if done { return }
+        seen = now
+    }
+}
+
+priv fn render_row(job: Job, mut w: Worker, row: u64, mut sums: Vec<f64>, mut t_values: Vec<f64>) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let width = job.width
+    let samples = job.samples
+    let seed = job.seed
+    for i in 0..width * 3 { sums[i] = 0.0 }
+    for sample in 0..samples {
+        let y = 0.0
+        if samples == 1 {
+            y = row.to_f64() + 0.5
+            for col in 0..width { t_values[col] = col.to_f64() + 0.5 }
+        } else {
+            let n = samples.to_f64()
+            let s = sample.to_f64()
+            let ry = hash_unit(hash_ry(row.to_u32(), seed))
+            y = row.to_f64() + frac((s + 0.5) / n + ry)
+            let radical = sample.reverse_bits().to_f64() / 4294967296.0
+            for col in 0..width {
+                let rx = hash_unit(hash_rx(row.to_u32(), col.to_u32(), seed))
+                t_values[col] = col.to_f64() + frac(radical + rx)
+            }
+        }
+        let pixel_run = exact.Run { origin: geom.Point.new(0.0, y), dir: geom.Point.new(1.0, 0.0), t: t_values.view_of() }
+        let page_run = pixel_run.transform(job.page_to_pixel_inv)
+        job.c.render_root(mut w, page_run, mut sums)?
+    }
+    let n = samples.to_f64()
+    let base = row * width * 3
+    for i in 0..width * 3 {
+        let rounded = (sums[i] / n).round()
+        let byte: u8 = if rounded >= 255.0 { 255 } else if rounded > 0.0 { rounded.to_u64().to_u8() } else { 0 }
+        // Cada fila tiene sus propios bytes y la toma un solo hilo.
+        job.out.write_at(base + i, byte)
+    }
+}
+
+@inline priv fn frac(x: f64) -> f64 { x - x.floor() }
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+@inline priv fn hash_unit(h: u64) -> f64 { (h >> 11).to_f64() * (1.0 / 9007199254740992.0) }
+
+@overflow(wrap)
+priv fn hash_ry(row: u32, seed: u32) -> u64 {
+    let key = seed.to_u64() * 0x9E3779B97F4A7C15 + row.to_u64() * 0xD1B54A32D192ED03 + 0x243F6A8885A308D3
+    mix64(key)
+}
+
+@overflow(wrap)
+priv fn hash_rx(row: u32, col: u32, seed: u32) -> u64 {
+    let key = seed.to_u64() * 0x9E3779B97F4A7C15 + row.to_u64() * 0xD1B54A32D192ED03 + col.to_u64() * 0x94D049BB133111EB
+        + 0xB7E151628AED2A6B
+    mix64(key)
+}

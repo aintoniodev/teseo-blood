@@ -1,0 +1,604 @@
+/// De los diccionarios de fuente del PDF a `PdfFont`. Portado de `src/fonts/load.rs`.
+///
+/// ```
+/// let loader = pdffonts.Loader.new(a, doc, shared)
+/// defer loader.release()
+/// let font = if loader.load(dict, subtype)? is .Some(f) { f } else { loader.substitute(dict)? }
+/// ```
+namespace pdffonts
+
+priv const MAX_PROGRAM_BYTES: u64 = 67108864
+priv const MAX_CID_METRICS: u64 = 131072
+/// Marca de fuente simbólica en `FontDescriptor /Flags`.
+priv const SYMBOLIC_FLAG: i64 = 4
+/// Los programas y CMap mayores se prueban antes en una arena aparte: si fallan, no ocupan la de las fuentes.
+priv const PROBE_BYTES: u64 = 262144
+
+/// Quien tiene las fuentes: dónde se guardan, de qué documento salen y cuántas plazas de fuente sustituida ha ocupado.
+/// `release` hace de `Drop` de todas a la vez: se llama cuando ya nadie va a usar las fuentes que cargó. Es `Copy`: las
+/// copias comparten la cuenta.
+@derive(Copy) pub struct Loader {
+    priv a: mem.Arena
+    priv held: mem.Held<document.Document>
+    priv shared: [Shared]
+    priv taken: [Atomic<u64>]
+}
+
+pub fn Loader.new(a: mem.Arena, d: document.Document, shared: Shared) -> Loader from {} needs { mem.Mem } {
+    Loader { a, held: a.hold(a.one(d.clone())), shared: a.one(shared.clone()), taken: a.zeroed(1) }
+}
+
+fn Loader.d(l: Loader) -> document.Document from {} needs { mem.Mem } { l.held.get()[0] }
+
+priv fn invalid_font(what: str) -> error.Error { .Invalid(what.clone()) }
+
+/// Carga una fuente Type 0, Type 3 o simple con programa embebido. `.None` deja la fuente al camino de las no
+/// embebidas (`substitute`).
+pub fn Loader.load(l: Loader, dict: syntax.Dict, subtype: [u8]) -> Option<PdfFont> from {} needs { pdffonts.Io }
+    fails { error.Error }
+{
+    if subtype == b"Type0" {
+        let kind = l.load_composite(dict)?
+        return .Some(PdfFont.new(l.a, l.shared, kind, dict))
+    }
+    if subtype == b"Type3" {
+        let type3: [Type3Font] = l.a.one(l.load_type3(dict)?)
+        return .Some(PdfFont.new(l.a, l.shared, .Type3(type3), dict))
+    }
+    if !(subtype == b"TrueType" || subtype == b"Type1" || subtype == b"MMType1") { return .None }
+    let descriptor = l.descriptor(dict)?
+    // Un programa dañado es como si faltara.
+    let loaded = try l.load_program(descriptor)
+    let .Ok(.Some(program)) = loaded else { return .None }
+    let kind = l.load_simple(dict, descriptor, program, subtype == b"TrueType")?
+    .Some(PdfFont.new(l.a, l.shared, kind, dict))
+}
+
+fn Loader.get(l: Loader, dict: syntax.Dict, key: [u8]) -> Option<syntax.Obj> from {} needs { document.Io }
+    fails { error.Error }
+{
+    values.get_optional(l.d(), l.a, dict, key)?
+}
+
+fn Loader.dict_at(l: Loader, dict: syntax.Dict, key: [u8]) -> Option<syntax.Dict> from {} needs { document.Io }
+    fails { error.Error }
+{
+    let .Some(value) = l.get(dict, key)? else { return .None }
+    let .Dict(found) = value else { fail invalid_font("se esperaba un diccionario en la fuente") }
+    .Some(found)
+}
+
+priv fn no_entries(a: mem.Arena) -> syntax.Dict from {} needs { mem.Mem } {
+    syntax.Dict { entries: a.keep(Vec<syntax.Entry>.new()) }
+}
+
+fn Loader.descriptor(l: Loader, dict: syntax.Dict) -> syntax.Dict from {} needs { document.Io } fails { error.Error } {
+    if l.dict_at(dict, b"FontDescriptor")? is .Some(found) { return found }
+    no_entries(l.a)
+}
+
+fn Loader.number_at(l: Loader, dict: syntax.Dict, key: [u8], default: f64) -> f64 needs { document.Io }
+    fails { error.Error }
+{
+    let .Some(value) = l.get(dict, key)? else { return default }
+    values.as_number(value, "métrica de fuente")?
+}
+
+fn Loader.stream_bytes(l: Loader, obj: syntax.Obj) -> Vec<u8> needs { document.Io } fails { error.Error } {
+    let .Some(stream) = obj.as_stream() else { fail invalid_font("se esperaba un flujo en la fuente") }
+    let data = l.d().stream_data_capped(l.a, stream, filters.Cap.truncated(MAX_PROGRAM_BYTES + 1))?
+    if data.len() > MAX_PROGRAM_BYTES { fail invalid_font("flujo de fuente demasiado grande") }
+    data
+}
+
+/// El formato lo dicen los bytes, no la clave con que se declaran. `data` tiene que vivir tanto como la arena
+/// (`a.keep(move program)`).
+pub fn parse_program(a: mem.Arena, data: [u8]) -> Program from {} needs { mem.Mem } fails { error.Error } {
+    let data = a.hold(data).get()
+    let magic: [u8] = if data.len() >= 4 { data[0..4] } else { b"" }
+    if magic == b"OTTO" || magic == b"ttcf" || magic == b"true" || magic == b"\x00\x01\x00\x00" {
+        let sfnt = font.Sfnt.parse(data)?
+        let cff: [u8] = match sfnt.table(b"CFF ") {
+            .Some(table) => table
+            .None => return .TrueType(a.one(font.TrueTypeFont.parse(a, data)?))
+        }
+        let cmaps = match sfnt.table(b"cmap") {
+            .Some(table) => font.Cmaps.parse(a, table)
+            .None => font.Cmaps.empty()
+        }
+        let parsed = font.CffFont.parse(a, a.hold(cff).get())?
+        return .Cff(a.one(CffProgram { font: parsed, cmaps }))
+    }
+    if magic.len() == 4 && magic[0] == 1 && magic[1] == 0 {
+        let parsed = font.CffFont.parse(a, data)?
+        return .Cff(a.one(CffProgram { font: parsed, cmaps: font.Cmaps.empty() }))
+    }
+    .Type1(a.one(font.Type1Font.parse(a, data)?))
+}
+
+priv fn probe_program(data: [u8]) needs { mem.Mem } fails { error.Error } {
+    let scratch = mem.Arena.open()
+    defer scratch.close()
+    let _ = parse_program(scratch, scratch.dup(data))?
+}
+
+priv fn program_from(a: mem.Arena, move data: Vec<u8>) -> Program from {} needs { mem.Mem } fails { error.Error } {
+    if data.len() > PROBE_BYTES { probe_program(data.view_of())? }
+    parse_program(a, a.keep(move data))?
+}
+
+fn Loader.program_at(l: Loader, obj: syntax.Obj) -> Program from {} needs { document.Io } fails { error.Error } {
+    program_from(l.a, l.stream_bytes(obj)?)?
+}
+
+fn Loader.load_program(l: Loader, descriptor: syntax.Dict) -> Option<Program> from {} needs { document.Io }
+    fails { error.Error }
+{
+    if l.get(descriptor, b"FontFile")? is .Some(obj) { return .Some(l.program_at(obj)?) }
+    if l.get(descriptor, b"FontFile2")? is .Some(obj) { return .Some(l.program_at(obj)?) }
+    if l.get(descriptor, b"FontFile3")? is .Some(obj) { return .Some(l.program_at(obj)?) }
+    .None
+}
+
+/// Un nombre que no existe (`/NULL`) es como no dar codificación; la experta existe y no está.
+priv fn base_encoding(name: [u8]) -> Option<font.BaseEncoding> fails { error.Error } {
+    if name == b"MacExpertEncoding" { fail .Unsupported("Encoding /MacExpertEncoding") }
+    font.BaseEncoding.from_name(name)
+}
+
+/// `/Encoding` de una fuente simple o Type 3.
+fn Loader.load_encoding(l: Loader, dict: syntax.Dict) -> font.Encoding from {} needs { document.Io } fails { error.Error } {
+    let present = false
+    let base: Option<font.BaseEncoding> = .None
+    let differences: Vec<font.Difference> = Vec.new()
+    if l.get(dict, b"Encoding")? is .Some(value) {
+        present = true
+        match value {
+            .Name(name) => {
+                base = base_encoding(name)?
+                present = base is .Some(_)
+            }
+            .Dict(d) => {
+                if l.get(d, b"BaseEncoding")? is .Some(.Name(name)) { base = base_encoding(name)? }
+                if l.get(d, b"Differences")? is .Some(list) { l.differences(list, mut differences)? }
+            }
+            _ => fail invalid_font("Encoding no es nombre ni diccionario")
+        }
+    }
+    font.Encoding { present, base, differences: l.a.keep(move differences) }
+}
+
+fn Loader.differences(l: Loader, list: syntax.Obj, mut out: Vec<font.Difference>) needs { document.Io }
+    fails { error.Error }
+{
+    let .Some(items) = list.as_array() else { fail invalid_font("Differences no es array") }
+    if items.len() > 4096 { fail invalid_font("Differences demasiado largo") }
+    let code: i64 = 0
+    for item in items {
+        let value = l.d().deref(l.a, item)?
+        match value {
+            .Name(name) => {
+                if code >= 0 && code <= 255 { out.push(font.Difference { code: code.to_u8(), name: l.a.hold(name).get() }) }
+                if code < std.i64.MAX { code += 1 }
+            }
+            other => code = values.as_integer(other, "Differences")?
+        }
+    }
+}
+
+/// `FirstChar` y `Widths`, si la fuente las trae.
+priv struct Widths { present: bool, first: i64, list: Vec<f64> }
+
+fn Loader.load_widths(l: Loader, dict: syntax.Dict) -> Widths needs { document.Io } fails { error.Error } {
+    let .Some(list) = l.get(dict, b"Widths")? else { return Widths { present: false, first: 0, list: Vec.new() } }
+    let widths = values.parse_number_array(l.d(), l.a, list, "Widths")?
+    let first: i64 = 0
+    if l.get(dict, b"FirstChar")? is .Some(v) { first = values.as_integer(v, "FirstChar")? }
+    Widths { present: true, first, list: move widths }
+}
+
+priv fn width_of(w: Widths, code: u8) -> Option<f64> {
+    // `checked_sub`: un `FirstChar` enorme no da la vuelta.
+    let c = code.to_i64()
+    if w.first < c - std.i64.MAX { return .None }
+    let index = c - w.first
+    if index < 0 || index.to_u64() >= w.list.len() { return .None }
+    .Some(w.list[index.to_u64()])
+}
+
+/// Lo que dice el PDF sobre cómo pasar de códigos a glifos.
+@derive(Copy) priv struct Selector { encoding: font.Encoding, symbolic: bool, truetype: bool }
+
+priv fn Selector.gid(s: Selector, a: mem.Arena, program: Program, code: u8) -> Option<u64> needs { mem.Mem } {
+    match program {
+        .Type1(f) => {
+            let name: [u8] = match s.encoding.name(a, code) {
+                .Some(n) => n
+                .None => match f[0].name_for_code(code) {
+                    .Some(n) => a.hold(n).get()
+                    .None => return .None
+                }
+            }
+            f[0].gid_for_name(name)
+        }
+        .Cff(f) => {
+            let by_name = match s.encoding.name(a, code) {
+                .Some(name) => f[0].font.gid_for_name(name)
+                .None => f[0].font.gid_for_code(code)
+            }
+            if by_name is .Some(g) { return .Some(g) }
+            s.truetype_gid(a, f[0].cmaps, .None, code)
+        }
+        // Las sustituidas traen ya su propia tabla.
+        .Substitute(_) | .Fallback(_) => .None
+        .TrueType(f) => {
+            if s.truetype_gid(a, f[0].cmaps, .Some(f[0].post_names), code) is .Some(g) { return .Some(g) }
+            // Sin ninguna `cmap`, el código es el glifo. Una que va por código y no lo tiene pide el `.notdef` de la
+            // fuente.
+            let cmaps = f[0].cmaps
+            if cmaps.unicode is .None && cmaps.symbol is .None && cmaps.mac is .None { return .Some(code.to_u64()) }
+            if s.symbolic || !s.encoding.present { return .Some(0) }
+            .None
+        }
+    }
+}
+
+priv fn mapped(map: Option<font.Cmap>, code: u32) -> Option<u16> {
+    let .Some(m) = map else { return .None }
+    m.get(code)
+}
+
+priv fn Selector.by_name(s: Selector, a: mem.Arena, cmaps: font.Cmaps, post: Option<font.PostNames>, code: u8) -> Option<u16>
+    needs { mem.Mem }
+{
+    let .Some(name) = s.encoding.name(a, code) else { return .None }
+    try { std.bytes.validate_utf8(name)? } catch { _ => return .None }
+    if font.name_to_unicode(name) is .Some(u) {
+        if mapped(cmaps.unicode, u) is .Some(g) { return .Some(g) }
+    }
+    if font.mac_roman_code(name) is .Some(c) {
+        if mapped(cmaps.mac, c.to_u32()) is .Some(g) { return .Some(g) }
+    }
+    let .Some(names) = post else { return .None }
+    names.get(name)
+}
+
+priv fn by_code(cmaps: font.Cmaps, code: u8) -> Option<u16> {
+    let c = code.to_u32()
+    if cmaps.symbol is .Some(map) {
+        if map.get(c) is .Some(g) { return .Some(g) }
+        if map.get(0xf000 + c) is .Some(g) { return .Some(g) }
+        if map.get(0xf100 + c) is .Some(g) { return .Some(g) }
+        if map.get(0xf200 + c) is .Some(g) { return .Some(g) }
+    }
+    if mapped(cmaps.mac, c) is .Some(g) { return .Some(g) }
+    mapped(cmaps.unicode, c)
+}
+
+/// ISO 32000, 9.6.6.4.
+priv fn Selector.truetype_gid(s: Selector, a: mem.Arena, cmaps: font.Cmaps, post: Option<font.PostNames>, code: u8)
+    -> Option<u64> needs { mem.Mem }
+{
+    let found: Option<u16> = if s.truetype && (s.symbolic || !s.encoding.present) {
+        if by_code(cmaps, code) is .Some(g) { .Some(g) } else { s.by_name(a, cmaps, post, code) }
+    } else {
+        if s.by_name(a, cmaps, post, code) is .Some(g) { .Some(g) } else { by_code(cmaps, code) }
+    }
+    let .Some(g) = found else { return .None }
+    .Some(g.to_u64())
+}
+
+priv fn is_whitespace(u: u32) -> bool {
+    u >= 9 && u <= 13 || u == 32 || u == 0x85 || u == 0xa0 || u == 0x1680 || u >= 0x2000 && u <= 0x200a || u == 0x2028
+        || u == 0x2029 || u == 0x202f || u == 0x205f || u == 0x3000
+}
+
+priv fn space_text(a: mem.Arena, data: [u8]) -> bool needs { mem.Mem } {
+    let map = font.ToUnicode.parse(a, data)
+    let .Some(text) = map.get(32) else { return false }
+    let any = false
+    for u in text.chars() {
+        if !is_whitespace(u) { return false }
+        any = true
+    }
+    any
+}
+
+priv fn scratch_space_text(data: [u8]) -> bool needs { mem.Mem } {
+    let scratch = mem.Arena.open()
+    defer scratch.close()
+    space_text(scratch, data)
+}
+
+/// Si el PDF dice que el código 32 es un espacio.
+fn Loader.known_space(l: Loader, dict: syntax.Dict, encoding: font.Encoding) -> bool needs { document.Io }
+    fails { error.Error }
+{
+    if encoding.name(l.a, 32) is .Some(name) {
+        if name == b"space" || name == b"nbspace" || name == b"uni0020" || name == b"uni00A0" { return true }
+    }
+    let .Some(stream) = l.get(dict, b"ToUnicode")? else { return false }
+    if stream.as_stream() is .None { return false }
+    // Uno que no se lee no dice nada.
+    let data: Vec<u8> = Vec.new()
+    try { data = l.stream_bytes(stream)? } catch { _ => return false }
+    if data.len() > PROBE_BYTES { scratch_space_text(data.view_of()) } else { space_text(l.a, data.view_of()) }
+}
+
+fn Loader.load_simple(l: Loader, dict: syntax.Dict, descriptor: syntax.Dict, program: Program, truetype: bool) -> Kind
+    from {} needs { pdffonts.Io } fails { error.Error }
+{
+    let flags = l.number_at(descriptor, b"Flags", 0.0)?.to_i64()
+    let selector = Selector { encoding: l.load_encoding(dict)?, symbolic: flags & SYMBOLIC_FLAG != 0, truetype }
+    let widths = l.load_widths(dict)?
+    let missing = l.number_at(descriptor, b"MissingWidth", 0.0)?
+    let space = l.known_space(dict, selector.encoding)?
+    let table: Vec<Slot> = Vec.with_capacity(256)
+    let type1 = program is .Type1(_)
+    let is_truetype = program is .TrueType(_)
+    let shared = l.shared[0]
+    for i in 0..256 {
+        let code = i.to_u8()
+        // El glifo 0 es `.notdef`: en CFF no se pinta.
+        let gid = selector.gid(l.a, program, code)
+        if gid is .Some(g) && g == 0 {
+            // Un subconjunto sin espacio pintaría cajas; donde el 32 es un código cualquiera, se pinta.
+            if !(type1 || is_truetype && !(code == 32 && space)) { gid = .None }
+        }
+        let width: f64 = 0.0
+        if widths.present {
+            width = width_of(widths, code).unwrap_or(missing) / 1000.0
+        } else if gid is .Some(g) {
+            width = program.advance(shared, g)?
+        } else {
+            width = missing / 1000.0
+        }
+        let glyph: Option<u32> = match gid {
+            .Some(g) => if g <= 0xffff_ffff { .Some(g.to_u32()) } else { .None }
+            .None => .None
+        }
+        table.push(Slot { glyph, width })
+    }
+    .Outline(OutlineFont { program: own(l.a, program), mapping: .Simple(l.a.keep(move table)) })
+}
+
+fn Loader.load_cmap(l: Loader, dict: syntax.Dict) -> CMap from {} needs { document.Io } fails { error.Error } {
+    let value = values.required(l.d(), l.a, dict, b"Encoding", "Type0 /Encoding")?
+    if value is .Name(name) {
+        if name == b"Identity-H" { return CMap.identity(l.a, false) }
+        if name == b"Identity-V" { return CMap.identity(l.a, true) }
+        if CMap.predefined(l.a, name) is .Some(map) { return map }
+        let shown = std.text.from_utf8_lossy(name)
+        fail .Unsupported("CMap /$shown")
+    }
+    let data = l.stream_bytes(value)?
+    if data.len() > PROBE_BYTES { probe_cmap(data.view_of())? }
+    CMap.parse(l.a, data.view_of())?
+}
+
+priv fn probe_cmap(data: [u8]) needs { mem.Mem } fails { error.Error } {
+    let scratch = mem.Arena.open()
+    defer scratch.close()
+    let _ = CMap.parse(scratch, data)?
+}
+
+fn Loader.characters(l: Loader, dict: syntax.Dict, cid: syntax.Dict) -> Characters from {} needs { document.Io }
+    fails { error.Error }
+{
+    let to_unicode: Option<font.ToUnicode> = .None
+    let identity = false
+    let japan1 = false
+    if l.get(dict, b"ToUnicode")? is .Some(value) {
+        if value is .Name(name) {
+            identity = std.bytes.starts_with(name, b"Identity")
+        } else {
+            // Uno dañado no quita lo que digan el CMap y la colección.
+            try {
+                let data = l.stream_bytes(value)?
+                to_unicode = .Some(font.ToUnicode.parse(l.a, data.view_of()))
+            } catch { _ => {} }
+        }
+    }
+    if l.dict_at(cid, b"CIDSystemInfo")? is .Some(info) {
+        if l.get(info, b"Ordering")? is .Some(.Str(s)) { japan1 = s == b"Japan1" }
+    }
+    Characters { to_unicode, identity, japan1, by_cid: false }
+}
+
+/// El programa sin atadura a la variable de la que sale: el compilador lo pide al devolverlo.
+priv fn own(a: mem.Arena, program: Program) -> Program from {} needs { mem.Mem } { a.one(program.clone())[0] }
+
+/// Programa y forma de elegir glifo de la CIDFont.
+@derive(Copy) priv struct CidProgram { program: Program, characters: Option<Characters> }
+
+fn Loader.load_cid_program(l: Loader, dict: syntax.Dict, cid: syntax.Dict, cmap: CMap) -> CidProgram from {}
+    needs { document.Io } fails { error.Error }
+{
+    let cid_descriptor = l.descriptor(cid)?
+    let found: Vec<Program> = Vec.new()
+    let damage: Option<error.Error> = .None
+    try {
+        if l.load_program(cid_descriptor)? is .Some(program) { found.push(program) }
+    } catch { e => damage = .Some(e) }
+    if found.len() > 0 {
+        let program = own(l.a, found[0])
+        if !cmap.is_predefined() { return CidProgram { program, characters: .None } }
+        // El glifo se elige por CID donde el programa dice cómo y el CID se calcula; si no, por la `cmap` del programa.
+        let mapped_cid = cid.get(b"CIDToGIDMap") is .Some(_)
+        let by_cid = false
+        let unicode = false
+        match program {
+            .TrueType(f) => {
+                by_cid = mapped_cid
+                unicode = f[0].cmaps.unicode is .Some(_)
+            }
+            .Cff(f) => {
+                by_cid = f[0].font.is_cid() || mapped_cid
+                unicode = f[0].cmaps.unicode is .Some(_)
+            }
+            _ => {}
+        }
+        if !unicode && !(by_cid && cmap.has_japan1_cids()) { fail .Unsupported("CMap predefinido sin cmap") }
+        let characters = l.characters(dict, cid)?
+        characters.by_cid = by_cid
+        return CidProgram { program, characters: .Some(characters.clone()) }
+    }
+    let characters = l.characters(dict, cid)?
+    // Con el programa dañado y sin forma de saber qué dice, no hay qué dibujar.
+    if damage is .Some(error) && !characters.known() && !cmap.is_predefined() { fail error.clone() }
+    let style = l.style(cid, cid_descriptor)?
+    let fallback = Fallback.new(l.a, style.bold, style.italic)
+    CidProgram { program: .Fallback(l.a.one(fallback.clone())), characters: .Some(characters.clone()) }
+}
+
+priv struct Style { bold: bool, italic: bool }
+
+priv fn contains_word(text: [u8], part: [u8]) -> bool { std.bytes.find(text, 0, text.len(), part) < text.len() }
+
+/// Negrita y cursiva, por el nombre y el descriptor.
+fn Loader.style(l: Loader, dict: syntax.Dict, descriptor: syntax.Dict) -> Style needs { document.Io }
+    fails { error.Error }
+{
+    let base: [u8] = b""
+    if l.get(dict, b"BaseFont")? is .Some(.Name(n)) { base = n }
+    // Las palabras son ASCII: pasar a minúsculas los bytes da lo mismo que pasar el texto recuperado.
+    let lower: Vec<u8> = Vec.with_capacity(base.len())
+    for b in base { lower.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    let name = lower.view_of()
+    let bold = contains_word(name, b"bold")
+    if !bold { bold = l.number_at(descriptor, b"FontWeight", 0.0)? >= 600.0 }
+    let italic = contains_word(name, b"italic") || contains_word(name, b"oblique")
+    if !italic { italic = l.number_at(descriptor, b"ItalicAngle", 0.0)? != 0.0 }
+    Style { bold, italic }
+}
+
+/// El diccionario de la primera descendiente. Una que no está (`[null]`) deja una fuente sin programa.
+fn Loader.first_descendant(l: Loader, dict: syntax.Dict) -> syntax.Dict from {} needs { document.Io } fails { error.Error } {
+    let list = values.required(l.d(), l.a, dict, b"DescendantFonts", "Type0 /DescendantFonts")?
+    let .Array(items) = list else { fail invalid_font("DescendantFonts vacío") }
+    if items.len() == 0 { fail invalid_font("DescendantFonts vacío") }
+    let found = l.d().deref(l.a, items[0])?
+    match found {
+        .Dict(d) => syntax.Dict { entries: l.a.hold(d.entries).get() }
+        .Stream(s) => syntax.Dict { entries: l.a.hold(s[0].dict.entries).get() }
+        _ => no_entries(l.a)
+    }
+}
+
+/// `CIDToGIDMap` en flujo; un nombre (`Identity`) es como no traerlo.
+fn Loader.gid_map(l: Loader, cid: syntax.Dict) -> Option<[u8]> from {} needs { document.Io } fails { error.Error } {
+    let .Some(value) = l.get(cid, b"CIDToGIDMap")? else { return .None }
+    if value is .Name(_) { return .None }
+    let data = l.stream_bytes(value)?
+    .Some(l.a.keep(move data))
+}
+
+fn Loader.load_composite(l: Loader, dict: syntax.Dict) -> Kind from {} needs { document.Io } fails { error.Error } {
+    let cmap: [CMap] = l.a.one(l.load_cmap(dict)?)
+    let cid = l.first_descendant(dict)?
+    let found: [CidProgram] = l.a.one(l.load_cid_program(dict, cid, cmap[0])?)
+    let cid_to_gid = l.gid_map(cid)?
+    let default_position: f64 = 0.88
+    let default_advance: f64 = -1.0
+    if l.get(cid, b"DW2")? is .Some(list) {
+        let values = values.parse_number_array(l.d(), l.a, list, "DW2")?
+        if values.len() != 2 { fail invalid_font("DW2 debe tener dos números") }
+        default_position = values[0] / 1000.0
+        default_advance = values[1] / 1000.0
+    }
+    let default_width = l.number_at(cid, b"DW", 1000.0)? / 1000.0
+    let widths: [CidMetrics<f64>] = l.a.one(l.load_cid_metrics(cid, b"W", 1, { v => v[0] / 1000.0 })?)
+    let vertical: [CidMetrics<Vertical>] = l.a.one(l.load_cid_metrics(cid, b"W2", 3, { v =>
+        Vertical { advance: v[0] / 1000.0, origin_x: v[1] / 1000.0, origin_y: v[2] / 1000.0 }
+    })?)
+    let composite: [Composite] = l.a.one(Composite { cmap: cmap[0], cid_to_gid, default_width, widths: widths[0],
+        default_position, default_advance, vertical: vertical[0], characters: found[0].characters })
+    .Outline(OutlineFont { program: found[0].program, mapping: .Composite(composite) })
+}
+
+fn Loader.number_in(l: Loader, obj: syntax.Obj) -> f64 needs { document.Io } fails { error.Error } {
+    let value = l.d().deref(l.a, obj)?
+    values.as_number(value, "W")?
+}
+
+fn Loader.cid_in(l: Loader, obj: syntax.Obj) -> u32 needs { document.Io } fails { error.Error } {
+    let n = l.number_in(obj)?
+    if n < 0.0 { 0 } else if n > 4294967295.0 { std.u32.MAX } else { n.to_u32() }
+}
+
+/// `W` y `W2`: `c [v ...]` o `c1 c2 v`, con `width` números por valor.
+fn Loader.load_cid_metrics<T: std.Copy>(l: Loader, dict: syntax.Dict, key: [u8], width: u64, value: ([f64]) -> T)
+    -> CidMetrics<T> from {} needs { document.Io } fails { error.Error }
+{
+    let out: Vec<Metric<T>> = Vec.new()
+    if l.get(dict, key)? is .Some(list) {
+        let .Some(items) = list.as_array() else { fail invalid_font("W no es array") }
+        let at: u64 = 0
+        let values: Vec<f64> = Vec.new()
+        while at + 2 <= items.len() {
+            let first = l.cid_in(items[at])?
+            let second = l.d().deref(l.a, items[at + 1])?
+            values.truncate(0)
+            if second.as_array() is .Some(listed) {
+                for item in listed { values.push(l.number_in(item)?) }
+                for i in 0..values.len() / width {
+                    let step = first.to_u64() + i
+                    let cid: u32 = if step > 0xffff_ffff { std.u32.MAX } else { step.to_u32() }
+                    out.push(Metric { first: cid, last: cid, value: value(values[i * width..(i + 1) * width]) })
+                }
+                at += 2
+            } else {
+                if at + 2 + width > items.len() { fail invalid_font("W truncado") }
+                for item in items[at + 2..at + 2 + width] { values.push(l.number_in(item)?) }
+                let last = l.cid_in(items[at + 1])?
+                out.push(Metric { first, last, value: value(values.view_of()) })
+                at += 2 + width
+            }
+            if out.len() > MAX_CID_METRICS { fail invalid_font("W demasiado largo") }
+        }
+    }
+    out.sort_by_key({ m => m.first })
+    CidMetrics { runs: l.a.keep(move out) }
+}
+
+fn Loader.load_type3(l: Loader, dict: syntax.Dict) -> Type3Font from {} needs { document.Io } fails { error.Error } {
+    let matrix_value = values.required(l.d(), l.a, dict, b"FontMatrix", "Type3 /FontMatrix")?
+    let numbers = values.parse_number_array(l.d(), l.a, matrix_value, "FontMatrix")?
+    let matrix = values.parse_matrix_values(numbers.view_of(), "FontMatrix")?
+    let procs: syntax.Dict = match l.dict_at(dict, b"CharProcs")? {
+        .Some(found) => found
+        .None => fail .Missing("Type3 /CharProcs")
+    }
+    let encoding = l.load_encoding(dict)?
+    let widths = l.load_widths(dict)?
+    let glyphs: Vec<Proc> = Vec.with_capacity(256)
+    let owner: Option<syntax.ObjRef> = .None
+    for i in 0..256 {
+        let code = i.to_u8()
+        let content: Option<syntax.ObjRef> = .None
+        if encoding.name(l.a, code) is .Some(name) {
+            if procs.get(name) is .Some(.Ref(r)) { content = .Some(r) }
+        }
+        if owner is .None { owner = content }
+        let width: f64 = if widths.present { width_of(widths, code).unwrap_or(0.0) } else { 0.0 }
+        glyphs.push(Proc { content, width })
+    }
+    let resources = l.type3_resources(dict, owner)?
+    Type3Font { matrix, glyphs: l.a.keep(move glyphs), resources }
+}
+
+fn Loader.type3_resources(l: Loader, dict: syntax.Dict, owner: Option<syntax.ObjRef>) -> FormResources from {}
+    needs { document.Io } fails { error.Error }
+{
+    let .Some(resources) = l.dict_at(dict, b"Resources")? else { return .Inherit }
+    let scope: values.ResourceScopeId = if dict.get(b"Resources") is .Some(.Ref(reference)) {
+        .Indirect(reference)
+    } else {
+        // Un diccionario directo se identifica por un procedimiento de la fuente.
+        match owner {
+            .Some(o) => .Owner(o)
+            .None => return .Inherit
+        }
+    }
+    .Own { scope, dict: resources }
+}

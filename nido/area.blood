@@ -1,0 +1,332 @@
+/// Media exacta de un mosaico anidado sobre la huella de un píxel (`area.rs`).
+///
+/// La huella es un polígono convexo en las coordenadas de la celda. Se recorta contra cada pieza (rectángulo de un solo
+/// color o de un solo hijo) de las baldosas que toca: el color sale del área de cada trozo, sin muestrear. Los trozos
+/// sobre un hijo pasan a sus coordenadas y bajan mientras el píxel no pase del umbral; al pasar, pesan el color medio.
+/// Una baldosa entera dentro de la huella pesa la media de la celda.
+namespace nido
+
+/// Lado de huella, en celdas, a partir del cual se usa el color medio: acota las baldosas que toca un píxel.
+priv const MAX_SIDE: f64 = 64.0
+/// Producto máximo de los cuadrados de los lados de una huella, en celdas: su raíz.
+priv const MAX_SKEW: f64 = 144.0
+/// Trabajo de un recorte, en unidades: una baldosa (más una por cada 16 piezas que se miran en ella), una bajada a un
+/// hijo o, `RASTER_WORK` de golpe, una consulta a una textura. Gastado, lo que queda pesa su color medio. Sin este tope,
+/// hijos desplazados que parten cada trozo en cuatro dan `4^niveles` trozos. El recorrido es siempre el mismo, así que el
+/// color no depende de los hilos.
+pub const PIXEL_WORK: u32 = 4096
+/// Lo mismo para una textura entera, sumados sus téxeles. Agotado, la celda se queda sin textura: no se guarda un téxel
+/// a medias. Construir texturas va aparte de `PIXEL_WORK`: cada una se intenta una vez, pero un modelo hostil puede pedir
+/// cientos, y eso son segundos.
+pub const TEXTURE_WORK: u32 = 524288
+/// Una textura recorre como mucho 1024 filas.
+priv const RASTER_WORK: u32 = 16
+/// Celdas de distancia al origen a partir de las cuales las coordenadas ya no distinguen una baldosa de la siguiente.
+priv const MAX_TILES: f64 = 1e12
+/// Vértices de una huella recortada. Cada nivel añade como mucho cuatro; antes de bajar a un hijo se mira que quepan.
+pub const MAX_VERTICES: u64 = 16
+
+/// Si desde `from` se puede repartir el lado `side` de una huella sobre `cell`. Un NaN no pasa ninguna de las
+/// comparaciones.
+pub fn walkable(cell: Cell, from_x: f64, from_y: f64, side_x: f64, side_y: f64) -> bool {
+    let w = side_x * cell.inv_step_x
+    let h = side_y * cell.inv_step_y
+    w * w + h * h <= MAX_SIDE * MAX_SIDE && (from_x * cell.inv_step_x).abs() <= MAX_TILES && (from_y * cell.inv_step_y).abs() <= MAX_TILES
+}
+
+/// Si los dos lados de una huella `(a, b)` y `(c, d)` se pueden recorrer y su producto, en celdas, no pasa de `MAX_SKEW`:
+/// una huella muy sesgada tiene poca área y los dos lados largos, y cruzaría miles de baldosas por píxel.
+pub fn affordable(cell: Cell, f: [f64; 4]) -> bool {
+    let w0 = f[0] * cell.inv_step_x
+    let h0 = f[1] * cell.inv_step_y
+    let w1 = f[2] * cell.inv_step_x
+    let h1 = f[3] * cell.inv_step_y
+    walkable(cell, 0.0, 0.0, f[0], f[1]) && walkable(cell, 0.0, 0.0, f[2], f[3])
+        && (w0 * w0 + h0 * h0) * (w1 * w1 + h1 * h1) <= MAX_SKEW * MAX_SKEW
+}
+
+/// Polígono convexo.
+@derive(Copy) pub struct Polygon { pub points: [geom.Point; 16], pub len: u64 }
+
+/// Caja `[x0, y0, x1, y1]`.
+@derive(Copy) pub struct Box4 { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
+pub fn Polygon.empty() -> Polygon { Polygon { points: [geom.Point { x: 0.0, y: 0.0 }; 16], len: 0 } }
+
+/// Paralelogramo de lados `(a, b)` y `(c, d)` centrado en `(x, y)`.
+pub fn Polygon.parallelogram(x: f64, y: f64, f: [f64; 4]) -> Polygon {
+    let out = Polygon.empty()
+    let x0 = x - 0.5 * (f[0] + f[2])
+    let y0 = y - 0.5 * (f[1] + f[3])
+    out.points[0] = geom.Point { x: x0, y: y0 }
+    out.points[1] = geom.Point { x: x0 + f[0], y: y0 + f[1] }
+    out.points[2] = geom.Point { x: x0 + f[0] + f[2], y: y0 + f[1] + f[3] }
+    out.points[3] = geom.Point { x: x0 + f[2], y: y0 + f[3] }
+    out.len = 4
+    out
+}
+
+pub fn Polygon.rectangle(b: Box4) -> Polygon {
+    let out = Polygon.empty()
+    out.points[0] = geom.Point { x: b.x0, y: b.y0 }
+    out.points[1] = geom.Point { x: b.x1, y: b.y0 }
+    out.points[2] = geom.Point { x: b.x1, y: b.y1 }
+    out.points[3] = geom.Point { x: b.x0, y: b.y1 }
+    out.len = 4
+    out
+}
+
+/// Lleva cada vértice, desplazado en `-off`, por la matriz `m`.
+@inline(always)
+pub fn Polygon.map(mut p: Polygon, off_x: f64, off_y: f64, m: geom.Matrix) {
+    for i in 0..p.len {
+        let x = p.points[i].x - off_x
+        let y = p.points[i].y - off_y
+        p.points[i] = geom.Point { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f }
+    }
+}
+
+@inline(always)
+priv fn Polygon.push(mut p: Polygon, point: geom.Point) {
+    if p.len < MAX_VERTICES {
+        p.points[p.len] = point
+        p.len += 1
+    }
+}
+
+pub fn Polygon.bounds(p: Polygon) -> Box4 {
+    let b = Box4 { x0: std.f64.INFINITY, y0: std.f64.INFINITY, x1: -std.f64.INFINITY, y1: -std.f64.INFINITY }
+    for i in 0..p.len {
+        let q = p.points[i]
+        b.x0 = geom.min(b.x0, q.x)
+        b.y0 = geom.min(b.y0, q.y)
+        b.x1 = geom.max(b.x1, q.x)
+        b.y1 = geom.max(b.y1, q.y)
+    }
+    b
+}
+
+/// Doble del área, con signo.
+pub fn Polygon.twice_area(p: Polygon) -> f64 {
+    if p.len == 0 { return 0.0 }
+    let first = p.points[0]
+    // Relativo al primer vértice: lejos del origen no se pierde precisión.
+    let px = 0.0
+    let py = 0.0
+    let sum = 0.0
+    for i in 1..p.len {
+        let hx = p.points[i].x - first.x
+        let hy = p.points[i].y - first.y
+        sum += px * hy - hx * py
+        px = hx
+        py = hy
+    }
+    sum
+}
+
+@inline(always) priv fn depth_of(p: geom.Point, horizontal: bool, at: f64, side: f64) -> f64 {
+    side * ((if horizontal { p.x } else { p.y }) - at)
+}
+
+/// Recorta por el semiplano `side * (p[eje] - at) >= 0`.
+priv fn Polygon.clip(p: Polygon, horizontal: bool, at: f64, side: f64) -> Polygon {
+    let out = Polygon.empty()
+    if p.len == 0 { return out }
+    let from = p.points[p.len - 1]
+    let inside = depth_of(from, horizontal, at, side)
+    for i in 0..p.len {
+        let to = p.points[i]
+        let next = depth_of(to, horizontal, at, side)
+        if (inside >= 0.0) != (next >= 0.0) {
+            let t = inside / (inside - next)
+            out.push(geom.Point { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t })
+        }
+        if next >= 0.0 { out.push(to) }
+        from = to
+        inside = next
+    }
+    out
+}
+
+/// Recorta a la caja `to`; `own` es la caja del polígono, para no tocar los lados que ya cumplen.
+pub fn Polygon.clipped(p: Polygon, own: Box4, to: Box4) -> Polygon {
+    let out = p
+    if own.x0 < to.x0 { out = out.clip(true, to.x0, 1.0) }
+    if own.x1 > to.x1 { out = out.clip(true, to.x1, -1.0) }
+    if own.y0 < to.y0 { out = out.clip(false, to.y0, 1.0) }
+    if own.y1 > to.y1 { out = out.clip(false, to.y1, -1.0) }
+    out
+}
+
+/// `f64::signum`: el signo del cero cuenta.
+@inline priv fn signum(x: f64) -> f64 { if x.is_nan() { x } else if x.to_bits() >> 63 != 0 { -1.0 } else { 1.0 } }
+
+@inline(always) priv fn side_of(sign: f64, ex: f64, ey: f64, from: geom.Point, x: f64, y: f64) -> bool {
+    sign * (ex * (y - from.y) - ey * (x - from.x)) >= 0.0
+}
+
+/// Si la caja entera cae dentro del polígono.
+pub fn Polygon.contains(p: Polygon, b: Box4) -> bool {
+    let sign = signum(p.twice_area())
+    let from = p.points[p.len - 1]
+    for i in 0..p.len {
+        let to = p.points[i]
+        let ex = to.x - from.x
+        let ey = to.y - from.y
+        if !(side_of(sign, ex, ey, from, b.x0, b.y0) && side_of(sign, ex, ey, from, b.x1, b.y0)
+            && side_of(sign, ex, ey, from, b.x1, b.y1) && side_of(sign, ex, ey, from, b.x0, b.y1)) { return false }
+        from = to
+    }
+    true
+}
+
+/// Si la caja `a` cubre entera la `b`. Una franja degenerada (un vértice justo en el borde de una baldosa) no encierra
+/// nada, pero sus productos cruzados son todos cero y `contains` la daría por buena.
+@inline(always) priv fn covers(a: Box4, b: Box4) -> bool { a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1 }
+
+@inline(always) priv fn overlaps(a: Box4, b: Box4) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+
+/// Acumulador de una huella.
+@derive(Copy) pub struct Acc {
+    /// Color por área, en unidades de la celda raíz de la huella.
+    pub sum: [f64; 3]
+    /// Trabajo que queda.
+    pub left: u32
+}
+
+/// Gasta `units` si quedan; si no, agota lo que haya.
+@inline(always)
+priv fn spend(mut acc: Acc, units: u32) -> bool {
+    if acc.left < units {
+        acc.left = 0
+        return false
+    }
+    acc.left -= units
+    true
+}
+
+@inline(always)
+priv fn add(mut acc: Acc, color: [f32; 3], weight: f64) {
+    for k in 0..3u64 { acc.sum[k] += color[k].to_f64() * weight }
+}
+
+priv fn widen(c: [f32; 3]) -> [f64; 3] { [c[0].to_f64(), c[1].to_f64(), c[2].to_f64()] }
+
+/// Color medio de la celda `index` sobre `polygon`; `area` es la de un píxel en unidades de esa celda y `work`, el trabajo
+/// que se puede gastar, del que se descuenta lo gastado.
+pub fn area_mean(a: mem.Arena, cells: [Cell], index: u32, area: f64, polygon: Polygon, mut work: u32) -> [f64; 3] needs { mem.Mem } {
+    let total = 0.5 * polygon.twice_area().abs()
+    let acc = Acc { sum: [0.0; 3], left: work }
+    if total > 0.0 && total.is_finite() {
+        walk_cell(a, cells, index, area, polygon, 1.0 / total, mut acc)
+        work = acc.left
+        return acc.sum
+    }
+    widen(cells[index.to_u64()].mean)
+}
+
+@inline(always) priv fn tile_at(p: f64, lo: f64, inv: f64) -> f64 { ((p - lo) * inv).floor() }
+
+/// Suma el color de la celda `index` sobre `polygon`, con `weight` por unidad de área.
+priv fn walk_cell(a: mem.Arena, cells: [Cell], index: u32, area: f64, polygon: Polygon, weight: f64, mut acc: Acc) needs { mem.Mem } {
+    let cell = cells[index.to_u64()]
+    // Una huella que la textura resuelve no recorre piezas. Pedirla puede pedir la del nieto y así hasta el fondo
+    // (`texture.blood`, `slot_color`): los topes son 128 niveles y 384 texturas.
+    let size = 0.5 * polygon.twice_area().abs()
+    if size > MIN_SPAN * MIN_SPAN * cell.area && spend(mut acc, RASTER_WORK) {
+        let found = raster_for(a, cells, cell, area)
+        if found.len() != 0 {
+            if found[0].color(cell, polygon, (size / cell.area).sqrt()) is .Some(c) {
+                add(mut acc, [c[0].to_f32(), c[1].to_f32(), c[2].to_f32()], weight * size)
+                return
+            }
+        }
+    }
+    let bounds = polygon.bounds()
+    let lo_x = cell.bbox.x0()
+    let lo_y = cell.bbox.y0()
+    let row0 = tile_at(bounds.y0, lo_y, cell.inv_step_y)
+    let row1 = tile_at(bounds.y1, lo_y, cell.inv_step_y)
+    let col0 = tile_at(bounds.x0, lo_x, cell.inv_step_x)
+    let col1 = tile_at(bounds.x1, lo_x, cell.inv_step_x)
+    let limit = MAX_SIDE * 2.0
+    if !(row1 - row0 <= limit && col1 - col0 <= limit) {
+        add(mut acc, cell.mean, weight * size)
+        return
+    }
+    // Como mucho 129 × 129.
+    let tiles = (row1 - row0 + 1.0) * (col1 - col0 + 1.0)
+    if !spend(mut acc, tiles.to_u32()) {
+        add(mut acc, cell.mean, weight * size)
+        return
+    }
+    if row0 == row1 && col0 == col1 {
+        walk_tile(a, cells, cell, area, polygon, bounds, col0 * cell.step_x, row0 * cell.step_y, weight, mut acc)
+        return
+    }
+    for row in 0..(row1 - row0).to_u64() + 1 {
+        let off_y = (row0 + row.to_f64()) * cell.step_y
+        let band = Box4 { x0: -std.f64.INFINITY, y0: lo_y + off_y, x1: std.f64.INFINITY, y1: lo_y + off_y + cell.step_y }
+        let strip = polygon.clipped(bounds, band)
+        if strip.len < 3 { continue }
+        let inner = strip.bounds()
+        let first = tile_at(inner.x0, lo_x, cell.inv_step_x)
+        let count = (tile_at(inner.x1, lo_x, cell.inv_step_x) - first).to_u64()
+        for column in 0..count + 1 {
+            let off_x = (first + column.to_f64()) * cell.step_x
+            let frame = Box4 { x0: lo_x + off_x, y0: band.y0, x1: lo_x + off_x + cell.step_x, y1: band.y1 }
+            if covers(inner, frame) && strip.contains(frame) {
+                add(mut acc, cell.mean, weight * cell.area)
+                continue
+            }
+            let part = strip.clipped(inner, frame)
+            if part.len >= 3 { walk_tile(a, cells, cell, area, part, part.bounds(), off_x, off_y, weight, mut acc) }
+        }
+    }
+}
+
+/// Lo mismo para un polígono contenido en la baldosa de desplazamiento `(off_x, off_y)`.
+priv fn walk_tile(
+    a: mem.Arena, cells: [Cell], cell: Cell, area: f64, polygon: Polygon, bounds: Box4, off_x: f64, off_y: f64, weight: f64, mut acc: Acc,
+) needs { mem.Mem } {
+    let local = Box4 { x0: bounds.x0 - off_x, y0: bounds.y0 - off_y, x1: bounds.x1 - off_x, y1: bounds.y1 - off_y }
+    // En una celda de muchas piezas, solo las de las casillas que toca.
+    let near: Vec<Piece> = Vec.new()
+    let narrowed = cell.pieces.len() > SCANNED && acc.left > 0 && cell.near([local.x0, local.y0, local.x1, local.y1], mut near)
+    let pieces: [Piece] = if narrowed { near.view_of() } else { cell.pieces }
+    // Se cobran las piezas que se miran: a lo sumo 1 + 65.025 / 16.
+    if !spend(mut acc, 1 + (pieces.len() / 16).to_u32()) {
+        add(mut acc, cell.mean, weight * (0.5 * polygon.twice_area().abs()))
+        return
+    }
+    for i in 0..pieces.len() {
+        let rect = pieces[i].rect
+        let piece = Box4 { x0: rect[0], y0: rect[1], x1: rect[2], y1: rect[3] }
+        if !overlaps(local, piece) { continue }
+        let within = local.x0 >= rect[0] && local.y0 >= rect[1] && local.x1 <= rect[2] && local.y1 <= rect[3]
+        let to = Box4 { x0: rect[0] + off_x, y0: rect[1] + off_y, x1: rect[2] + off_x, y1: rect[3] + off_y }
+        let part = if within { polygon } else { polygon.clipped(bounds, to) }
+        if part.len >= 3 { walk_piece(a, cells, cell, area, pieces[i].slot, off_x, off_y, part, weight, mut acc) }
+        if within { break }
+    }
+}
+
+priv fn walk_piece(
+    a: mem.Arena, cells: [Cell], cell: Cell, area: f64, slot: Slot, off_x: f64, off_y: f64, part: Polygon, weight: f64, mut acc: Acc,
+) needs { mem.Mem } {
+    let size = 0.5 * part.twice_area().abs()
+    match slot {
+        .Solid(color) => add(mut acc, color, weight * size)
+        .Child(index) => {
+            let child = cell.children[index.to_u64()]
+            // Un nivel más añade como mucho cuatro vértices: si no caben, el trozo pesa su color medio.
+            if area > child.stop_area || part.len + 4 > MAX_VERTICES || !spend(mut acc, 1) {
+                add(mut acc, child.mean, weight * size)
+                return
+            }
+            let down = part
+            down.map(off_x, off_y, child.inv)
+            walk_cell(a, cells, child.cell, area * child.det_abs, down, weight / child.det_abs, mut acc)
+        }
+    }
+}

@@ -1,0 +1,131 @@
+/// Dibujo de la página con texturas: muestras adaptativas por píxel (`memo/render.rs`). Lo que va antes y después del
+/// tramo repetido lo pone quien llama, por el camino general.
+namespace memo
+
+priv const INITIAL_SAMPLES: u32 = 16
+priv const SAMPLE_BATCH: u32 = 16
+priv const MAX_SAMPLES: u32 = 256
+/// Desviación estándar máxima de la media, en niveles de 0 a 255.
+priv const STDERR_TOLERANCE: f64 = 0.6
+priv const R2_ALPHA_X: f64 = 0.7548776662466927
+priv const R2_ALPHA_Y: f64 = 0.5698402909980532
+
+/// La página en marcha: cada pieza es una fila.
+@derive(Copy) pub struct PageJob {
+    view: View
+    width: u32
+    device_to_root: geom.Matrix
+    /// La raíz es un solo grupo sin efectos: se evalúa directamente en su sistema.
+    root_fast: Option<(u64, geom.Matrix)>
+    /// La página ya pintada debajo, en bytes RGB, o vacío.
+    under: [u8]
+    out: std.ffi.MutPtr<u8>
+}
+
+@inline @overflow(wrap)
+pub fn mix64(seed: u64) -> u64 {
+    let x = seed + 0x9E3779B97F4A7C15
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    x ^ (x >> 31)
+}
+
+@inline
+pub fn fraction(h: u64) -> f64 { (h >> 11).to_f64() * (1.0 / 9007199254740992.0) }
+
+@inline @overflow(wrap)
+priv fn offsets(col: u32, row: u32) -> (f64, f64) {
+    let key = mix64(col.to_u64() * 0x9E3779B97F4A7C15 + row.to_u64() * 0xD1B54A32D192ED03 + 0x243F6A8885A308D3)
+    (fraction(key), fraction(mix64(key ^ 0xA0761D6478BD642F)))
+}
+
+@inline priv fn frac(x: f64) -> f64 { x - x.floor() }
+
+@inline priv fn unit64(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+priv fn PageJob.sample(j: PageJob, col: u32, row: u32, index: u32, off: (f64, f64), under: [f64; 3], mut x: Scratch) -> [f64; 3] needs { libm.Libm } {
+    let (ox, oy) = off
+    let n = (index + 1).to_f64()
+    let device = geom.Point.new(col.to_f64() + frac(ox + n * R2_ALPHA_X), row.to_f64() + frac(oy + n * R2_ALPHA_Y))
+    let canvas = if j.root_fast is .Some((child, to_child)) {
+        j.view.eval_node(child, to_child.apply(device), mut x)
+    } else {
+        j.view.eval_ops(j.view.plan.root_ops, j.device_to_root.apply(device), mut x)
+    }
+    let a = unit(canvas[3]).to_f64()
+    let out: [f64; 3] = [0.0; 3]
+    for ch in 0..3u64 { out[ch] = unit64(unit(canvas[ch]).to_f64() * a + (1.0 - a) * under[ch]) }
+    out
+}
+
+/// Desviación estándar de la media en el peor canal, en niveles.
+priv fn stderr_levels(sum: [f64; 3], sumsq: [f64; 3], n: u32) -> f64 {
+    let nf = n.to_f64()
+    let worst = 0.0
+    for ch in 0..3u64 {
+        let mean = sum[ch] / nf
+        let spread = geom.max((sumsq[ch] - nf * mean * mean) / (nf - 1.0), 0.0)
+        worst = geom.max(worst, (spread / nf).sqrt() * 255.0)
+    }
+    worst
+}
+
+/// `(valor * 255.0).round().clamp(0.0, 255.0) as u8`.
+@inline
+pub fn byte_of(v: f64) -> u8 {
+    let b = (v * 255.0).round()
+    (if b < 0.0 { 0.0 } else if b > 255.0 { 255.0 } else { b }).to_u8()
+}
+
+priv fn PageJob.pixel(j: PageJob, col: u32, row: u32, mut x: Scratch) needs { std.Unsafe, libm.Libm } {
+    let at = (row.to_u64() * j.width.to_u64() + col.to_u64()) * 3
+    let under: [f64; 3] = [1.0; 3]
+    if at + 2 < j.under.len() { under = [j.under[at].to_f64() / 255.0, j.under[at + 1].to_f64() / 255.0, j.under[at + 2].to_f64() / 255.0] }
+    let off = offsets(col, row)
+    let sum: [f64; 3] = [0.0; 3]
+    let sumsq: [f64; 3] = [0.0; 3]
+    let n: u32 = 0
+    while true {
+        let end = if n == 0 { INITIAL_SAMPLES } else { std.num.min(n + SAMPLE_BATCH, MAX_SAMPLES) }
+        while n < end {
+            let v = j.sample(col, row, n, off, under, mut x)
+            for ch in 0..3u64 {
+                sum[ch] += v[ch]
+                sumsq[ch] += v[ch] * v[ch]
+            }
+            n += 1
+        }
+        if n >= MAX_SAMPLES || stderr_levels(sum, sumsq, n) <= STDERR_TOLERANCE { break }
+    }
+    for ch in 0..3u64 { j.out.write_at(at + ch, byte_of(sum[ch] / n.to_f64())) }
+}
+
+priv fn root_fast_path(plan: NodesPlan, device_to_root: geom.Matrix) -> Option<(u64, geom.Matrix)> {
+    if plan.root_ops.len() != 1 { return .None }
+    let op = plan.root_ops[0]
+    let .Child { child, inv, .. } = op.kind else { return .None }
+    if op.state.blend != .Normal || op.state.alpha != 1.0f32 || !(op.state.mask is .None) || op.state.clips.len() != 0 { return .None }
+    .Some((child, device_to_root.then(inv)))
+}
+
+/// Dibuja el tramo repetido sobre `under` (la página en bytes, o vacío: papel blanco).
+pub fn NodesPlan.render(plan: NodesPlan, crew: Crew, a: mem.Arena, s: scene.Scene, view: surface.View, built: [Texture], under: [u8]) -> surface.Image
+    needs { Render } fails { error.Error }
+{
+    let .Some(device_to_root) = view.page_to_pixel.invert() else { fail .Invalid("vista no invertible en memo") }
+    let rgb: Vec<u8> = std.Vec.filled(view.width.to_u64() * view.height.to_u64() * 3, 0u8)
+    let job = PageJob {
+        view: View { scene: s, plan, built }, width: view.width, device_to_root, root_fast: root_fast_path(plan, device_to_root), under
+        out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of()))
+    }
+    crew.each(view.height.to_u64(), .Page(job))
+    surface.Image.new(view.width, view.height, move rgb)?
+}
+
+/// Dibuja filas de la página mientras queden.
+pub fn PageJob.work(j: PageJob, t: par.Task) needs { std.Unsafe, libm.Libm } {
+    let x = Scratch.new()
+    while t.next() is .Some(row) {
+        for col in 0..j.width { j.pixel(col, row.to_u32(), mut x) }
+    }
+}

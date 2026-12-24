@@ -1,0 +1,621 @@
+/// Trazos de rectángulos alineados con los ejes, repartidos por bandas.
+///
+/// Un conjunto de rectángulos disjuntos se puede cubrir rectángulo a rectángulo: el área de cada uno en cada píxel es la
+/// del contorno exterior menos la del interior (y la esquina redonda o cortada). El reparto previo deja en cada banda
+/// solo los rectángulos que la tocan.
+///
+/// La rejilla que se lee por partes (`GridSpill`, `CompactGrid`, al final) solo la usa la página en flujo.
+namespace fastr
+
+/// Rectángulo en coordenadas de dispositivo, normalizado.
+@derive(Copy, Eq) pub struct RectF { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+/// Forma de las esquinas exteriores de un trazo cerrado.
+@derive(Copy, Eq) pub enum Corner { Miter, Round, Bevel }
+
+/// Trazo de rectángulos ya repartido por bandas: los de la banda `b` son `rects[band_at[b]..band_at[b + 1]]`.
+/// Con `compact`, los rectángulos están en la rejilla y `band_at` y `rects`, vacíos: se piden con `band_rects`.
+@derive(Copy) pub struct RectStroke {
+    pub step: u32
+    pub half_width: f64
+    pub corner: Corner
+    pub band_at: [u64]
+    pub rects: [RectF]
+    /// Como `mem.Held`: un trozo con trozos dentro dejaría prestado cada trazo que se copia.
+    pub compact: Option<mem.Held<CompactGrid>>
+}
+
+/// El trazo de rejilla del paso `step`, si lo es.
+pub fn Plan.find_stroke(p: Plan, step: u32) -> Option<RectStroke> {
+    let low: u64 = 0
+    let high = p.stroke_fast.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let at = p.stroke_fast[mid].step
+        if at == step { return .Some(p.stroke_fast[mid]) }
+        if at < step { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// Cobertura de una celda por el anillo de un rectángulo. `rect`, `r` y las coordenadas de `px`/`py` están en las mismas
+/// unidades.
+pub fn ring_coverage(rect: RectF, r: f64, corner: Corner, px: i32, py: i32, corner_cut: bool) -> f64 needs { libm.Libm } {
+    let x0 = rect.x0.to_f64()
+    let y0 = rect.y0.to_f64()
+    let x1 = rect.x1.to_f64()
+    let y1 = rect.y1.to_f64()
+    let xo = overlap(px, x0 - r, x1 + r)
+    if xo <= 0.0 { return 0.0 }
+    let yo = overlap(py, y0 - r, y1 + r)
+    if yo <= 0.0 { return 0.0 }
+    let cov = xo * yo
+    let ix0 = x0 + r
+    let ix1 = x1 - r
+    let iy0 = y0 + r
+    let iy1 = y1 - r
+    if ix1 > ix0 && iy1 > iy0 { cov -= overlap(px, ix0, ix1) * overlap(py, iy0, iy1) }
+    if cov <= 0.0 { return 0.0 }
+    if corner_cut && corner != .Miter {
+        cov -= corner_cut_at(corner, r, x0, y0, false, false, px, py)
+        cov -= corner_cut_at(corner, r, x1, y0, true, false, px, py)
+        cov -= corner_cut_at(corner, r, x0, y1, false, true, px, py)
+        cov -= corner_cut_at(corner, r, x1, y1, true, true, px, py)
+    }
+    geom.max(cov, 0.0)
+}
+
+/// Recorte de esquina dentro de un píxel, en coordenadas hacia fuera del vértice `(cx, cy)`: `right` y `down` dicen hacia
+/// qué lado queda fuera.
+priv fn corner_cut_at(corner: Corner, r: f64, cx: f64, cy: f64, right: bool, down: bool, px: i32, py: i32) -> f64 needs { libm.Libm } {
+    let px0 = px.to_f64()
+    let py0 = py.to_f64()
+    let px1 = px0 + 1.0
+    let py1 = py0 + 1.0
+    let u0 = if right { px0 - cx } else { cx - px1 }
+    let u1 = if right { px1 - cx } else { cx - px0 }
+    let v0 = if down { py0 - cy } else { cy - py1 }
+    let v1 = if down { py1 - cy } else { cy - py0 }
+    if u1 <= 0.0 || u0 >= r || v1 <= 0.0 || v0 >= r { return 0.0 }
+    match corner {
+        .Miter => 0.0
+        .Round => {
+            let su = geom.max(geom.min(u1, r) - geom.max(u0, 0.0), 0.0)
+            let sv = geom.max(geom.min(v1, r) - geom.max(v0, 0.0), 0.0)
+            let square = su * sv
+            if square <= 0.0 { return 0.0 }
+            geom.max(square - quarter_disk_rect(r, u0, u1, v0, v1), 0.0)
+        }
+        .Bevel => bevel_cut_rect(r, u0, u1, v0, v1)
+    }
+}
+
+/// Forma de esquina que brota del estilo para un giro recto.
+pub fn corner_for(style: scene.StrokeStyle) -> Corner {
+    match style.join {
+        .Round => .Round
+        .Bevel => .Bevel
+        .Miter => if 1.0 / 0.5f64.sqrt() <= style.miter_limit { .Miter } else { .Bevel }
+    }
+}
+
+@inline
+priv fn overlap_range(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
+    let lo = geom.max(a0, b0)
+    let hi = geom.min(a1, b1)
+    if hi > lo { hi - lo } else { 0.0 }
+}
+
+/// Cobertura de los cuatro subpíxeles (2×2) de un píxel, sin recortes de esquina. Devuelve fracciones de cada subpíxel en
+/// orden arriba-izquierda, arriba-derecha, abajo-izquierda y abajo-derecha.
+pub fn ring_subcov(rect: RectF, r: f64, px: i32, py: i32) -> [f32; 4] {
+    let x = px.to_f64()
+    let y = py.to_f64()
+    let x0 = rect.x0.to_f64()
+    let y0 = rect.y0.to_f64()
+    let x1 = rect.x1.to_f64()
+    let y1 = rect.y1.to_f64()
+    let xo0 = overlap_range(x, x + 0.5, x0 - r, x1 + r)
+    let xo1 = overlap_range(x + 0.5, x + 1.0, x0 - r, x1 + r)
+    let yo0 = overlap_range(y, y + 0.5, y0 - r, y1 + r)
+    let yo1 = overlap_range(y + 0.5, y + 1.0, y0 - r, y1 + r)
+    let xi0 = overlap_range(x, x + 0.5, x0 + r, x1 - r)
+    let xi1 = overlap_range(x + 0.5, x + 1.0, x0 + r, x1 - r)
+    let yi0 = overlap_range(y, y + 0.5, y0 + r, y1 - r)
+    let yi1 = overlap_range(y + 0.5, y + 1.0, y0 + r, y1 - r)
+    [
+        geom.max((xo0 * yo0 - xi0 * yi0) * 4.0, 0.0).to_f32(), geom.max((xo1 * yo0 - xi1 * yi0) * 4.0, 0.0).to_f32(),
+        geom.max((xo0 * yo1 - xi0 * yi1) * 4.0, 0.0).to_f32(), geom.max((xo1 * yo1 - xi1 * yi1) * 4.0, 0.0).to_f32(),
+    ]
+}
+
+/// Los cuatro subpíxeles de un píxel, con las esquinas recortadas si `cut`. `twice` es el rectángulo al doble.
+@inline
+priv fn stroke_cell(rect: RectF, twice: RectF, r: f64, corner: Corner, cut: bool, px: i32, py: i32) -> [f32; 4] needs { libm.Libm } {
+    if !cut { return ring_subcov(rect, r, px, py) }
+    let sx = px * 2
+    let sy = py * 2
+    [
+        ring_coverage(twice, r * 2.0, corner, sx, sy, true).to_f32(), ring_coverage(twice, r * 2.0, corner, sx + 1, sy, true).to_f32(),
+        ring_coverage(twice, r * 2.0, corner, sx, sy + 1, true).to_f32(), ring_coverage(twice, r * 2.0, corner, sx + 1, sy + 1, true).to_f32(),
+    ]
+}
+
+/// Dibuja los rectángulos de la banda en el lote abierto.
+pub fn Band.draw_rect_stroke(b: Band, mut st: BandState, fast: RectStroke, area: raster.Region) needs { mem.Mem, libm.Libm } {
+    let r = fast.half_width
+    let cut = fast.corner != .Miter && r >= 0.08
+    let rx0 = area.x0.to_f64()
+    let rx1 = area.x1.to_f64()
+    let ry0 = area.y0.to_f64()
+    let ry1 = area.y1.to_f64()
+    // De una rejilla compacta, los de la banda se copian aquí; sin ella no se reserva nada.
+    let scratch: Vec<RectF> = Vec.new()
+    for rect in fast.band_rects(b.index, mut scratch) {
+        let x0 = rect.x0.to_f64()
+        let x1 = rect.x1.to_f64()
+        let y0 = rect.y0.to_f64()
+        let y1 = rect.y1.to_f64()
+        let ox0 = x0 - r
+        let ox1 = x1 + r
+        let oy0 = y0 - r
+        let oy1 = y1 + r
+        if oy1 <= ry0 || oy0 >= ry1 || ox1 <= rx0 || ox0 >= rx1 { continue }
+        let twice = RectF { x0: (x0 * 2.0).to_f32(), y0: (y0 * 2.0).to_f32(), x1: (x1 * 2.0).to_f32(), y1: (y1 * 2.0).to_f32() }
+        let ys = pixels_of(oy0, oy1, area.y0, area.y1)
+        let ix0 = x0 + r
+        let ix1 = x1 - r
+        let iy0 = y0 + r
+        let iy1 = y1 - r
+        let hollow = ix1 > ix0 && iy1 > iy0 && !(ix1 - ix0 < 1.0)
+        let all = pixels_of(ox0, ox1, area.x0, area.x1)
+        let left = pixels_of(ox0, ix0, area.x0, area.x1)
+        let right = pixels_of(ix1, ox1, area.x0, area.x1)
+        for py in ys.first..ys.last + 1 {
+            if overlap(py, oy0, oy1) <= 0.0 { continue }
+            if hollow && py.to_f64() >= iy0 && py.to_f64() + 1.0 <= iy1 {
+                for px in left.first..left.last + 1 { b.batch_add_ink(mut st, px, py, stroke_cell(rect, twice, r, fast.corner, cut, px, py)) }
+                for px in right.first..right.last + 1 { b.batch_add_ink(mut st, px, py, stroke_cell(rect, twice, r, fast.corner, cut, px, py)) }
+            } else {
+                for px in all.first..all.last + 1 { b.batch_add_ink(mut st, px, py, stroke_cell(rect, twice, r, fast.corner, cut, px, py)) }
+            }
+        }
+    }
+}
+
+// El reconocimiento de la rejilla.
+
+/// Cuatro esquinas, un vértice en mitad de cada lado y la vuelta al inicio.
+priv const MAX_VERTICES: u64 = 9
+
+/// Si `b` está en mitad del lado recto y paralelo a un eje que va de `a` a `c`. Ahí la unión no pinta nada (ni redonda, ni
+/// biselada, ni en inglete) y el trazo es el mismo sin el vértice; los guiones se descartan antes.
+@inline
+priv fn mid_side(a: geom.Point, b: geom.Point, c: geom.Point) -> bool {
+    (a.y == b.y && b.y == c.y && (b.x - a.x) * (c.x - b.x) > 0.0) || (a.x == b.x && b.x == c.x && (b.y - a.y) * (c.y - b.y) > 0.0)
+}
+
+/// Lee los subtrazados uno a uno y comprueba que son rectángulos disjuntos en filas ordenadas.
+priv struct GridParser {
+    m: geom.Matrix
+    active: bool
+    closed: bool
+    n: u64
+    vertices: [geom.Point; 9]
+    first: bool
+    row_y0: f32
+    row_y1: f32
+    last_x0: f32
+    last_x1: f32
+    row_dir: i32
+    prev_y0: f32
+    prev_y1: f32
+    rows_dir: i32
+}
+
+priv fn GridParser.new(m: geom.Matrix) -> GridParser {
+    GridParser {
+        m, active: false, closed: false, n: 0, vertices: [geom.Point { x: 0.0, y: 0.0 }; 9], first: true, row_y0: 0.0f32, row_y1: 0.0f32
+        last_x0: 0.0f32, last_x1: 0.0f32, row_dir: 0, prev_y0: 0.0f32, prev_y1: 0.0f32, rows_dir: 0
+    }
+}
+
+priv fn GridParser.begin(mut g: GridParser, p: geom.Point) {
+    g.active = true
+    g.closed = false
+    g.n = 1
+    g.vertices[0] = p
+}
+
+/// Falso si no puede ser una rejilla; igual en los demás.
+priv fn GridParser.line(mut g: GridParser, p: geom.Point) -> bool {
+    if !g.active || g.closed { return false }
+    let last = g.vertices[g.n - 1]
+    if last.x == p.x && last.y == p.y { return true }
+    if g.n >= 2 && mid_side(g.vertices[g.n - 2], last, p) {
+        g.vertices[g.n - 1] = p
+        return true
+    }
+    if g.n >= MAX_VERTICES { return false }
+    g.vertices[g.n] = p
+    g.n += 1
+    true
+}
+
+/// Quita lo que sobra en la costura del subtrazado cerrado: el lado explícito hasta el punto inicial y los vértices en
+/// mitad del lado que cierra o del que sale del inicio.
+priv fn GridParser.close(mut g: GridParser) -> bool {
+    if !g.active || g.closed { return false }
+    let first = g.vertices[0]
+    let last = g.vertices[g.n - 1]
+    if g.n > 4 && last.x == first.x && last.y == first.y { g.n -= 1 }
+    if g.n > 4 && mid_side(g.vertices[g.n - 2], g.vertices[g.n - 1], first) { g.n -= 1 }
+    if g.n > 4 && mid_side(g.vertices[g.n - 1], first, g.vertices[1]) {
+        g.vertices[0] = g.vertices[g.n - 1]
+        g.n -= 1
+    }
+    g.closed = true
+    true
+}
+
+/// Lo que da un subtrazado acabado.
+@derive(Copy) priv enum Subpath { Nothing, Bad, Rect(RectF) }
+
+/// Cierra el subtrazado actual y lo valida como rectángulo de la rejilla.
+priv fn GridParser.finish(mut g: GridParser) -> Subpath {
+    if !g.active { return .Nothing }
+    if !g.closed || g.n != 4 { return .Bad }
+    let p0 = g.vertices[0]
+    let p1 = g.vertices[1]
+    let p2 = g.vertices[2]
+    let p3 = g.vertices[3]
+    if (p0.x != p1.x && p0.y != p1.y) || (p1.x != p2.x && p1.y != p2.y) || (p2.x != p3.x && p2.y != p3.y) || (p3.x != p0.x && p3.y != p0.y) { return .Bad }
+    // p0 y p2 son esquinas opuestas; p1 y p3 las otras dos.
+    if p0.x == p2.x || p0.y == p2.y { return .Bad }
+    if !((p1.x == p0.x && p1.y == p2.y) || (p1.x == p2.x && p1.y == p0.y)) { return .Bad }
+    if !p0.x.is_finite() || !p0.y.is_finite() || !p2.x.is_finite() || !p2.y.is_finite() { return .Bad }
+    let min_x = geom.min(p0.x, p2.x)
+    let max_x = geom.max(p0.x, p2.x)
+    let min_y = geom.min(p0.y, p2.y)
+    let max_y = geom.max(p0.y, p2.y)
+    let xa = g.m.a * (if g.m.a >= 0.0 { min_x } else { max_x }) + g.m.e
+    let xb = g.m.a * (if g.m.a >= 0.0 { max_x } else { min_x }) + g.m.e
+    let ya = g.m.d * (if g.m.d >= 0.0 { min_y } else { max_y }) + g.m.f
+    let yb = g.m.d * (if g.m.d >= 0.0 { max_y } else { min_y }) + g.m.f
+    if !(xa.is_finite() && xb.is_finite() && ya.is_finite() && yb.is_finite() && xa < xb && ya < yb) { return .Bad }
+    let rect = RectF { x0: xa.to_f32(), y0: ya.to_f32(), x1: xb.to_f32(), y1: yb.to_f32() }
+    if !g.check(rect) { return .Bad }
+    g.active = false
+    g.closed = false
+    g.n = 0
+    .Rect(rect)
+}
+
+priv fn GridParser.check(mut g: GridParser, rect: RectF) -> bool {
+    if g.first {
+        g.first = false
+        g.new_row(rect)
+        return true
+    }
+    if rect.y0 == g.row_y0 && rect.y1 == g.row_y1 {
+        let direction: i32 = if rect.x0 > g.last_x1 { 1 } else if rect.x1 < g.last_x0 { -1 } else { return false }
+        if g.row_dir != 0 && g.row_dir != direction { return false }
+        g.row_dir = direction
+        g.last_x0 = rect.x0
+        g.last_x1 = rect.x1
+        return true
+    }
+    let direction: i32 = if rect.y0 > g.prev_y1 { 1 } else if rect.y1 < g.prev_y0 { -1 } else { return false }
+    if g.rows_dir != 0 && g.rows_dir != direction { return false }
+    g.rows_dir = direction
+    g.row_dir = 0
+    g.new_row(rect)
+    true
+}
+
+priv fn GridParser.new_row(mut g: GridParser, rect: RectF) {
+    g.row_y0 = rect.y0
+    g.row_y1 = rect.y1
+    g.prev_y0 = rect.y0
+    g.prev_y1 = rect.y1
+    g.last_x0 = rect.x0
+    g.last_x1 = rect.x1
+}
+
+/// Cómo se reparte la página en bandas.
+@derive(Copy) pub struct Layout { pub count: u64, pub height: u64, pub view_width: u32, pub view_height: u32 }
+
+/// Bandas `first..end`.
+@derive(Copy) priv struct BandRange { first: u64, end: u64 }
+
+/// Bandas que toca un rectángulo engordado con `r`; ninguna si cae fuera de la imagen.
+priv fn bands_of(rect: RectF, r: f64, at: Layout) -> BandRange {
+    let none = BandRange { first: 0, end: 0 }
+    if rect.y1.to_f64() + r <= 0.0 || rect.y0.to_f64() - r >= at.view_height.to_f64() || rect.x1.to_f64() + r <= 0.0
+        || rect.x0.to_f64() - r >= at.view_width.to_f64() { return none }
+    let py0 = geom.max((rect.y0.to_f64() - r).floor(), 0.0).to_u64()
+    let end = (rect.y1.to_f64() + r).ceil() - 1.0
+    if end < 0.0 { return none }
+    let py1 = std.num.min(end.to_u64(), at.view_height.to_u64() - 1)
+    if py0 > py1 { return none }
+    BandRange { first: py0 / at.height, end: std.num.min(py1 / at.height, at.count - 1) + 1 }
+}
+
+/// Comprueba si el trazado es una rejilla de rectángulos cerrados disjuntos y, si lo es, devuelve sus rectángulos en
+/// dispositivo por banda, en el orden del trazado.
+///
+/// `half_width` engorda la caja vertical de cada rectángulo para que cada banda reciba los que la tocan; lo que cae fuera
+/// de la imagen se quita.
+pub fn parse_grid(a: mem.Arena, path: scene.PathRef, m: geom.Matrix, half_width: f64, corner: Corner, at: Layout) -> Option<RectStroke> from {} needs { mem.Mem } {
+    let parser = GridParser.new(m)
+    let rects: Vec<RectF> = Vec.new()
+    let segments = path.segments()
+    loop {
+        let next = segments.next()
+        let ends = next is .None || next is .Some(.Move(_))
+        if ends {
+            match parser.finish() {
+                .Nothing => {}
+                .Bad => return .None
+                .Rect(r) => rects.push(r)
+            }
+        }
+        let .Some(segment) = next else { break }
+        let fits = match segment {
+            .Move(p) => {
+                parser.begin(p)
+                true
+            }
+            .Line(p) => parser.line(p)
+            .Close => parser.close()
+            .Cubic(_, _, _) => false
+        }
+        if !fits { return .None }
+    }
+    if rects.len() == 0 { return .None }
+    // Primero se cuentan los de cada banda y luego se colocan.
+    let ends: Vec<u64> = std.Vec.filled(at.count + 1, 0u64)
+    for r in rects.view_of() {
+        let range = bands_of(r, half_width, at)
+        for b in range.first..range.end { ends[b + 1] += 1 }
+    }
+    for b in 0..at.count { ends[b + 1] += ends[b] }
+    let band_at = a.keep(ends.clone())
+    let placed: Vec<RectF> = std.Vec.filled(ends[at.count], RectF { x0: 0.0f32, y0: 0.0f32, x1: 0.0f32, y1: 0.0f32 })
+    for r in rects.view_of() {
+        let range = bands_of(r, half_width, at)
+        for b in range.first..range.end {
+            placed[ends[b]] = r
+            ends[b] += 1
+        }
+    }
+    .Some(RectStroke { step: 0, half_width, corner, band_at, rects: a.keep(move placed), compact: .None })
+}
+
+/// La matriz lleva rectángulos alineados a rectángulos alineados, con la misma escala en los dos ejes.
+pub fn grid_matrix(m: geom.Matrix) -> bool {
+    m.b == 0.0 && m.c == 0.0 && m.a != 0.0 && m.a.abs() == m.d.abs() && m.e.is_finite() && m.f.is_finite()
+}
+
+/// Lo que pide un trazo para ser una rejilla, antes de mirar su trazado.
+@derive(Copy) priv struct GridSetup { path: scene.PathId, m: geom.Matrix, half_width: f64, corner: Corner }
+
+priv fn stroke_setup(s: scene.Scene, op: scene.Op, node_to_device: geom.Matrix) -> Option<GridSetup> {
+    let .Stroke { path, to_node, style, paint, state } = op else { return .None }
+    if state.index() >= s.states.len() || !(s.states[state.index()].soft_mask is .None) { return .None }
+    if paint.index() >= s.paints.len() || !(s.paints[paint.index()] is .Rgb(_)) { return .None }
+    if style.index() >= s.strokes.len() { return .None }
+    let pen = s.strokes[style.index()]
+    if pen.dash.len() != 0 || !pen.width.is_finite() || pen.width <= 0.0 || !pen.dash_phase.is_finite() { return .None }
+    let to_mat = s.matrices[to_node.index()]
+    if !invertible(to_mat) { return .None }
+    let m = to_mat.then(node_to_device)
+    if !grid_matrix(m) { return .None }
+    let half_width = pen.width * 0.5 * m.a.abs()
+    if !half_width.is_finite() { return .None }
+    .Some(GridSetup { path, m, half_width, corner: corner_for(pen) })
+}
+
+/// Prepara un trazo que sea una rejilla de rectángulos alineados con los ejes, en un nodo sin caja y fuera de celdas.
+pub fn build_rect_stroke(a: mem.Arena, s: scene.Scene, op: scene.Op, node_to_device: geom.Matrix, at: Layout) -> Option<RectStroke> from {} needs { mem.Mem } {
+    build_rect_stroke_on(a, s, op, node_to_device, at, .None)
+}
+
+/// `build_rect_stroke` con el trazado sustituido por `data`, si se da: la página en flujo lo tiene fuera de la escena.
+pub fn build_rect_stroke_on(
+    a: mem.Arena, s: scene.Scene, op: scene.Op, node_to_device: geom.Matrix, at: Layout, data: Option<scene.PathRef>,
+) -> Option<RectStroke> from {} needs { mem.Mem } {
+    let .Some(setup) = stroke_setup(s, op, node_to_device) else { return .None }
+    if data is .Some(other) { return parse_grid(a, other, setup.m, setup.half_width, setup.corner, at) }
+    let .Some(own) = s.paths.get(setup.path) else { return .None }
+    parse_grid(a, own, setup.m, setup.half_width, setup.corner, at)
+}
+
+/// Igual que `build_rect_stroke` para un trazado cuya primera parte ya se leyó en `spill`; `rest` es lo que queda.
+pub fn build_spilled_rect_stroke(
+    a: mem.Arena, s: scene.Scene, op: scene.Op, node_to_device: geom.Matrix, move spill: GridSpill, rest: scene.PathRef, at: Layout,
+) -> Option<RectStroke> from {} needs { mem.Mem } {
+    let .Some(setup) = stroke_setup(s, op, node_to_device) else { return .None }
+    let m = setup.m
+    let sm = spill.matrix()
+    if !(same_bits(m.a, sm.a) && same_bits(m.d, sm.d) && same_bits(m.e, sm.e) && same_bits(m.f, sm.f)) { return .None }
+    let half_width = setup.half_width
+    let .Some(compact) = spill.finish_compact(a, rest, half_width, at) else { return .None }
+    let band_at: [u64] = a.keep(Vec.new())
+    let rects: [RectF] = a.keep(Vec.new())
+    .Some(RectStroke { step: 0, half_width, corner: setup.corner, band_at, rects, compact: .Some(a.hold(a.one(compact))) })
+}
+
+@inline
+priv fn same_bits(x: f64, y: f64) -> bool { x.to_bits() == y.to_bits() }
+
+// La rejilla que se lee por partes.
+
+/// Rectángulos por trozo de `GridSpill`.
+pub const SPILL_CHUNK: u64 = 32768
+
+/// Fila contigua de rectángulos que comparten `(y0, y1)`: los `count` a partir de `start`.
+@derive(Copy) priv struct GridRow { y0: f32, y1: f32, start: u32, count: u32 }
+
+/// Rejilla compacta para trazos volcados por `GridSpill`: conserva los trozos de `[x0, x1]` (8 bytes por rectángulo en
+/// vez de 16) sin copiarlos a bandas.
+@derive(Copy) pub struct CompactGrid {
+    priv rows: [GridRow]
+    priv chunks: [[[f32; 2]]]
+    /// Las filas de la banda `b` son `band_rows[band_at[b]..band_at[b + 1]]`.
+    priv band_at: [u64]
+    priv band_rows: [u32]
+}
+
+/// Los rectángulos que tocan `band`, en el orden original: los ya repartidos o, de la rejilla compacta, copiados en
+/// `scratch`.
+pub fn RectStroke.band_rects(s: RectStroke, band: u64, mut scratch: Vec<RectF>) -> [RectF] from { s, scratch } needs { mem.Mem } {
+    let .Some(held) = s.compact else { return s.rects[s.band_at[band]..s.band_at[band + 1]] }
+    let grid = held.get()[0]
+    scratch.truncate(0)
+    for index in grid.band_rows[grid.band_at[band]..grid.band_at[band + 1]] {
+        let row = grid.rows[index.to_u64()]
+        let left = row.count.to_u64()
+        let chunk = row.start.to_u64() / SPILL_CHUNK
+        let offset = row.start.to_u64() % SPILL_CHUNK
+        while left > 0 {
+            let spans = grid.chunks[chunk]
+            let take = std.num.min(left, spans.len() - offset)
+            for span in spans[offset..offset + take] { scratch.push(RectF { x0: span[0], y0: row.y0, x1: span[1], y1: row.y1 }) }
+            left -= take
+            chunk += 1
+            offset = 0
+        }
+    }
+    scratch.view_of()
+}
+
+/// Rejilla de rectángulos de un trazado enorme leída por partes: los subtrazados completos se convierten en cuanto llegan
+/// y el trazado abierto no tiene que guardarse entero. Al final da lo mismo que `parse_grid` sobre el trazado completo.
+pub struct GridSpill {
+    priv parser: GridParser
+    /// Filas de la rejilla; `start` se rellena al acabar.
+    priv rows: Vec<GridRow>
+    /// `x0` y `x1` de cada rectángulo, en trozos de tamaño fijo, para que crecer no copie ni duplique.
+    priv full: Vec<Vec<[f32; 2]>>
+    priv last: Vec<[f32; 2]>
+}
+
+pub fn GridSpill.new(m: geom.Matrix) -> GridSpill { GridSpill { parser: GridParser.new(m), rows: Vec.new(), full: Vec.new(), last: Vec.new() } }
+
+/// Matriz de usuario a dispositivo con la que se leen los puntos.
+pub fn GridSpill.matrix(s: GridSpill) -> geom.Matrix { s.parser.m }
+
+priv fn GridSpill.push(mut s: GridSpill, rect: RectF) {
+    let n = s.rows.len()
+    let same = false
+    if n != 0 {
+        let row = s.rows[n - 1]
+        same = row.y0.to_bits() == rect.y0.to_bits() && row.y1.to_bits() == rect.y1.to_bits() && row.count < std.u32.MAX
+    }
+    if same { s.rows[n - 1].count += 1 } else { s.rows.push(GridRow { y0: rect.y0, y1: rect.y1, start: 0u32, count: 1u32 }) }
+    if s.last.len() == SPILL_CHUNK {
+        let chunk = std.mem.replace(mut s.last, Vec.with_capacity(SPILL_CHUNK))
+        s.full.push(move chunk)
+    }
+    s.last.push([rect.x0, rect.x1])
+}
+
+/// Acaba el subtrazado abierto. Falso si no es un rectángulo de la rejilla.
+priv fn GridSpill.end_subpath(mut s: GridSpill) -> bool {
+    match s.parser.finish() {
+        .Nothing => true
+        .Bad => false
+        .Rect(rect) => {
+            s.push(rect)
+            true
+        }
+    }
+}
+
+/// Lee subtrazados en verbos y puntos crudos. Falso si alguno no es un rectángulo de la rejilla.
+pub fn GridSpill.feed(mut s: GridSpill, verbs: [u8], points: [geom.Point]) -> bool {
+    let next: u64 = 0
+    for verb in verbs {
+        if verb == scene.VERB_MOVE {
+            if next >= points.len() { return false }
+            let p = points[next]
+            next += 1
+            if !s.end_subpath() { return false }
+            s.parser.begin(p)
+        } else if verb == scene.VERB_LINE {
+            if next >= points.len() { return false }
+            let p = points[next]
+            next += 1
+            if !s.parser.line(p) { return false }
+        } else if verb == scene.VERB_CLOSE {
+            if !s.parser.close() { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Termina con el resto del trazado y devuelve una rejilla compacta por bandas sin copiar los intervalos horizontales a
+/// `RectF`.
+pub fn GridSpill.finish_compact(move s: GridSpill, a: mem.Arena, rest: scene.PathRef, half_width: f64, at: Layout) -> Option<CompactGrid> from {}
+    needs { mem.Mem }
+{
+    let segments = rest.segments()
+    while segments.next() is .Some(segment) {
+        let fits = match segment {
+            .Move(p) => {
+                let ended = s.end_subpath()
+                if ended { s.parser.begin(p) }
+                ended
+            }
+            .Line(p) => s.parser.line(p)
+            .Close => s.parser.close()
+            .Cubic(_, _, _) => false
+        }
+        if !fits { return .None }
+    }
+    if !s.end_subpath() { return .None }
+    if s.rows.len() == 0 || at.count == 0 { return .None }
+    // Primero se cuentan las filas de cada banda y luego se colocan.
+    let ends: Vec<u64> = std.Vec.filled(at.count + 1, 0u64)
+    let cursor = 0u32
+    for i in 0..s.rows.len() {
+        let row = s.rows[i]
+        s.rows[i].start = cursor
+        if row.count > std.u32.MAX - cursor { return .None }
+        cursor += row.count
+        let range = row_bands(row, half_width, at)
+        for b in range.first..range.end { ends[b + 1] += 1 }
+    }
+    if s.rows.len() > std.u32.MAX.to_u64() { return .None }
+    for b in 0..at.count { ends[b + 1] += ends[b] }
+    let band_at = a.keep(ends.clone())
+    let placed: Vec<u32> = std.Vec.filled(ends[at.count], 0u32)
+    for i in 0..s.rows.len() {
+        let range = row_bands(s.rows[i], half_width, at)
+        for b in range.first..range.end {
+            placed[ends[b]] = i.to_u32()
+            ends[b] += 1
+        }
+    }
+    let GridSpill { rows, full, last, .. } = move s
+    let chunks: Vec<[[f32; 2]]> = Vec.with_capacity(full.len() + 1)
+    // Cada trozo se suelta en cuanto está en la arena.
+    for i in 0..full.len() { chunks.push(a.keep(std.mem.replace(mut full[i], Vec.new()))) }
+    chunks.push(a.keep(move last))
+    .Some(CompactGrid { rows: a.keep(move rows), chunks: a.keep(move chunks), band_at, band_rows: a.keep(move placed) })
+}
+
+/// Bandas que toca una fila engordada con `r`: solo se mira en vertical.
+priv fn row_bands(row: GridRow, r: f64, at: Layout) -> BandRange {
+    let none = BandRange { first: 0, end: 0 }
+    if row.y1.to_f64() + r <= 0.0 || row.y0.to_f64() - r >= at.view_height.to_f64() { return none }
+    let py0 = geom.max((row.y0.to_f64() - r).floor(), 0.0).to_u64()
+    let end = (row.y1.to_f64() + r).ceil() - 1.0
+    if end < 0.0 { return none }
+    let py1 = std.num.min(end.to_u64(), at.view_height.to_u64() - 1)
+    if py0 > py1 { return none }
+    BandRange { first: py0 / at.height, end: std.num.min(py1 / at.height, at.count - 1) + 1 }
+}

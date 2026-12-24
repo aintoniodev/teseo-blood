@@ -1,0 +1,265 @@
+/// Trazo por guiones cortados: cada guion se corta del trazado y se traza como un subtrazado abierto con los extremos y
+/// uniones del estilo. Portado de `src/render/exact/geometry/stroke/cut.rs`.
+///
+/// Es la definición de la norma (ISO 32000-1, 8.4.3.6) tomada al pie de la letra. Sirve para lo que la construcción por
+/// tramos no cubre: el trazo de ancho cero, que mide un píxel de dispositivo aunque el trazado se deforme, y los guiones
+/// de longitud cero con extremo redondo o cuadrado.
+namespace exact
+
+/// Tope de guiones y puntos que se construyen para un trazo.
+pub const MAX_CUT: u64 = 4000000
+
+/// Dirección unitaria de un vector, o `.None` si es nulo o no finito.
+priv fn unit_vector(v: geom.Point) -> Option<geom.Point> needs { libm.Libm } {
+    let len = libm.Libm.hypot(v.x, v.y)
+    if len > 0.0 && len.is_finite() { .Some(geom.Point.new(v.x / len, v.y / len)) } else { .None }
+}
+
+/// Lleva un tramo al espacio del trazo; `.None` si se aplasta en un punto.
+priv fn map_piece(piece: RawPiece, map: geom.Matrix) -> Option<RawPiece> needs { libm.Libm } {
+    let a = map.apply(piece.a)
+    let b = map.apply(piece.b)
+    if same_point(a, b) { return .None }
+    if unit_vector(map.apply_vector(piece.dir)) is .Some(dir) {
+        .Some(RawPiece { a, b, dir, len: libm.Libm.hypot(b.x - a.x, b.y - a.y), same_curve_next: piece.same_curve_next })
+    } else {
+        .None
+    }
+}
+
+priv fn map_pieces(pieces: [RawPiece], map: geom.Matrix, mut out: Subpaths) needs { libm.Libm } {
+    for i in 0..pieces.len() {
+        if map_piece(pieces[i], map) is .Some(piece) { out.pieces.push(piece) }
+    }
+}
+
+priv fn map_subpath(subpath: RawSubpath, pieces: [RawPiece], map: geom.Matrix, mut out: Subpaths) needs { libm.Libm } {
+    let first = out.pieces.len()
+    map_pieces(pieces, map, mut out)
+    out.list.push(RawSubpath { start: map.apply(subpath.start), first, end: out.pieces.len(), closed: subpath.closed, drawn: subpath.drawn })
+}
+
+/// Construye la geometría sólida de un trazo sin guiones en otro espacio: traza los subtrazados enteros.
+fn cut_solid(subpaths: Subpaths, r: f64, style: scene.StrokeStyle, map: geom.Matrix) -> Geometry needs { libm.Libm } {
+    let mapped = Subpaths.new()
+    let list = subpaths.list.view_of()
+    let all = subpaths.pieces.view_of()
+    for s in 0..list.len() {
+        let subpath = list[s]
+        map_subpath(subpath, all[subpath.first..subpath.end], map, mut mapped)
+    }
+    solid_geometry(move solid_primitives(mapped, r, style.cap, style.join, style.miter_limit))
+}
+
+/// Construye la geometría sólida de un trazo con guiones cortados.
+fn cut_dashes(
+    subpaths: Subpaths, pattern: DashPattern, r: f64, style: scene.StrokeStyle, map: geom.Matrix, max_cut: u64,
+) -> Geometry needs { libm.Libm } fails { error.Error } {
+    let budget = max_cut
+    let cut = Subpaths.new()
+    let marks: Vec<Primitive> = Vec.new()
+    let list = subpaths.list.view_of()
+    let all = subpaths.pieces.view_of()
+    for s in 0..list.len() {
+        let subpath = list[s]
+        cut_subpath(subpath, all[subpath.first..subpath.end], pattern, r, style, map, mut budget, mut cut, mut marks)?
+    }
+    let primitives = solid_primitives(cut, r, style.cap, style.join, style.miter_limit)
+    for k in 0..marks.len() { primitives.push(marks[k]) }
+    solid_geometry(move primitives)
+}
+
+/// Descuenta del tope `periods * len`, sin desbordar. En Rust las cuentas van en `u128`.
+priv fn charge(periods: f64, len: u64, mut budget: u64) -> bool {
+    if len == 0 { return true }
+    if periods >= 18446744073709551616.0 { return false }
+    let n = periods.to_u64()
+    if n > budget / len { return false }
+    budget -= n * len
+    true
+}
+
+/// Trozos de arco `[s0, s1]` encendidos dentro de `[0, total]`, ordenados.
+priv fn dash_ranges(pattern: DashPattern, total: f64, mut budget: u64) -> Vec<(f64, f64)> fails { error.Error } {
+    let period = pattern.period
+    let k_max = ((total + pattern.offset) / period).ceil() + 1.0
+    if !charge(geom.max(k_max + 2.0, 0.0), pattern.on.len(), mut budget) { fail .Unsupported("guiones más finos que el píxel") }
+    let ranges: Vec<(f64, f64)> = Vec.new()
+    let offset = pattern.offset
+    let k: f64 = -1.0
+    while k <= k_max {
+        for i in 0..pattern.on.len() {
+            let (a, b) = pattern.on[i]
+            let s0 = a - offset + k * period
+            let s1 = b - offset + k * period
+            let c0 = geom.max(s0, 0.0)
+            let c1 = geom.min(s1, total)
+            if c1 > c0 { ranges.push((c0, c1)) }
+        }
+        k += 1.0
+    }
+    let n = ranges.len()
+    let v = ranges.slice_mut(0, n)
+    std.slice.sort_by_key(mut v, { x =>
+        let (a, b) = x
+        (total_key(a), total_key(b))
+    })
+    let write: u64 = 0
+    for read in 0..n {
+        let (a, b) = v[read]
+        if write > 0 {
+            let (last_a, last_b) = v[write - 1]
+            if a == last_a && b == last_b { continue }
+        }
+        v[write] = (a, b)
+        write += 1
+    }
+    ranges.truncate(write)
+    ranges
+}
+
+/// Posiciones de arco de los guiones de longitud cero.
+priv fn dot_arcs(pattern: DashPattern, total: f64, closed: bool, mut budget: u64) -> Vec<f64> fails { error.Error } {
+    let period = pattern.period
+    let k_max = ((total + pattern.offset) / period).ceil() + 1.0
+    if !charge(geom.max(k_max + 2.0, 0.0), pattern.dots.len(), mut budget) { fail .Unsupported("guiones más finos que el píxel") }
+    let arcs: Vec<f64> = Vec.new()
+    let offset = pattern.offset
+    let k: f64 = -1.0
+    while k <= k_max {
+        for i in 0..pattern.dots.len() {
+            let s = pattern.dots[i] - offset + k * period
+            if s >= 0.0 && (s < total || (!closed && s == total)) { arcs.push(s) }
+        }
+        k += 1.0
+    }
+    let n = arcs.len()
+    let v = arcs.slice_mut(0, n)
+    std.slice.sort_by_key(mut v, { x => total_key(x) })
+    let write: u64 = 0
+    for read in 0..n {
+        let x = v[read]
+        if write > 0 && x == v[write - 1] { continue }
+        v[write] = x
+        write += 1
+    }
+    arcs.truncate(write)
+    arcs
+}
+
+/// Tramos de `pieces` entre los arcos `s0` y `s1`, en el espacio del trazado.
+priv fn slice_pieces(pieces: [RawPiece], cumulative: [f64], s0: f64, s1: f64, mut out: Vec<RawPiece>) {
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        let start = cumulative[i]
+        let end = cumulative[i + 1]
+        if end <= s0 { continue }
+        if start >= s1 { break }
+        let t0 = geom.min(geom.max(s0 - start, 0.0) / piece.len, 1.0)
+        let t1 = geom.min(geom.min(s1 - start, piece.len) / piece.len, 1.0)
+        if t1 <= t0 { continue }
+        out.push(RawPiece {
+            a: piece_at(piece, t0), b: piece_at(piece, t1), dir: piece.dir, len: (t1 - t0) * piece.len
+            same_curve_next: piece.same_curve_next && t1 >= 1.0
+        })
+    }
+}
+
+priv fn piece_at(piece: RawPiece, t: f64) -> geom.Point {
+    if t <= 0.0 {
+        piece.a
+    } else if t >= 1.0 {
+        piece.b
+    } else {
+        geom.Point.new(piece.a.x + (piece.b.x - piece.a.x) * t, piece.a.y + (piece.b.y - piece.a.y) * t)
+    }
+}
+
+/// Añade a `out` los tramos `pieces`, llevados al espacio del trazo, como un subtrazado abierto. No añade nada si no
+/// queda ninguno.
+priv fn open_subpath(pieces: [RawPiece], map: geom.Matrix, mut out: Subpaths) needs { libm.Libm } {
+    if pieces.len() == 0 { return }
+    let start = pieces[0].a
+    let first = out.pieces.len()
+    map_pieces(pieces, map, mut out)
+    if out.pieces.len() != first {
+        out.list.push(RawSubpath { start: map.apply(start), first, end: out.pieces.len(), closed: false, drawn: true })
+    }
+}
+
+priv fn cut_subpath(
+    subpath: RawSubpath, pieces: [RawPiece], pattern: DashPattern, r: f64, style: scene.StrokeStyle, map: geom.Matrix,
+    mut budget: u64, mut cut: Subpaths, mut marks: Vec<Primitive>,
+) needs { libm.Libm } fails { error.Error } {
+    let view = pattern.view()
+    if pieces.len() == 0 {
+        if subpath.drawn && view.on_arc(0.0) {
+            if zero_dot(map.apply(subpath.start), r, style.cap) is .Some(prim) { marks.push(prim) }
+        }
+        return
+    }
+    let cumulative: Vec<f64> = Vec.with_capacity(pieces.len() + 1)
+    cumulative.push(0.0)
+    for i in 0..pieces.len() { cumulative.push(cumulative[cumulative.len() - 1] + pieces[i].len) }
+    let total = cumulative[cumulative.len() - 1]
+    if total <= 0.0 { return }
+    let ranges = dash_ranges(pattern, total, mut budget)?
+    let count = ranges.len()
+    let wraps = subpath.closed && view.on_arc(0.0) && view.state_left_arc(total)
+    if wraps && count == 1 {
+        let (a, b) = ranges[0]
+        if a == 0.0 && b == total {
+            map_subpath(subpath, pieces, map, mut cut)
+            return
+        }
+    }
+    let joined = false
+    if wraps && count >= 2 {
+        let (first_start, _) = ranges[0]
+        let (_, last_end) = ranges[count - 1]
+        joined = first_start == 0.0 && last_end == total
+    }
+    let part: Vec<RawPiece> = Vec.new()
+    for i in 0..count {
+        if joined && (i == 0 || i + 1 == count) { continue }
+        let (s0, s1) = ranges[i]
+        part.truncate(0)
+        slice_pieces(pieces, cumulative.view_of(), s0, s1, mut part)
+        open_subpath(part.view_of(), map, mut cut)
+    }
+    if joined {
+        part.truncate(0)
+        let (tail_start, tail_end) = ranges[count - 1]
+        let (head_start, head_end) = ranges[0]
+        slice_pieces(pieces, cumulative.view_of(), tail_start, tail_end, mut part)
+        slice_pieces(pieces, cumulative.view_of(), head_start, head_end, mut part)
+        open_subpath(part.view_of(), map, mut cut)
+    }
+    if style.cap != .Butt {
+        let arcs = dot_arcs(pattern, total, subpath.closed, mut budget)?
+        for k in 0..arcs.len() { push_dot(pieces, cumulative.view_of(), arcs[k], r, style.cap, map, mut marks) }
+    }
+}
+
+/// Guion de longitud cero en el arco `s`: un círculo, o un cuadrado orientado por la dirección del tramo (que, en un
+/// vértice, es el saliente).
+priv fn push_dot(
+    pieces: [RawPiece], cumulative: [f64], s: f64, r: f64, cap: scene.LineCap, map: geom.Matrix, mut out: Vec<Primitive>,
+) needs { libm.Libm } {
+    let after = first_greater(cumulative, s)
+    let index = std.num.min(if after == 0 { 0 } else { after - 1 }, pieces.len() - 1)
+    let piece = pieces[index]
+    let raw = (s - cumulative[index]) / piece.len
+    let t = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    let center = map.apply(geom.Point.new(piece.a.x + (piece.b.x - piece.a.x) * t, piece.a.y + (piece.b.y - piece.a.y) * t))
+    match cap {
+        .Round => out.push(Primitive.Circle(center, r))
+        .Square => {
+            if unit_vector(map.apply_vector(piece.dir)) is .Some(dir) {
+                add_cap(mut out, center, dir, r, .Square)
+                add_cap(mut out, center, geom.Point.new(-dir.x, -dir.y), r, .Square)
+            }
+        }
+        .Butt => {}
+    }
+}

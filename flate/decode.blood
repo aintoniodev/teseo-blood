@@ -1,0 +1,379 @@
+/// Decodificación de bloques Huffman de Flate. Parte de `src/flate.rs`.
+namespace flate
+
+/// Mayor longitud de búfer que se acepta: por debajo, `pos + n` no desborda.
+priv const HUGE: u64 = 0x1000_0000_0000_0000
+
+/// Resultado de decodificar un bloque Huffman.
+@derive(Copy) pub struct HuffmanOutcome {
+    /// Posición final en el búfer de salida.
+    pub end: u64
+    /// `true` si se llegó al final del bloque.
+    pub eob: bool
+}
+
+/// `PATTERN[d]`: índices `i mod d` para repetir un patrón de `d` bytes con una consulta.
+pub const PATTERN: [[u8; 16]; 16] = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+    [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0],
+    [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],
+    [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0],
+    [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3],
+    [0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1],
+    [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2, 3, 4],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0],
+]
+
+/// Cabeza en línea: casi todas las copias caben en 16 bytes sin solape.
+@inline(always) @overflow(wrap)
+priv fn copy_match(mut buf: [u8], pos: u64, dist: u64, length: u64) {
+    if length <= 16 && dist >= length {
+        std.simd.u8x16.store(std.simd.u8x16.load(buf, pos - dist), mut buf, pos)
+        return
+    }
+    copy_match_slow(mut buf, pos, dist, length)
+}
+
+/// Copia de 16 en 16; quien llama deja `HUFFMAN_SLACK` bytes tras `pos`.
+@inline(never) @overflow(wrap)
+priv fn copy_match_slow(mut buf: [u8], pos: u64, dist: u64, length: u64) {
+    let dlen = buf.len()
+    if dlen < HUFFMAN_SLACK || dlen > HUGE || pos > dlen - HUFFMAN_SLACK || dist == 0 || dist > pos || length > 258 {
+        copy_match_generic(mut buf, pos, dist, length)
+        return
+    }
+    let end = pos + length
+    let at = pos
+    if dist >= 16 {
+        while at < end {
+            std.simd.u8x16.store(std.simd.u8x16.load(buf, at - dist), mut buf, at)
+            at += 16
+        }
+    } else if dist == 1 {
+        let lane = std.simd.u8x16.splat(buf[pos - 1])
+        while at < end {
+            std.simd.u8x16.store(lane, mut buf, at)
+            at += 16
+        }
+    } else {
+        // Distancias 2..15: repite el patrón de `dist` bytes; la holgura absorbe el exceso.
+        let idx = std.simd.u8x16.from_array(PATTERN[dist])
+        while at < end {
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, at - dist), idx), mut buf, at)
+            at += 16
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn copy_match_generic(mut buf: [u8], pos: u64, dist: u64, length: u64) {
+    for i in pos..pos + length { buf[i] = buf[i - dist] }
+}
+
+/// Escribe un literal (`dist == 0`, con sus bytes en `literals`) o copia hasta 32 bytes desde `dist` atrás. Lee los 32
+/// bytes de origen antes de escribir, así que vale si la copia no se solapa con su destino; lo que pasa de la longitud
+/// cae en la holgura y lo pisa el símbolo siguiente. `span` va del origen a 32 bytes tras el destino: mide `dist + 32`,
+/// así que una sola comprobación cubre las tres lecturas y escrituras.
+@inline(always) @overflow(wrap)
+priv fn copy_short_or_literal(mut span: [u8], dist: u64, literals: u64) {
+    if span.len() < dist + 32 { return }
+    // La lectura va fuera del `if`: dentro sale un salto que falla en cada cambio de literal a copia; así sale un `csel`.
+    let word = std.bytes.load_u64_le(span, 0)
+    let zero = 0 - ((dist - 1) >> 63)
+    let first = (literals & zero) | (word & ~zero)
+    let middle = std.simd.u8x16.load(span, 8)
+    let last = std.bytes.load_u64_le(span, 24)
+    std.bytes.store_u64_le_slice(mut span, dist, first)
+    std.simd.u8x16.store(middle, mut span, dist + 8)
+    std.bytes.store_u64_le_slice(mut span, dist + 24, last)
+}
+
+/// Copia de 16 en 16 con `dist >= 16`; `span` mide `dist + length + 16`. Cada bloque lee bytes ya escritos.
+@inline(always) @overflow(wrap)
+priv fn copy_far(mut span: [u8], dist: u64, length: u64) {
+    let i: u64 = 0
+    while i < length {
+        std.simd.u8x16.store(std.simd.u8x16.load(span, i), mut span, dist + i)
+        i += 16
+    }
+}
+
+/// Longitud, distancia y bits gastados de una entrada `LENGTH_ONLY_ENTRY`.
+@derive(Copy) pub struct LengthDist { pub length: u64, pub dist: u64, pub used: u64 }
+
+/// Con la distancia de la tabla primaria; `.None` si la entrada es otra reserva o la distancia necesita subtabla o no
+/// es válida. Con los 56 bits de una recarga caben los 12 de la longitud y los 21 de la distancia.
+@inline(always) @overflow(wrap)
+pub fn length_only_dist(tables: DecodeTables, bitbuf: u64, entry: u64) -> Option<LengthDist> {
+    if entry < LENGTH_ONLY_ENTRY { return .None }
+    let total_l = entry & 63
+    let length = (entry >> COMBINED_LEN_SHIFT) & 0x1FF
+    let rest = bitbuf >> total_l
+    let d = tables.dist[rest & 255]
+    if d & (SUBTABLE | INVALID) != 0 { return .None }
+    let total_d = (d & 255).to_u64()
+    let extra_d = ((d >> 23) & 15).to_u64()
+    let base_d = ((d >> 8) & 0x7FFF).to_u64()
+    let dist = base_d + ((rest >> ((total_d - extra_d) & 63)) & ((1u64 << extra_d) - 1))
+    .Some(LengthDist { length, dist, used: total_l + total_d })
+}
+
+/// Recarga sin ramas: con 8 bytes de entrada deja al menos 56 bits válidos. Los bits por encima de `bitcount` son los
+/// siguientes del flujo, así que volver a cargarlos no cambia nada.
+@inline(always) @overflow(wrap)
+pub fn refill(input: [u8], mut in_pos: u64, mut bitbuf: u64, mut bitcount: u64) {
+    bitbuf |= std.bytes.load_u64_le(input, in_pos) << (bitcount & 63)
+    in_pos += (63 - bitcount) >> 3
+    bitcount |= 56
+}
+
+/// Bucle rápido con tabla combinada. Devuelve `true` si llegó al fin de bloque.
+@inline(never) @overflow(wrap)
+priv fn decode_fast(t: DecodeTables, mut buf: [u8], mut out: u64, mut bits: BitReader) -> bool fails { error.Error } {
+    if !t.use_combined { return decode_fast_legacy(t, mut buf, mut out, mut bits)? }
+    let input = bits.input
+    let dlen = buf.len()
+    let in_len = input.len()
+    if dlen < HUFFMAN_SLACK || dlen > HUGE || in_len < 8 || in_len > HUGE { return false }
+    let out_limit = dlen - HUFFMAN_SLACK
+    let in_limit = in_len - 8
+    let pos = bits.pos
+    let bitbuf = bits.bitbuf
+    let bitcount = bits.bitcount
+    let at = out
+    // Cada vuelta recarga sin ramas hasta 56 bits y gasta un símbolo de 25 bits como mucho: al consultar el siguiente
+    // quedan al menos 31 válidos, así que la consulta sale antes de la copia y no espera a la recarga.
+    if pos > in_limit { return false }
+    refill(input, mut pos, mut bitbuf, mut bitcount)
+    let entry = t.combined[bitbuf & 4095]
+    while pos <= in_limit && at <= out_limit {
+        refill(input, mut pos, mut bitbuf, mut bitcount)
+        if entry >= FALLBACK_ENTRY {
+            if length_only_dist(t, bitbuf, entry) is .Some(l) {
+                bitbuf >>= l.used & 63
+                bitcount -= l.used
+                entry = t.combined[bitbuf & 4095]
+                let dist = l.dist
+                let length = l.length
+                if dist > at { too_far()? }
+                if dist >= 16 {
+                    copy_far(mut buf[at - dist..at + length + 16], dist, length)
+                } else {
+                    copy_match(mut buf, at, dist, length)
+                }
+                at += length
+                continue
+            }
+            // Copia: si se presta `at`, vive en la pila durante todo el bucle.
+            let moved = at
+            let rest = BitReader { input, pos, bitbuf, bitcount }
+            let eob = decode_fast_fallback(t, mut buf, mut moved, mut rest)?
+            at = moved
+            bitbuf = rest.bitbuf
+            bitcount = rest.bitcount
+            if eob {
+                bits.pos = pos
+                bits.bitbuf = bitbuf & ((1u64 << (bitcount & 63)) - 1)
+                bits.bitcount = bitcount
+                out = at
+                return true
+            }
+            if pos > in_limit { break }
+            refill(input, mut pos, mut bitbuf, mut bitcount)
+            entry = t.combined[bitbuf & 4095]
+            continue
+        }
+        let total = entry & 63
+        let mask = (entry >> 10) & 0x1FFF
+        let length = (entry >> COMBINED_LEN_SHIFT) & 0x1FF
+        let dist = ((entry >> 23) & 0x7FFF) + ((bitbuf >> ((entry >> 6) & 15)) & mask)
+        let literals = entry >> COMBINED_LIT_SHIFT
+        bitbuf >>= total
+        bitcount -= total
+        entry = t.combined[bitbuf & 4095]
+        if dist > at { too_far()? }
+        // Literales (distancia cero) y copias de hasta 32 bytes que no se solapan con su destino van por el mismo
+        // camino sin ramas.
+        if dist - 1 >= literals {
+            copy_short_or_literal(mut buf[at - dist..at + 32], dist, literals)
+        } else if dist >= 16 {
+            copy_far(mut buf[at - dist..at + length + 16], dist, length)
+        } else {
+            copy_match(mut buf, at, dist, length)
+        }
+        at += length
+    }
+    bits.pos = pos
+    bits.bitbuf = bitbuf & ((1u64 << (bitcount & 63)) - 1)
+    bits.bitcount = bitcount
+    out = at
+    false
+}
+
+/// Decodifica un símbolo que la tabla combinada dejó como reserva. Quien llama acaba de recargar: hay al menos 56 bits
+/// y el peor símbolo con su distancia gasta 48. Devuelve `true` si era el fin de bloque.
+@cold @overflow(wrap)
+priv fn decode_fast_fallback(t: DecodeTables, mut buf: [u8], mut out: u64, mut bits: BitReader) -> bool fails { error.Error } {
+    let w = bits.bitbuf
+    let e = t.litlen[w & 2047]
+    if e & SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((w >> 11) & 15)) & 8191] }
+    if e & INVALID != 0 { invalid("flate: código literal/longitud no válido")? }
+    let total = (e & 255).to_u64()
+    if e & LENGTH == 0 {
+        bits.consume(total)
+        if e & EOB != 0 { return true }
+        buf[out] = (e >> 8).to_u8()
+        out += 1
+        return false
+    }
+    let extra = ((e >> 17) & 15).to_u64()
+    let length = ((e >> 8) & 0x1FF).to_u64() + ((w >> (total - extra)) & ((1u64 << extra) - 1))
+    w >>= total
+    let d = t.dist[w & 255]
+    if d & SUBTABLE != 0 { d = t.dist_sub[((d >> 8).to_u64() + ((w >> 8) & 127)) & 4095] }
+    if d & INVALID != 0 { invalid("flate: código de distancia no válido")? }
+    let dtotal = (d & 255).to_u64()
+    let dextra = ((d >> 23) & 15).to_u64()
+    let dist = ((d >> 8) & 0x7FFF).to_u64() + ((w >> (dtotal - dextra)) & ((1u64 << dextra) - 1))
+    bits.bitbuf = w >> dtotal
+    bits.bitcount -= total + dtotal
+    if dist > out { too_far()? }
+    copy_match(mut buf, out, dist, length)
+    out += length
+    false
+}
+
+/// Bucle rápido sin tabla combinada. Las rachas de literales no miran el límite de salida: la holgura las absorbe, y
+/// dónde para cada trozo depende de ello.
+@inline(never) @overflow(wrap)
+priv fn decode_fast_legacy(t: DecodeTables, mut buf: [u8], mut out: u64, mut bits: BitReader) -> bool fails { error.Error } {
+    let input = bits.input
+    let dlen = buf.len()
+    let in_len = input.len()
+    if dlen < HUFFMAN_SLACK || dlen > HUGE || in_len < 8 || in_len > HUGE { return false }
+    let out_limit = dlen - HUFFMAN_SLACK
+    let in_limit = in_len - 8
+    let pos = bits.pos
+    let bitbuf = bits.bitbuf
+    let bitcount: u32 = bits.bitcount.to_u32()
+    let at = out
+    while pos <= in_limit && at <= out_limit {
+        if bitcount < 15 {
+            let advance = (63 - bitcount) >> 3
+            bitbuf |= (std.bytes.load_u64_le(input, pos) & ((1u64 << (advance * 8)) - 1)) << bitcount
+            pos += advance.to_u64()
+            bitcount += advance * 8
+        }
+        let e = t.litlen[bitbuf & 2047]
+        if e & SPECIAL == 0 {
+            loop {
+                let nb = e & 255
+                bitbuf >>= nb
+                bitcount -= nb
+                let next = if bitcount >= 15 { t.litlen[bitbuf & 2047] } else { INVALID }
+                buf[at] = (e >> 8).to_u8()
+                at += 1
+                e = next
+                if e & SPECIAL != 0 { break }
+            }
+            if bitcount < 15 { continue }
+        }
+        if e & SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((bitbuf >> 11) & 15)) & 8191] }
+        if e & (INVALID | EOB) != 0 {
+            if e & INVALID != 0 { invalid("flate: código literal/longitud no válido")? }
+            let nb = e & 255
+            bits.pos = pos
+            bits.bitbuf = bitbuf >> nb
+            bits.bitcount = (bitcount - nb).to_u64()
+            out = at
+            return true
+        }
+        let total = e & 255
+        if e & LENGTH == 0 {
+            bitbuf >>= total
+            bitcount -= total
+            buf[at] = (e >> 8).to_u8()
+            at += 1
+            continue
+        }
+        if bitcount < 48 {
+            if pos > in_limit { break }
+            let advance = (63 - bitcount) >> 3
+            bitbuf |= (std.bytes.load_u64_le(input, pos) & ((1u64 << (advance * 8)) - 1)) << bitcount
+            pos += advance.to_u64()
+            bitcount += advance * 8
+        }
+        let extra = (e >> 17) & 15
+        let length = ((e >> 8) & 0x1FF).to_u64() + ((bitbuf >> (total - extra)) & ((1u64 << extra) - 1))
+        bitbuf >>= total
+        bitcount -= total
+        let d = t.dist[bitbuf & 255]
+        if d & SUBTABLE != 0 { d = t.dist_sub[((d >> 8).to_u64() + ((bitbuf >> 8) & 127)) & 4095] }
+        if d & INVALID != 0 { invalid("flate: código de distancia no válido")? }
+        let dtotal = d & 255
+        let dextra = (d >> 23) & 15
+        let dist = ((d >> 8) & 0x7FFF).to_u64() + ((bitbuf >> (dtotal - dextra)) & ((1u64 << dextra) - 1))
+        bitbuf >>= dtotal
+        bitcount -= dtotal
+        if dist > at { too_far()? }
+        copy_match(mut buf, at, dist, length)
+        at += length
+    }
+    bits.pos = pos
+    bits.bitbuf = bitbuf
+    bits.bitcount = bitcount.to_u64()
+    out = at
+    false
+}
+
+/// Decodifica símbolos de un bloque Huffman hasta el fin de bloque o hasta que queden menos de `HUFFMAN_SLACK` bytes
+/// libres en `buf[out_pos..]`. El camino rápido se activa cuando hay 8 bytes de entrada y holgura suficiente; el índice
+/// de salida es absoluto dentro de `buf`.
+@overflow(wrap)
+pub fn decode_huffman_block(mut bits: BitReader, tables: DecodeTables, mut buf: [u8], out_pos: u64) -> HuffmanOutcome fails { error.Error } {
+    if buf.len() < HUFFMAN_SLACK { invalid("flate: búfer de salida demasiado pequeño")? }
+    let out = out_pos
+    if bits.input.len() >= 8 {
+        if decode_fast(tables, mut buf, mut out, mut bits)? { return HuffmanOutcome { end: out, eob: true } }
+    }
+    let out_limit = buf.len() - HUFFMAN_SLACK
+    loop {
+        if out > out_limit { return HuffmanOutcome { end: out, eob: false } }
+        bits.ensure_bits(15)?
+        let e = tables.litlen[bits.bitbuf & 2047]
+        if e & SUBTABLE != 0 { e = tables.litlen_sub[((e >> 8).to_u64() + ((bits.bitbuf >> 11) & 15)) & 8191] }
+        if e & INVALID != 0 { invalid("flate: código literal/longitud no válido")? }
+        let total = (e & 255).to_u64()
+        if e & EOB != 0 {
+            bits.consume(total)
+            return HuffmanOutcome { end: out, eob: true }
+        }
+        if e & LENGTH == 0 {
+            bits.consume(total)
+            buf[out] = (e >> 8).to_u8()
+            out += 1
+            continue
+        }
+        let extra = ((e >> 17) & 15).to_u64()
+        bits.consume(total - extra)
+        let length = ((e >> 8) & 0x1FF).to_u64() + bits.read_bits(extra)?
+        bits.ensure_bits(15)?
+        let d = tables.dist[bits.bitbuf & 255]
+        if d & SUBTABLE != 0 { d = tables.dist_sub[((d >> 8).to_u64() + ((bits.bitbuf >> 8) & 127)) & 4095] }
+        if d & INVALID != 0 { invalid("flate: código de distancia no válido")? }
+        let dextra = ((d >> 23) & 15).to_u64()
+        bits.consume((d & 255).to_u64() - dextra)
+        let dist = ((d >> 8) & 0x7FFF).to_u64() + bits.read_bits(dextra)?
+        if dist > out { too_far()? }
+        copy_match_generic(mut buf, out, dist, length)
+        out += length
+    }
+}

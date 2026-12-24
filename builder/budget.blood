@@ -1,0 +1,129 @@
+/// Cuánto ocupan las imágenes pendientes y cuánto hay que reducirlas. Una máscara que comparten varias se cuenta una vez y
+/// se lee al mayor tamaño al que se dibuja cualquiera de ellas. Portado de `src/content/deferred/budget.rs`.
+namespace builder
+
+/// Cuánto reducir una página.
+@derive(Copy) struct Plan {
+    /// `.None` si todo cabe entero.
+    factor: Option<f64>
+    /// Las imágenes enteras pasan del tope.
+    coarse: bool
+}
+
+@derive(Copy) priv struct Plane { size: (u32, u32), bytes: u64, mask: Option<MaskRef> }
+
+/// Apunta en cada grupo su máscara y el tamaño al que leerla, junta los que la comparten y dice cuánto reducir.
+fn plan_budget(c: image.Ctx, mut groups: mem.List<Group>) -> Plan needs { image.Io } fails { error.Error } {
+    let (full, least) = plan_totals(c, mut groups)?
+    let order: Vec<Group> = Vec.with_capacity(groups.len())
+    for i in 0..groups.len() { order.push(groups.get(i)) }
+    // El último campo es la posición que tenían: los iguales no cambian de orden.
+    order.sort_by({ x, y => mask_order(x, y) })
+    for i in 0..order.len() { groups.set(i, order[i]) }
+    Plan { factor: if full > image.BUDGET { .Some(image.factor(least)) } else { .None }, coarse: full > image.CEILING }
+}
+
+priv fn mask_order(x: Group, y: Group) -> std.Ordering {
+    let (first, second) = (mask_rank(x), mask_rank(y))
+    if first == second { x.index.cmp(y.index) } else { first.cmp(second) }
+}
+
+/// Ninguna, y luego por número, generación y clase, en un solo número: 32, 16 y 1 bits.
+priv fn mask_rank(g: Group) -> u64 {
+    let .Some(m) = g.mask else { return 0 }
+    1 + m.object.num.to_u64() * 131072 + m.object.gen.to_u64() * 2 + (if m.soft { 1 } else { 0 })
+}
+
+/// La clave de una máscara: `/SMask` o `/Mask`.
+priv fn mask_name(soft: bool) -> [u8] from {} {
+    if soft { return b"SMask" }
+    b"Mask"
+}
+
+/// Los bytes de las imágenes enteras y lo mínimo que pueden ocupar. Antes apunta las máscaras compartidas: se cuentan al
+/// mayor tamaño de sus usos.
+fn plan_totals(c: image.Ctx, mut groups: mem.List<Group>) -> (u64, u64) needs { image.Io } fails { error.Error } {
+    let shared: std.Map<MaskRef, (f64, f64)> = std.Map.new()
+    for i in 0..groups.len() {
+        let g = groups.get(i)
+        g.mask = mask_of(c, g.pending)?
+        if g.mask is .Some(mask) { shared.insert(mask, larger(shared.lookup(mask) ?? (0.0, 0.0), g.drawn)) }
+        groups.set(i, g)
+    }
+    let full: u64 = 0
+    let least: u64 = 0
+    let counted: std.Map<MaskRef, bool> = std.Map.new()
+    for i in 0..groups.len() {
+        let g = groups.get(i)
+        g.shared = .None
+        if g.mask is .Some(mask) { g.shared = shared.lookup(mask) }
+        groups.set(i, g)
+        for plane in planes_of(c, g.pending)? {
+            let drawn = g.drawn
+            if plane.mask is .Some(mask) {
+                if counted.contains(mask) { continue }
+                counted.insert(mask, true)
+                drawn = g.shared ?? g.drawn
+            }
+            let small = image.Shrink.new(drawn, 1.0).least(plane.size)
+            full = std.u64.saturating_add(full, std.u64.saturating_mul(plane.size.0.to_u64() * plane.size.1.to_u64(), plane.bytes))
+            least = std.u64.saturating_add(least, std.u64.saturating_mul(small.0.to_u64() * small.1.to_u64(), plane.bytes))
+        }
+    }
+    (full, least)
+}
+
+/// El objeto de la máscara propia de la imagen, si es un flujo.
+priv fn mask_of(c: image.Ctx, p: scene.PendingImage) -> Option<MaskRef> needs { image.Io } fails { error.Error } {
+    if p.stencil is .Some(_) { return .None }
+    let dict = pending_dict(p.input)
+    for soft in [true, false] {
+        if values.get_optional(c.d, c.a, dict, mask_name(soft))? is .Some(mask) {
+            return if mask.as_stream() is .Some(stream) { .Some(MaskRef { object: stream.id, soft }) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Los planos que la imagen dejará en memoria. Lo que no se pueda saber aquí se cuenta al leerla.
+priv fn planes_of(c: image.Ctx, p: scene.PendingImage) -> Vec<Plane> needs { image.Io } fails { error.Error } {
+    let dict = pending_dict(p.input)
+    let input = pending_input(p.input)
+    let out: Vec<Plane> = []
+    if p.stencil is .Some(_) {
+        let (width, height) = image.stencil_size(c, dict)?
+        out.push(Plane { size: (width.to_u32(), height.to_u32()), bytes: 1, mask: .None })
+        return out
+    }
+    let .Ok(header) = try image_header(c, dict) else { return out }
+    let jpx = image.is_jpx(c, dict)?
+    let size = header.size
+    if jpx {
+        // Una JPX ocupa lo que diga su fichero, no su diccionario.
+        let .Ok(stored) = try image.stored_size(c, dict, input, .None) else { return out }
+        size = stored
+        if (try image.own_opacity(c, dict, input)) is .Ok(true) {
+            out.push(Plane { size, bytes: 3, mask: .None })
+            out.push(Plane { size, bytes: 1, mask: .None })
+            return out
+        }
+    }
+    let lazy = false
+    if p.opaque { if (try lazy_rgb(c, dict, input, ImageHeader { size, bits: header.bits })) is .Ok(true) { lazy = true } }
+    if !lazy { out.push(Plane { size, bytes: 3, mask: .None }) }
+    for soft in [true, false] {
+        let .Some(mask) = values.get_optional(c.d, c.a, dict, mask_name(soft))? else { continue }
+        if mask is .Array(_) { out.push(Plane { size, bytes: 1, mask: .None }) }
+        else if mask.as_stream() is .Some(stream) {
+            if (try mask_size(c, stream)) is .Ok(own) { out.push(Plane { size: own, bytes: 1, mask: .Some(MaskRef { object: stream.id, soft }) }) }
+        }
+        break
+    }
+    out
+}
+
+/// El tamaño de una máscara: el de su fichero si es JPX.
+priv fn mask_size(c: image.Ctx, stream: syntax.Stream) -> (u32, u32) needs { image.Io } fails { error.Error } {
+    if image.is_jpx(c, stream.dict)? { return image.stored_size(c, stream.dict, .Stream(stream), .None)? }
+    image.image_size(c, stream.dict)?
+}

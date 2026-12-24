@@ -1,0 +1,506 @@
+/// Decodificador JPEG con Huffman (ITU-T T.81, SOF0, SOF1 y SOF2 de 8 bits)
+/// con 1, 3 o 4 componentes, cualquier submuestreo e intervalos de reinicio.
+///
+/// Se entrega fila a fila. Con un solo barrido entrelazado solo se guarda una
+/// fila de MCU; con varios barridos, los planos enteros. La crominancia
+/// submuestreada se repite (sin interpolar). La IDCT es en coma flotante y
+/// redondea al entero más próximo. El progresivo está en `progressive.blood`; el
+/// aritmético no se admite.
+namespace jpeg
+
+/// Píxeles como máximo de una imagen.
+pub const MAX_PIXELS: u64 = 268_435_456
+priv const MAX_SCANS: u64 = 16
+
+@derive(Copy) struct Component {
+    id: u8
+    h: u64
+    v: u64
+    quant: u64
+    /// Bloques de 8x8 que cubren la imagen en cada dirección.
+    wide: u64
+    high: u64
+}
+
+@derive(Copy) struct Frame {
+    width: u64
+    height: u64
+    count: u64
+    components: [Component; 4]
+    h_max: u64
+    v_max: u64
+    mcus_wide: u64
+    mcus_high: u64
+}
+
+/// Tablas y parámetros vigentes en un punto del fichero.
+struct Tables {
+    quant: [[u16; 64]; 4]
+    has_quant: [bool; 4]
+    /// Las cuatro de DC y detrás las cuatro de AC.
+    huff: Vec<Huffman>
+    restart: u64
+    adobe: Option<u8>
+}
+
+/// Imagen con la cabecera leída hasta el primer barrido.
+pub struct Decoder {
+    priv data: [u8]
+    priv pos: u64
+    priv tables: Tables
+    priv frame: Frame
+    priv progressive: bool
+}
+
+/// Componente dentro de un barrido.
+@derive(Copy) struct ScanComponent {
+    index: u64
+    dc: u64
+    ac: u64
+}
+
+/// Cabecera SOS: componentes (`parts[0..n]`), banda espectral (`ss..=se`),
+/// aproximación sucesiva (`ah`, `al`) y dónde empiezan los datos.
+@derive(Copy) struct ScanHeader {
+    parts: [ScanComponent; 4]
+    n: u64
+    ss: u8
+    se: u8
+    ah: u8
+    al: u8
+    start: u64
+}
+
+/// Muestras decodificadas de un componente: `rows` filas que dan la vuelta.
+struct Plane {
+    samples: Vec<u8>
+    stride: u64
+    rows: u64
+}
+
+/// Copia el bloque `(x, y)`; las filas dan la vuelta en múltiplos de 8.
+@overflow(wrap)
+priv fn put_block(mut p: Plane, x: u64, y: u64, pixels: [u8; 64]) {
+    let top = (y * 8) % p.rows
+    let stride = p.stride
+    let samples = p.samples.items.slice_mut(0, p.samples.len())
+    for i in 0..8 {
+        let start = (top + i) * stride + x * 8
+        if start + 8 <= samples.len() {
+            std.bytes.store_u64_le_slice(mut samples, start, std.bytes.load_u64_le(pixels, i * 8))
+        }
+    }
+}
+
+/// Lee la cabecera hasta el primer barrido. `data` tiene que vivir tanto como
+/// el decodificador.
+pub fn Decoder.new(data: [u8]) -> Decoder from {data} fails { error.Error } {
+    if data.len() < 2 || data[0] != 0xFF || data[1] != 0xD8 { fail bad("falta SOI") }
+    let pos: u64 = 2
+    let tables = no_tables()
+    let frame: Option<Frame> = .None
+    let progressive = false
+    loop {
+        let (marker, start) = next_marker(data, pos)?
+        if marker == 0xDA {
+            let .Some(found) = frame else { fail bad("barrido sin marco") }
+            return Decoder { data, pos: start, tables: move tables, frame: found, progressive }
+        }
+        let end = segment(data, start)?
+        let body = data[start + 2..end]
+        if marker >= 0xC0 && marker <= 0xC2 && frame.is_none() {
+            progressive = marker == 0xC2
+            frame = .Some(parse_frame(body)?)
+        } else if marker == 0xC3 || (marker >= 0xC5 && marker <= 0xC7) || (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF) {
+            fail unsupported_sof(marker)
+        } else {
+            read_tables(mut tables, marker, body)?
+        }
+        pos = end
+    }
+}
+
+pub fn Decoder.width(d: Decoder) -> u64 { d.frame.width }
+
+pub fn Decoder.height(d: Decoder) -> u64 { d.frame.height }
+
+pub fn Decoder.components(d: Decoder) -> u64 { d.frame.count }
+
+/// Decodifica y entrega cada fila de arriba abajo, con las componentes
+/// entrelazadas y ya convertidas (YCbCr a RGB, YCCK a CMYK).
+/// `transform` es `/ColorTransform`; el marcador de Adobe manda sobre él.
+/// La fila que recibe `sink` solo vale durante la llamada.
+pub fn Decoder.decode(move d: Decoder, transform: Option<bool>, sink: (u64, [u8]) -> ()) fails { error.Error } {
+    let convert = uses_transform(d, transform)
+    if d.progressive {
+        decode_progressive(mut d, convert, sink)?
+        return
+    }
+    // Cada bloque gasta al menos dos bits: así las dimensiones de la
+    // cabecera no obligan a reservar más de lo que los datos justifican.
+    let blocks: u64 = 0
+    for i in 0..d.frame.count { blocks += d.frame.components[i].wide * d.frame.components[i].high }
+    if blocks > d.data.len() * 4 { fail bad("datos truncados") }
+    let scan = parse_scan(d.frame, d.data, d.pos)?
+    let strips = scan.n == d.frame.count
+    let planes = make_planes(d.frame, strips)
+    let pending = d.frame.count
+    let row: Vec<u8> = std.Vec.filled(d.frame.width * d.frame.count, 0)
+    let emitted: u64 = 0
+    for _i in 0..MAX_SCANS {
+        let end = run_scan(d, scan, mut planes, strips, convert, mut row, mut emitted, sink)?
+        pending = if pending > scan.n { pending - scan.n } else { 0 }
+        if pending == 0 {
+            emit_rows(d.frame, planes, d.frame.height, convert, mut row, mut emitted, sink)
+            return
+        }
+        scan = next_scan(d.data, mut d.tables, d.frame, end)?
+    }
+    fail bad("demasiados barridos")
+}
+
+priv fn next_scan(data: [u8], mut tables: Tables, frame: Frame, at: u64) -> ScanHeader fails { error.Error } {
+    let pos = at
+    loop {
+        let (marker, start) = next_marker(data, pos)?
+        if marker == 0xDA { return parse_scan(frame, data, start)? }
+        if marker == 0xD9 { fail bad("faltan barridos") }
+        let end = segment(data, start)?
+        read_tables(mut tables, marker, data[start + 2..end])?
+        pos = end
+    }
+}
+
+priv fn uses_transform(d: Decoder, parameter: Option<bool>) -> bool {
+    let count = d.frame.count
+    if count < 3 { return false }
+    if d.tables.adobe is .Some(kind) { return kind != 0 }
+    if parameter is .Some(wanted) { return wanted }
+    let c = d.frame.components
+    count == 3 && !(c[0].id == 'R' && c[1].id == 'G' && c[2].id == 'B')
+}
+
+priv fn make_planes(frame: Frame, strips: bool) -> Vec<Plane> {
+    let out: Vec<Plane> = []
+    for i in 0..frame.count {
+        let c = frame.components[i]
+        let stride = frame.mcus_wide * c.h * 8
+        let rows = if strips { c.v * 8 } else { frame.mcus_high * c.v * 8 }
+        out.push(Plane { samples: std.Vec.filled(stride * rows, 0), stride, rows })
+    }
+    out
+}
+
+/// Entrega las filas que faltan hasta `limit`.
+priv fn emit_rows(frame: Frame, planes: Vec<Plane>, limit: u64, transform: bool, mut row: Vec<u8>, mut emitted: u64, sink: (u64, [u8]) -> ()) {
+    while emitted < limit {
+        join_row(frame, planes, emitted, transform, mut row)
+        sink(emitted, row)
+        emitted += 1
+    }
+}
+
+/// Decodifica un barrido y devuelve dónde sigue el fichero. Con `strips`,
+/// entrega las filas tras cada fila de MCU.
+@overflow(wrap)
+priv fn run_scan(d: Decoder, scan: ScanHeader, mut planes: Vec<Plane>, strips: bool, transform: bool, mut row: Vec<u8>, mut emitted: u64, sink: (u64, [u8]) -> ()) -> u64 fails { error.Error } {
+    let frame = d.frame
+    let single = scan.n == 1
+    let wide = frame.mcus_wide
+    let high = frame.mcus_high
+    if single {
+        let c = frame.components[scan.parts[0].index]
+        wide = c.wide
+        high = c.high
+    }
+    let restart = d.tables.restart
+    let reader = BitReader.new(d.data, scan.start)
+    let predictors: [i32; 4] = [0; 4]
+    let done: u64 = 0
+    for mcu_row in 0..high {
+        for mcu_col in 0..wide {
+            if restart != 0 && done != 0 && done % restart == 0 {
+                reader.restart()?
+                predictors = [0; 4]
+            }
+            done += 1
+            for p in 0..scan.n {
+                let part = scan.parts[p]
+                let c = frame.components[part.index]
+                let h: u64 = if single { 1 } else { c.h }
+                let v: u64 = if single { 1 } else { c.v }
+                for block in 0..h * v {
+                    let x = mcu_col * h + block % h
+                    let y = mcu_row * v + block / h
+                    let predictor = predictors[part.index]
+                    decode_block(d.tables, c.quant, part, mut reader, mut predictor, mut planes[part.index], x, y)?
+                    predictors[part.index] = predictor
+                }
+            }
+        }
+        if strips {
+            let rows: u64 = if single { 8 } else { frame.v_max * 8 }
+            let limit = (mcu_row + 1) * rows
+            emit_rows(frame, planes, if frame.height < limit { frame.height } else { limit }, transform, mut row, mut emitted, sink)
+        }
+    }
+    reader.finish()
+}
+
+/// Decodifica, descuantiza y transforma el bloque `(x, y)` de un plano.
+priv fn decode_block(tables: Tables, quant: u64, part: ScanComponent, mut reader: BitReader, mut predictor: i32, mut plane: Plane, x: u64, y: u64) fails { error.Error } {
+    if !(tables.huff[part.dc].present && tables.huff[4 + part.ac].present && tables.has_quant[quant]) {
+        fail bad("falta una tabla")
+    }
+    let block: [i32; 64] = [0; 64]
+    reader.coefficients(tables.huff[part.dc], tables.huff[4 + part.ac], mut predictor, tables.quant[quant], mut block)?
+    let pixels = idct(block)
+    put_block(mut plane, x, y, pixels)
+}
+
+/// Junta la fila `y` de todos los planos y convierte el color.
+@overflow(wrap)
+priv fn join_row(frame: Frame, planes: Vec<Plane>, y: u64, transform: bool, mut out: Vec<u8>) {
+    let count = frame.count
+    let width = frame.width
+    let row = out.items.slice_mut(0, out.len())
+    for i in 0..count {
+        let c = frame.components[i]
+        let stride = planes[i].stride
+        let line = (y * c.v / frame.v_max) % planes[i].rows
+        let start = line * stride
+        let samples = planes[i].samples.view_of()[start..start + stride]
+        let at = i
+        if c.h == frame.h_max {
+            let n = if width < stride { width } else { stride }
+            if count == 1 {
+                let _n = std.slice.copy_bytes(mut row[0..n], samples[0..n])
+            } else {
+                for x in 0..n {
+                    row[at] = samples[x]
+                    at += count
+                }
+            }
+        } else if c.h * 2 == frame.h_max {
+            for x in 0..width {
+                row[at] = samples[x >> 1]
+                at += count
+            }
+        } else {
+            let h_max = frame.h_max
+            for x in 0..width {
+                row[at] = samples[x * c.h / h_max]
+                at += count
+            }
+        }
+    }
+    if transform {
+        let inverted = count == 4
+        let p: u64 = 0
+        while p + count <= row.len() {
+            let (r, g, b) = ycbcr_to_rgb(row[p], row[p + 1], row[p + 2])
+            row[p] = if inverted { 255 - r } else { r }
+            row[p + 1] = if inverted { 255 - g } else { g }
+            row[p + 2] = if inverted { 255 - b } else { b }
+            p += count
+        }
+    }
+}
+
+priv fn no_tables() -> Tables {
+    let huff: Vec<Huffman> = []
+    for _i in 0..8 { huff.push(Huffman.absent()) }
+    Tables { quant: [[0; 64]; 4], has_quant: [false; 4], huff, restart: 0, adobe: .None }
+}
+
+/// Lee un segmento de tablas; los demás se ignoran.
+priv fn read_tables(mut t: Tables, marker: u8, body: [u8]) fails { error.Error } {
+    if marker == 0xDB {
+        read_quant(mut t, body)?
+    } else if marker == 0xC4 {
+        read_huffman(mut t, body)?
+    } else if marker == 0xDD {
+        if body.len() != 2 { fail bad("DRI") }
+        t.restart = (body[0].to_u64() << 8) | body[1].to_u64()
+    } else if marker == 0xEE && body.len() >= 12 && body[0] == 'A' && body[1] == 'd' && body[2] == 'o' && body[3] == 'b' && body[4] == 'e' {
+        t.adobe = .Some(body[11])
+    }
+}
+
+priv fn read_quant(mut t: Tables, body: [u8]) fails { error.Error } {
+    let at: u64 = 0
+    while at < body.len() {
+        let head = body[at]
+        let precision = head >> 4
+        if precision > 1 { fail bad("precisión de DQT") }
+        let wide: u64 = if precision == 0 { 1 } else { 2 }
+        if body.len() - at - 1 < 64 * wide { fail bad("DQT truncado") }
+        let table: [u16; 64] = [0; 64]
+        for i in 0..64 {
+            let value: u16 = 0
+            for j in 0..wide { value = (value << 8) | body[at + 1 + i * wide + j].to_u16() }
+            table[i] = value
+        }
+        let id = (head & 15).to_u64()
+        if id >= 4 { fail bad("identificador de DQT") }
+        t.quant[id] = table
+        t.has_quant[id] = true
+        at += 1 + 64 * wide
+    }
+}
+
+priv fn read_huffman(mut t: Tables, body: [u8]) fails { error.Error } {
+    let at: u64 = 0
+    while at < body.len() {
+        let head = body[at]
+        if body.len() - at - 1 < 16 { fail bad("DHT truncado") }
+        let counts = body[at + 1..at + 17]
+        let total: u64 = 0
+        for c in counts { total += c.to_u64() }
+        if body.len() - at - 17 < total { fail bad("DHT truncado") }
+        let symbols = body[at + 17..at + 17 + total]
+        let class = head >> 4
+        if class > 1 { fail bad("clase de DHT") }
+        // La tabla se construye antes de mirar el identificador: su error manda.
+        let table = Huffman.build(counts, symbols)?
+        let id = (head & 15).to_u64()
+        if id >= 4 { fail bad("identificador de DHT") }
+        t.huff[class.to_u64() * 4 + id] = move table
+        at += 17 + total
+    }
+}
+
+@cold priv fn bad(what: str) -> error.Error { .Invalid("JPEG: $what") }
+
+@cold priv fn unsupported_sof(marker: u8) -> error.Error {
+    let digits: str = "0123456789ABCDEF"
+    let text: str = "JPEG SOF 0x"
+    let high = (marker >> 4).to_u64()
+    let low = (marker & 15).to_u64()
+    text.push(digits[high..high + 1])
+    text.push(digits[low..low + 1])
+    .Unsupported(text)
+}
+
+/// Busca el siguiente marcador desde `from` y devuelve cuál es y dónde empieza su cuerpo.
+priv fn next_marker(data: [u8], from: u64) -> (u8, u64) fails { error.Error } {
+    let pos = from
+    loop {
+        if pos + 2 > data.len() { fail bad("datos truncados") }
+        let marker = data[pos + 1]
+        if data[pos] == 0xFF && marker != 0xFF && marker != 0 {
+            if !(marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) { return (marker, pos + 2) }
+            pos += 2
+        } else {
+            pos += 1
+        }
+    }
+}
+
+/// Comprueba un segmento con longitud y devuelve la posición que le sigue. Su
+/// cuerpo es `data[start + 2..fin]`.
+priv fn segment(data: [u8], start: u64) -> u64 fails { error.Error } {
+    if start + 2 > data.len() { fail bad("segmento sin longitud") }
+    let length = (data[start].to_u64() << 8) | data[start + 1].to_u64()
+    if length < 2 { fail bad("segmento sin longitud") }
+    if start + length > data.len() { fail bad("segmento truncado") }
+    start + length
+}
+
+priv fn parse_frame(body: [u8]) -> Frame fails { error.Error } {
+    if body.len() < 6 { fail bad("SOF truncado") }
+    let precision = body[0]
+    if precision != 8 { fail .Unsupported("JPEG de $precision bits") }
+    let width = (body[3].to_u64() << 8) | body[4].to_u64()
+    let height = (body[1].to_u64() << 8) | body[2].to_u64()
+    let count = body[5].to_u64()
+    let rest = body[6..]
+    if width == 0 || height == 0 || width * height > MAX_PIXELS { fail bad("dimensiones no admitidas") }
+    if !(count == 1 || count == 3 || count == 4) || rest.len() < count * 3 {
+        fail bad("número de componentes no admitido")
+    }
+    let components: [Component; 4] = [Component { id: 0, h: 0, v: 0, quant: 0, wide: 0, high: 0 }; 4]
+    for i in 0..count {
+        let id = rest[i * 3]
+        let h = (rest[i * 3 + 1] >> 4).to_u64()
+        let v = (rest[i * 3 + 1] & 15).to_u64()
+        let quant = rest[i * 3 + 2].to_u64()
+        if h < 1 || h > 4 || v < 1 || v > 4 || quant > 3 { fail bad("componente no válido") }
+        // Con un solo componente los bloques van en orden de fila.
+        if count == 1 {
+            h = 1
+            v = 1
+        }
+        components[i] = Component { id, h, v, quant, wide: 0, high: 0 }
+    }
+    let h_max: u64 = 0
+    let v_max: u64 = 0
+    for i in 0..count {
+        if components[i].h > h_max { h_max = components[i].h }
+        if components[i].v > v_max { v_max = components[i].v }
+    }
+    for i in 0..count {
+        let c = components[i]
+        c.wide = ((width * c.h + h_max - 1) / h_max + 7) / 8
+        c.high = ((height * c.v + v_max - 1) / v_max + 7) / 8
+        components[i] = c
+    }
+    Frame {
+        width, height, count, components, h_max, v_max,
+        mcus_wide: (width + 8 * h_max - 1) / (8 * h_max),
+        mcus_high: (height + 8 * v_max - 1) / (8 * v_max),
+    }
+}
+
+/// Lee la cabecera de un barrido secuencial.
+priv fn parse_scan(frame: Frame, data: [u8], start: u64) -> ScanHeader fails { error.Error } {
+    let header = parse_scan_header(frame, data, start)?
+    // Con varios barridos solo se admiten los de un componente.
+    if header.n != 1 && header.n != frame.count { fail .Unsupported("JPEG con barridos parciales") }
+    header
+}
+
+priv fn parse_scan_header(frame: Frame, data: [u8], start: u64) -> ScanHeader fails { error.Error } {
+    let end = segment(data, start)?
+    let body = data[start + 2..end]
+    if body.len() == 0 { fail bad("SOS vacío") }
+    let count = body[0].to_u64()
+    let rest = body[1..]
+    if count == 0 || count > frame.count || rest.len() < count * 2 + 3 { fail bad("SOS no válido") }
+    let parts: [ScanComponent; 4] = [ScanComponent { index: 0, dc: 0, ac: 0 }; 4]
+    for n in 0..count {
+        let id = rest[n * 2]
+        let tables = rest[n * 2 + 1]
+        let index: u64 = 0
+        while index < frame.count && frame.components[index].id != id { index += 1 }
+        if index == frame.count { fail bad("componente desconocido en SOS") }
+        let dc = (tables >> 4).to_u64()
+        let ac = (tables & 15).to_u64()
+        if dc > 3 || ac > 3 { fail bad("SOS no válido") }
+        for s in 0..n {
+            if parts[s].index == index { fail bad("SOS no válido") }
+        }
+        parts[n] = ScanComponent { index, dc, ac }
+    }
+    ScanHeader {
+        parts,
+        n: count,
+        ss: rest[count * 2],
+        se: rest[count * 2 + 1],
+        ah: rest[count * 2 + 2] >> 4,
+        al: rest[count * 2 + 2] & 15,
+        start: end,
+    }
+}
+
+/// La conversión a `u8` satura y el 0,5 redondea. Pública para el comparador.
+@inline pub fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
+    let luma = y.to_f32()
+    let blue: f32 = cb.to_f32() - 128.0
+    let red: f32 = cr.to_f32() - 128.0
+    (
+        (luma + 1.402 * red + 0.5).to_u8(),
+        (luma - 0.344_136 * blue - 0.714_136 * red + 0.5).to_u8(),
+        (luma + 1.772 * blue + 0.5).to_u8(),
+    )
+}

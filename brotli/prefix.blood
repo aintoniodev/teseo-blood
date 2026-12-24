@@ -1,0 +1,260 @@
+/// Bits y códigos de prefijo de Brotli (RFC 7932, 3): los bits se leen del menos significativo al más y los códigos
+/// canónicos van invertidos. Portado de `src/brotli/prefix.rs`.
+namespace brotli
+
+/// Longitud máxima de un código.
+priv const MAX_BITS: u64 = 15
+/// Bits que se resuelven de un solo golpe.
+priv const ROOT_BITS: u32 = 9
+
+pub struct Bits {
+    priv data: [u8]
+    priv pos: u64
+    priv hold: u64
+    priv held: u32
+}
+
+pub fn Bits.new(data: [u8]) -> Bits { Bits { data, pos: 0, hold: 0, held: 0 } }
+
+@overflow(wrap)
+priv fn Bits.refill(mut b: Bits) {
+    while b.held <= 56 {
+        if b.pos >= b.data.len() { return }
+        b.hold |= b.data[b.pos].to_u64() << b.held.to_u64()
+        b.held += 8
+        b.pos += 1
+    }
+}
+
+/// Los `n` ≤ 32 bits siguientes, con ceros tras el final.
+@inline @overflow(wrap)
+pub fn Bits.peek(mut b: Bits, n: u32) -> u32 {
+    if b.held < n { b.refill() }
+    (b.hold & ((1u64 << n.to_u64()) - 1)).to_u32()
+}
+
+@inline @overflow(wrap)
+pub fn Bits.drop_bits(mut b: Bits, n: u32) fails { Stop } {
+    if b.held < n {
+        b.refill()
+        if b.held < n { fail .Truncated }
+    }
+    b.hold >>= n.to_u64()
+    b.held -= n
+}
+
+@inline
+pub fn Bits.read(mut b: Bits, n: u32) -> u32 fails { Stop } {
+    let value = b.peek(n)
+    b.drop_bits(n)?
+    value
+}
+
+/// Descarta hasta la frontera de byte; los bits de relleno han de ser 0.
+pub fn Bits.align(mut b: Bits) fails { Stop } {
+    let pad = b.held % 8
+    if b.read(pad)? != 0 { fail .Corrupt }
+}
+
+/// Hasta `n` bytes enteros desde una frontera de byte.
+pub fn Bits.bytes(mut b: Bits, n: u64, mut out: Vec<u8>) fails { Stop } {
+    let left = n
+    while left > 0 && b.held >= 8 {
+        out.push((b.hold & 255).to_u8())
+        b.hold >>= 8
+        b.held -= 8
+        left -= 1
+    }
+    let take = std.num.min(left, b.data.len() - b.pos)
+    out.push_bytes(b.data[b.pos..b.pos + take])
+    b.pos += take
+    if take < left { fail .Truncated }
+}
+
+/// Un código de prefijo listo para decodificar: una tabla de `ROOT_BITS` bits y, para los códigos más largos, la lista
+/// canónica.
+pub struct Code {
+    /// `símbolo << 8 | longitud`; longitud 0 manda al camino largo.
+    priv root: Vec<u32>
+    priv count: [u16; 16]
+    priv sorted: Vec<u16>
+    /// Código de un solo símbolo: no consume bits.
+    priv single: Option<u16>
+}
+
+pub fn Code.single(symbol: u16) -> Code { Code { root: [], count: [0; 16], sorted: [], single: .Some(symbol) } }
+
+/// Código canónico a partir de la longitud de cada símbolo (0: ausente).
+pub fn Code.new(lengths: [u8]) -> Code fails { Stop } {
+    let count: [u16; 16] = [0; 16]
+    let used: u64 = 0
+    for len in lengths {
+        if len > 0 {
+            count[len.to_u64()] += 1
+            used += 1
+        }
+    }
+    if used == 0 { fail .Corrupt }
+    if used == 1 {
+        let symbol: u64 = 0
+        while symbol < lengths.len() && lengths[symbol] == 0 { symbol += 1 }
+        return Code.single(symbol.to_u16())
+    }
+    let offset: [u64; 17] = [0; 17]
+    for len in 1..=MAX_BITS { offset[len + 1] = offset[len] + count[len].to_u64() }
+    let sorted: Vec<u16> = Vec.filled(used, 0u16)
+    for symbol in 0..lengths.len() {
+        let len = lengths[symbol].to_u64()
+        if len > 0 {
+            sorted[offset[len]] = symbol.to_u16()
+            offset[len] += 1
+        }
+    }
+    let root = root_table(count, sorted)
+    Code { root, count, sorted, single: .None }
+}
+
+@inline(always)
+pub fn Code.decode(c: Code, mut bits: Bits) -> u16 fails { Stop } {
+    if c.single is .Some(symbol) { return symbol }
+    let entry = c.root[bits.peek(ROOT_BITS).to_u64()]
+    let len = entry & 255
+    if len > 0 {
+        bits.drop_bits(len)?
+        return (entry >> 8).to_u16()
+    }
+    c.decode_long(mut bits)?
+}
+
+priv fn Code.decode_long(c: Code, mut bits: Bits) -> u16 fails { Stop } {
+    let word = bits.peek(MAX_BITS.to_u32())
+    let code: u32 = 0
+    let first: u32 = 0
+    let index: u32 = 0
+    for len in 1..=MAX_BITS {
+        code |= (word >> (len - 1).to_u32()) & 1
+        let count = c.count[len].to_u32()
+        if code < first + count {
+            bits.drop_bits(len.to_u32())?
+            return c.sorted[(index + code - first).to_u64()]
+        }
+        index += count
+        first = (first + count) << 1
+        code <<= 1
+    }
+    fail .Corrupt
+}
+
+priv fn root_table(count: [u16; 16], sorted: Vec<u16>) -> Vec<u32> {
+    let size = 1u64 << ROOT_BITS.to_u64()
+    let table: Vec<u32> = Vec.filled(size, 0u32)
+    let code: u32 = 0
+    let index: u64 = 0
+    for len in 1..=ROOT_BITS {
+        for _i in 0..count[len.to_u64()] {
+            let at = (code.reverse_bits() >> (32 - len)).to_u64()
+            while at < table.len() {
+                table[at] = sorted[index].to_u32() << 8 | len
+                at += 1u64 << len.to_u64()
+            }
+            code += 1
+            index += 1
+        }
+        code <<= 1
+    }
+    table
+}
+
+/// Lee la definición de un código de un alfabeto de `size` símbolos (3.4 y 3.5).
+pub fn read_code(mut bits: Bits, size: u64) -> Code fails { Stop } {
+    let skip = bits.read(2)?
+    if skip == 1 { read_simple(mut bits, size)? } else { read_complex(mut bits, size, skip.to_u64())? }
+}
+
+priv fn read_simple(mut bits: Bits, size: u64) -> Code fails { Stop } {
+    let width: u32 = 64 - (size - 1).leading_zeros().to_u32()
+    let nsym = bits.read(2)?.to_u64() + 1
+    let symbols: [u64; 4] = [0; 4]
+    for i in 0..nsym {
+        symbols[i] = bits.read(width)?.to_u64()
+        if symbols[i] >= size { fail .Corrupt }
+        for j in 0..i { if symbols[j] == symbols[i] { fail .Corrupt } }
+    }
+    if nsym == 1 { return Code.single(symbols[0].to_u16()) }
+    let lengths: [u8; 4] = if nsym == 2 {
+        [1, 1, 0, 0]
+    } else if nsym == 3 {
+        [1, 2, 2, 0]
+    } else if bits.read(1)? == 0 {
+        [2, 2, 2, 2]
+    } else { [1, 2, 3, 3] }
+    let all: Vec<u8> = Vec.filled(size, 0u8)
+    for i in 0..nsym { all[symbols[i]] = lengths[i] }
+    Code.new(all)?
+}
+
+priv const ORDER: [u64; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// Longitudes del código que describe las longitudes (código fijo de 3.5).
+priv fn read_length_code(mut bits: Bits, skip: u64) -> Code fails { Stop } {
+    let lengths: [u8; 18] = [0; 18]
+    let space: i32 = 32
+    let used: u32 = 0
+    for i in skip..18 {
+        let v = bits.peek(4)
+        let (len, n): (u8, u32) = match v & 3 {
+            0 => (0, 2)
+            1 => (4, 2)
+            2 => (3, 2)
+            _ => if v & 4 == 0 { (2, 3) } else if v & 8 == 0 { (1, 4) } else { (5, 4) }
+        }
+        bits.drop_bits(n)?
+        lengths[ORDER[i]] = len
+        if len != 0 {
+            space -= (32u32 >> len.to_u32()).to_i32()
+            used += 1
+            if space <= 0 { break }
+        }
+    }
+    if used != 1 && space != 0 { fail .Corrupt }
+    Code.new(lengths)?
+}
+
+priv fn read_complex(mut bits: Bits, size: u64, skip: u64) -> Code fails { Stop } {
+    let length_code = read_length_code(mut bits, skip)?
+    let lengths: Vec<u8> = Vec.filled(size, 0u8)
+    let symbol: u64 = 0
+    let space: i32 = 32768
+    let previous: u8 = 8
+    let repeat: u64 = 0
+    let repeated: u8 = 0
+    while symbol < size && space > 0 {
+        let p = length_code.decode(mut bits)?.to_u8()
+        if p < 16 {
+            repeat = 0
+            lengths[symbol] = p
+            symbol += 1
+            if p != 0 {
+                previous = p
+                space -= (32768u32 >> p.to_u32()).to_i32()
+            }
+            continue
+        }
+        let extra = p.to_u32() - 14
+        let value: u8 = if p == 16 { previous } else { 0 }
+        if repeated != value {
+            repeat = 0
+            repeated = value
+        }
+        let old = repeat
+        if repeat > 0 { repeat = (repeat - 2) << extra }
+        repeat += bits.read(extra)?.to_u64() + 3
+        let delta = repeat - old
+        if delta > size - symbol { fail .Corrupt }
+        for i in symbol..symbol + delta { lengths[i] = value }
+        symbol += delta
+        if value != 0 { space -= (delta << (15 - value).to_u64()).to_i32() }
+    }
+    if space != 0 { fail .Corrupt }
+    Code.new(lengths)?
+}

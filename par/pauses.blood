@@ -1,0 +1,151 @@
+/// Pausas al azar donde se cruzan los hilos, para que las carreras y los avisos perdidos salgan antes (`pauses.rs`).
+///
+/// Rust las compila solo con la feature `pauses` y lee las semillas de `TESEO_PAUSES` y `TESEO_PANICS`. Aquí no hay
+/// features: se encienden por pool con `set_pauses`, que solo llaman las pruebas; el programa no mira el entorno y
+/// apagadas cuestan una lectura. Cada hilo lleva su generador, sembrado con la semilla y con su número de llegada al
+/// primer punto: la misma semilla da la misma secuencia al hilo que llega n-ésimo, pero qué hilo llega antes, y cómo se
+/// cruzan, lo decide el sistema. Un fallo se repite a menudo con su semilla, no siempre.
+///
+/// Con la semilla de pánicos, además, un hilo al azar acaba en un trap, una sola vez, al publicar, avisar o empezar una
+/// tarea. En un ejecutable el proceso acaba con 101. No se usa en una biblioteca: un trap entre tareas dejaría la
+/// región sin cerrar.
+namespace par
+
+/// Qué va a hacer el hilo que pasa por el punto.
+@derive(Copy, Eq) pub enum Point {
+    /// Publicar un valor que otro hilo mira.
+    Publish
+    /// Avisar a un hilo dormido.
+    Notify
+    /// Empezar una tarea.
+    Start
+    /// Dormir o girar esperando. Aquí solo se pausa.
+    Sleep
+    /// Cuentas del pool fuera de toda tarea. Solo se pausa: un fallo ahí no puede pasar de verdad.
+    Shared
+}
+
+/// Incremento de splitmix64.
+priv const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15
+/// Uno de cada tantos cruces entra en pánico, hasta que uno lo hace.
+priv const PANIC_ONE_IN: u64 = 128
+
+// Palabras de las pausas.
+priv const Z_PAUSES: u64 = 0
+priv const Z_SEED: u64 = 1
+priv const Z_PANICS: u64 = 2
+priv const Z_PANIC_SEED: u64 = 3
+priv const Z_CROSSINGS: u64 = 4
+priv const Z_FIRED: u64 = 5
+priv const Z_THREADS: u64 = 6
+/// Pares (hilo, estado de su generador).
+priv const Z_TABLE: u64 = 7
+priv const SLOTS: u64 = 128
+const Z_LEN: u64 = 263
+
+/// Paso de splitmix64.
+pub fn mix(state: u64) -> u64 {
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+/// El estado con el que empieza el hilo que llega `thread`-ésimo.
+pub fn thread_state(seed: u64, thread: u64) -> u64 { mix(seed ^ mix(thread.wrapping_add(GOLDEN))) }
+
+/// El estado siguiente; el número al azar es `mix` de él.
+pub fn next_state(state: u64) -> u64 { state.wrapping_add(GOLDEN) }
+
+/// Qué hace un número al azar: 0 seguir, 1 girar `n` vueltas, 2 ceder el núcleo, 3 dormir `n` microsegundos.
+pub fn pause_action(random: u64) -> (u64, u64) {
+    let amount = random >> 8
+    match random % 8 {
+        0 | 1 | 2 | 3 => (0, 0),
+        4 | 5 => (1, amount % 2000),
+        6 => (2, 0),
+        _ => (3, 1 + amount % 50),
+    }
+}
+
+/// Si el cruce número `crossing` falla (mientras ninguno lo haya hecho).
+pub fn panics_at(seed: u64, crossing: u64) -> bool { mix(seed ^ mix(crossing.wrapping_add(GOLDEN))) % PANIC_ONE_IN == 0 }
+
+/// Enciende las pausas (y los fallos) de este pool y de los `Signal` que se creen después. Antes de que haya hilos
+/// trabajando.
+pub fn Pool.set_pauses(pool: Pool, pauses: Option<u64>, panics: Option<u64>) needs { Threads, std.Unsafe } {
+    let p = words(pool.at)
+    let at = get(p, P_PAUSES)
+    if at == 0 {
+        at = block(Z_LEN)
+    }
+    let z = words(at)
+    match pauses {
+        .Some(seed) => { set(z, Z_SEED, seed); set(z, Z_PAUSES, 1) }
+        .None => set(z, Z_PAUSES, 0),
+    }
+    match panics {
+        .Some(seed) => { set(z, Z_PANIC_SEED, seed); set(z, Z_PANICS, 1) }
+        .None => set(z, Z_PANICS, 0),
+    }
+    set(p, P_PAUSES, at)
+}
+
+/// Sigue, gira un poco, cede el núcleo o duerme unos microsegundos.
+@inline
+fn pause_at(pool_at: u64, point: Point) needs { Threads, std.Unsafe } { pause_in(get(words(pool_at), P_PAUSES), point) }
+
+/// Lo mismo con las pausas ya en la mano: `at` es 0 si están apagadas.
+@inline
+fn pause_in(at: u64, point: Point) needs { Threads, std.Unsafe } {
+    if at != 0 { paused(at, point) }
+}
+
+@cold
+priv fn paused(at: u64, point: Point) needs { Threads, std.Unsafe } {
+    let z = words(at)
+    if get(z, Z_PANICS) != 0 && point != .Sleep && point != .Shared { maybe_panic(z) }
+    if get(z, Z_PAUSES) == 0 { return }
+    let (kind, n) = pause_action(number(z))
+    if kind == 1 {
+        for _ in 0..n { relax() }
+    } else if kind == 2 {
+        let _ = Threads.sched_yield()
+    } else if kind == 3 {
+        let _ = Threads.usleep(n.to_u32())
+    }
+}
+
+/// Falla si toca. Nunca dos veces.
+priv fn maybe_panic(z: [Atomic<u64>]) {
+    let crossing = z[Z_CROSSINGS].fetch_add(1, .Relaxed)
+    if panics_at(get(z, Z_PANIC_SEED), crossing) {
+        let first = z[Z_FIRED].swap(1, .Relaxed) == 0
+        // El fallo provocado.
+        assert !first
+    }
+}
+
+/// El siguiente número al azar de este hilo. Con la tabla llena, los de más comparten un contador.
+priv fn number(z: [Atomic<u64>]) -> u64 needs { Threads } {
+    let me = Threads.thread_self()
+    let at = mix(me) % SLOTS
+    for k in 0..SLOTS {
+        let slot = Z_TABLE + (at + k) % SLOTS * 2
+        let owner = get(z, slot)
+        if owner == 0 {
+            let (_, mine) = z[slot].compare_exchange(0, me, .Relaxed, .Relaxed)
+            if mine {
+                let next = next_state(thread_state(get(z, Z_SEED), z[Z_THREADS].fetch_add(1, .Relaxed)))
+                set(z, slot + 1, next)
+                return mix(next)
+            }
+        }
+        if get(z, slot) == me {
+            let next = next_state(get(z, slot + 1))
+            set(z, slot + 1, next)
+            return mix(next)
+        }
+    }
+    mix(next_state(thread_state(get(z, Z_SEED), z[Z_THREADS].fetch_add(1, .Relaxed))))
+}

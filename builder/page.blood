@@ -1,0 +1,109 @@
+/// De la página a la escena. Portado de `src/content.rs` y de `build_page_scene`.
+namespace builder
+
+/// Construye la escena de una página: su contenido, sus recursos y, encima, sus anotaciones. Las imágenes quedan enteras:
+/// es la referencia de los atajos. La escena sale tras un `mem.Held` (`.get()[0]`), que vive lo que la arena de la página.
+pub fn build_scene(c: Context, page: pages.PageInfo) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } { finish_plain(c, page, .None)? }
+
+/// La escena para dibujarla con `v`: las imágenes que no caben se leen al doble de los píxeles a los que se dibujan, y las
+/// que caen fuera apenas se guardan. Para otra vista hay que construirla de nuevo.
+pub fn build_scene_for(c: Context, page: pages.PageInfo, v: view.View) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } { finish_plain(c, page, .Some(v))? }
+
+/// Como `build_scene` (o `build_scene_for`, con vista), pero siempre a trozos de `options.chunk_bytes`, aunque el contenido
+/// sea pequeño; `stats` recibe qué fue de ellos. Para pruebas y comparadores.
+pub fn build_scene_with_options(c: Context, page: pages.PageInfo, v: Option<view.View>, options: ParallelOptions, mut stats: ParallelStats) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } {
+    finish(c, page, v, .Some(options), mut stats)?
+}
+
+priv fn finish_plain(c: Context, page: pages.PageInfo, v: Option<view.View>) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } {
+    let stats = ParallelStats.new()
+    finish(c, page, v, .None, mut stats)?
+}
+
+priv fn finish(c: Context, page: pages.PageInfo, v: Option<view.View>, options: Option<ParallelOptions>, mut stats: ParallelStats) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } {
+    let built = run_whole(c, page, options, mut stats)?
+    freeze_scene(c, move built, v)?
+}
+
+priv fn freeze_scene(c: Context, move built: Tables, v: Option<view.View>) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } {
+    // Con la escena acabada se leen las imágenes: ya se sabe a qué tamaño se dibuja cada una.
+    let Tables { root, nodes, paths, states, clips, shadings, images, strokes, matrices, paints, tilings, runs, glyphs, alpha_is_shape, lost_text, skipped } = move built
+    let s = scene.SceneBuf {
+        root, nodes, paths, states: copied(states), clips, shadings: copied(shadings), images: copied(images), strokes: copied(strokes)
+        matrices, paints, tilings, runs, glyphs, alpha_is_shape, lost_text, skipped
+    }
+    resolve_images(c.images(), mut s, v)?
+    c.a.hold(c.a.one(s.freeze(c.a)))
+}
+
+/// Lo que el lector directo deja del final de una página: sus bytes, el estado con el que empiezan y la fuente vigente, por el
+/// nombre de su recurso. La escena no lleva nada de lo anterior; es la de `paint_tail` de `src/render/fast/stream/tail.rs`.
+pub fn build_tail_scene(c: Context, page: pages.PageInfo, bytes: [Vec<u8>], state: gstate.GraphicsState, font: Option<[u8]>, v: view.View) -> mem.Held<scene.Scene>
+    needs { Io } fails { error.Error }
+{
+    let b = Builder.new(c)
+    let done = try b.run_tail(page, bytes, state, font)
+    b.loader.get()[0].release()
+    done?
+    let Builder { scene: built, .. } = move b
+    freeze_scene(c, move built, .Some(v))?
+}
+
+priv fn Builder.run_tail(mut b: Builder, page: pages.PageInfo, bytes: [Vec<u8>], state: gstate.GraphicsState, font: Option<[u8]>) needs { Io } fails { error.Error } {
+    b.ensure_scope(.Page, page.resources)
+    let current: Option<gstate.FontDefId> = .None
+    if font is .Some(name) { current = .Some(b.get_font(.Page, name)?) }
+    let exec = Exec.new(.Page, gstate.GraphicsState { font: current, ..state }, 0)
+    b.execute(mut exec, bytes)?
+    b.scene.nodes[0].ops = exec.take_ops()
+}
+
+/// Las tablas de la página con sus anotaciones; el intérprete se suelta aquí, falle o no.
+priv fn run_whole(c: Context, page: pages.PageInfo, options: Option<ParallelOptions>, mut stats: ParallelStats) -> Tables needs { Io } fails { error.Error } {
+    let b = Builder.new(c)
+    let done = try b.run_all(page, options, mut stats)
+    b.loader.get()[0].release()
+    done?
+    let Builder { scene: built, .. } = move b
+    built
+}
+
+priv fn Builder.run_all(mut b: Builder, page: pages.PageInfo, options: Option<ParallelOptions>, mut stats: ParallelStats) needs { Io } fails { error.Error } {
+    b.run_page(page, options, mut stats)?
+    b.scene.validate(context(b.held).a)?
+    b.append_annotations(page)?
+}
+
+/// El contenido de la página, sin anotaciones y con sus imágenes pendientes.
+priv fn Builder.run_page(mut b: Builder, page: pages.PageInfo, options: Option<ParallelOptions>, mut stats: ParallelStats) needs { Io } fails { error.Error } {
+    let c = context(b.held)
+    b.ensure_scope(.Page, page.resources)
+    let forced = options is .Some(_)
+    let many = c.pool.threads() > 1
+    if many && !forced && c.d.source().len() > SHADINGS_MIN_FILE { b.prefetch_shadings() }
+    // Un contenido enorme se interpreta mientras se descomprime.
+    if many && !forced { if raw_flate_contents(c, page) is .Some(raws) { if b.build_streaming(page, raws) { return } } }
+    let chunks: Vec<Vec<u8>> = Vec.with_capacity(page.contents.len())
+    let total: u64 = 0
+    for reference in page.contents {
+        let .Stream(stream) = c.d.resolve(c.a, reference)? else { fail .Invalid("Contents no es un flujo") }
+        let bytes = b.load_content(stream[0])?
+        total += bytes.len()
+        chunks.push(move bytes)
+    }
+    if total >= 8388608 && !forced {
+        let src = c.d.source()
+        let _ = try src.advise(.DontNeed, 0, src.len())
+    }
+    if forced || (many && total >= PARALLEL_MIN) {
+        b.live_content = 0
+        stats = b.build_parallel(page, move chunks, if options is .Some(o) { o.chunk_bytes } else { CHUNK_BYTES })?
+        return
+    }
+    if many && total < PATTERNS_MAX_CONTENT { b.prefetch_patterns(page.resources) }
+    b.scene.nodes[0].bbox = .None
+    b.scene.nodes[0].group = page.group
+    let exec = Exec.new(.Page, gstate.GraphicsState.new(c.a), 0)
+    b.execute(mut exec, chunks.view_of())?
+    b.scene.nodes[0].ops = exec.take_ops()
+}

@@ -1,0 +1,506 @@
+/// Dibujo rápido de una trama reconocida: coberturas por fila y corrección de fases de Fourier (`hatch/fast.rs`).
+///
+/// Por cada fila y banda horizontal se calcula el área de tinta de cada familia inclinada en cada píxel y su coeficiente
+/// armónico (magnitud y fase). La composición recorre la fila sin ramas, con el color base multilineal y el primer
+/// armónico de la covariación del toro, que reproduce la mezcla de estados en las fronteras al ser multilineal en cada
+/// familia.
+namespace hatch
+
+priv const EPS: f64 = 1e-12
+
+/// Lo que aporta una familia a un píxel, `[f32; 3]`: tinta y armónico (real e imaginario).
+///
+/// Frontera de una familia en x creciente: `x = x_base + offset(y)`.
+@derive(Copy) pub struct Transition { pub x_base: f64, pub left: [f32; 3], pub right: [f32; 3] }
+
+/// Los bordes de una franja.
+@derive(Copy) pub struct Bounds { pub lo: f64, pub hi: f64 }
+
+@derive(Copy) pub struct FastFamily {
+    pub nx: f64
+    pub ny: f64
+    pub offset_slope: f64
+    pub u: f64
+    pub transitions: [Transition]
+    /// `x_base` de las fronteras, contiguas para situarlas por columnas.
+    pub xs: [f64]
+    /// Tinta y armónico de cada franja, y una entrada a cero al final.
+    pub cells: [[f32; 3]]
+    pub strips: [Bounds]
+}
+
+/// Datos del camino rápido, en la arena.
+@derive(Copy) pub struct Fast {
+    pub width: u64
+    pub families: [FastFamily]
+    pub horizontal: u64
+    pub slanted: [u64; 2]
+    pub colors: [[f32; 3]; 3]
+    pub residual_y: f32
+    pub has_relation: bool
+    pub phase_cos: [f32]
+    pub phase_sin: [f32]
+}
+
+/// Una franja horizontal de la fila con altura `h` y una sola franja de la familia horizontal.
+@derive(Copy) pub struct Band { pub y_mid: f64, pub h: f64, pub horizontal: u32 }
+
+/// Memoria de un hilo.
+pub struct Worker {
+    cells_a: Vec<[f32; 3]>
+    cells_b: Vec<[f32; 3]>
+    row_r: Vec<f32>
+    row_g: Vec<f32>
+    row_b: Vec<f32>
+    placed: Placements
+}
+
+/// Fronteras visibles de una fila ya situadas, por columnas.
+pub struct Placements {
+    index: Vec<i32>
+    w0: Vec<f32>
+    w1: Vec<f32>
+    /// Píxeles que avanza `pos`, 1 o 2, más `RIGHT_ONLY` si la frontera solo toca el píxel siguiente.
+    step: Vec<u32>
+}
+
+priv const RIGHT_ONLY: u32 = 4
+/// Píxeles de margen a la izquierda de las filas de una familia: una frontera visible puede caer hasta dos píxeles antes
+/// del primero.
+priv const MARGIN: u64 = 2
+/// Valores escritos de una vez al rellenar entre fronteras.
+priv const FILL_BLOCK: u64 = 4
+/// Píxeles de relleno a la derecha: el relleno por bloques y la frontera posterior al último píxel escriben ahí.
+priv const TAIL: u64 = 8
+
+/// Comprueba que todas las franjas de cada familia comparten la fase de su guion (con la tolerancia de redondeo a `f32`
+/// del reconocimiento).
+pub fn phases_synchronized(h: Hatch) -> bool {
+    for f in 0..h.families.len() {
+        let strips = h.families[f].strips.view_of()
+        for i in 1..strips.len() {
+            let delta = turn(strips[i].start - strips[0].start)
+            if delta > 0.5 { delta -= 1.0 }
+            if delta.abs() > 1e-4 { return false }
+        }
+    }
+    true
+}
+
+/// Prepara el camino rápido. La trama tiene tres familias con franjas y una de ellas, horizontal (`Hatch.fast`).
+pub fn Fast.new(a: mem.Arena, h: Hatch) -> Fast from {} needs { mem.Mem, libm.Libm } {
+    let horizontal: u64 = 0
+    let found = false
+    let colors: [[f32; 3]; 3] = [[1.0f32; 3]; 3]
+    let families: Vec<FastFamily> = Vec.with_capacity(MAX_FAMILIES)
+    for f in 0..h.families.len() {
+        let nx = h.families[f].normal.x
+        if nx.abs() < 1e-12 && !found {
+            horizontal = f
+            found = true
+        }
+        colors[f] = color32(h.families[f].strips[0].color)
+        families.push(fast_family(a, h.families[f]))
+    }
+    let width = h.width.to_u64()
+    let rx = 0.0f32
+    let ry = 0.0f32
+    if h.relation is .Some(r) {
+        rx = r.residual.x.to_f32()
+        ry = r.residual.y.to_f32()
+    }
+    let phase_cos: Vec<f32> = std.Vec.filled(width, 1.0f32)
+    let phase_sin: Vec<f32> = std.Vec.filled(width, 0.0f32)
+    if h.relation is .Some(_) {
+        for x in 0..width {
+            let t = libm.Libm.sincos(2.0 * std.f64.PI * rx.to_f64() * (x.to_f64() + 0.5))
+            phase_cos[x] = t.cos.to_f32()
+            phase_sin[x] = t.sin.to_f32()
+        }
+    }
+    let slanted: [u64; 2] = if horizontal == 0 { [1, 2] } else if horizontal == 1 { [0, 2] } else { [0, 1] }
+    Fast {
+        width, families: a.keep(move families), horizontal, slanted, colors, residual_y: ry, has_relation: h.relation is .Some(_)
+        phase_cos: a.keep(move phase_cos), phase_sin: a.keep(move phase_sin)
+    }
+}
+
+priv fn fast_family(a: mem.Arena, f: Family) -> FastFamily from {} needs { mem.Mem, libm.Libm } {
+    let n = f.strips.len()
+    let pi = std.f64.PI
+    let cells: Vec<[f32; 3]> = Vec.with_capacity(n + 1)
+    let strips: Vec<Bounds> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = f.strips[i]
+        let p = s.ink
+        let amplitude = libm.Libm.sin(pi * p) / pi
+        let t = libm.Libm.sincos(2.0 * pi * s.relation_shift - pi * p)
+        cells.push([p.to_f32(), (amplitude * t.cos).to_f32(), (amplitude * t.sin).to_f32()])
+        strips.push(Bounds { lo: s.lo, hi: s.hi })
+    }
+    cells.push([0.0f32; 3])
+    let transitions: Vec<Transition> = Vec.new()
+    let steps = crossings(f)
+    for i in 0..steps.len() {
+        let c = steps[i]
+        transitions.push(Transition { x_base: c.x_base, left: cells[cell_index(c.left, n)], right: cells[cell_index(c.right, n)] })
+    }
+    let xs: Vec<f64> = Vec.with_capacity(transitions.len())
+    for i in 0..transitions.len() { xs.push(transitions[i].x_base) }
+    FastFamily {
+        nx: f.normal.x, ny: f.normal.y, offset_slope: -f.normal.y * f.inv_nx, u: geom.max(f.normal.x.abs(), 1e-30)
+        transitions: a.keep(move transitions), xs: a.keep(move xs), cells: a.keep(move cells), strips: a.keep(move strips)
+    }
+}
+
+/// La entrada de `cells` de una franja: la última, a cero, si no hay ninguna.
+@inline(always)
+priv fn cell_index(strip: u32, last: u64) -> u64 { std.num.min(strip.to_u64(), last) }
+
+/// Una frontera de la familia en x creciente, con la franja que deja a cada lado.
+@derive(Copy) pub struct Crossing { pub x_base: f64, pub left: u32, pub right: u32 }
+
+/// Las fronteras de una familia inclinada; las que coinciden son una. Ninguna si es horizontal.
+pub fn crossings(f: Family) -> Vec<Crossing> {
+    let nx = f.normal.x
+    let strips = f.strips.view_of()
+    let out: Vec<Crossing> = Vec.new()
+    if nx.abs() < 1e-12 { return out }
+    let count = 2 * strips.len()
+    out.reserve(strips.len() + 1)
+    let active = NO_STRIP
+    let index: u64 = 0
+    while index < count {
+        let b = bound_at(strips, index)
+        let after = active
+        let next = index
+        while next < count && (bound_at(strips, next) - b).abs() <= 1e-9 {
+            after = if next & 1 == 0 { (next >> 1).to_u32() } else { NO_STRIP }
+            next += 1
+        }
+        if active != after {
+            out.push(Crossing { x_base: b * f.inv_nx, left: if nx > 0.0 { active } else { after }, right: if nx > 0.0 { after } else { active } })
+        }
+        active = after
+        index = next
+    }
+    if nx < 0.0 {
+        let n = out.len()
+        for i in 0..n / 2 {
+            let t = out[i]
+            out[i] = out[n - 1 - i]
+            out[n - 1 - i] = t
+        }
+    }
+    out
+}
+
+pub fn Worker.new(width: u64) -> Worker {
+    let padded = MARGIN + width + TAIL
+    Worker {
+        cells_a: std.Vec.filled(padded, [0.0f32; 3]), cells_b: std.Vec.filled(padded, [0.0f32; 3])
+        row_r: std.Vec.filled(width, 0.0f32), row_g: std.Vec.filled(width, 0.0f32), row_b: std.Vec.filled(width, 0.0f32)
+        placed: Placements { index: Vec.new(), w0: Vec.new(), w1: Vec.new(), step: Vec.new() }
+    }
+}
+
+/// Dibuja la fila `row` en `out` desde el byte `base`.
+pub fn Worker.render_row(mut w: Worker, d: Fast, row: u64, mut out: [u8], base: u64) needs { libm.Libm } {
+    let y0 = row.to_f64()
+    let full = Band { y_mid: y0 + 0.5, h: 1.0, horizontal: NO_STRIP }
+    let bands: [Band; 5] = [full; 5]
+    let count = collect_bands(d.families[d.horizontal].ny, d.families[d.horizontal].strips, y0, false, mut bands)
+    fill_family(d.families[d.slanted[0]], d.width, full, mut w.cells_a, mut w.placed)
+    fill_family(d.families[d.slanted[1]], d.width, full, mut w.cells_b, mut w.placed)
+    let n = d.width
+    if count == 1 && (bands[0].h - 1.0).abs() <= EPS {
+        let row_of = row_constants(d, bands[0])
+        compose_row(d, row_of, w.cells_a[MARGIN..MARGIN + n], w.cells_b[MARGIN..MARGIN + n], mut out[base..base + n * 3])
+        return
+    }
+    std.slice.fill(mut w.row_r, 0.0f32)
+    std.slice.fill(mut w.row_g, 0.0f32)
+    std.slice.fill(mut w.row_b, 0.0f32)
+    for i in 0..count {
+        let row_of = row_constants(d, bands[i])
+        accumulate_row(
+            d, row_of, bands[i].h.to_f32(), w.cells_a[MARGIN..MARGIN + n], w.cells_b[MARGIN..MARGIN + n]
+            mut w.row_r[0..n], mut w.row_g[0..n], mut w.row_b[0..n]
+        )
+    }
+    finish_bytes(w.row_r[0..n], w.row_g[0..n], w.row_b[0..n], mut out[base..base + n * 3])
+}
+
+/// Corta la fila por los bordes de las franjas horizontales. Devuelve cuántas bandas hay, al menos una.
+///
+/// Caben cuatro cortes. Con `loose` (`fallback`) se miran hasta cuatro franjas aunque solo quede sitio para uno; sin él
+/// se para en cuanto no caben los dos de la siguiente. Solo se nota con franjas de menos de un píxel.
+pub fn collect_bands(ny: f64, strips: [Bounds], y0: f64, loose: bool, mut bands: [Band]) -> u64 {
+    let y1 = y0 + 1.0
+    let a = ny * y0
+    let b = ny * y1
+    let w_lo = if a > b { b } else { a }
+    let w_hi = if a > b { a } else { b }
+    let cuts: [f64; 6] = [y0, y1, y1, y1, y1, y1]
+    let cut_count: u64 = 2
+    let index = partition(strips.len(), { i => strips[i].lo <= w_lo }).saturating_sub(1)
+    let last = index + 4
+    while index < strips.len() && strips[index].lo < w_hi && (if loose { index < last } else { cut_count + 2 <= 6 }) {
+        for k in 0..2u64 {
+            let y = (if k == 0 { strips[index].lo } else { strips[index].hi }) / ny
+            if y > y0 + 1e-12 && y < y1 - 1e-12 && cut_count < 6 {
+                // Ordenados según llegan: es la ordenación de Rust, que son pocos.
+                let at = cut_count
+                while at > 0 && cuts[at - 1] > y {
+                    cuts[at] = cuts[at - 1]
+                    at -= 1
+                }
+                cuts[at] = y
+                cut_count += 1
+            }
+        }
+        index += 1
+    }
+    let count: u64 = 0
+    for i in 1..cut_count {
+        let from = cuts[i - 1]
+        let to = cuts[i]
+        if to - from <= 1e-12 { continue }
+        let y_mid = 0.5 * (from + to)
+        bands[count] = Band { y_mid, h: to - from, horizontal: bounds_active(strips, ny * y_mid) }
+        count += 1
+    }
+    std.num.max(count, 1)
+}
+
+@inline
+priv fn bounds_active(strips: [Bounds], b: f64) -> u32 {
+    let index = partition(strips.len(), { i => strips[i].lo <= b })
+    if index > 0 && b < strips[index - 1].hi { (index - 1).to_u32() } else { NO_STRIP }
+}
+
+/// Coberturas de una familia en la fila; `row` empieza `MARGIN` píxeles antes del primero.
+///
+/// Cada frontera toca uno o dos píxeles. Primero se sitúan todas, sin ramas, porque la posición de la frontera dentro del
+/// píxel es imprevisible; luego se escriben siempre dos píxeles y el relleno va por bloques fijos. El resultado es el
+/// mismo que escribir solo los píxeles de cada caso: lo que se escribe de más queda a la derecha de `pos` y una frontera
+/// o un relleno posterior lo sobrescribe. Sin relación entre familias el armónico se escribe igual y la composición no lo
+/// lee.
+@overflow(wrap)
+priv fn fill_family(f: FastFamily, width: u64, band: Band, mut cells: Vec<[f32; 3]>, mut placed: Placements) {
+    let offset = f.offset_slope * band.y_mid
+    let w_probe = -f.nx + f.ny * band.y_mid
+    let probe = w_probe + f.nx * 1e-12 * (1.0 + w_probe.abs())
+    let current = f.cells[cell_index(bounds_active(f.strips, probe), f.cells.len() - 1)]
+    let xs = f.xs
+    let (start, stop) = visible_range(xs, offset, width.to_f64() + 2.0)
+    let count = stop - start
+    let visible = f.transitions[start..stop]
+    place_all(xs[start..stop], offset, f.ny.abs() * band.h / f.u, mut placed)
+    let index = placed.index[0..count]
+    let w0 = placed.w0[0..count]
+    let w1 = placed.w1[0..count]
+    let step = placed.step[0..count]
+    let end = width + MARGIN
+    // Índices desplazados `MARGIN`: el píxel `x` está en `x + MARGIN`.
+    let pos: u64 = 0
+    for k in 0..count {
+        let at = (index[k].to_i64() + MARGIN.to_i64()).to_u64()
+        if at > end { break }
+        fill_blocks(mut cells[pos..pos + FILL_BLOCK], current)
+        if pos + FILL_BLOCK < at {
+            let from = pos + FILL_BLOCK
+            while from < at {
+                fill_blocks(mut cells[from..from + FILL_BLOCK], current)
+                from += FILL_BLOCK
+            }
+        }
+        let t = visible[k]
+        // La frontera solo toca `at + 1`: `at` vale lo vigente si el relleno lo cubrió y lo ya escrito si no.
+        if step[k] & RIGHT_ONLY != 0 {
+            if pos <= at { cells[at] = current }
+        } else {
+            cells[at] = blend_cells(w0[k], t.left, t.right)
+        }
+        cells[at + 1] = blend_cells(w1[k], t.left, t.right)
+        pos = at + (step[k] & 3).to_u64()
+        current = t.right
+    }
+    while pos < end {
+        cells[pos] = current
+        pos += 1
+    }
+}
+
+/// Las fronteras de `xs + offset` que caen después de -1 y antes de `limit`.
+@inline
+priv fn visible_range(xs: [f64], offset: f64, limit: f64) -> (u64, u64) {
+    let start = partition(xs.len(), { i => xs[i] + offset <= -1.0 })
+    (start, start + partition(xs.len() - start, { i => xs[start + i] + offset < limit }))
+}
+
+/// Mezcla de los dos lados de una frontera con el peso `w` del izquierdo.
+@inline(always)
+priv fn blend_cells(w: f32, left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    let rest = 1.0f32 - w
+    [w * left[0] + rest * right[0], w * left[1] + rest * right[1], w * left[2] + rest * right[2]]
+}
+
+@inline(always)
+priv fn fill_blocks(mut block: [[f32; 3]], value: [f32; 3]) {
+    if block.len() < FILL_BLOCK { return }
+    block[0] = value
+    block[1] = value
+    block[2] = value
+    block[3] = value
+}
+
+/// Sitúa las fronteras `xs + offset`, sin ramas y en columnas. La huella de un píxel sobre una frontera inclinada es un
+/// trapecio de base `1 + dx`.
+priv fn place_all(xs: [f64], offset: f64, dx: f64, mut out: Placements) {
+    let count = xs.len()
+    while out.index.len() < count {
+        out.index.push(0)
+        out.w0.push(0.0f32)
+        out.w1.push(0.0f32)
+        out.step.push(0)
+    }
+    place_columns(xs, offset, dx, mut out.index[0..count], mut out.w0[0..count], mut out.w1[0..count], mut out.step[0..count])
+}
+
+@overflow(wrap)
+priv fn place_columns(xs: [f64], offset: f64, dx: f64, mut index: [i32], mut w0: [f32], mut w1: [f32], mut step: [u32]) {
+    let count = xs.len()
+    if index.len() != count || w0.len() != count || w1.len() != count || step.len() != count { return }
+    let inv_dx = if dx > 0.0 { 1.0 / dx } else { 0.0 }
+    let radius = 0.5 * (1.0 + dx)
+    let total = 1.0 + dx
+    for k in 0..count {
+        let x = xs[k] + offset
+        let floor = (x - 0.5).floor()
+        let frac = x - (floor + 0.5)
+        let right = frac >= radius
+        let left = !right && frac <= 1.0 - radius
+        let single = unit_cdf(if right { frac - 1.0 } else { frac }, dx, inv_dx).to_f32()
+        let t_low = frac + 0.5 * total - 1.0
+        let rest = dx - t_low
+        let split0 = (1.0 - 0.5 * rest * rest * inv_dx).to_f32()
+        let split1 = (0.5 * t_low * t_low * inv_dx).to_f32()
+        w0[k] = if right { 1.0f32 } else if left { single } else { split0 }
+        w1[k] = if right { single } else if left { 0.0f32 } else { split1 }
+        index[k] = floor.to_i32()
+        step[k] = if right { RIGHT_ONLY | 2 } else if left { 1 } else { 2 }
+    }
+}
+
+/// Lo que no cambia en una banda: la tinta y el armónico de la franja horizontal.
+@derive(Copy) priv struct RowConstants { ink: f32, re: f32, im: f32 }
+
+priv fn row_constants(d: Fast, band: Band) -> RowConstants needs { libm.Libm } {
+    let cells = d.families[d.horizontal].cells
+    let raw = cells[cell_index(band.horizontal, cells.len() - 1)]
+    let t = libm.Libm.sincos(2.0 * std.f64.PI * d.residual_y.to_f64() * band.y_mid)
+    let sin_y = t.sin.to_f32()
+    let cos_y = t.cos.to_f32()
+    RowConstants { ink: raw[0], re: raw[1] * cos_y - raw[2] * sin_y, im: raw[1] * sin_y + raw[2] * cos_y }
+}
+
+/// El color de un píxel. `h` (la familia horizontal) y `related` son constantes en cada llamada: al integrarla queda una
+/// versión para cada caso.
+@inline(always)
+priv fn compose_pixel(h: u64, related: bool, c: [[f32; 3]; 3], k: RowConstants, a: [f32; 3], b: [f32; 3], cos: f32, sin: f32) -> [f32; 3] {
+    let p0 = if h == 0 { k.ink } else { a[0] }
+    let p1 = if h == 0 { a[0] } else if h == 1 { k.ink } else { b[0] }
+    let p2 = if h == 2 { k.ink } else { b[0] }
+    let q0 = 1.0f32 - p0
+    let q2 = 1.0f32 - p2
+    let red = 0.0f32
+    let green = 0.0f32
+    let blue = 0.0f32
+    if h == 0 {
+        let base0 = q0 + p0 * c[0][0]
+        let base1 = q0 + p0 * c[0][1]
+        let base2 = q0 + p0 * c[0][2]
+        red = q2 * (base0 + p1 * (c[1][0] - base0)) + p2 * c[2][0]
+        green = q2 * (base1 + p1 * (c[1][1] - base1)) + p2 * c[2][1]
+        blue = q2 * (base2 + p1 * (c[1][2] - base2)) + p2 * c[2][2]
+    } else {
+        let q1 = 1.0f32 - p1
+        let ww = q0 * q1 * q2
+        let w0 = p0 * q1 * q2
+        let w1 = p1 * q2
+        red = ww + w0 * c[0][0] + w1 * c[1][0] + p2 * c[2][0]
+        green = ww + w0 * c[0][1] + w1 * c[1][1] + p2 * c[2][1]
+        blue = ww + w0 * c[0][2] + w1 * c[1][2] + p2 * c[2][2]
+    }
+    if related {
+        let ar = a[1] * b[1] - a[2] * b[2]
+        let ai = a[1] * b[2] + a[2] * b[1]
+        let qr = ar * k.re - ai * k.im
+        let qi = ar * k.im + ai * k.re
+        let corr = 2.0f32 * (qr * cos - qi * sin)
+        red += corr * (COVARIANCE_SCALE * (c[0][0] - 1.0f32))
+        green += corr * (COVARIANCE_SCALE * (c[0][1] - 1.0f32))
+        blue += corr * (COVARIANCE_SCALE * (c[0][2] - 1.0f32))
+    }
+    [red, green, blue]
+}
+
+priv fn compose_row(d: Fast, k: RowConstants, a: [[f32; 3]], b: [[f32; 3]], mut out: [u8]) {
+    if d.has_relation {
+        if d.horizontal == 0 { compose_run(0, true, d, k, a, b, mut out) } else if d.horizontal == 1 { compose_run(1, true, d, k, a, b, mut out) } else { compose_run(2, true, d, k, a, b, mut out) }
+    } else {
+        if d.horizontal == 0 { compose_run(0, false, d, k, a, b, mut out) } else if d.horizontal == 1 { compose_run(1, false, d, k, a, b, mut out) } else { compose_run(2, false, d, k, a, b, mut out) }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn compose_run(h: u64, related: bool, d: Fast, k: RowConstants, a: [[f32; 3]], b: [[f32; 3]], mut out: [u8]) {
+    let n = d.width
+    let cos = d.phase_cos
+    let sin = d.phase_sin
+    let colors = d.colors
+    if a.len() < n || b.len() < n || cos.len() < n || sin.len() < n || out.len() < n * 3 { return }
+    for x in 0..n {
+        let color = compose_pixel(h, related, colors, k, a[x], b[x], cos[x], sin[x])
+        out[x * 3] = quantize(color[0])
+        out[x * 3 + 1] = quantize(color[1])
+        out[x * 3 + 2] = quantize(color[2])
+    }
+}
+
+priv fn accumulate_row(d: Fast, k: RowConstants, weight: f32, a: [[f32; 3]], b: [[f32; 3]], mut r: [f32], mut g: [f32], mut bl: [f32]) {
+    if d.has_relation {
+        if d.horizontal == 0 { accumulate_run(0, true, d, k, weight, a, b, mut r, mut g, mut bl) } else if d.horizontal == 1 { accumulate_run(1, true, d, k, weight, a, b, mut r, mut g, mut bl) } else { accumulate_run(2, true, d, k, weight, a, b, mut r, mut g, mut bl) }
+    } else {
+        if d.horizontal == 0 { accumulate_run(0, false, d, k, weight, a, b, mut r, mut g, mut bl) } else if d.horizontal == 1 { accumulate_run(1, false, d, k, weight, a, b, mut r, mut g, mut bl) } else { accumulate_run(2, false, d, k, weight, a, b, mut r, mut g, mut bl) }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn accumulate_run(
+    h: u64, related: bool, d: Fast, k: RowConstants, weight: f32, a: [[f32; 3]], b: [[f32; 3]], mut r: [f32], mut g: [f32], mut bl: [f32],
+) {
+    let n = d.width
+    let cos = d.phase_cos
+    let sin = d.phase_sin
+    let colors = d.colors
+    if a.len() < n || b.len() < n || cos.len() < n || sin.len() < n || r.len() < n || g.len() < n || bl.len() < n { return }
+    for x in 0..n {
+        let color = compose_pixel(h, related, colors, k, a[x], b[x], cos[x], sin[x])
+        r[x] += color[0] * weight
+        g[x] += color[1] * weight
+        bl[x] += color[2] * weight
+    }
+}
+
+@overflow(wrap)
+pub fn finish_bytes(r: [f32], g: [f32], b: [f32], mut out: [u8]) {
+    let n = r.len()
+    if g.len() < n || b.len() < n || out.len() < n * 3 { return }
+    for x in 0..n {
+        out[x * 3] = quantize(r[x])
+        out[x * 3 + 1] = quantize(g[x])
+        out[x * 3 + 2] = quantize(b[x])
+    }
+}

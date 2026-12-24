@@ -1,0 +1,236 @@
+/// Las rondas de `kernels.modular_rounds` en la GPU, con Metal cargado al vuelo (`sys::metal`): el resto de documentos
+/// no paga ni el enlace ni el arranque.
+///
+/// La raíz escribe `provide { std.Unsafe } { provide { gpu.Metal } { .. } }`. Sin Metal o sin dispositivo, `Gpu.open`
+/// falla con `NoDevice` y se sigue por la CPU.
+namespace gpu
+
+/// Un objeto de Objective-C o de Metal.
+@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
+@derive(Copy) @repr(C) pub struct Size { width: u64, height: u64, depth: u64 }
+
+/// Las llamadas a `libdl`, al entorno de Objective-C y a Metal. `shareable`: los objetos de Metal se pueden usar desde
+/// cualquier hilo, y cada `Gpu` solo se usa desde uno a la vez porque `run` la pide como `mut`.
+@target(os: "macos")
+pub shareable extern service Metal {
+    fn dlopen(path: std.ffi.CStr, mode: i32) -> u64 = "dlopen";
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @indirect fn copy_devices(fp: u64) -> Option<Obj>;
+    fn class(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass";
+    fn copy_table(dst: std.ffi.MutPtr<u8>, @ptr src: [[u32; 4]], bytes: u64) -> u64 = "memcpy";
+    fn copy_in(dst: std.ffi.MutPtr<u8>, @ptr src: [i32], bytes: u64) -> u64 = "memcpy";
+    fn copy_out(@ptr mut dst: [i32], src: std.ffi.MutPtr<u8>, bytes: u64) -> u64 = "memcpy";
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush";
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop";
+    @objc("count") fn count(o: Obj) -> u64;
+    @objc("objectAtIndex:") fn at(o: Obj, i: u64) -> Option<Obj>;
+    @objc("retain") fn retain(o: Obj) -> Option<Obj>;
+    @objc("release") fn release(o: Obj);
+    @objc("alloc") fn alloc(c: Obj) -> Option<Obj>;
+    @objc("init") fn init(o: Obj) -> Option<Obj>;
+    @objc("stringWithUTF8String:") fn string(c: Obj, s: std.ffi.CStr) -> Option<Obj>;
+    @objc("setFastMathEnabled:") fn fast_math(o: Obj, on: bool);
+    @objc("newLibraryWithSource:options:error:") fn library(d: Obj, src: Obj, opt: Option<Obj>, mut err: Option<Obj>) -> Option<Obj>;
+    @objc("newFunctionWithName:") fn function(l: Obj, name: Obj) -> Option<Obj>;
+    @objc("newComputePipelineStateWithFunction:error:") fn pipeline(d: Obj, f: Obj, mut err: Option<Obj>) -> Option<Obj>;
+    @objc("newBufferWithLength:options:") fn buffer(d: Obj, bytes: u64, options: u64) -> Option<Obj>;
+    @objc("newCommandQueue") fn queue(d: Obj) -> Option<Obj>;
+    @objc("contents") fn contents(b: Obj) -> std.ffi.MutPtr<u8>;
+    @objc("commandBuffer") fn commands(q: Obj) -> Option<Obj>;
+    @objc("computeCommandEncoder") fn encoder(c: Obj) -> Option<Obj>;
+    @objc("setComputePipelineState:") fn set_pipeline(e: Obj, p: Obj);
+    @objc("setBuffer:offset:atIndex:") fn set_buffer(e: Obj, b: Obj, offset: u64, index: u64);
+    @objc("setBytes:length:atIndex:") fn set_word(e: Obj, @ptr v: [u32], len: u64, index: u64);
+    @objc("maxTotalThreadsPerThreadgroup") fn max_threads(p: Obj) -> u64;
+    @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(e: Obj, move grid: Size, move group: Size);
+    @objc("endEncoding") fn end(e: Obj);
+    @objc("commit") fn commit(c: Obj);
+    @objc("waitUntilCompleted") fn wait(c: Obj);
+    @objc("status") fn status(c: Obj) -> u64;
+}
+
+/// Rondas por despacho: ninguno ocupa la GPU más de unos milisegundos.
+pub const DISPATCH_ROUNDS: u64 = 5000
+
+/// `MTLCommandBufferStatusCompleted`.
+priv const COMPLETED: u64 = 4
+
+/// Un tramo de rondas para la GPU. La tabla del kernel va en palabras de 16 bytes.
+pub struct GpuStage { pub kernel: GpuKernel, pub table: Vec<[u32; 4]>, pub rounds: u64 }
+
+@derive(Copy) pub enum GpuKernel {
+    /// `fixed`: un solo módulo en todo el tramo.
+    Modular { fixed: bool, squares: bool }
+    Mask
+    General
+    /// Una sola «ronda»: `(da, db, ma, mb)`.
+    Settle
+}
+
+priv fn GpuKernel.name(k: GpuKernel) -> std.ffi.CStr {
+    match k {
+        .Modular { fixed, squares } => if !fixed { c"mixed_modulus" } else if squares { c"square_modulus" } else { c"fixed_modulus" }
+        .Mask => c"mask_rounds"
+        .General => c"general_rounds"
+        .Settle => c"settle"
+    }
+}
+
+/// Por qué no hay GPU.
+@derive(Copy, Eq, Show) pub enum OpenError {
+    /// No hay Metal o no hay ningún dispositivo.
+    NoDevice
+    /// Hay GPU, pero la biblioteca no compila o no se puede preparar.
+    Build
+}
+
+/// Un tramo ya cargado en la GPU. `stride` son los bytes de la tabla por ronda.
+@derive(Copy) struct Loaded { pipeline: Obj, table: Obj, rounds: u64, stride: u64 }
+
+/// GPU preparada para unas rondas concretas. Blood no tiene destructores: quien la abre llama a `close`, y `linear`
+/// obliga a hacerlo.
+pub linear struct Gpu { queue: Obj, device: Obj, stages: Vec<Loaded>, a: Obj, b: Obj, capacity: u64 }
+
+/// `TESEO_GPU=0` apaga la GPU. En Rust lo mira quien la abre (`function/rounds`), no `Gpu::open`.
+pub fn disabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_bytes("TESEO_GPU") is .Some(v) {
+        v.len() == 1 && v.view_of()[0] == '0'
+    } else {
+        false
+    }
+}
+
+priv fn some(o: Option<Obj>, e: OpenError) -> Obj fails { OpenError } {
+    match o { .Some(v) => v, .None => fail e }
+}
+
+priv fn string(s: std.ffi.CStr) -> Obj needs { Metal } fails { OpenError } {
+    some(Metal.string(some(Metal.class(c"NSString"), .Build)?, s), .Build)?
+}
+
+/// El primer dispositivo, propiedad de quien llama. `MTLCopyAllDevices` tarda una quinta parte que
+/// `MTLCreateSystemDefaultDevice`, que además pregunta por la pantalla.
+priv fn first_device() -> Obj needs { Metal } fails { OpenError } {
+    let lib = Metal.dlopen(c"/System/Library/Frameworks/Metal.framework/Metal", 2)
+    if lib == 0 { fail OpenError.NoDevice }
+    let fp = Metal.dlsym(lib, c"MTLCopyAllDevices")
+    if fp == 0 { fail OpenError.NoDevice }
+    let list = some(Metal.copy_devices(fp), .NoDevice)?
+    defer Metal.release(list)
+    if Metal.count(list) == 0 { fail OpenError.NoDevice }
+    some(Metal.retain(some(Metal.at(list, 0), .NoDevice)?), .NoDevice)?
+}
+
+/// La biblioteca con todos los kernels, propiedad de quien llama.
+priv fn compile(device: Obj) -> Obj needs { Metal } fails { OpenError } {
+    let class = some(Metal.class(c"MTLCompileOptions"), .Build)?
+    let options = some(Metal.init(some(Metal.alloc(class), .Build)?), .Build)?
+    defer Metal.release(options)
+    Metal.fast_math(options, false)
+    let err: Option<Obj> = .None
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(SOURCE) catch { std.Malformed { .. } => fail OpenError.Build }
+        some(Metal.library(device, string(text)?, .Some(options), mut err), .Build)?
+    }
+}
+
+priv fn pipeline(device: Obj, library: Obj, name: std.ffi.CStr) -> Obj needs { Metal } fails { OpenError } {
+    let kernel = some(Metal.function(library, string(name)?), .Build)?
+    defer Metal.release(kernel)
+    let err: Option<Obj> = .None
+    some(Metal.pipeline(device, kernel, mut err), .Build)?
+}
+
+priv fn load(device: Obj, library: Obj, stage: GpuStage) -> Loaded needs { Metal } fails { OpenError } {
+    let bytes = stage.table.len() * 16
+    let state = pipeline(device, library, stage.kernel.name())?
+    errdefer Metal.release(state)
+    let table = some(Metal.buffer(device, bytes, 0), .Build)?
+    let _ = Metal.copy_table(Metal.contents(table), stage.table.view_of(), bytes)
+    Loaded { pipeline: state, table, rounds: stage.rounds, stride: bytes / stage.rounds }
+}
+
+/// `capacity` es el máximo de carriles de un `run`.
+pub fn Gpu.open(stages: [GpuStage], capacity: u64) -> Gpu needs { Metal } fails { OpenError } {
+    if !(std.os.target() is .MacOs) { fail OpenError.NoDevice }
+    let pool = Metal.pool_push()
+    defer Metal.pool_pop(pool)
+    let device = first_device()?
+    errdefer Metal.release(device)
+    let library = compile(device)?
+    defer Metal.release(library)
+    let queue = some(Metal.queue(device), .Build)?
+    errdefer Metal.release(queue)
+    let a = some(Metal.buffer(device, capacity * 4, 0), .Build)?
+    errdefer Metal.release(a)
+    let b = some(Metal.buffer(device, capacity * 4, 0), .Build)?
+    errdefer Metal.release(b)
+    let loaded: Vec<Loaded> = []
+    errdefer release_stages(loaded.view_of())
+    for s in stages { loaded.push(load(device, library, s)?) }
+    Gpu { queue, device, stages: loaded, a, b, capacity }
+}
+
+priv fn release_stages(stages: [Loaded]) needs { Metal } {
+    for s in stages {
+        Metal.release(s.table)
+        Metal.release(s.pipeline)
+    }
+}
+
+pub fn Gpu.close(move g: Gpu) needs { Metal } {
+    let Gpu { queue, device, stages, a, b, .. } = g
+    release_stages(stages.view_of())
+    for o in [a, b, queue, device] { Metal.release(o) }
+}
+
+/// Aplica las rondas en el sitio. Si devuelve `false`, `a` y `b` quedan como estaban. Las longitudes son iguales,
+/// múltiplos de 4 y no pasan de la capacidad.
+pub fn Gpu.run(mut g: Gpu, mut a: [i32], mut b: [i32]) -> bool needs { Metal } {
+    // Un segundo valor por cada primero.
+    assert a.len() == b.len()
+    assert a.len() % 4 == 0 && a.len() <= g.capacity
+    let bytes = a.len() * 4
+    let pool = Metal.pool_push()
+    defer Metal.pool_pop(pool)
+    let pa = Metal.contents(g.a)
+    let pb = Metal.contents(g.b)
+    let _ = Metal.copy_in(pa, a, bytes)
+    let _ = Metal.copy_in(pb, b, bytes)
+    let done = g.submit(a.len() / 4)
+    if done {
+        let _ = Metal.copy_out(mut a, pa, bytes)
+        let _ = Metal.copy_out(mut b, pb, bytes)
+    }
+    done
+}
+
+priv fn Gpu.submit(g: Gpu, threads: u64) -> bool needs { Metal } {
+    let .Some(commands) = Metal.commands(g.queue) else { return false }
+    for s in g.stages {
+        if !g.encode(commands, s, threads) { return false }
+    }
+    Metal.commit(commands)
+    Metal.wait(commands)
+    Metal.status(commands) == COMPLETED
+}
+
+/// Añade a `commands` los despachos de un tramo.
+priv fn Gpu.encode(g: Gpu, commands: Obj, stage: Loaded, threads: u64) -> bool needs { Metal } {
+    let width = Metal.max_threads(stage.pipeline)
+    let first: u64 = 0
+    while first < stage.rounds {
+        let count = std.num.min<u64>(stage.rounds - first, DISPATCH_ROUNDS)
+        let .Some(encoder) = Metal.encoder(commands) else { return false }
+        Metal.set_pipeline(encoder, stage.pipeline)
+        Metal.set_buffer(encoder, g.a, 0, 0)
+        Metal.set_buffer(encoder, g.b, 0, 1)
+        Metal.set_buffer(encoder, stage.table, first * stage.stride, 2)
+        let word: [u32; 1] = [count.to_u32()]
+        Metal.set_word(encoder, word, 4, 3)
+        Metal.dispatch(encoder, Size { width: threads, height: 1, depth: 1 }, Size { width, height: 1, depth: 1 })
+        Metal.end(encoder)
+        first += DISPATCH_ROUNDS
+    }
+    true
+}

@@ -1,0 +1,316 @@
+/// Sombreados de función, axiales y radiales: color en el centro del píxel, evaluado por lotes grandes con la banda
+/// visible entera.
+///
+/// Donde la función es suave bastan pocas muestras por píxel. La decisión sale de la función (`Function.bend_bound`), no
+/// de sondas, y los bloques van alineados con la página: no depende de las franjas. Donde no hay cota quedan las
+/// muestras de siempre.
+namespace fastr
+
+/// Puntos que se evalúan de una vez (al menos una fila).
+priv const BATCH_POINTS: u64 = 4096
+/// Lado del bloque en píxeles.
+priv const BLOCK: i32 = 8
+/// Error de color que se admite en un píxel por la regla del punto medio: un nivel de 8 bits, así que la media de la
+/// página no pasa de uno.
+priv const TOLERANCE: f64 = 1.0 / 255.0
+priv const LEAST_GRID: u64 = 2
+/// Diferencia de color desde la que un píxel de la sonda cuenta como variado.
+priv const THRESHOLD: f32 = 0.05f32
+
+/// Los puntos `start..end` del lote son de este píxel.
+@derive(Copy) pub struct PixelPoints { pub col: i32, pub row: i32, pub start: u64, pub end: u64 }
+
+/// Memoria de los sombreados y las mallas de un hilo.
+pub struct ShadeScratch {
+    pub points: Vec<geom.Point>
+    pub pixels: Vec<PixelPoints>
+    pub results: Vec<Option<[f32; 3]>>
+    pub mesh_colors: Vec<[f32; 3]>
+    pub mesh_cover: Vec<u8>
+}
+
+pub fn ShadeScratch.new() -> ShadeScratch {
+    ShadeScratch { points: Vec.new(), pixels: Vec.new(), results: Vec.new(), mesh_colors: Vec.new(), mesh_cover: Vec.new() }
+}
+
+/// Lo que no cambia entre los lotes de filas de un sombreado.
+@derive(Copy) priv struct ShadePaint {
+    shade: shading.Shading
+    prepared: ShadeFn
+    inv_device: geom.Matrix
+    to_domain: Option<geom.Matrix>
+    ink: Ink
+}
+
+pub fn Band.draw_shade(b: Band, mut st: BandState, id: scene.ShadingId, to_node: scene.MatrixId, state_id: scene.StateId, ctx: DrawCtx) needs { Draw } fails { error.Error } {
+    let state = b.state(state_id)?
+    if ctx.in_cell && state.blend != .Normal { fail .Unsupported("mezcla dentro de celda de patrón") }
+    let to_mat = b.scene.matrices[to_node.index()]
+    if to_mat.invert() is .None { return }
+    let .Some(s) = b.setup(mut st, state, ctx, state.fill_alpha > 0.0f32)? else { return }
+    if id.index() >= b.scene.shadings.len() { fail .Invalid("sombreado inexistente") }
+    let shade = b.scene.shadings[id.index()]
+    let to_device = to_mat.then(ctx.node_to_device)
+    let ink = Ink { alpha: state.fill_alpha, blend: state.blend, clip: s.clip, mask: s.mask }
+    if shade.kind is .LatticeMesh { .. } {
+        b.draw_mesh(mut st, id, to_device, ink, ctx.hint)?
+    } else if to_device.invert() is .Some(inv_device) {
+        let to_domain: Option<geom.Matrix> = .None
+        let drawable = true
+        if shade.kind is .FunctionBased { matrix, .. } {
+            if matrix.invert() is .Some(inv) { to_domain = .Some(inv_device.then(inv)) } else { drawable = false }
+        }
+        if drawable {
+            let paint = ShadePaint { shade, prepared: b.plan.batches[id.index()], inv_device, to_domain, ink }
+            b.shade_bounds(mut st, paint, intersect(s.area, b.top_rect(st)))
+        }
+    }
+    st.drop_setup(s)
+}
+
+/// Decide las muestras por lado y pinta.
+priv fn Band.shade_bounds(b: Band, mut st: BandState, paint: ShadePaint, bounds: raster.Region) needs { Draw } {
+    if bounds.is_empty() { return }
+    let .Some(to_domain) = paint.to_domain else {
+        b.paint_slabs(mut st, paint, bounds, 8)
+        return
+    }
+    if samples_once(paint.prepared, to_domain) {
+        b.paint_slabs(mut st, paint, bounds, 1)
+        return
+    }
+    let most: u64 = if b.probe_varies(mut st, paint, bounds) { 10 } else { 1 }
+    if most <= LEAST_GRID {
+        b.paint_slabs(mut st, paint, bounds, most)
+        return
+    }
+    let top = bounds.y0
+    while top < bounds.y1 {
+        let bottom = block_end(top, bounds.y1)
+        let row = block_start(top)
+        let left = bounds.x0
+        let grid = block_grid(paint, to_domain, block_start(left), row, most)
+        while left < bounds.x1 {
+            let right = block_end(left, bounds.x1)
+            let following = grid
+            while right < bounds.x1 {
+                following = block_grid(paint, to_domain, block_start(right), row, most)
+                if following != grid { break }
+                right = block_end(right, bounds.x1)
+            }
+            b.paint_slabs(mut st, paint, raster.Region { x0: left, x1: right, y0: top, y1: bottom }, grid)
+            left = right
+            grid = following
+        }
+        top = bottom
+    }
+}
+
+/// Sombreados que se muestrean una vez por píxel, en su centro. La función que cifra celdas enteras es una rejilla de
+/// colores sueltos: mientras un píxel mida como mucho celda y media se toma la de su centro, como en una imagen sin
+/// interpolar; más pequeña, se promedia. Se decide por la escala y no sondeando, que daba una respuesta distinta en cada
+/// franja.
+priv fn samples_once(f: ShadeFn, m: geom.Matrix) -> bool {
+    let cells = geom.max(m.a.abs() + m.c.abs(), m.b.abs() + m.d.abs())
+    f.escape || (f.cipher && cells <= 1.5)
+}
+
+@inline priv fn block_start(v: i32) -> i32 { if v >= 0 { v / BLOCK * BLOCK } else { -((BLOCK - 1 - v) / BLOCK) * BLOCK } }
+/// Primer borde de bloque después de `v`, sin pasar de `end`.
+@inline priv fn block_end(v: i32, end: i32) -> i32 { imin(block_start(v) + BLOCK, end) }
+
+/// Muestras por lado en el bloque de píxeles `(x, y)`, sin pasar de `most`.
+priv fn block_grid(paint: ShadePaint, to_domain: geom.Matrix, x: i32, y: i32, most: u64) -> u64 needs { libm.Libm } {
+    let pixels = geom.Rect.new(x.to_f64(), y.to_f64(), (x + BLOCK).to_f64(), (y + BLOCK).to_f64())
+    let .Some(bend) = block_bend(paint, to_domain, pixels) else { return most }
+    // Error ≤ curvatura / (12 g²).
+    let needed = (bend / (12.0 * TOLERANCE)).sqrt().ceil()
+    std.num.min(std.num.max(needed.to_u64(), LEAST_GRID), most)
+}
+
+priv fn block_bend(paint: ShadePaint, m: geom.Matrix, pixels: geom.Rect) -> Option<f64> needs { libm.Libm } {
+    let .FunctionBased { domain, function: f, .. } = paint.shade.kind else { return .None }
+    if paint.shade.bbox is .Some(box) {
+        let covered = pixels.transform_bbox(paint.inv_device)
+        if !box.contains(geom.Point.new(covered.x0(), covered.y0())) || !box.contains(geom.Point.new(covered.x1(), covered.y1())) { return .None }
+    }
+    let boxed = pixels.transform_bbox(m)
+    if !(boxed.x0() >= domain[0] && boxed.x1() <= domain[1] && boxed.y0() >= domain[2] && boxed.y1() <= domain[3]) { return .None }
+    f[0].bend_bound([
+        function.Axis { lo: boxed.x0(), hi: boxed.x1(), slope: geom.max(m.a.abs(), m.c.abs()) },
+        function.Axis { lo: boxed.y0(), hi: boxed.y1(), slope: geom.max(m.b.abs(), m.d.abs()) },
+    ])
+}
+
+/// Escribe a partir de `points[n]` los `grid × grid` puntos de un píxel que caen en la caja del sombreado y devuelve el
+/// final. Tiene que haber sitio.
+@overflow(wrap)
+priv fn push_pixel(paint: ShadePaint, mut points: [geom.Point], n: u64, col: i32, row: i32, grid: u64) -> u64 {
+    let step = 1.0 / grid.to_f64()
+    let m = paint.to_domain ?? paint.inv_device
+    let x0 = col.to_f64()
+    let y0 = row.to_f64()
+    let at = n
+    for sy in 0..grid {
+        let y = y0 + (sy.to_f64() + 0.5) * step
+        for sx in 0..grid {
+            let device = geom.Point { x: x0 + (sx.to_f64() + 0.5) * step, y }
+            if paint.shade.bbox is .Some(box) {
+                if !box.contains(paint.inv_device.apply(device)) { continue }
+            }
+            points[at] = m.apply(device)
+            at += 1
+        }
+    }
+    at
+}
+
+/// Sitio para `n` puntos.
+priv fn ShadeScratch.make_room(mut s: ShadeScratch, n: u64) {
+    s.pixels.truncate(0)
+    if s.points.len() < n { s.points = std.Vec.filled(n, geom.Point { x: 0.0, y: 0.0 }) }
+}
+
+/// Los colores de los `n` primeros puntos, en `s.results`.
+priv fn evaluate(paint: ShadePaint, mut s: ShadeScratch, n: u64) needs { mem.Mem, libm.Libm } {
+    if s.results.len() < n { s.results = std.Vec.filled(n, .None) }
+    paint.prepared.colors(paint.shade, s.points[0..n], mut s.results[0..n])
+}
+
+@derive(Copy) priv struct Spot { col: i32, row: i32 }
+
+/// Mira 3×3 puntos de unos cuantos píxeles repartidos: si el color cambia mucho dentro de ellos hacen falta muchas
+/// muestras.
+priv fn Band.probe_varies(b: Band, mut st: BandState, paint: ShadePaint, bounds: raster.Region) -> bool needs { Draw } {
+    let step_x = imax(bounds.width() / 16, 1)
+    let step_y = imax(bounds.height() / 8, 1)
+    let spots: Vec<Spot> = Vec.new()
+    let clip = paint.ink.clip
+    let row = bounds.y0
+    while row < bounds.y1 {
+        let col = bounds.x0
+        while col < bounds.x1 {
+            if clip.alpha_at(st.bufs.view(clip.buf()), col, row, b.top, b.width) > 0.0f32 { spots.push(Spot { col, row }) }
+            col += step_x
+        }
+        row += step_y
+    }
+    let n = spots.len()
+    if n > 32 {
+        for k in 0..32u64 { spots[k] = spots[k * n / 32] }
+        spots.truncate(32)
+    }
+    if n == 0 {
+        row = bounds.y0
+        while row < bounds.y1 && spots.len() < 16 {
+            let col = bounds.x0
+            while col < bounds.x1 && spots.len() < 16 {
+                if clip.alpha_at(st.bufs.view(clip.buf()), col, row, b.top, b.width) > 0.0f32 { spots.push(Spot { col, row }) }
+                col += 1
+            }
+            row += 1
+        }
+    }
+    if spots.len() == 0 { return true }
+    st.shade.make_room(spots.len() * 9)
+    let used: u64 = 0
+    for spot in spots {
+        let start = used
+        used = push_pixel(paint, mut st.shade.points, start, spot.col, spot.row, 3)
+        st.shade.pixels.push(PixelPoints { col: spot.col, row: spot.row, start, end: used })
+    }
+    evaluate(paint, mut st.shade, used)
+    let partial: u64 = 0
+    let varied: u64 = 0
+    let painted: u64 = 0
+    for k in 0..st.shade.pixels.len() {
+        let p = st.shade.pixels[k]
+        let some = false
+        let none = false
+        let low: [f32; 3] = [1.0f32; 3]
+        let high: [f32; 3] = [0.0f32; 3]
+        for i in p.start..p.end {
+            let .Some(c) = st.shade.results[i] else {
+                none = true
+                continue
+            }
+            some = true
+            for ch in 0..3u64 {
+                low[ch] = std.f32.min(low[ch], c[ch])
+                high[ch] = std.f32.max(high[ch], c[ch])
+            }
+        }
+        if !some { continue }
+        painted += 1
+        if none { partial += 1 }
+        if high[0] - low[0] > THRESHOLD || high[1] - low[1] > THRESHOLD || high[2] - low[2] > THRESHOLD { varied += 1 }
+    }
+    painted > 0 && varied * 2 >= painted || partial * 2 >= st.shade.pixels.len()
+}
+
+/// Evalúa el sombreado por lotes: el resultado es el mismo y la memoria de la evaluación no crece con la franja ni con
+/// el ancho.
+priv fn Band.paint_slabs(b: Band, mut st: BandState, paint: ShadePaint, bounds: raster.Region, grid: u64) needs { Draw } {
+    let per_pixel = grid * grid
+    let per_row = bounds.width().to_u64() * per_pixel
+    if per_row <= BATCH_POINTS {
+        let rows = std.num.max(BATCH_POINTS / std.num.max(per_row, 1), 1).to_i32()
+        let top = bounds.y0
+        while top < bounds.y1 {
+            let bottom = imin(top + rows, bounds.y1)
+            b.paint_rows(mut st, paint, raster.Region { y0: top, y1: bottom, ..bounds }, grid)
+            top = bottom
+        }
+        return
+    }
+    let cols = std.num.max(BATCH_POINTS / per_pixel, 1).to_i32()
+    for row in bounds.y0..bounds.y1 {
+        let left = bounds.x0
+        while left < bounds.x1 {
+            let right = imin(left + cols, bounds.x1)
+            b.paint_rows(mut st, paint, raster.Region { x0: left, x1: right, y0: row, y1: row + 1 }, grid)
+            left = right
+        }
+    }
+}
+
+/// Evalúa y compone las filas de `rows`.
+priv fn Band.paint_rows(b: Band, mut st: BandState, paint: ShadePaint, rows: raster.Region, grid: u64) needs { Draw } {
+    st.shade.make_room(rows.width().to_u64() * rows.height().to_u64() * grid * grid)
+    let used: u64 = 0
+    for row in rows.y0..rows.y1 {
+        for col in rows.x0..rows.x1 {
+            let start = used
+            used = push_pixel(paint, mut st.shade.points, start, col, row, grid)
+            if used > start { st.shade.pixels.push(PixelPoints { col, row, start, end: used }) }
+        }
+    }
+    if used == 0 { return }
+    evaluate(paint, mut st.shade, used)
+    let layer = st.pop_layer()
+    let ink = paint.ink
+    composite_pixels(
+        b, mut layer, st.shade.pixels.view_of(), st.shade.results.view_of(), (grid * grid).to_f32(), ink, st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf())
+    )
+    st.stack.push(move layer)
+}
+
+/// Promedia las muestras de cada píxel y las compone en la capa.
+priv fn composite_pixels(b: Band, mut layer: Layer, pixels: [PixelPoints], results: [Option<[f32; 3]>], total: f32, ink: Ink, clip: [f32], mask: [f32]) {
+    for p in pixels {
+        let sum: [f32; 3] = [0.0f32; 3]
+        let covered: u32 = 0
+        for i in p.start..p.end {
+            if results[i] is .Some(c) {
+                for ch in 0..3u64 { sum[ch] += c[ch] }
+                covered += 1
+            }
+        }
+        if covered == 0 { continue }
+        let clip_a = ink.clip.alpha_at(clip, p.col, p.row, b.top, b.width)
+        if clip_a <= 0.0f32 { continue }
+        let inv = 1.0f32 / covered.to_f32()
+        let alpha = covered.to_f32() / total * ink.alpha * clip_a * ink.mask.at(mask, p.col, p.row)
+        if alpha > 0.0f32 { layer.composite(p.col, p.row, [sum[0] * inv, sum[1] * inv, sum[2] * inv], alpha, ink.blend) }
+    }
+}

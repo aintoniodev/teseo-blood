@@ -1,0 +1,240 @@
+/// Camino general rápido.
+///
+/// Dos etapas: el reparto expande los pasos y los apunta en bandas horizontales, y cada banda los recorre en orden sobre
+/// su región. La raíz tiene que dar `par.Par`, `mem.Sys`, `libm.Libm`, `exactr.Jobs` y `fastr.Jobs`:
+///
+///     provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, exactr.Jobs, fastr.Jobs } {
+///         let pool = par.Pool.open()
+///         let image = fastr.render(pool, scene, view, .None)?
+///         pool.close()
+///     } }
+namespace fastr
+
+/// Los trabajos que se reparten.
+pub shareable extern service Jobs {
+    @c_symbol("fastr_bands") fn bands() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("fastr_boxes") fn boxes() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("fastr_feed") fn feed() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("fastr_plane") fn plane() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("fastr_under") fn under() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("fastr_mesh") fn mesh() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("fastr_subpixel") fn subpixel() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("memo_work") fn memo() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Lo que necesita `render`.
+pub bundle Render = { exactr.Render, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, Jobs }
+
+/// Lo que el dibujo recibe de quien lo llama y dura más que la página.
+@derive(Copy) pub struct Tools {
+    pub pool: par.Pool
+    /// Infla las imágenes que siguen comprimidas.
+    pub fl: inflate.Flate
+    /// La letra de reserva.
+    pub builtin: Option<font.Builtin>
+    /// Calcular en la GPU las tablas de los cifrados; la raíz pone `!gpu.disabled()`.
+    pub gpu: bool
+}
+
+/// Sin letra de reserva ni GPU, e inflando en serie.
+pub fn Tools.of(pool: par.Pool) -> Tools { Tools { pool, fl: inflate.Flate.none(), builtin: .None, gpu: false } }
+
+/// Muestras por píxel de las páginas con grupos knockout: con 16 los bordes a medias quedaban fuera de tolerancia.
+priv const KNOCKOUT_SAMPLES: u32 = 64
+
+/// Filas por banda de una página pequeña. Con 128 salían 8 bandas desiguales para 10 hilos; con 32 (31 bandas a 992 px) el
+/// reparto se equilibra y en un solo hilo cuesta un 4 % más de instrucciones. Vale también en serie: el dibujo no puede
+/// depender de quién lo haga.
+priv const SMALL_PAGE_BAND_HEIGHT: u64 = 32
+
+/// Si algún grupo de la escena es knockout. Los dibujantes rápidos funden cobertura y opacidad en un solo alfa, y un grupo
+/// knockout las necesita por separado (ISO 32000-1, 11.4.6): toda la página va entonces por el evaluador exacto con pocas
+/// muestras, que es el camino general más sencillo que es correcto, no el más veloz.
+pub fn knockout_needed(s: scene.Scene) -> bool {
+    for node in s.nodes {
+        if node.group is .Some(g) {
+            if g.knockout { return true }
+        }
+    }
+    false
+}
+
+/// La página cuando no hay nada que dibujar: vacía, o blanca si su matriz no tiene inversa.
+priv fn blank(view: surface.View) -> Option<surface.Image> fails { error.Error } {
+    let total = view.width.to_u64() * view.height.to_u64() * 3
+    if total != 0 && invertible(view.page_to_pixel) { return .None }
+    .Some(surface.Image.new(view.width, view.height, std.Vec.filled(total, 255u8))?)
+}
+
+/// Dibuja la escena por el camino general rápido. `builtin` es la letra incluida, si quien llama ya la tiene cargada: con
+/// `.None` se carga en cada página que lleva texto.
+pub fn render(t: Tools, s: scene.Scene, view: surface.View) -> surface.Image needs { Render } fails { error.Error } {
+    s.validate()?
+    if blank(view)? is .Some(image) { return image }
+    if knockout_needed(s) { return exactr.render(t.pool, t.fl, s, view, surface.Options.exact(KNOCKOUT_SAMPLES, 0))? }
+    let a = mem.Arena.open()
+    defer a.close()
+    let given = Request { t, a, scene: s, view }
+    if stream_image(given)? is .Some(image) { return image }
+    let r = Request { scene: materialize(given)?, ..given }
+    if density_page(r)? is .Some(image) { return image }
+    if shrink(r) is .Some(image) { return image }
+    if hatch(r)? is .Some(image) { return image }
+    if mandelbrot(r)? is .Some(image) { return image }
+    if nest(r)? is .Some(image) { return image }
+    if memo_page(r)? is .Some(image) { return image }
+    if mesh(r)? is .Some(image) { return image }
+    if layers(r)? is .Some(image) { return image }
+    if subpixel_simple(r)? is .Some(image) { return image }
+    let plan = prepare(t, a, r.scene, view, BAND_HEIGHT)?
+    if subpixel(r, plan)? is .Some(image) { return image }
+    if is_small_page(r.scene, plan) {
+        let tuned = Plan { small: true, ..plan.relayout(a, SMALL_PAGE_BAND_HEIGHT) }
+        return render_bands(t.pool, a, r.scene, tuned, [])?
+    }
+    render_bands(t.pool, a, r.scene, plan, [])?
+}
+
+/// Solo el camino general, con el alto de banda que se pida: ni aceleraciones ni bandas de página pequeña.
+pub fn render_with_band_height(t: Tools, s: scene.Scene, view: surface.View, band_height: u64) -> surface.Image needs { Render } fails { error.Error } {
+    s.validate()?
+    if blank(view)? is .Some(image) { return image }
+    let a = mem.Arena.open()
+    defer a.close()
+    let r = Request { t, a, scene: s, view }
+    let materialized = materialize(r)?
+    let plan = prepare(t, a, materialized, view, band_height)?
+    render_bands(t.pool, a, materialized, plan, [])?
+}
+
+// Coste estimado, en ns de un hilo, por debajo del cual una página de rellenos lisos se dibuja entera en el hilo que
+// llama: despertar a otros hilos cuesta más de lo que ahorra.
+priv const SMALL_PAGE_NS: u64 = 3500000
+priv const COST_PER_POINT_NS: u64 = 150
+priv const COST_PER_GLYPH_NS: u64 = 700
+/// Milésimas de ns por píxel de la caja de un relleno.
+priv const COST_PER_PIXEL_MILLI_NS: u64 = 1500
+
+/// Una página hecha solo de rellenos de color liso y texto, cuyo coste estimado cabe en un hilo. Todo lo demás se reparte
+/// como siempre.
+pub fn is_small_page(s: scene.Scene, p: Plan) -> bool {
+    let cost: u64 = 0
+    for i in 0..p.steps.len() {
+        let .Draw { op, .. } = p.steps[i] else { return false }
+        match op {
+            .Fill { path, paint, .. } => {
+                if !(s.paints[paint.index()] is .Rgb(_)) { return false }
+                let points: u64 = if s.paths.get(path) is .Some(d) { d.point_count() } else { 0 }
+                let r = p.boxes[i]
+                cost += points * COST_PER_POINT_NS * 1000 + r.width().to_u64() * r.height().to_u64() * COST_PER_PIXEL_MILLI_NS
+            }
+            .Glyphs { run, .. } => {
+                let line = s.runs[run.index()]
+                if line.end > line.first { cost += (line.end - line.first).to_u64() * COST_PER_GLYPH_NS * 1000 }
+            }
+            _ => return false
+        }
+        if cost > SMALL_PAGE_NS * 1000 { return false }
+    }
+    true
+}
+
+/// Bytes que suman como mucho las capas de todos los hilos.
+priv const LAYER_BYTES: u64 = 268435456
+
+/// Hilos cuyas capas caben a la vez: cada uno guarda una por nivel de grupo.
+priv fn layer_workers(p: Plan) -> u64 {
+    let depth: u64 = 0
+    for g in p.groups { depth = std.num.max(depth, g.depth.to_u64() + 1) }
+    // Color en `f32` y opacidad propia.
+    let layer = p.width.to_u64() * p.band_height * 20
+    LAYER_BYTES / std.num.max(std.num.max(depth, 1) * layer, 1)
+}
+
+/// Lo que comparten los hilos de una página.
+@derive(Copy) priv struct BandJob {
+    scene: scene.Scene
+    plan: Plan
+    a: mem.Arena
+    /// Fondo en `f32` con alfa, o vacío.
+    under: [f32]
+    out: std.ffi.MutPtr<u8>
+    next: [Atomic<u64>]
+    first_failed: [Atomic<u64>]
+}
+
+/// Dibuja todas las bandas del plan sobre `under`, la página ya pintada en `f32` con alfa, o sobre nada si está vacía.
+pub fn render_bands(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, under: [f32]) -> surface.Image needs { Render } fails { error.Error } {
+    let total = plan.width.to_u64() * plan.height.to_u64() * 3
+    let rgb: Vec<u8> = std.Vec.filled(total, 255u8)
+    if total != 0 {
+        let job = BandJob {
+            scene: s
+            plan
+            a
+            under
+            out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of()))
+            next: a.zeroed<Atomic<u64>>(1)
+            first_failed: a.zeroed<Atomic<u64>>(1)
+        }
+        job.first_failed[0].store(std.u64.MAX, .Relaxed)
+        let threads = std.num.max(std.num.min(pool.threads(), plan.band_count), 1)
+        // Sin pasos en ninguna franja no merece la pena arrancar hilos.
+        let empty = under.len() == 0 && plan.band_steps.len() == 0
+        // Una página pequeña puede costar menos que despertar a los demás: se mide (`adaptive.blood`).
+        let serial = plan.small && choose_serial(pool)
+        let started = if plan.small { std.perf.now_ns() } else { 0 }
+        let workers = if empty || serial { 1 } else { std.num.min(std.num.max(layer_workers(plan), 1), threads) }
+        // También con uno solo va en un hilo del pool: tiene la pila grande que piden 300 niveles.
+        if workers == 1 && s.nodes.len() == 1 {
+            draw_bands(job, 0)
+        } else {
+            pool.run(workers, Jobs.bands(), job)
+        }
+        if plan.small { record(pool, serial, std.perf.now_ns() - started) }
+        let failed = job.first_failed[0].load(.Relaxed)
+        if failed != std.u64.MAX {
+            // Un error no se puede pasar entre hilos (su texto no es `Copy`): se vuelve a dibujar aquí la primera banda
+            // que falló, que da el mismo.
+            let st = BandState.new()
+            Band.new(s, plan, a, failed).run(mut st, under, job.out, band_byte(plan, failed))?
+            assert false
+        }
+    }
+    surface.Image.new(plan.width, plan.height, move rgb)?
+}
+
+/// Primer byte de una banda en la imagen.
+priv fn band_byte(p: Plan, index: u64) -> u64 { index * p.band_height * p.width.to_u64() * 3 }
+
+@c_fn("fastr_bands") pub fn fastr_bands(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm } {
+        let t = par.Task.of(arg)
+        draw_bands(t.context<BandJob>(), t.index)
+    } }
+    1
+}
+
+/// Toma bandas hasta que no quedan. Las que van detrás de una que ya falló no se dibujan.
+priv fn draw_bands(job: BandJob, worker: u64) needs { Draw } {
+    let st = BandState.new()
+    let a = job.a.on(worker)
+    loop {
+        let index = job.next[0].fetch_add(1, .Relaxed)
+        if index >= job.plan.band_count { break }
+        if index > job.first_failed[0].load(.Relaxed) { continue }
+        try {
+            // Cada banda tiene sus propios bytes y la toma un solo hilo.
+            Band.new(job.scene, job.plan, a, index).run(mut st, job.under, job.out, band_byte(job.plan, index))?
+        } catch { _ => lower(job.first_failed, index) }
+    }
+}
+
+priv fn lower(first: [Atomic<u64>], index: u64) {
+    let seen = first[0].load(.Relaxed)
+    while index < seen {
+        let (now, done) = first[0].compare_exchange(seen, index, .Relaxed, .Relaxed)
+        if done { return }
+        seen = now
+    }
+}

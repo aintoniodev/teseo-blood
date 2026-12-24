@@ -1,0 +1,791 @@
+/// Intérprete directo de un bloque: lee y ejecuta cada operador en una sola pasada y deja la escena mínima que dibujan las
+/// bandas (trazados, matrices, pinturas, series de glifos y operaciones), sin la contabilidad de herencia del intérprete
+/// general. Portado de `src/content/parallel/direct/exec.rs`.
+///
+/// Sin `exact`, el bloque no conoce el estado con el que empieza: parte del estado por defecto, anota en `used` qué campos
+/// leyó sin haberlos fijado y deja huecos (`Holes`) para los colores, el estilo de trazo y la matriz del trazado heredado.
+/// Quien consume los bloques en orden comprueba lo anotado contra el estado real, rellena los huecos o repite el bloque con
+/// `exact`.
+///
+/// El trazado en construcción se escribe ya en su sitio, detrás del último de la tabla: pintarlo es apuntar su tramo.
+namespace directo
+
+// Campos del estado que el bloque ha leído o fijado.
+const INH_LINE_WIDTH: u32 = 0x1
+const INH_LINE_CAP: u32 = 0x2
+const INH_LINE_JOIN: u32 = 0x4
+const INH_MITER_LIMIT: u32 = 0x8
+const INH_DASH: u32 = 0x10
+const INH_FILL_SPACE: u32 = 0x20
+const INH_FILL_COLOR: u32 = 0x40
+const INH_STROKE_SPACE: u32 = 0x80
+const INH_STROKE_COLOR: u32 = 0x100
+const INH_CHAR_SPACING: u32 = 0x200
+const INH_WORD_SPACING: u32 = 0x400
+const INH_HORIZONTAL_SCALE: u32 = 0x800
+const INH_LEADING: u32 = 0x1000
+const INH_FONT: u32 = 0x2000
+const INH_FONT_SIZE: u32 = 0x4000
+const INH_RENDER_MODE: u32 = 0x8000
+const INH_RISE: u32 = 0x10000
+const INH_TEXT_MATRIX: u32 = 0x20000
+const INH_TEXT_LINE_MATRIX: u32 = 0x40000
+const INH_ALL: u32 = 0xffffff
+/// Los que entran en un estilo de trazo.
+priv const STROKE_INH_MASK: u32 = 0x1f
+
+const NO_ID: u32 = 0xffffffff
+
+/// Operando de la pila.
+@derive(Copy) enum Opd {
+    Num(f64)
+    Name(Cut)
+    Str(Cut, content.StringKind)
+    /// Un tramo de `items`.
+    Array(Cut)
+    Other
+}
+
+/// Elemento de un array de `TJ` o `d`.
+@derive(Copy) enum Item {
+    Num(f64)
+    Str(Cut, content.StringKind)
+}
+
+/// Copia guardada por `q`: estado y qué campos ya conocía el bloque.
+@derive(Copy) struct Saved { state: Gs, written: u32, ctm_written: bool }
+
+/// Trazado en construcción, que empieza en `verbs` y `points` de la tabla. Mientras `prefix` sea cierto, lo leído puede
+/// continuar el trazado abierto al empezar el bloque.
+@derive(Copy) struct Cursor {
+    verbs: u64
+    points: u64
+    has_path: bool
+    ctm: geom.Matrix
+    has_current: bool
+    current: geom.Point
+    has_start: bool
+    subpath_start: geom.Point
+    prefix: bool
+    has_local: bool
+    local_ctm: geom.Matrix
+    leading_close: bool
+    prior: u32
+}
+
+/// Huecos que quien consume rellena con el estado real; `NO_ID` si no hacen falta.
+@derive(Copy) struct Holes { fill: u32, stroke: u32, style: u32, matrix: u32 }
+
+/// Sitio de un bloque donde se puede cortar el contenido, con las operaciones emitidas antes.
+@derive(Copy) struct Safe { offset: u64, ops: u64 }
+
+/// El intérprete de un bloque y, al acabar, su resultado.
+struct Exec {
+    sheet: Sheet
+    state: Gs
+    saved: Vec<Saved>
+    exact: bool
+    /// El estado con el que empezó, con los espacios de color que supuso.
+    guess: Gs
+    used: u32
+    used_ctm: bool
+    written: u32
+    ctm_written: bool
+    path: Cursor
+    holes: Holes
+    last_matrix: u32
+    last_fill: u32
+    last_stroke: u32
+    last_style: u32
+    operands: Vec<Opd>
+    items: Vec<Item>
+    /// Nombre crudo del último `Tf` y su fuente, o `NO_FONT`.
+    font_name: Vec<u8>
+    font: u32
+    space_name: Vec<u8>
+    space: Option<gstate.DeviceSpace>
+    /// Lo que ya se sabe de los glifos de fuentes del PDF: 0, nada; 1, sin tinta; 2, con tinta. Vacío hasta el primero.
+    ink: Vec<u8>
+    /// Un glifo de fuente del PDF no cupo en los topes.
+    glyph_refused: bool
+    decoded: Vec<u8>
+}
+
+priv fn Cursor.new() -> Cursor {
+    let zero = geom.Point.new(0.0, 0.0)
+    Cursor {
+        verbs: 0, points: 0, has_path: false, ctm: geom.Matrix.identity(), has_current: false, current: zero, has_start: false
+        subpath_start: zero, prefix: true, has_local: false, local_ctm: geom.Matrix.identity(), leading_close: false, prior: NO_ID
+    }
+}
+
+/// Un intérprete que supone el estado inicial.
+fn Exec.new(move sheet: Sheet) -> Exec {
+    let s = move sheet
+    s.clear()
+    s.matrices.push(geom.Matrix.identity())
+    let start = Gs.new()
+    Exec {
+        sheet: move s, state: start, saved: [], exact: false, guess: start, used: 0, used_ctm: false, written: 0, ctm_written: false
+        path: Cursor.new(), holes: Holes { fill: NO_ID, stroke: NO_ID, style: NO_ID, matrix: NO_ID }, last_matrix: NO_ID, last_fill: NO_ID
+        last_stroke: NO_ID, last_style: NO_ID, operands: Vec.with_capacity(16), items: [], font_name: [], font: NO_FONT, space_name: []
+        space: .None, ink: [], glyph_refused: false, decoded: []
+    }
+}
+
+/// Le da el estado real.
+fn Exec.start_from(mut e: Exec, state: Gs, saved: Vec<Gs>, dashes: Vec<f64>) {
+    e.state = state
+    e.guess = state
+    for i in 0..saved.len() { e.saved.push(Saved { state: saved[i], written: INH_ALL, ctm_written: true }) }
+    e.sheet.dashes.append_copy(dashes)
+    e.exact = true
+    e.written = INH_ALL
+    e.ctm_written = true
+}
+
+/// Interpreta un bloque entero. Con el estado real, deja en `safe` el último sitio donde se puede cortar. `inherited`: hay
+/// un trazado abierto de bloques anteriores.
+fn Exec.run(mut e: Exec, r: Res, data: [u8], inherited: bool, mut safe: Option<Safe>) needs { builder.Io } fails { Fail } {
+    let pos: u64 = 0
+    loop {
+        let step = next_token(data, pos)
+        pos = step.pos
+        match step.tok {
+            .Num(v) => {
+                e.operands.push(.Num(v))
+                loop {
+                    let n = next_number(data, pos)
+                    if !n.ok { break }
+                    e.operands.push(.Num(n.value))
+                    pos = n.end
+                }
+            }
+            .Word(w) => {
+                let code = word_code(data, w)
+                if code == W_LINE {
+                    e.line_to()?
+                    e.operands.clear()
+                    pos = e.line_run(data, pos)
+                } else if code == W_MOVE {
+                    e.move_to()?
+                    e.operands.clear()
+                    pos = e.line_run(data, pos)
+                } else {
+                    pos = e.word(r, data, w, code, pos, inherited, mut safe)?
+                }
+            }
+            .Name(n) => e.operands.push(.Name(n))
+            .Str(s, kind) => e.operands.push(.Str(s, kind))
+            .ArrayStart => pos = e.read_array(data, pos)?
+            .ArrayEnd => fail .Unsupported
+            .Unreadable => fail .Unsupported
+            .End => {
+                // El corte cayó en un comentario: el bloque siguiente empezaría dentro.
+                if step.open_comment || e.operands.len() != 0 { fail .Unsupported }
+                break
+            }
+        }
+    }
+    if !e.exact && e.saved.len() != 0 { fail .NotReady }
+}
+
+/// Las palabras de una a tres letras, en un número; las demás, 0. Con la letra última en el byte bajo.
+@inline(always) @overflow(wrap)
+priv fn word_code(data: [u8], w: Cut) -> u32 {
+    let n = w.to - w.from
+    let first = data[w.from].to_u32()
+    if n == 1 { return first }
+    if n > 3 { return 0 }
+    let two = first << 8 | data[w.from + 1].to_u32()
+    if n == 2 { two } else { two << 8 | data[w.from + 2].to_u32() }
+}
+
+priv const W_LINE: u32 = 0x6c
+priv const W_MOVE: u32 = 0x6d
+priv const W_CURVE: u32 = 0x63
+priv const W_CURVE_V: u32 = 0x76
+priv const W_CURVE_Y: u32 = 0x79
+priv const W_SAVE: u32 = 0x71
+priv const W_BEGIN_TEXT: u32 = 0x4254
+
+/// Lo que no es `l` ni `m`. Devuelve dónde sigue la lectura.
+priv fn Exec.word(mut e: Exec, r: Res, data: [u8], w: Cut, code: u32, pos: u64, inherited: bool, mut safe: Option<Safe>) -> u64 needs { builder.Io } fails { Fail } {
+    if code == 0 {
+        let text = data[w.from..w.to]
+        if !(text == b"true" || text == b"false" || text == b"null") { fail .Unsupported }
+        e.operands.push(.Other)
+        return pos
+    }
+    if e.exact && (code == W_SAVE || code == W_BEGIN_TEXT) && e.saved.len() == 0 {
+        // Un `q` de nivel cero sin corte posible invalida el anterior: el estado guardado ya no sería el suyo.
+        safe = if e.can_cut(inherited) { .Some(Safe { offset: w.from, ops: e.sheet.ops.len() }) } else { .None }
+    }
+    e.operator(r, data, code)?
+    e.operands.clear()
+    e.items.clear()
+    if code == W_CURVE || code == W_CURVE_V || code == W_CURVE_Y { return e.line_run(data, pos) }
+    pos
+}
+
+@inline(always)
+priv fn Exec.open_empty(e: Exec) -> bool { e.sheet.path.verbs.len() == e.path.verbs }
+
+/// Tira el trazado en construcción.
+@inline(always)
+priv fn Exec.drop_open(mut e: Exec) {
+    e.sheet.path.verbs.truncate(e.path.verbs)
+    e.sheet.path.points.truncate(e.path.points)
+}
+
+/// Sin trazado, propio o heredado: lo que siga se puede interpretar aparte con solo el estado gráfico.
+priv fn Exec.can_cut(e: Exec, inherited: bool) -> bool {
+    e.operands.len() == 0 && e.open_empty() && !e.path.has_path && !e.path.leading_close && !(e.path.prefix && inherited)
+}
+
+/// Deja el bloque en lo anterior a `cut`, un `q` de nivel cero que quedó sin cerrar: su estado es el que ese `q` guardó. Lo
+/// que las tablas tengan de más no lo usa ninguna operación.
+fn Exec.truncate(mut e: Exec, cut: Safe) {
+    if e.saved.len() != 0 { e.state = e.saved[0].state }
+    e.saved.clear()
+    e.sheet.ops.truncate(cut.ops)
+    e.drop_open()
+    e.path.has_path = false
+}
+
+priv fn Exec.read_array(mut e: Exec, data: [u8], from: u64) -> u64 fails { Fail } {
+    let start = e.items.len()
+    let pos = from
+    loop {
+        let step = next_token(data, pos)
+        pos = step.pos
+        match step.tok {
+            .Num(v) => e.items.push(.Num(v))
+            .Str(s, kind) => e.items.push(.Str(s, kind))
+            .ArrayEnd => { break }
+            _ => fail .Unsupported
+        }
+    }
+    e.operands.push(.Array(Cut { from: start, to: e.items.len() }))
+    pos
+}
+
+/// Anota la lectura de campos del estado que el bloque aún no fijó.
+@inline(always)
+fn Exec.read(mut e: Exec, bits: u32) { e.used = e.used | (bits & ~e.written) }
+
+@inline(always)
+fn Exec.wrote(mut e: Exec, bits: u32) { e.written = e.written | bits }
+
+@inline(always)
+fn Exec.read_ctm(mut e: Exec) -> geom.Matrix {
+    e.used_ctm = true
+    e.state.ctm
+}
+
+/// El operando a `back` del último, que tiene que ser un número.
+@inline(always) @overflow(wrap)
+fn Exec.num(e: Exec, back: u64) -> f64 fails { Fail } {
+    let n = e.operands.len()
+    if back >= n { fail .Unsupported }
+    if e.operands[n - 1 - back] is .Num(v) { return v }
+    fail .Unsupported
+}
+
+@inline(always)
+priv fn Exec.pair(e: Exec) -> geom.Point fails { Fail } {
+    let y = e.num(0)?
+    geom.Point { x: e.num(1)?, y }
+}
+
+@overflow(wrap)
+fn Exec.name(e: Exec, back: u64) -> Cut fails { Fail } {
+    let n = e.operands.len()
+    if back < n { if e.operands[n - 1 - back] is .Name(at) { return at } }
+    fail .Unsupported
+}
+
+fn Exec.matrix6(e: Exec) -> geom.Matrix fails { Fail } {
+    geom.Matrix { a: e.num(5)?, b: e.num(4)?, c: e.num(3)?, d: e.num(2)?, e: e.num(1)?, f: e.num(0)? }
+}
+
+/// Reparte los operadores por su código.
+priv fn Exec.operator(mut e: Exec, r: Res, data: [u8], code: u32) needs { builder.Io } fails { Fail } {
+    match code {
+        0x68 => e.close_path()                                        // h
+        0x63 | 0x76 | 0x79 => e.curve(code)?                          // c v y
+        0x7265 => e.rect()?                                           // re
+        0x66 | 0x46 => e.paint(.NonZero)                              // f F
+        0x662a => e.paint(.EvenOdd)                                   // f*
+        0x53 => e.paint_stroke(false, .NonZero)?                      // S
+        0x73 => {                                                     // s
+            e.close_path()
+            e.paint_stroke(false, .NonZero)?
+        }
+        0x42 => e.paint_stroke(true, .NonZero)?                       // B
+        0x422a => e.paint_stroke(true, .EvenOdd)?                     // B*
+        0x62 => {                                                     // b
+            e.close_path()
+            e.paint_stroke(true, .NonZero)?
+        }
+        0x622a => {                                                   // b*
+            e.close_path()
+            e.paint_stroke(true, .EvenOdd)?
+        }
+        0x6e => e.end_path()                                          // n
+        0x7267 => e.set_device(true, .Rgb)?                           // rg
+        0x5247 => e.set_device(false, .Rgb)?                          // RG
+        0x67 => e.set_device(true, .Gray)?                            // g
+        0x47 => e.set_device(false, .Gray)?                           // G
+        0x6b => e.set_device(true, .Cmyk)?                            // k
+        0x4b => e.set_device(false, .Cmyk)?                           // K
+        0x6373 => e.set_space(r, data, true)?                         // cs
+        0x4353 => e.set_space(r, data, false)?                        // CS
+        0x7363 | 0x73636e => e.set_color(true)?                       // sc scn
+        0x5343 | 0x53434e => e.set_color(false)?                      // SC SCN
+        0x71 => e.saved.push(Saved { state: e.state, written: e.written, ctm_written: e.ctm_written })   // q
+        0x51 => e.restore()?                                          // Q
+        0x636d => {                                                   // cm
+            let m = e.matrix6()?
+            let ctm = e.read_ctm()
+            e.state.ctm = m.then(ctm)
+            e.ctm_written = true
+        }
+        _ => e.style_operator(r, data, code)?
+    }
+}
+
+/// El operando de `J`, `j` o `Tr`: solo valen enteros de 0 a 3, así que no hace falta la conversión general.
+fn Exec.small_integer(e: Exec) -> i64 fails { Fail } {
+    let v = e.num(0)?
+    if v == 0.0 { return 0 }
+    if v == 1.0 { return 1 }
+    if v == 2.0 { return 2 }
+    if v == 3.0 { return 3 }
+    fail .Unsupported
+}
+
+priv fn Exec.style_operator(mut e: Exec, r: Res, data: [u8], code: u32) needs { builder.Io } fails { Fail } {
+    match code {
+        0x77 => {                                                     // w
+            e.state.line_width = e.num(0)?
+            e.wrote(INH_LINE_WIDTH)
+        }
+        0x4a => {                                                     // J
+            let n = e.small_integer()?
+            e.state.line_cap = gstate.parse_line_cap(n) catch { _ => fail .Unsupported }
+            e.wrote(INH_LINE_CAP)
+        }
+        0x6a => {                                                     // j
+            let n = e.small_integer()?
+            e.state.line_join = gstate.parse_line_join(n) catch { _ => fail .Unsupported }
+            e.wrote(INH_LINE_JOIN)
+        }
+        0x4d => {                                                     // M
+            e.state.miter_limit = e.num(0)?
+            e.wrote(INH_MITER_LIMIT)
+        }
+        0x64 => e.set_dash()?                                         // d
+        0x69 => { let _ = e.num(0)? }                                 // i
+        0x7269 | 0x424d43 | 0x4d50 => { let _ = e.name(0)? }          // ri BMC MP
+        0x424443 | 0x4450 => {                                        // BDC DP
+            let _ = e.name(1)?
+            let _ = e.name(0)?
+        }
+        0x454d43 => {}                                                // EMC
+        _ => e.text_operator(r, data, code)?
+    }
+}
+
+@overflow(wrap)
+priv fn Exec.set_dash(mut e: Exec) fails { Fail } {
+    let n = e.operands.len()
+    if n < 2 { fail .Unsupported }
+    let .Array(span) = e.operands[n - 2] else { fail .Unsupported }
+    let phase = e.num(0)?
+    let from = e.sheet.dashes.len()
+    for i in span.from..span.to {
+        let .Num(v) = e.items[i] else { fail .Unsupported }
+        e.sheet.dashes.push(v)
+    }
+    e.state.dash = Dash { from, len: span.to - span.from }
+    e.state.dash_phase = phase
+    e.wrote(INH_DASH)
+}
+
+priv fn Exec.restore(mut e: Exec) fails { Fail } {
+    if e.saved.try_pop() is .Some(s) {
+        e.state = s.state
+        e.written = s.written
+        e.ctm_written = s.ctm_written
+    } else if !e.exact {
+        fail .NotReady
+    }
+}
+
+/// Los componentes de un color, los últimos operandos, pasados a RGB.
+priv fn Exec.color_of(e: Exec, space: gstate.DeviceSpace) -> [f32; 3] fails { Fail } {
+    let n = space.components()
+    let comps = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for i in 0..n { comps[n - 1 - i] = gstate.clamp_unit(e.num(i)?) }
+    space.to_rgb(comps[0..n])
+}
+
+priv fn Exec.set_device(mut e: Exec, fill: bool, space: gstate.DeviceSpace) fails { Fail } {
+    let rgb = e.color_of(space)?
+    e.store_color(fill, space, rgb)
+}
+
+priv fn Exec.store_color(mut e: Exec, fill: bool, space: gstate.DeviceSpace, rgb: [f32; 3]) {
+    if fill {
+        e.state.fill_space = space
+        e.state.fill_color = rgb
+        e.wrote(INH_FILL_SPACE | INH_FILL_COLOR)
+    } else {
+        e.state.stroke_space = space
+        e.state.stroke_color = rgb
+        e.wrote(INH_STROKE_SPACE | INH_STROKE_COLOR)
+    }
+}
+
+priv fn Exec.set_space(mut e: Exec, r: Res, data: [u8], fill: bool) needs { document.Io } fails { Fail } {
+    let at = e.name(0)?
+    let raw = data[at.from..at.to]
+    let known = e.space is .Some(_) && e.space_name.view_of() == raw
+    if !known {
+        let space = decoded_space(r, raw, mut e.decoded)?
+        e.space_name.clear()
+        e.space_name.push_bytes(raw)
+        e.space = .Some(space)
+    }
+    let .Some(device) = e.space else { fail .Unsupported }
+    e.store_color(fill, device, device.initial_rgb())
+}
+
+priv fn decoded_space(r: Res, raw: [u8], mut buf: Vec<u8>) -> gstate.DeviceSpace needs { document.Io } fails { Fail } {
+    let name = content.decode_name(raw, mut buf) catch { _ => fail .Unsupported }
+    r.color_space(name)?
+}
+
+/// `sc`/`scn`: si el bloque aún no fijó el espacio, lo supone por el número de operandos y lo anota para comprobarlo
+/// después.
+priv fn Exec.set_color(mut e: Exec, fill: bool) fails { Fail } {
+    let bit = if fill { INH_FILL_SPACE } else { INH_STROKE_SPACE }
+    if e.written & bit == 0 && e.used & bit == 0 {
+        let n = e.operands.len()
+        if n != 1 && n != 3 && n != 4 { fail .NotReady }
+        let space: gstate.DeviceSpace = if n == 1 { .Gray } else if n == 3 { .Rgb } else { .Cmyk }
+        if fill {
+            e.state.fill_space = space
+            e.guess.fill_space = space
+        } else {
+            e.state.stroke_space = space
+            e.guess.stroke_space = space
+        }
+    }
+    e.read(bit)
+    let rgb = e.color_of(if fill { e.state.fill_space } else { e.state.stroke_space })?
+    if fill {
+        e.state.fill_color = rgb
+        e.wrote(INH_FILL_COLOR)
+    } else {
+        e.state.stroke_color = rgb
+        e.wrote(INH_STROKE_COLOR)
+    }
+}
+
+/// Marca el principio de un trazado y guarda la matriz con que se lee.
+@inline(always)
+priv fn Exec.start_path(mut e: Exec) {
+    e.used_ctm = true
+    if e.path.prefix {
+        if !e.path.has_local {
+            e.path.has_local = true
+            e.path.local_ctm = e.state.ctm
+        }
+    } else if !e.path.has_path {
+        e.path.has_path = true
+        e.path.ctm = e.state.ctm
+        e.drop_open()
+        e.path.has_current = false
+        e.path.has_start = false
+    }
+}
+
+@inline(always)
+priv fn Exec.set_current(mut e: Exec, p: geom.Point) {
+    e.path.has_current = true
+    e.path.current = p
+}
+
+@inline(always)
+priv fn Exec.move_to(mut e: Exec) fails { Fail } {
+    let p = e.pair()?
+    e.start_path()
+    e.sheet.path.move_to(p)
+    e.set_current(p)
+    e.path.has_start = true
+    e.path.subpath_start = p
+}
+
+@inline(always)
+priv fn Exec.line_to(mut e: Exec) fails { Fail } {
+    let p = e.pair()?
+    if !e.path.has_current && !e.path.prefix { fail .Unsupported }
+    e.start_path()
+    e.sheet.path.line_to(p)
+    e.set_current(p)
+}
+
+/// Una curva al final del trazado en construcción. El punto anterior solo cuenta si es suyo.
+@inline
+priv fn Exec.add_curve(mut e: Exec, c1: geom.Point, c2: geom.Point, p: geom.Point) {
+    if e.open_empty() { e.sheet.path.cubic_to(c1, c2, p) } else { e.sheet.path.curve_to(c1, c2, p) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn closes(data: [u8], pos: u64) -> bool {
+    class_of(data[pos]) == WHITE && (pos + 2 >= data.len() || class_of(data[pos + 2]) != 0)
+}
+
+/// Tramos `l` y curvas seguidos, sin pasar por la pila de operandos. Solo tras un tramo o un `m`: el trazado ya está
+/// empezado, hay punto actual y la matriz no cambia. Devuelve dónde sigue la lectura: lo que no es un tramo no avanza.
+@inline @overflow(wrap)
+priv fn Exec.line_run(mut e: Exec, data: [u8], from: u64) -> u64 {
+    let pos = from
+    let ran = false
+    let last = geom.Point { x: 0.0, y: 0.0 }
+    loop {
+        let x0 = next_number(data, pos)
+        if !x0.ok { break }
+        let y0 = next_number(data, x0.end)
+        if !y0.ok { break }
+        let p0 = geom.Point { x: x0.value, y: y0.value }
+        let at = y0.end
+        // `l`, con mucho lo más corriente: el tercer número no puede empezar por letra.
+        if at + 1 < data.len() && data[at + 1] == 'l' {
+            if !closes(data, at) { break }
+            e.sheet.path.line_to(p0)
+            last = p0
+            ran = true
+            pos = at + 2
+            continue
+        }
+        let x1 = next_number(data, at)
+        if !x1.ok { break }
+        let y1 = next_number(data, x1.end)
+        if !y1.ok { break }
+        let p1 = geom.Point { x: x1.value, y: y1.value }
+        at = y1.end
+        if at + 1 >= data.len() { break }
+        let op = data[at + 1]
+        if op == 'v' || op == 'y' {
+            if !closes(data, at) { break }
+            let current = if ran { last } else if e.path.has_current { e.path.current } else { geom.Point { x: std.f64.NAN, y: std.f64.NAN } }
+            if op == 'v' { e.add_curve(current, p0, p1) } else { e.add_curve(p0, p1, p1) }
+            last = p1
+            ran = true
+            pos = at + 2
+            continue
+        }
+        let x2 = next_number(data, at)
+        if !x2.ok { break }
+        let y2 = next_number(data, x2.end)
+        if !y2.ok { break }
+        at = y2.end
+        if at + 1 >= data.len() || data[at + 1] != 'c' || !closes(data, at) { break }
+        last = geom.Point { x: x2.value, y: y2.value }
+        e.add_curve(p0, p1, last)
+        ran = true
+        pos = at + 2
+    }
+    if ran { e.set_current(last) }
+    pos
+}
+
+priv fn Exec.curve(mut e: Exec, code: u32) fails { Fail } {
+    let is_v = code == W_CURVE_V
+    // Un `v` al principio de un bloque toma por primer control un punto que está en el bloque anterior: se marca y lo pone
+    // `append_path`. Tras cerrar el trazado heredado ese punto es otro, y no se admite.
+    if !e.path.has_current && (!e.path.prefix || (is_v && (!e.open_empty() || e.path.leading_close))) { fail .Unsupported }
+    let p = e.pair()?
+    let near = geom.Point { x: e.num(3)?, y: e.num(2)? }
+    let c1 = near
+    let c2 = p
+    if is_v {
+        c1 = if e.path.has_current { e.path.current } else { geom.Point { x: std.f64.NAN, y: std.f64.NAN } }
+        c2 = near
+    } else if code == W_CURVE {
+        c1 = geom.Point { x: e.num(5)?, y: e.num(4)? }
+        c2 = near
+    }
+    e.start_path()
+    e.add_curve(c1, c2, p)
+    e.set_current(p)
+}
+
+priv fn Exec.rect(mut e: Exec) fails { Fail } {
+    let x = e.num(3)?
+    let y = e.num(2)?
+    let w = e.num(1)?
+    let h = e.num(0)?
+    e.start_path()
+    let p0 = geom.Point { x, y }
+    e.sheet.path.move_to(p0)
+    e.sheet.path.line_to(geom.Point { x: x + w, y })
+    e.sheet.path.line_to(geom.Point { x: x + w, y: y + h })
+    e.sheet.path.line_to(geom.Point { x, y: y + h })
+    e.sheet.path.verbs.push(scene.VERB_CLOSE)
+    e.set_current(p0)
+    e.path.has_start = true
+    e.path.subpath_start = p0
+}
+
+priv fn Exec.close_path(mut e: Exec) {
+    if e.path.prefix && e.open_empty() {
+        // Cierra el trazado heredado: lo resuelve quien consume.
+        e.path.leading_close = true
+        e.path.has_current = false
+        return
+    }
+    if e.path.prefix || e.path.has_path {
+        if !e.open_empty() { e.sheet.path.close() }
+        e.path.has_current = e.path.has_start
+        e.path.current = e.path.subpath_start
+    }
+}
+
+/// Acaba el trazado sin pintarlo (`n`, o tras pintar).
+priv fn Exec.end_path(mut e: Exec) {
+    e.path.prefix = false
+    e.path.has_path = false
+    e.drop_open()
+    e.path.has_current = false
+    e.path.has_start = false
+}
+
+/// Los números del trazado y la matriz de una operación; `path` es `NO_ID` si no hay nada que pintar.
+@derive(Copy) priv struct Target { path: u32, to_node: scene.MatrixId }
+
+/// Apunta el trazado en construcción en la tabla, y el siguiente empieza detrás.
+@overflow(wrap)
+priv fn Exec.keep_path(mut e: Exec) -> u32 {
+    let verbs_to = e.sheet.path.verbs.len()
+    let points_to = e.sheet.path.points.len()
+    e.sheet.spans.push(scene.PathSpan { verbs_from: e.path.verbs, verbs_to, points_from: e.path.points, points_to })
+    e.path.verbs = verbs_to
+    e.path.points = points_to
+    (e.sheet.spans.len() - 1).to_u32()
+}
+
+priv fn Exec.target(mut e: Exec) -> Target {
+    if e.path.prefix {
+        let path = e.keep_path()
+        e.path.prior = path
+        let id = push_matrix(mut e.sheet, geom.Matrix.identity())
+        e.holes.matrix = id
+        return Target { path, to_node: scene.MatrixId.of(id) }
+    }
+    if e.open_empty() { return Target { path: NO_ID, to_node: scene.MatrixId.of(0) } }
+    let path = e.keep_path()
+    Target { path, to_node: e.intern_matrix(e.path.ctm) }
+}
+
+/// `f`, `f*`.
+priv fn Exec.paint(mut e: Exec, rule: scene.FillRule) {
+    let t = e.target()
+    if t.path != NO_ID { e.emit_fill(t, rule) }
+    e.end_path()
+}
+
+priv fn Exec.emit_fill(mut e: Exec, t: Target, rule: scene.FillRule) {
+    let state = e.scene_state()
+    let paint = e.fill_paint()
+    e.sheet.ops.push(.Fill { path: scene.PathId.of(t.path), to_node: t.to_node, rule, paint, state })
+}
+
+/// Trazo y, con `fill`, antes el relleno.
+priv fn Exec.paint_stroke(mut e: Exec, fill: bool, rule: scene.FillRule) fails { Fail } {
+    let t = e.target()
+    if t.path != NO_ID {
+        if fill { e.emit_fill(t, rule) }
+        let state = e.scene_state()
+        let paint = e.stroke_paint()
+        let style = e.stroke_style()?
+        e.sheet.ops.push(.Stroke { path: scene.PathId.of(t.path), to_node: t.to_node, style, paint, state })
+    }
+    e.end_path()
+}
+
+@inline(always)
+fn Exec.scene_state(mut e: Exec) -> scene.StateId {
+    e.sheet.has_state = true
+    scene.StateId.of(0)
+}
+
+@overflow(wrap)
+priv fn push_matrix(mut s: Sheet, m: geom.Matrix) -> u32 {
+    s.matrices.push(m)
+    (s.matrices.len() - 1).to_u32()
+}
+
+fn Exec.intern_matrix(mut e: Exec, m: geom.Matrix) -> scene.MatrixId {
+    if e.last_matrix == NO_ID || !same_matrix(e.sheet.matrices[e.last_matrix.to_u64()], m) { e.last_matrix = push_matrix(mut e.sheet, m) }
+    scene.MatrixId.of(e.last_matrix)
+}
+
+@overflow(wrap)
+priv fn push_paint(mut s: Sheet, rgb: [f32; 3]) -> u32 {
+    s.paints.push(.Rgb(rgb))
+    (s.paints.len() - 1).to_u32()
+}
+
+/// `rgb` en la tabla de pinturas: `last` si es igual a la última de su clase.
+priv fn intern_paint(mut s: Sheet, last: u32, rgb: [f32; 3]) -> u32 {
+    if last != NO_ID { if s.paints[last.to_u64()] is .Rgb(color) { if same_rgb(color, rgb) { return last } } }
+    push_paint(mut s, rgb)
+}
+
+/// Pintura de relleno; si el bloque aún no fijó el color, el hueco.
+fn Exec.fill_paint(mut e: Exec) -> scene.PaintId {
+    if e.written & INH_FILL_COLOR == 0 {
+        if e.holes.fill == NO_ID { e.holes.fill = push_paint(mut e.sheet, [0.0f32, 0.0f32, 0.0f32]) }
+        return scene.PaintId.of(e.holes.fill)
+    }
+    e.last_fill = intern_paint(mut e.sheet, e.last_fill, e.state.fill_color)
+    scene.PaintId.of(e.last_fill)
+}
+
+priv fn Exec.stroke_paint(mut e: Exec) -> scene.PaintId {
+    if e.written & INH_STROKE_COLOR == 0 {
+        if e.holes.stroke == NO_ID { e.holes.stroke = push_paint(mut e.sheet, [0.0f32, 0.0f32, 0.0f32]) }
+        return scene.PaintId.of(e.holes.stroke)
+    }
+    e.last_stroke = intern_paint(mut e.sheet, e.last_stroke, e.state.stroke_color)
+    scene.PaintId.of(e.last_stroke)
+}
+
+/// Igualdad de reales, como `==` de Rust sobre el estilo.
+priv fn same_style(p: StrokeRow, q: StrokeRow, dashes: Vec<f64>) -> bool {
+    if p.width != q.width || p.cap != q.cap || p.join != q.join || p.miter_limit != q.miter_limit || p.dash_phase != q.dash_phase || p.dash.len != q.dash.len { return false }
+    for i in 0..p.dash.len { if dashes[p.dash.from + i] != dashes[q.dash.from + i] { return false } }
+    true
+}
+
+@overflow(wrap)
+priv fn push_stroke(mut s: Sheet, row: StrokeRow) -> u32 {
+    s.strokes.push(row)
+    (s.strokes.len() - 1).to_u32()
+}
+
+priv fn Exec.stroke_style(mut e: Exec) -> scene.StrokeId fails { Fail } {
+    let known = e.written & STROKE_INH_MASK
+    if known == 0 {
+        if e.holes.style == NO_ID { e.holes.style = push_stroke(mut e.sheet, e.state.stroke()) }
+        return scene.StrokeId.of(e.holes.style)
+    }
+    if known != STROKE_INH_MASK { fail .NotReady }
+    let row = e.state.stroke()
+    if e.last_style == NO_ID || !same_style(e.sheet.strokes[e.last_style.to_u64()], row, e.sheet.dashes) { e.last_style = push_stroke(mut e.sheet, row) }
+    scene.StrokeId.of(e.last_style)
+}

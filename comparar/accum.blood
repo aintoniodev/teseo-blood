@@ -1,0 +1,342 @@
+/// `comparar accum CASOS`: el rasterizador con acumulador, la caché de coberturas y el trazo rápido, caso a caso, como
+/// `referencia accum`. El formato de los casos está en `accum.py`. Los reales van como bits.
+namespace comparar
+
+struct AccumIn { at: u64 }
+
+priv fn AccumIn.u8(mut r: AccumIn, f: [u8]) -> u8 {
+    let x = f[r.at]
+    r.at += 1
+    x
+}
+priv fn AccumIn.u32(mut r: AccumIn, f: [u8]) -> u32 {
+    let x: u32 = 0
+    for i in 0..4 { x |= f[r.at + i].to_u32() << (8 * i).to_u32() }
+    r.at += 4
+    x
+}
+priv fn AccumIn.u64(mut r: AccumIn, f: [u8]) -> u64 {
+    let low = r.u32(f).to_u64()
+    let high = r.u32(f).to_u64()
+    low | (high << 32)
+}
+priv fn AccumIn.i32(mut r: AccumIn, f: [u8]) -> i32 { r.u32(f).to_i32() }
+priv fn AccumIn.f64(mut r: AccumIn, f: [u8]) -> f64 { std.f64.from_bits(r.u64(f)) }
+priv fn AccumIn.f32(mut r: AccumIn, f: [u8]) -> f32 { std.f32.from_bits(r.u32(f)) }
+priv fn AccumIn.region(mut r: AccumIn, f: [u8]) -> raster.Region {
+    let x0 = r.i32(f)
+    let y0 = r.i32(f)
+    let x1 = r.i32(f)
+    let y1 = r.i32(f)
+    raster.Region { x0, y0, x1, y1 }
+}
+priv fn AccumIn.matrix(mut r: AccumIn, f: [u8]) -> geom.Matrix {
+    let a = r.f64(f)
+    let b = r.f64(f)
+    let c = r.f64(f)
+    let d = r.f64(f)
+    let e = r.f64(f)
+    let g = r.f64(f)
+    geom.Matrix.new(a, b, c, d, e, g)
+}
+/// Los verbos y puntos tal cual, sin pasar por las órdenes del constructor.
+priv fn AccumIn.path(mut r: AccumIn, f: [u8], mut builder: scene.PathBuilder) {
+    builder.clear()
+    let verbs = r.u32(f).to_u64()
+    for _i in 0..verbs { builder.verbs.push(r.u8(f)) }
+    let points = r.u32(f).to_u64()
+    for _i in 0..points {
+        let x = r.f64(f)
+        let y = r.f64(f)
+        builder.points.push(geom.Point.new(x, y))
+    }
+}
+
+priv fn accum_number(mut o: std.bytes.Bytes, x: u64) {
+    o.push_byte(' ')
+    o.push_u64(x)
+}
+
+priv fn accum_coverage(mut o: std.bytes.Bytes, c: raster.Coverage, tag: u64) {
+    let spans = c.spans()
+    let alphas = c.alphas()
+    o.push_str("f")
+    accum_number(mut o, tag)
+    accum_number(mut o, spans.len())
+    for s in spans {
+        o.push_byte('\n')
+        o.push_u64(s.y.to_u64())
+        accum_number(mut o, s.x.to_u64())
+        accum_number(mut o, s.len.to_u64())
+        accum_number(mut o, s.alpha.to_u64())
+    }
+    o.push_str("\na")
+    accum_number(mut o, alphas.len())
+    for a in alphas { accum_number(mut o, a.to_u64()) }
+    o.push_byte('\n')
+}
+
+priv fn accum_lines(mut o: std.bytes.Bytes, lines: [raster.Line]) {
+    o.push_str("l")
+    accum_number(mut o, lines.len())
+    // Las listas enormes van como una suma de sus bits.
+    if lines.len() > 4000 {
+        accum_number(mut o, accum_sum(lines))
+        o.push_byte('\n')
+        return
+    }
+    for l in lines {
+        o.push_byte('\n')
+        o.push_u64(l.x0.to_bits().to_u64())
+        accum_number(mut o, l.y0.to_bits().to_u64())
+        accum_number(mut o, l.x1.to_bits().to_u64())
+        accum_number(mut o, l.y1.to_bits().to_u64())
+    }
+    o.push_byte('\n')
+}
+
+@overflow(wrap)
+priv fn accum_sum(lines: [raster.Line]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for l in lines {
+        for x in [l.x0.to_bits(), l.y0.to_bits(), l.x1.to_bits(), l.y1.to_bits()] { h = (h ^ x.to_u64()) * 0x0000_0100_0000_01b3 }
+    }
+    h
+}
+
+priv fn accum_counters(mut o: std.bytes.Bytes, ras: raster.Rasterizer) {
+    let c = ras.accum_counters()
+    o.push_str("c")
+    for v in [c.accepted, c.rejected, c.resolved, c.exact_rows] { accum_number(mut o, v) }
+    o.push_byte('\n')
+}
+
+priv fn accum_shapes(mut o: std.bytes.Bytes, mut ras: raster.Rasterizer, mut cov: raster.Coverage, lines: [raster.Line], clip: raster.Region, rules: u8) {
+    for rule in 0..2 {
+        if (rules >> rule.to_u8()) & 1 == 0 { continue }
+        ras.fill_shape(lines, rule == 1, clip, mut cov)
+        accum_coverage(mut o, cov, rule)
+        accum_counters(mut o, ras)
+    }
+}
+
+priv fn accum_cases(path: str) -> u8 needs { libm.Libm, std.sys.Stdio, std.sys.Fs } {
+    let file: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 1 }
+    let f = file.view_of()
+    let r = AccumIn { at: 0 }
+    let ras = raster.Rasterizer.new()
+    let cov = raster.Coverage.new()
+    let lines: Vec<raster.Line> = Vec.new()
+    let builder = scene.PathBuilder.new()
+    let cache = raster.CoverageCache.new(0x1234_5678_9abc_def0)
+    let stroker = faststroke.Stroker.new()
+    let dash: Vec<f64> = Vec.new()
+    let n: u64 = 0
+    while r.at < f.len() {
+        let o = std.bytes.Bytes.new()
+        o.push_str("caso ")
+        o.push_u64(n)
+        o.push_byte('\n')
+        n += 1
+        let kind = r.u8(f)
+        if kind == 'L' {
+            let rules = r.u8(f)
+            let clip = r.region(f)
+            let count = r.u32(f).to_u64()
+            lines.truncate(0)
+            for _i in 0..count {
+                let x0 = r.f32(f)
+                let y0 = r.f32(f)
+                let x1 = r.f32(f)
+                let y1 = r.f32(f)
+                lines.push(raster.Line { x0, y0, x1, y1 })
+            }
+            accum_shapes(mut o, mut ras, mut cov, lines.view_of(), clip, rules)
+        } else if kind == 'P' {
+            let rules = r.u8(f)
+            let clip = r.region(f)
+            let m = r.matrix(f)
+            r.path(f, mut builder)
+            raster.flatten(builder.path_ref(), m, clip, mut lines)
+            accum_lines(mut o, lines.view_of())
+            accum_shapes(mut o, mut ras, mut cov, lines.view_of(), clip, rules)
+            // La caché de coberturas, como la usa `BandState::fill_coverage`.
+            for rule in 0..2 {
+                if (rules >> rule.to_u8()) & 1 == 0 { continue }
+                let even_odd = rule == 1
+                let found = cache.lookup(builder.path_ref(), m, even_odd, clip, mut cov)
+                if found is .Hit {
+                    o.push_str("k h\n")
+                } else {
+                    o.push_str("k d\n")
+                    raster.flatten(builder.path_ref(), m, clip, mut lines)
+                    ras.fill_shape(lines.view_of(), even_odd, clip, mut cov)
+                    if found is .Keep(key) { cache.keep(key, builder.path_ref(), m, even_odd, clip, cov) }
+                }
+                accum_coverage(mut o, cov, rule)
+                accum_counters(mut o, ras)
+            }
+        } else if kind == 'K' {
+            let clip = r.region(f)
+            let m = r.matrix(f)
+            let width = r.f64(f)
+            let cap_code = r.u8(f)
+            let cap: scene.LineCap = if cap_code == 0 { .Butt } else if cap_code == 1 { .Round } else { .Square }
+            let join_code = r.u8(f)
+            let join: scene.LineJoin = if join_code == 0 { .Miter } else if join_code == 1 { .Round } else { .Bevel }
+            let miter_limit = r.f64(f)
+            let dashes = r.u32(f).to_u64()
+            dash.truncate(0)
+            for _i in 0..dashes { dash.push(r.f64(f)) }
+            let dash_phase = r.f64(f)
+            r.path(f, mut builder)
+            let style = scene.StrokeStyle { width, cap, join, miter_limit, dash: dash.view_of(), dash_phase }
+            try {
+                let tone = stroker.stroke(builder.path_ref(), style, m, clip, mut lines)?
+                o.push_str("t ")
+                o.push_u64(tone.alpha.to_bits().to_u64())
+                o.push_byte('\n')
+                accum_lines(mut o, lines.view_of())
+                // Rellenar miles de contornos superpuestos tarda segundos: de esos solo cuenta la lista.
+                let area = (clip.x1.to_i64() - clip.x0.to_i64()) * (clip.y1.to_i64() - clip.y0.to_i64())
+                if lines.len() <= 1_500 && area <= 1 << 16 { accum_shapes(mut o, mut ras, mut cov, lines.view_of(), clip, 1) }
+            } catch {
+                e => {
+                    o.push_str("E ")
+                    o.push_str(e.text())
+                    o.push_byte('\n')
+                }
+            }
+        } else {
+            return 2
+        }
+        std.sys.Stdio.write_out(o) catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}
+
+/// Un caso `P` o `K` ya leído: su región, su matriz, su estilo y dónde están sus verbos, puntos y guiones.
+@derive(Copy) priv struct AccumBench {
+    stroked: bool
+    even_odd: bool
+    clip: raster.Region
+    m: geom.Matrix
+    width: f64
+    cap: scene.LineCap
+    join: scene.LineJoin
+    miter_limit: f64
+    dash_phase: f64
+    d0: u64
+    d1: u64
+    v0: u64
+    v1: u64
+    p0: u64
+    p1: u64
+}
+
+/// `comparar accum-bench CASOS VUELTAS`: aplana o traza, y rellena, los casos `P` y `K` sin escribir más que una suma
+/// de lo que sale. Sirve para contar instrucciones contra `referencia accum-bench`.
+@overflow(wrap)
+priv fn accum_bench(path: str, rounds: u64) -> u8 needs { libm.Libm, std.sys.Stdio, std.sys.Fs } {
+    let file: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 1 }
+    let f = file.view_of()
+    let r = AccumIn { at: 0 }
+    let cases: Vec<AccumBench> = Vec.new()
+    let verbs: Vec<u8> = Vec.new()
+    let points: Vec<geom.Point> = Vec.new()
+    let dash: Vec<f64> = Vec.new()
+    while r.at < f.len() {
+        let kind = r.u8(f)
+        if kind != 'P' && kind != 'K' { return 2 }
+        let rules: u8 = if kind == 'P' { r.u8(f) } else { 1 }
+        let clip = r.region(f)
+        let m = r.matrix(f)
+        let width: f64 = 0.0
+        let cap: scene.LineCap = .Butt
+        let join: scene.LineJoin = .Miter
+        let miter_limit: f64 = 0.0
+        let dash_phase: f64 = 0.0
+        let d0 = dash.len()
+        if kind == 'K' {
+            width = r.f64(f)
+            let cap_code = r.u8(f)
+            cap = if cap_code == 0 { .Butt } else if cap_code == 1 { .Round } else { .Square }
+            let join_code = r.u8(f)
+            join = if join_code == 0 { .Miter } else if join_code == 1 { .Round } else { .Bevel }
+            miter_limit = r.f64(f)
+            let dashes = r.u32(f).to_u64()
+            for _i in 0..dashes { dash.push(r.f64(f)) }
+            dash_phase = r.f64(f)
+        }
+        let v0 = verbs.len()
+        let p0 = points.len()
+        let nv = r.u32(f).to_u64()
+        for _i in 0..nv { verbs.push(r.u8(f)) }
+        let np = r.u32(f).to_u64()
+        for _i in 0..np {
+            let x = r.f64(f)
+            let y = r.f64(f)
+            points.push(geom.Point.new(x, y))
+        }
+        cases.push(AccumBench {
+            stroked: kind == 'K'
+            even_odd: rules == 2
+            clip
+            m
+            width
+            cap
+            join
+            miter_limit
+            dash_phase
+            d0
+            d1: dash.len()
+            v0
+            v1: verbs.len()
+            p0
+            p1: points.len()
+        })
+    }
+    let ras = raster.Rasterizer.new()
+    let cov = raster.Coverage.new()
+    let lines: Vec<raster.Line> = Vec.new()
+    let stroker = faststroke.Stroker.new()
+    let all_verbs = verbs.view_of()
+    let all_points = points.view_of()
+    let all_dash = dash.view_of()
+    let sum: u64 = 0
+    for _round in 0..rounds {
+        for case in cases.view_of() {
+            let p = scene.PathRef { verbs: all_verbs[case.v0..case.v1], points: all_points[case.p0..case.p1] }
+            if case.stroked {
+                let style = scene.StrokeStyle {
+                    width: case.width
+                    cap: case.cap
+                    join: case.join
+                    miter_limit: case.miter_limit
+                    dash: all_dash[case.d0..case.d1]
+                    dash_phase: case.dash_phase
+                }
+                try {
+                    let tone = stroker.stroke(p, style, case.m, case.clip, mut lines)?
+                    sum += tone.alpha.to_bits().to_u64()
+                } catch {
+                    _e => {
+                        sum += 1
+                        continue
+                    }
+                }
+            } else {
+                raster.flatten(p, case.m, case.clip, mut lines)
+            }
+            ras.fill_shape(lines.view_of(), case.even_odd, case.clip, mut cov)
+            sum = sum * 31 + lines.len() + cov.spans().len() * 1000003 + cov.alphas().len()
+            let alphas = cov.alphas()
+            if alphas.len() != 0 { sum += alphas[0].to_u64() + alphas[alphas.len() - 1].to_u64() }
+        }
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_u64(sum)
+    o.push_byte('\n')
+    std.sys.Stdio.write_out(o) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

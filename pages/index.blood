@@ -1,0 +1,682 @@
+/// Índice estructural del árbol de páginas. Portado de `src/pages/index.rs`.
+///
+/// Una pasada en paralelo por los object streams deja tablas planas por número de objeto con solo lo que el recorrido
+/// necesita: si el objeto es una hoja o un nodo, su `/Count`, sus hijos y los atributos propios que se heredan.
+///
+/// Es un acelerador: con él o sin él salen las mismas páginas y los mismos errores. Aquí van el índice general
+/// (`PageIndex`) y el lector de registros; el de cadena está en `chain.blood` y sus caminos rápidos en `fast.blood`.
+///
+/// **Memoria.** Cada hilo descomprime sus object streams en `Vec` propios, que se sueltan al acabar cada uno, y analiza
+/// en una arena de paso que cambia cuando crece. El índice vive en la arena `tmp` de quien lo construye; solo los
+/// `/Resources` de los nodos van a `keep`, porque la tabla de páginas los comparte.
+namespace pages
+
+priv const TAG_LEAF: u32 = 1
+priv const TAG_NODE: u32 = 2
+priv const NO_ATTRS: u32 = 4294967295
+/// Tamaño máximo de la tabla plana de registros.
+priv const MAX_INDEX_OBJECTS: u64 = 8000000
+priv const MAX_LEXER_DEPTH: u64 = 256
+/// Una arena de paso se cambia al pasar de este tamaño.
+const PASS_LIMIT: u64 = 4194304
+
+/// Los trabajos de las pasadas en paralelo.
+pub shareable extern service Jobs {
+    @c_symbol("pages_index_worker") fn index() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("pages_chain_worker") fn chain() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("pages_validate_worker") fn validate() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Lo que escribe en `needs` quien abre un árbol de páginas. Una raíz lo provee así:
+/// `provide { mem.Sys, std.Unsafe, source.Sys, document.Heap, inflate.Sys } { provide { par.Threads, par.Indirect, pages.Jobs } { .. } }`.
+pub bundle Open = { document.Io, par.Par, Jobs }
+
+/// Lo que un nodo define o hereda.
+@derive(Copy) struct NodeAttrs {
+    media: Option<geom.Rect>
+    crop: Option<geom.Rect>
+    rotate: Option<Rotate>
+    resources: Option<syntax.Dict>
+}
+
+fn NodeAttrs.new() -> NodeAttrs { NodeAttrs { media: .None, crop: .None, rotate: .None, resources: .None } }
+
+/// Un nodo interno tal como lo guarda el índice.
+@derive(Copy) struct NodeRecord { count: u32, kids: [syntax.ObjRef], attrs: Option<NodeAttrs> }
+
+@derive(Copy) enum Indexed {
+    Leaf
+    Node(NodeRecord)
+}
+
+@derive(Copy) struct Record { kind: u32, kids_start: u32, kids_len: u32, count: u32, attrs: u32 }
+
+/// El índice de los nodos que van en object streams: registros por número de objeto, hijos y atributos.
+@derive(Copy) struct PageIndex { records: mem.Held<Record>, kids: mem.Held<syntax.ObjRef>, attrs: mem.Held<NodeAttrs> }
+
+/// Busca un registro por número de objeto. Solo contiene entradas que la xref señala como comprimidas en la secuencia e
+/// índice de origen.
+fn PageIndex.lookup(i: PageIndex, num: u32) -> Option<Indexed> from {} needs { mem.Mem } {
+    let records = i.records.get()
+    if num.to_u64() >= records.len() { return .None }
+    let record = records[num.to_u64()]
+    if record.kind == TAG_LEAF { return .Some(.Leaf) }
+    if record.kind != TAG_NODE { return .None }
+    let start = record.kids_start.to_u64()
+    let end = start + record.kids_len.to_u64()
+    let kids = i.kids.get()
+    if end > kids.len() { return .None }
+    let attrs: Option<NodeAttrs> = if record.attrs == NO_ATTRS {
+        .None
+    } else {
+        let found = i.attrs.get()
+        if record.attrs.to_u64() >= found.len() { return .None }
+        .Some(found[record.attrs.to_u64()])
+    }
+    .Some(.Node(NodeRecord { count: record.count, kids: mem.sub(kids, start, end), attrs }))
+}
+
+@derive(Copy) priv struct OutRecord { num: u32, record: Record }
+
+/// Lo que sale de un object stream; `kids_start` y `attrs` cuentan desde sus propias listas.
+@derive(Copy) priv struct StreamOut { records: [OutRecord], kids: [syntax.ObjRef], attrs: [NodeAttrs] }
+
+@derive(Copy) priv struct IndexCtx {
+    d: document.Document
+    keep: mem.Arena
+    out: mem.Arena
+    streams: [u32]
+    /// Secuencias que reclama un hilo de cada vez.
+    chunk: u64
+    results: mem.Cache<StreamOut>
+}
+
+/// Construye el índice si el tamaño de la tabla es razonable. Las tablas quedan en `tmp` y los `/Resources` en `keep`.
+fn PageIndex.build(d: document.Document, keep: mem.Arena, tmp: mem.Arena, pool: par.Pool) -> Option<PageIndex> from {} needs { Open } {
+    let max_num = d.max_object_number()
+    let entries = d.object_count()
+    let limit = max_num.to_u64() + 1
+    if limit > MAX_INDEX_OBJECTS { return .None }
+    if limit > std.num.max(std.u64.saturating_mul(std.num.max(entries, 1), 4), 4096) { return .None }
+    let found = d.compressed_streams()
+    if found.len() == 0 { return .None }
+    let streams = tmp.keep(move found)
+    let n = streams.len()
+    // Como `parallel_map`: cuatro tramos por hilo.
+    let chunk = std.num.max(par.parts(n, std.num.min(pool.threads(), n) * 4), 1)
+    let results: mem.Cache<StreamOut> = tmp.cache(n)
+    pool.each(par.parts(n, chunk), Jobs.index(), IndexCtx { d, keep, out: tmp, streams, chunk, results })
+    let records: Vec<Record> = std.Vec.filled(limit, Record { kind: 0, kids_start: 0, kids_len: 0, count: 0, attrs: 0 })
+    let kids: Vec<syntax.ObjRef> = []
+    let attrs: Vec<NodeAttrs> = []
+    for i in 0..n {
+        let .Some(out) = results.get(i) else { continue }
+        if kids.len() > 0xFFFFFFFF || attrs.len() > 0xFFFFFFFF { return .None }
+        let kids_base = kids.len()
+        let attrs_base = attrs.len()
+        for r in out.kids { kids.push(r) }
+        for a in out.attrs { attrs.push(a.clone()) }
+        if kids.len() > 0xFFFFFFFF || attrs.len() > 0xFFFFFFFF { return .None }
+        for entry in out.records {
+            let record = entry.record
+            let kids_start: u32 = if record.kind == TAG_NODE {
+                let at = kids_base + record.kids_start.to_u64()
+                if at > 0xFFFFFFFF { return .None }
+                at.to_u32()
+            } else { 0 }
+            let attrs_index: u32 = if record.attrs == NO_ATTRS {
+                NO_ATTRS
+            } else {
+                let at = attrs_base + record.attrs.to_u64()
+                if at > 0xFFFFFFFF { return .None }
+                at.to_u32()
+            }
+            records[entry.num.to_u64()] = Record { kids_start, attrs: attrs_index, ..record }
+        }
+    }
+    let records = tmp.hold(tmp.keep(move records))
+    let kids = tmp.hold(tmp.keep(move kids))
+    let attrs = tmp.hold(tmp.keep(move attrs))
+    .Some(PageIndex { records, kids, attrs })
+}
+
+@c_fn("pages_index_worker") pub fn index_worker(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect } {
+        let t = par.Task.of(arg)
+        index_work(t.context<IndexCtx>(), t)
+    } }
+    1
+}
+
+priv fn index_work(c: IndexCtx, t: par.Task) needs { document.Io } {
+    let keep = c.keep.on(t.worker)
+    let out = c.out.on(t.worker)
+    let scratch = mem.Arena.open()
+    let kids: Vec<syntax.ObjRef> = []
+    while t.next() is .Some(part) {
+        let from = part * c.chunk
+        let to = from + std.num.min(c.chunk, c.streams.len() - from)
+        for i in from..to {
+            if scratch.used() > PASS_LIMIT {
+                scratch.close()
+                scratch = mem.Arena.open()
+            }
+            extract_stream(c, keep, scratch, out, i, mut kids)
+        }
+    }
+    scratch.close()
+}
+
+priv fn extract_stream(c: IndexCtx, keep: mem.Arena, scratch: mem.Arena, out: mem.Arena, at: u64, mut kids: Vec<syntax.ObjRef>) needs { document.Io } {
+    let d = c.d
+    let stream_num = c.streams[at]
+    let records: Vec<OutRecord> = []
+    let all_kids: Vec<syntax.ObjRef> = []
+    let attrs: Vec<NodeAttrs> = []
+    let loaded = try d.object_stream_for_index(scratch, stream_num)
+    match move loaded {
+        .Err(_) => {}
+        .Ok(stream) => {
+            let data = stream.data.view_of()
+            let entries = stream.pairs.view_of()
+            let first = stream.first
+            for idx in 0..entries.len() {
+                if idx > 0xFFFFFFFF { break }
+                let num = entries[idx].num
+                if d.authoritative_compressed_location(num) != .Some((stream_num, idx.to_u32())) { continue }
+                // La carga comprobó que `first + offset` no pasa del final.
+                let start = first + entries[idx].offset
+                let end = if idx + 1 < entries.len() { first + entries[idx + 1].offset } else { data.len() }
+                if start > end || end > data.len() { continue }
+                let object = data[start..end]
+                match scan_record(object, mut kids) {
+                    .Found(scanned) => push_scanned(mut records, mut all_kids, mut attrs, num, scanned, kids.view_of())
+                    .NotCandidate => {}
+                    .Invalid => {}
+                    .Slow => slow_record(keep, scratch, object, num, mut records, mut all_kids, mut attrs)
+                }
+            }
+        }
+    }
+    let found = StreamOut { records: out.keep(move records), kids: out.keep(move all_kids), attrs: out.keep(move attrs) }
+    let _ = c.results.put(out, at, found)
+}
+
+priv fn slow_record(keep: mem.Arena, scratch: mem.Arena, object: [u8], num: u32, mut records: Vec<OutRecord>, mut kids: Vec<syntax.ObjRef>, mut attrs: Vec<NodeAttrs>) needs { mem.Mem } {
+    let lex = syntax.Lexer.new(scratch, object, 0)
+    let .Ok(obj) = try lex.parse_object() else { return }
+    let .Dict(dict) = obj else { return }
+    if looks_like_page_node(dict) { extract_record(keep, mut records, mut kids, mut attrs, num, dict) }
+}
+
+priv fn push_scanned(mut records: Vec<OutRecord>, mut kids: Vec<syntax.ObjRef>, mut attrs: Vec<NodeAttrs>, num: u32, scanned: Scanned, own: [syntax.ObjRef]) {
+    if kids.len() > 0xFFFFFFFF || own.len() > 0xFFFFFFFF || kids.len() + own.len() > 0xFFFFFFFF { return }
+    let kids_start = kids.len().to_u32()
+    let attrs_index: u32 = match scanned.attrs {
+        .Some(found) => {
+            if attrs.len() > 0xFFFFFFFF { return }
+            let index = attrs.len().to_u32()
+            attrs.push(found)
+            index
+        }
+        .None => NO_ATTRS
+    }
+    for r in own { kids.push(r) }
+    let record = Record { kind: scanned.kind, kids_start, kids_len: own.len().to_u32(), count: scanned.count, attrs: attrs_index }
+    records.push(OutRecord { num, record })
+}
+
+priv fn looks_like_page_node(dict: syntax.Dict) -> bool {
+    if dict.get(b"Type") is .Some(.Name(name)) {
+        if name == b"Page" || name == b"Pages" { return true }
+    }
+    dict.get(b"Kids") is .Some(_) || dict.get(b"Contents") is .Some(_) || dict.get(b"MediaBox") is .Some(_)
+        || dict.get(b"CropBox") is .Some(_) || dict.get(b"Rotate") is .Some(_) || dict.get(b"Resources") is .Some(_)
+        || dict.get(b"UserUnit") is .Some(_)
+}
+
+@derive(Copy) priv enum Heir {
+    /// Algún atributo no es directo o no tiene la forma habitual: lo resuelve el camino general.
+    Unusual
+    Usual(Option<NodeAttrs>)
+}
+
+/// Atributos heredables de un nodo de un object stream.
+priv fn record_attrs(keep: mem.Arena, dict: syntax.Dict) -> Heir from {} needs { mem.Mem } {
+    let found = NodeAttrs.new()
+    let any = false
+    if dict.get(b"MediaBox") is .Some(value) {
+        if !(value is .Null) {
+            let .Some(r) = index_rect(value) else { return .Unusual }
+            found.media = .Some(r)
+            any = true
+        }
+    }
+    if dict.get(b"CropBox") is .Some(value) {
+        if !(value is .Null) {
+            let .Some(r) = index_rect(value) else { return .Unusual }
+            found.crop = .Some(r)
+            any = true
+        }
+    }
+    if dict.get(b"Rotate") is .Some(value) {
+        if !(value is .Null) {
+            let .Int(n) = value else { return .Unusual }
+            let .Some(turn) = rotate_from_i64(n) else { return .Unusual }
+            found.rotate = .Some(turn)
+            any = true
+        }
+    }
+    if dict.get(b"Resources") is .Some(value) {
+        if !(value is .Null) {
+            let .Dict(resources) = value else { return .Unusual }
+            found.resources = .Some(keep_dict(keep, resources))
+            any = true
+        }
+    }
+    .Usual(if any { .Some(found) } else { .None })
+}
+
+priv fn extract_record(keep: mem.Arena, mut records: Vec<OutRecord>, mut kids: Vec<syntax.ObjRef>, mut attrs: Vec<NodeAttrs>, num: u32, dict: syntax.Dict) needs { mem.Mem } {
+    let items: [syntax.Obj] = match dict.get(b"Kids") ?? .Null {
+        .Null => {
+            push_scanned(mut records, mut kids, mut attrs, num, Scanned { kind: TAG_LEAF, count: 0, attrs: .None }, [])
+            return
+        }
+        .Array(items) => items
+        _ => return
+    }
+    for item in items { if item.as_ref() is .None { return } }
+    let count: u32 = match dict.get(b"Count") ?? .Null {
+        .Int(n) => {
+            if n < 0 || n > 4294967295 { return }
+            n.to_u32()
+        }
+        _ => return
+    }
+    let .Usual(found) = record_attrs(keep, dict) else { return }
+    let own: Vec<syntax.ObjRef> = []
+    for item in items { if item.as_ref() is .Some(r) { own.push(r) } }
+    push_scanned(mut records, mut kids, mut attrs, num, Scanned { kind: TAG_NODE, count, attrs: found }, own.view_of())
+}
+
+priv fn index_rect(value: syntax.Obj) -> Option<geom.Rect> {
+    let .Array(array) = value else { return .None }
+    if array.len() != 4 { return .None }
+    let values: [f64; 4] = [0.0; 4]
+    for i in 0..4 {
+        let v: f64 = match array[i] { .Int(n) => n.to_f64(), .Real(r) => r, _ => return .None }
+        if !v.is_finite() { return .None }
+        values[i] = v
+    }
+    .Some(geom.Rect.new(values[0], values[1], values[2], values[3]))
+}
+
+fn rotate_from_i64(n: i64) -> Option<Rotate> {
+    if n % 90 != 0 { return .None }
+    let turn = (n % 360 + 360) % 360
+    if turn == 0 { return .Some(.Deg0) }
+    if turn == 90 { return .Some(.Deg90) }
+    if turn == 180 { return .Some(.Deg180) }
+    if turn == 270 { return .Some(.Deg270) }
+    .None
+}
+
+@derive(Copy) priv struct Scanned { kind: u32, count: u32, attrs: Option<NodeAttrs> }
+
+@derive(Copy) priv enum ScanOutcome {
+    Found(Scanned)
+    NotCandidate
+    Invalid
+    Slow
+}
+
+@inline fn index_white(b: u8) -> bool { b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 }
+
+@inline fn index_delimiter(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+@derive(Copy) enum Num {
+    Int(i64)
+    Real(f64)
+}
+
+priv const POWERS: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn parse_pdf_number(word: [u8]) -> Option<Num> {
+    if word.len() == 0 { return .None }
+    let i: u64 = 0
+    let negative = false
+    if word[0] == '+' || word[0] == '-' {
+        negative = word[0] == '-'
+        i += 1
+    }
+    let int_start = i
+    while i < word.len() && is_digit(word[i]) { i += 1 }
+    let int_end = i
+    let is_real = false
+    if i < word.len() && word[i] == '.' {
+        is_real = true
+        i += 1
+        while i < word.len() && is_digit(word[i]) { i += 1 }
+    }
+    if i != word.len() || (int_end == int_start && !is_real) { return .None }
+    if is_real && int_end == int_start && i == int_end + 1 { return .None }
+    if !is_real {
+        // `str::parse::<i64>`: en negativo, para llegar al mínimo.
+        let n: i64 = 0
+        for k in int_start..int_end {
+            let digit: i64 = (word[k] - '0').to_i64()
+            if n < -922337203685477580 || (n == -922337203685477580 && digit > 8) { return .None }
+            n = n * 10 - digit
+        }
+        if negative { return .Some(.Int(n)) }
+        if n == std.i64.MIN { return .None }
+        return .Some(.Int(-n))
+    }
+    let mantissa: u64 = 0
+    let frac: u64 = 0
+    let after_point = false
+    for b in word {
+        if (b == '+' || b == '-') && mantissa == 0 && !after_point { continue }
+        if b == '.' { after_point = true; continue }
+        if !is_digit(b) { return .None }
+        // Con el tope de 2^53 la multiplicación no puede desbordar.
+        mantissa = mantissa * 10 + (b - '0').to_u64()
+        if mantissa > (1 << 53) { return .None }
+        if after_point { frac += 1 }
+    }
+    if frac > 22 { return .None }
+    let value: f64 = if frac == 0 { mantissa.to_f64() } else { mantissa.to_f64() / POWERS[frac] }
+    .Some(.Real(if negative { -value } else { value }))
+}
+
+// El lector de registros: la posición va aparte y los bytes se pasan en cada llamada.
+
+fn skip_white(data: [u8], mut pos: u64) {
+    let p = pos
+    loop {
+        while p < data.len() && index_white(data[p]) { p += 1 }
+        if p >= data.len() || data[p] != '%' { break }
+        p += 1
+        while p < data.len() && data[p] != '\r' && data[p] != '\n' { p += 1 }
+    }
+    pos = p
+}
+
+fn read_word(data: [u8], mut pos: u64) -> [u8] from { data } {
+    let start = pos
+    let p = start
+    while p < data.len() && !index_white(data[p]) && !index_delimiter(data[p]) { p += 1 }
+    pos = p
+    data[start..p]
+}
+
+/// `.None` es el error: no hay nombre o lleva `#`.
+priv fn scan_name_raw(data: [u8], mut pos: u64) -> Option<[u8]> from { data } {
+    if pos >= data.len() || data[pos] != '/' { return .None }
+    pos += 1
+    let start = pos
+    while pos < data.len() {
+        let b = data[pos]
+        if index_white(b) || index_delimiter(b) { break }
+        if b == '#' { return .None }
+        pos += 1
+    }
+    .Some(data[start..pos])
+}
+
+fn consume_null(data: [u8], mut pos: u64) -> bool {
+    skip_white(data, mut pos)
+    if pos + 4 <= data.len() && data[pos] == 'n' && data[pos + 1] == 'u' && data[pos + 2] == 'l' && data[pos + 3] == 'l' {
+        let after = pos + 4
+        if after >= data.len() || index_white(data[after]) || index_delimiter(data[after]) {
+            pos = after
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_number_token(data: [u8], mut pos: u64) -> Option<Num> {
+    skip_white(data, mut pos)
+    let word = read_word(data, mut pos)
+    if word.len() == 0 { return .None }
+    parse_pdf_number(word)
+}
+
+fn parse_int_exact(data: [u8], mut pos: u64) -> Option<i64> {
+    match parse_number_token(data, mut pos) { .Some(.Int(n)) => .Some(n), _ => .None }
+}
+
+priv fn skip_literal(data: [u8], mut pos: u64) -> bool {
+    if pos >= data.len() || data[pos] != '(' { return false }
+    pos += 1
+    let depth: u64 = 1
+    while pos < data.len() {
+        let b = data[pos]
+        pos += 1
+        if b == '\\' {
+            if pos >= data.len() { return false }
+            if data[pos] == '\r' && pos + 1 < data.len() && data[pos + 1] == '\n' { pos += 2 } else { pos += 1 }
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn skip_hex(data: [u8], mut pos: u64) -> bool {
+    if pos >= data.len() || data[pos] != '<' { return false }
+    pos += 1
+    while pos < data.len() {
+        let b = data[pos]
+        pos += 1
+        if b == '>' { return true }
+        if index_white(b) { continue }
+        if !(is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    false
+}
+
+/// Si tras `after_first` viene `gen R`, deja `pos` detrás.
+priv fn try_ref_after(data: [u8], mut pos: u64, after_first: u64) -> bool {
+    let saved = pos
+    pos = after_first
+    skip_white(data, mut pos)
+    let word = read_word(data, mut pos)
+    let .Some(.Int(generation)) = parse_pdf_number(word) else { pos = saved; return false }
+    if generation < 0 || generation > 65535 { pos = saved; return false }
+    skip_white(data, mut pos)
+    if read_word(data, mut pos) == b"R" { return true }
+    pos = saved
+    false
+}
+
+fn skip_value(data: [u8], mut pos: u64, depth: u64) -> bool {
+    skip_white(data, mut pos)
+    if pos >= data.len() { return false }
+    let b = data[pos]
+    if b == '/' { return scan_name_raw(data, mut pos) is .Some(_) }
+    if b == '(' { return skip_literal(data, mut pos) }
+    if b == '[' {
+        if depth >= MAX_LEXER_DEPTH { return false }
+        pos += 1
+        loop {
+            skip_white(data, mut pos)
+            if pos >= data.len() { return false }
+            if data[pos] == ']' { pos += 1; return true }
+            if !skip_value(data, mut pos, depth + 1) { return false }
+        }
+    }
+    if b == '<' {
+        if pos + 1 >= data.len() || data[pos + 1] != '<' { return skip_hex(data, mut pos) }
+        if depth >= MAX_LEXER_DEPTH { return false }
+        pos += 2
+        loop {
+            skip_white(data, mut pos)
+            if pos >= data.len() { return false }
+            if data[pos] == '>' && pos + 1 < data.len() && data[pos + 1] == '>' { pos += 2; return true }
+            if data[pos] != '/' { return false }
+            if scan_name_raw(data, mut pos) is .None { return false }
+            skip_white(data, mut pos)
+            if !skip_value(data, mut pos, depth + 1) { return false }
+        }
+    }
+    if b == ')' || b == '>' || b == ']' || b == '{' || b == '}' { return false }
+    let word = read_word(data, mut pos)
+    if word.len() == 0 { return false }
+    let after_word = pos
+    if parse_pdf_number(word) is .Some(parsed) {
+        if parsed is .Int(n) {
+            if n >= 0 && n <= 4294967295 { let _ = try_ref_after(data, mut pos, after_word) }
+        }
+        return true
+    }
+    word == b"true" || word == b"false" || word == b"null"
+}
+
+priv fn parse_reference(data: [u8], mut pos: u64) -> Option<syntax.ObjRef> {
+    let saved = pos
+    let .Some(.Int(num)) = parse_number_token(data, mut pos) else { pos = saved; return .None }
+    if num < 0 || num > 4294967295 { pos = saved; return .None }
+    let .Some(.Int(generation)) = parse_number_token(data, mut pos) else { pos = saved; return .None }
+    if generation < 0 || generation > 65535 { pos = saved; return .None }
+    skip_white(data, mut pos)
+    if read_word(data, mut pos) != b"R" { pos = saved; return .None }
+    .Some(syntax.ObjRef { num: num.to_u32(), gen: generation.to_u16() })
+}
+
+priv fn parse_kids_array(data: [u8], mut pos: u64, mut kids: Vec<syntax.ObjRef>) -> bool {
+    skip_white(data, mut pos)
+    if pos >= data.len() || data[pos] != '[' { return false }
+    pos += 1
+    loop {
+        skip_white(data, mut pos)
+        if pos >= data.len() { return false }
+        if data[pos] == ']' { pos += 1; return true }
+        let .Some(r) = parse_reference(data, mut pos) else { return false }
+        kids.push(r)
+    }
+}
+
+fn parse_rect_array(data: [u8], mut pos: u64) -> Option<geom.Rect> {
+    skip_white(data, mut pos)
+    if pos >= data.len() || data[pos] != '[' { return .None }
+    pos += 1
+    let values: [f64; 4] = [0.0; 4]
+    for i in 0..4 {
+        let .Some(number) = parse_number_token(data, mut pos) else { return .None }
+        let value: f64 = match number { .Int(n) => n.to_f64(), .Real(r) => r }
+        if !value.is_finite() { return .None }
+        values[i] = value
+    }
+    skip_white(data, mut pos)
+    if pos >= data.len() || data[pos] != ']' { return .None }
+    pos += 1
+    .Some(geom.Rect.new(values[0], values[1], values[2], values[3]))
+}
+
+priv fn scan_record(data: [u8], mut kids: Vec<syntax.ObjRef>) -> ScanOutcome from {} {
+    let pos: u64 = 0
+    skip_white(data, mut pos)
+    if pos + 2 > data.len() || data[pos] != '<' || data[pos + 1] != '<' { return .NotCandidate }
+    pos += 2
+    kids.clear()
+    let other_relevant = false
+    let type_page = false
+    let kids_present = false
+    let count: Option<u32> = .None
+    let count_bad = false
+    let attrs = NodeAttrs.new()
+
+    loop {
+        skip_white(data, mut pos)
+        if pos >= data.len() { return .Slow }
+        if data[pos] == '>' && pos + 1 < data.len() && data[pos + 1] == '>' { break }
+        if data[pos] != '/' { return .Slow }
+        let .Some(key) = scan_name_raw(data, mut pos) else { return .Slow }
+        skip_white(data, mut pos)
+        if key == b"Type" {
+            if pos < data.len() && data[pos] == '/' {
+                let .Some(name) = scan_name_raw(data, mut pos) else { return .Slow }
+                type_page = name == b"Page" || name == b"Pages"
+            } else {
+                type_page = false
+                if !skip_value(data, mut pos, 0) { return .Slow }
+            }
+        } else if key == b"Kids" {
+            other_relevant = true
+            kids.clear()
+            if consume_null(data, mut pos) {
+                kids_present = false
+            } else if pos < data.len() && data[pos] == '[' {
+                if !parse_kids_array(data, mut pos, mut kids) { return .Invalid }
+                kids_present = true
+            } else {
+                return .Invalid
+            }
+        } else if key == b"Count" {
+            count = .None
+            count_bad = false
+            if consume_null(data, mut pos) {
+                count_bad = true
+            } else {
+                match parse_int_exact(data, mut pos) {
+                    .Some(n) => if n >= 0 && n <= 4294967295 { count = .Some(n.to_u32()) } else { count_bad = true }
+                    .None => {
+                        count_bad = true
+                        if !skip_value(data, mut pos, 0) { return .Slow }
+                    }
+                }
+            }
+        } else if key == b"MediaBox" {
+            other_relevant = true
+            attrs.media = .None
+            if !consume_null(data, mut pos) {
+                let .Some(r) = parse_rect_array(data, mut pos) else { return .Invalid }
+                attrs.media = .Some(r)
+            }
+        } else if key == b"Rotate" {
+            other_relevant = true
+            attrs.rotate = .None
+            if !consume_null(data, mut pos) {
+                let .Some(n) = parse_int_exact(data, mut pos) else { return .Invalid }
+                let .Some(turn) = rotate_from_i64(n) else { return .Invalid }
+                attrs.rotate = .Some(turn)
+            }
+        } else if key == b"Resources" {
+            other_relevant = true
+            if !consume_null(data, mut pos) { return .Slow }
+        } else if key == b"CropBox" {
+            other_relevant = true
+            attrs.crop = .None
+            if !consume_null(data, mut pos) {
+                let .Some(r) = parse_rect_array(data, mut pos) else { return .Slow }
+                attrs.crop = .Some(r)
+            }
+        } else if key == b"Contents" || key == b"UserUnit" {
+            other_relevant = true
+            if !skip_value(data, mut pos, 0) { return .Slow }
+        } else if !skip_value(data, mut pos, 0) {
+            return .Slow
+        }
+    }
+
+    if !(other_relevant || type_page) { return .NotCandidate }
+    if !kids_present { return .Found(Scanned { kind: TAG_LEAF, count: 0, attrs: .None }) }
+    let .Some(total) = count else { return .Invalid }
+    if count_bad { return .Invalid }
+    let geometry = attrs.media is .Some(_) || attrs.crop is .Some(_) || attrs.rotate is .Some(_)
+    let found: Option<NodeAttrs> = if geometry { .Some(attrs) } else { .None }
+    .Found(Scanned { kind: TAG_NODE, count: total, attrs: found })
+}

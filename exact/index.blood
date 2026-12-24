@@ -1,0 +1,541 @@
+/// Índice jerárquico de cajas para descartar las que no tocan una recta.
+namespace exact
+
+/// Tamaño máximo de una hoja del árbol.
+priv const LEAF_SIZE: u64 = 8
+
+@derive(Copy) priv struct Entry { rect: geom.Rect, index: u32 }
+
+/// Nodo interior (`count == 0`, hijos `left` y `right`) u hoja (`entries[start..start + count]`).
+@derive(Copy) priv struct BoxNode { rect: geom.Rect, left: u32, right: u32, start: u32, count: u32 }
+
+/// Índice espacial de cajas. Nunca omite una caja que toque la recta entre `t_min` y `t_max`.
+pub struct BoxIndex { priv nodes: Vec<BoxNode>, priv entries: Vec<Entry> }
+
+/// El índice como trozos, para quien lo guarda en la arena o presta sus datos a una forma `Copy`.
+@derive(Copy) pub struct BoxView { priv nodes: [BoxNode], priv entries: [Entry] }
+
+/// El índice, prestado.
+@inline
+pub fn BoxIndex.view(x: BoxIndex) -> BoxView { BoxView { nodes: x.nodes.view_of(), entries: x.entries.view_of() } }
+
+/// Guarda el índice en la arena.
+pub fn BoxIndex.keep(move x: BoxIndex, a: mem.Arena) -> BoxView from {} needs { mem.Mem } {
+    let BoxIndex { nodes, entries } = move x
+    BoxView { nodes: a.keep(move nodes), entries: a.keep(move entries) }
+}
+
+/// El árbol entero, para el volcado de `stroke_dump`.
+fn BoxView.tokens(x: BoxView, mut out: Vec<u64>) {
+    out.push(x.nodes.len())
+    for n in x.nodes {
+        token_rect(mut out, n.rect)
+        out.push(n.left.to_u64())
+        out.push(n.right.to_u64())
+        out.push(n.start.to_u64())
+        out.push(n.count.to_u64())
+    }
+    out.push(x.entries.len())
+    for e in x.entries {
+        token_rect(mut out, e.rect)
+        out.push(e.index.to_u64())
+    }
+}
+
+/// Lo que se reordena al construir: la clave del centro en el eje por el que se parte el nodo y la caja a la que
+/// pertenece. Rust reordena las entradas y calcula la clave en cada comparación; la permutación solo depende de las
+/// claves y de los puestos, así que sale la misma moviendo mucho menos.
+@derive(Copy) priv struct Item { key: i64, index: u32 }
+
+/// Construye el índice sobre las cajas dadas.
+pub fn BoxIndex.new(boxes: [geom.Rect]) -> BoxIndex {
+    let nodes: Vec<BoxNode> = Vec.new()
+    let entries: Vec<Entry> = Vec.with_capacity(boxes.len())
+    if boxes.len() == 0 { return BoxIndex { nodes, entries } }
+    let items: Vec<Item> = Vec.with_capacity(boxes.len())
+    let plain = true
+    for index in 0..boxes.len() {
+        let r = boxes[index]
+        plain = plain && is_plain(r.x0()) && is_plain(r.y0()) && is_plain(r.x1()) && is_plain(r.y1())
+        items.push(Item { key: 0, index: index.to_u32() })
+    }
+    let n = items.len()
+    let _ = build_node(mut items.slice_mut(0, n), boxes, plain, 0, mut nodes)
+    for item in items.view_of() { entries.push(Entry { rect: boxes[item.index.to_u64()], index: item.index }) }
+    BoxIndex { nodes, entries }
+}
+
+/// Añade a `out` el índice de cada caja candidata, sin orden fijo y sin repetir. En Rust recibe un cierre; quienes la
+/// usan guardan los candidatos de todos modos.
+///
+/// Una caja es candidata si toca la recta `origin + dir * t` para algún `t` en `[t_min, t_max]`.
+@inline
+pub fn BoxIndex.query(x: BoxIndex, origin: geom.Point, dir: geom.Point, t_min: f64, t_max: f64, mut out: Vec<u32>) {
+    x.view().query(origin, dir, t_min, t_max, mut out)
+}
+
+/// Como `BoxIndex.query`.
+@inline
+pub fn BoxView.query(x: BoxView, origin: geom.Point, dir: geom.Point, t_min: f64, t_max: f64, mut out: Vec<u32>) {
+    if x.nodes.len() == 0 { return }
+    let dx = dir.x
+    let dy = dir.y
+    if dx != 0.0 && dy != 0.0 {
+        let inv_dx = 1.0 / dx
+        let inv_dy = 1.0 / dy
+        if inv_dx.is_finite() && inv_dy.is_finite() {
+            query_fast(x.nodes, x.entries, origin.x, origin.y, inv_dx, inv_dy, t_min, t_max, mut out)
+            return
+        }
+    }
+    query_slow(x.nodes, x.entries, line(origin.x, origin.y, dx, dy, t_min, t_max), mut out)
+}
+
+priv fn query_fast(nodes: [BoxNode], entries: [Entry], ox: f64, oy: f64, inv_dx: f64, inv_dy: f64, t_min: f64, t_max: f64, mut out: Vec<u32>) {
+    let stack = [0u32; 64]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let node = nodes[stack[top].to_u64()]
+        if !fast_hit(ox, oy, inv_dx, inv_dy, t_min, t_max, node.rect) { continue }
+        if node.count != 0 {
+            let start = node.start.to_u64()
+            for k in start..start + node.count.to_u64() {
+                let entry = entries[k]
+                if fast_hit(ox, oy, inv_dx, inv_dy, t_min, t_max, entry.rect) { out.push(entry.index) }
+            }
+        } else {
+            stack[top] = node.left
+            stack[top + 1] = node.right
+            top += 2
+        }
+    }
+}
+
+priv fn query_slow(nodes: [BoxNode], entries: [Entry], l: Line, mut out: Vec<u32>) {
+    let stack = [0u32; 64]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let node = nodes[stack[top].to_u64()]
+        if !line_hits_rect(l, node.rect) { continue }
+        if node.count != 0 {
+            let start = node.start.to_u64()
+            for k in start..start + node.count.to_u64() {
+                let entry = entries[k]
+                if line_hits_rect(l, entry.rect) { out.push(entry.index) }
+            }
+        } else {
+            // El árbol se construye por bisección, así que la pila nunca crece más que la profundidad del árbol.
+            stack[top] = node.left
+            stack[top + 1] = node.right
+            top += 2
+        }
+    }
+}
+
+/// `min` y `max` para cuentas de las que solo sale un sí o un no: descartan un NaN como los de Rust, pero el signo de
+/// un cero, que al comparar da igual, queda como caiga. `geom.min` cuesta unas diez instrucciones más.
+@inline(always)
+priv fn nan_min(a: f64, b: f64) -> f64 { if b < a || a != a { b } else { a } }
+@inline(always)
+priv fn nan_max(a: f64, b: f64) -> f64 { if b > a || a != a { b } else { a } }
+
+/// Camino rápido con ambas componentes de `dir` no nulas e inversos finitos.
+@inline(always)
+priv fn fast_hit(ox: f64, oy: f64, inv_dx: f64, inv_dy: f64, t_min: f64, t_max: f64, rect: geom.Rect) -> bool {
+    let a = (rect.x0() - ox) * inv_dx
+    let b = (rect.x1() - ox) * inv_dx
+    let low_x = nan_min(a, b)
+    let high_x = nan_max(a, b)
+    let t0 = nan_max(t_min, low_x)
+    let t1 = nan_min(t_max, high_x)
+    if t0 > t1 && t0 - t1 > 1e-12 * (1.0 + nan_min(t0.abs(), 1e300) + nan_min(t1.abs(), 1e300)) { return false }
+    let c = (rect.y0() - oy) * inv_dy
+    let d = (rect.y1() - oy) * inv_dy
+    let low_y = nan_min(c, d)
+    let high_y = nan_max(c, d)
+    if low_y > t0 { t0 = low_y }
+    if high_y < t1 { t1 = high_y }
+    if t0 <= t1 { return true }
+    close_enough(t0, t1)
+}
+
+/// La clave de `f64::total_cmp`.
+@inline
+fn total_key(x: f64) -> i64 {
+    let bits = x.to_bits().to_i64()
+    bits ^ ((bits >> 63).to_u64() >> 1).to_i64()
+}
+
+@inline
+priv fn swap(mut e: [Item], i: u64, j: u64) {
+    let t = e[i]
+    e[i] = e[j]
+    e[j] = t
+}
+
+// `select_nth_unstable_by` de Rust, paso a paso (`core/src/slice/sort/select.rs` y `unstable/quicksort.rs`, rustc
+// 1.100). Los candidatos de una consulta no dependen de la forma del árbol mientras las cajas sean finitas, pero una
+// caja con NaN solo se visita si sus antecesores lo dejan: hay que repartir los empates como allí.
+
+/// La inserción de `insertion_sort_shift_left`.
+priv fn insertion_sort(mut e: [Item]) {
+    for tail in 1..e.len() {
+        let key = e[tail].key
+        if !(key < e[tail - 1].key) { continue }
+        let held = e[tail]
+        let gap = tail
+        loop {
+            e[gap] = e[gap - 1]
+            gap -= 1
+            if gap == 0 || !(key < e[gap - 1].key) { break }
+        }
+        e[gap] = held
+    }
+}
+
+/// `partition`: aparta el pivote, hace el reparto de Lomuto sin ramas y lo deja en su sitio. Con `or_equal` van a la
+/// izquierda también los iguales. Devuelve su posición final.
+priv fn partition(mut e: [Item], pivot: u64, or_equal: bool) -> u64 {
+    swap(mut e, 0, pivot)
+    let limit = e[0].key
+    // Los demás son `e[1..]`: el primero queda aparte y su hueco va saltando.
+    let first = e[1]
+    let gap: u64 = 1
+    let num_lt: u64 = 0
+    for right in 2..e.len() {
+        let key = e[right].key
+        let lt = key < limit || (or_equal && key == limit)
+        e[gap] = e[1 + num_lt]
+        e[1 + num_lt] = e[right]
+        gap = right
+        if lt { num_lt += 1 }
+    }
+    let key = first.key
+    e[gap] = e[1 + num_lt]
+    e[1 + num_lt] = first
+    if key < limit || (or_equal && key == limit) { num_lt += 1 }
+    swap(mut e, 0, num_lt)
+    num_lt
+}
+
+priv fn median3(e: [Item], a: u64, b: u64, c: u64) -> u64 {
+    let ka = e[a].key
+    let kb = e[b].key
+    let kc = e[c].key
+    let x = ka < kb
+    let y = ka < kc
+    if x == y {
+        let z = kb < kc
+        if z != x { c } else { b }
+    } else {
+        a
+    }
+}
+
+priv fn median3_rec(e: [Item], a: u64, b: u64, c: u64, n: u64) -> u64 {
+    let x = a
+    let y = b
+    let z = c
+    if n * 8 >= 64 {
+        let n8 = n / 8
+        x = median3_rec(e, a, a + n8 * 4, a + n8 * 7, n8)
+        y = median3_rec(e, b, b + n8 * 4, b + n8 * 7, n8)
+        z = median3_rec(e, c, c + n8 * 4, c + n8 * 7, n8)
+    }
+    median3(e, x, y, z)
+}
+
+priv fn choose_pivot(e: [Item]) -> u64 {
+    let len = e.len()
+    let eighth = len / 8
+    if len < 64 { median3(e, 0, eighth * 4, eighth * 7) } else { median3_rec(e, 0, eighth * 4, eighth * 7, eighth) }
+}
+
+// La selección de reserva (`median_of_medians` de `core/src/slice/sort/select.rs`): entra cuando dieciséis pivotes
+// seguidos han repartido mal, y pasa con trazos reales densos, no solo con datos hechos a propósito.
+
+/// El primer menor o, con `largest`, el primer mayor.
+priv fn extreme_index(e: [Item], largest: bool) -> u64 {
+    let best: u64 = 0
+    for i in 1..e.len() {
+        let better = if largest { e[best].key < e[i].key } else { e[i].key < e[best].key }
+        if better { best = i }
+    }
+    best
+}
+
+priv fn median_idx(e: [Item], a: u64, b: u64, c: u64) -> u64 {
+    let x = a
+    let z = c
+    if e[z].key < e[x].key {
+        x = c
+        z = a
+    }
+    if e[z].key < e[b].key { return z }
+    if e[b].key < e[x].key { return x }
+    b
+}
+
+/// Deja en el puesto `p[4]` la mediana de los nueve elementos de los puestos `p` y reparte los demás alrededor.
+priv fn ninther(mut e: [Item], p: [u64; 9]) {
+    let b = median_idx(e, p[0], p[1], p[2])
+    let h = median_idx(e, p[6], p[7], p[8])
+    if e[h].key < e[b].key {
+        let t = b
+        b = h
+        h = t
+    }
+    let d = p[3]
+    let mid = p[4]
+    let f = p[5]
+    if e[f].key < e[d].key {
+        let t = d
+        d = f
+        f = t
+    }
+    if e[mid].key < e[d].key {
+    } else if e[f].key < e[mid].key {
+        d = f
+    } else {
+        if e[mid].key < e[b].key {
+            swap(mut e, mid, b)
+        } else if e[h].key < e[mid].key {
+            swap(mut e, mid, h)
+        }
+        return
+    }
+    if e[d].key < e[b].key {
+        d = b
+    } else if e[h].key < e[d].key {
+        d = h
+    }
+    swap(mut e, d, mid)
+}
+
+priv fn median_of_ninthers(mut e: [Item]) -> u64 {
+    let len = e.len()
+    let frac = if len <= 1024 { len / 12 } else if len <= 128 * 1024 { len / 64 } else { len / 1024 }
+    let pivot = frac / 2
+    let lo = len / 2 - pivot
+    let hi = frac + lo
+    let gap = (len - 9 * frac) / 4
+    let a = lo - 4 * frac - gap
+    let b = hi + gap
+    for i in lo..hi {
+        ninther(mut e, [a, i - frac, b, a + 1, i, b + 1, a + 2, i + frac, b + 2])
+        a += 3
+        b += 3
+    }
+    median_of_medians(mut e[lo..lo + frac], pivot)
+    partition(mut e, lo + pivot, false)
+}
+
+priv fn median_of_medians(mut e: [Item], nth: u64) {
+    let lo: u64 = 0
+    let hi = e.len()
+    while hi - lo > 16 {
+        if nth == hi - 1 || nth == lo {
+            let at = lo + extreme_index(e[lo..hi], nth == hi - 1)
+            swap(mut e, at, nth)
+            return
+        }
+        let p = lo + median_of_ninthers(mut e[lo..hi])
+        if p == nth { return }
+        if p > nth { hi = p } else { lo = p + 1 }
+    }
+    if hi - lo >= 2 { insertion_sort(mut e[lo..hi]) }
+}
+
+/// Deja en `nth` el elemento de ese puesto, con los menores antes y los mayores después. Se llama con más de
+/// `LEAF_SIZE` elementos y `nth` en la mitad.
+priv fn select_nth(mut e: [Item], nth: u64) {
+    let lo: u64 = 0
+    let hi = e.len()
+    let ancestor: Option<i64> = .None
+    let rounds: u64 = 0
+    while hi - lo > 16 {
+        if rounds == 16 {
+            median_of_medians(mut e[lo..hi], nth - lo)
+            return
+        }
+        rounds += 1
+        let pivot = choose_pivot(e[lo..hi])
+        if ancestor is .Some(p) {
+            if !(p < e[lo + pivot].key) {
+                let mid = lo + partition(mut e[lo..hi], pivot, true) + 1
+                if mid > nth { return }
+                lo = mid
+                ancestor = .None
+                continue
+            }
+        }
+        let mid = lo + partition(mut e[lo..hi], pivot, false)
+        if mid < nth {
+            ancestor = .Some(e[mid].key)
+            lo = mid + 1
+        } else if mid > nth {
+            hi = mid
+        } else {
+            return
+        }
+    }
+    if hi - lo >= 2 { insertion_sort(mut e[lo..hi]) }
+}
+
+/// La unión de las cajas de un nodo y los extremos de sus centros (la suma de los dos bordes).
+@derive(Copy) priv struct NodeBounds { x0: f64, y0: f64, x1: f64, y1: f64, min_cx: f64, max_cx: f64, min_cy: f64, max_cy: f64 }
+
+/// Indica si con esta coordenada `geom.min` y `geom.max` son una sola comparación: finita y distinta de `-0.0`.
+@inline(always)
+priv fn is_plain(x: f64) -> bool { x.is_finite() && x.to_bits() != 0x8000000000000000 }
+
+@inline(always)
+priv fn lower(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+@inline(always)
+priv fn upper(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+priv fn first_bounds(first: geom.Rect) -> NodeBounds {
+    let cx = first.x0() + first.x1()
+    let cy = first.y0() + first.y1()
+    NodeBounds { x0: first.x0(), y0: first.y0(), x1: first.x1(), y1: first.y1(), min_cx: cx, max_cx: cx, min_cy: cy, max_cy: cy }
+}
+
+/// Las cotas con todas las coordenadas corrientes (`is_plain`): los centros tampoco pueden ser NaN ni `-0.0`.
+priv fn plain_bounds(items: [Item], boxes: [geom.Rect]) -> NodeBounds {
+    let b = first_bounds(boxes[items[0].index.to_u64()])
+    let x0 = b.x0
+    let y0 = b.y0
+    let x1 = b.x1
+    let y1 = b.y1
+    let min_cx = b.min_cx
+    let max_cx = b.max_cx
+    let min_cy = b.min_cy
+    let max_cy = b.max_cy
+    for i in 1..items.len() {
+        let r = boxes[items[i].index.to_u64()]
+        x0 = lower(x0, r.x0())
+        y0 = lower(y0, r.y0())
+        x1 = upper(x1, r.x1())
+        y1 = upper(y1, r.y1())
+        let cx = r.x0() + r.x1()
+        let cy = r.y0() + r.y1()
+        min_cx = lower(min_cx, cx)
+        max_cx = upper(max_cx, cx)
+        min_cy = lower(min_cy, cy)
+        max_cy = upper(max_cy, cy)
+    }
+    NodeBounds { x0, y0, x1, y1, min_cx, max_cx, min_cy, max_cy }
+}
+
+/// Las cotas con las reglas enteras de `f64::min` y `f64::max`.
+priv fn any_bounds(items: [Item], boxes: [geom.Rect]) -> NodeBounds {
+    let b = first_bounds(boxes[items[0].index.to_u64()])
+    for i in 1..items.len() {
+        let r = boxes[items[i].index.to_u64()]
+        let cx = r.x0() + r.x1()
+        let cy = r.y0() + r.y1()
+        b = NodeBounds {
+            x0: geom.min(b.x0, r.x0()), y0: geom.min(b.y0, r.y0()), x1: geom.max(b.x1, r.x1()), y1: geom.max(b.y1, r.y1()),
+            min_cx: geom.min(b.min_cx, cx), max_cx: geom.max(b.max_cx, cx),
+            min_cy: geom.min(b.min_cy, cy), max_cy: geom.max(b.max_cy, cy),
+        }
+    }
+    b
+}
+
+/// Construye el subárbol de `items`, que empiezan en la posición `offset`, y devuelve su nodo.
+priv fn build_node(mut items: [Item], boxes: [geom.Rect], plain: bool, offset: u64, mut nodes: Vec<BoxNode>) -> u32 {
+    let node_index = nodes.len()
+    let none = geom.Rect.new(0.0, 0.0, 0.0, 0.0)
+    nodes.push(BoxNode { rect: none, left: 0, right: 0, start: 0, count: 0 })
+    // La unión va en números sueltos: `Rect.join` no se inserta en línea desde otro paquete.
+    let b = if plain { plain_bounds(items, boxes) } else { any_bounds(items, boxes) }
+    let rect = geom.Rect.new(b.x0, b.y0, b.x1, b.y1)
+    let len = items.len()
+    if len <= LEAF_SIZE {
+        nodes[node_index] = BoxNode { rect, left: 0, right: 0, start: offset.to_u32(), count: len.to_u32() }
+        return node_index.to_u32()
+    }
+    if (b.max_cx - b.min_cx) >= (b.max_cy - b.min_cy) {
+        for i in 0..len {
+            let index = items[i].index
+            let r = boxes[index.to_u64()]
+            items[i] = Item { key: total_key(r.x0() + r.x1()), index }
+        }
+    } else {
+        for i in 0..len {
+            let index = items[i].index
+            let r = boxes[index.to_u64()]
+            items[i] = Item { key: total_key(r.y0() + r.y1()), index }
+        }
+    }
+    let mid = len / 2
+    select_nth(mut items, mid)
+    let left = build_node(mut items[0..mid], boxes, plain, offset, mut nodes)
+    let right = build_node(mut items[mid..len], boxes, plain, offset + mid, mut nodes)
+    nodes[node_index] = BoxNode { rect, left, right, start: 0, count: 0 }
+    node_index.to_u32()
+}
+
+/// Una recta `origin + dir * t` con `t` en `[t_min, t_max]`, con sus inversos para `line_hits_rect`.
+@derive(Copy) pub struct Line {
+    priv ox: f64
+    priv oy: f64
+    priv dx: f64
+    priv dy: f64
+    priv inv_dx: f64
+    priv inv_dy: f64
+    priv use_inv_x: bool
+    priv use_inv_y: bool
+    priv t_min: f64
+    priv t_max: f64
+}
+
+pub fn line(ox: f64, oy: f64, dx: f64, dy: f64, t_min: f64, t_max: f64) -> Line {
+    let inv_dx = if dx != 0.0 { 1.0 / dx } else { 0.0 }
+    let inv_dy = if dy != 0.0 { 1.0 / dy } else { 0.0 }
+    Line { ox, oy, dx, dy, inv_dx, inv_dy, use_inv_x: inv_dx.is_finite(), use_inv_y: inv_dy.is_finite(), t_min, t_max }
+}
+
+/// Indica si la recta toca la caja cerrada para algún `t` de su intervalo.
+///
+/// Los extremos del intervalo se ensanchan en un ulp hacia fuera para que el redondeo de las divisiones no pueda
+/// omitir una caja que solo se roza.
+@inline(always)
+pub fn line_hits_rect(l: Line, rect: geom.Rect) -> bool {
+    let t0 = l.t_min
+    let t1 = l.t_max
+    if l.dx == 0.0 {
+        if l.ox < rect.x0() || l.ox > rect.x1() { return false }
+    } else {
+        let a = if l.use_inv_x { (rect.x0() - l.ox) * l.inv_dx } else { (rect.x0() - l.ox) / l.dx }
+        let b = if l.use_inv_x { (rect.x1() - l.ox) * l.inv_dx } else { (rect.x1() - l.ox) / l.dx }
+        let lo = if a <= b { a } else { b }
+        let hi = if a <= b { b } else { a }
+        if lo > t0 { t0 = lo }
+        if hi < t1 { t1 = hi }
+        if t0 > t1 && !close_enough(t0, t1) { return false }
+    }
+    if l.dy == 0.0 {
+        if l.oy < rect.y0() || l.oy > rect.y1() { return false }
+    } else {
+        let a = if l.use_inv_y { (rect.y0() - l.oy) * l.inv_dy } else { (rect.y0() - l.oy) / l.dy }
+        let b = if l.use_inv_y { (rect.y1() - l.oy) * l.inv_dy } else { (rect.y1() - l.oy) / l.dy }
+        let lo = if a <= b { a } else { b }
+        let hi = if a <= b { b } else { a }
+        if lo > t0 { t0 = lo }
+        if hi < t1 { t1 = hi }
+    }
+    if t0 <= t1 { return true }
+    close_enough(t0, t1)
+}
+
+/// Tolerancia relativa para no perder un roce exacto por el redondeo de las divisiones; solo se consulta cuando los
+/// intervalos ya no se solapan.
+@inline(always)
+priv fn close_enough(t0: f64, t1: f64) -> bool {
+    let scale = 1.0 + nan_min(t0.abs(), 1e300) + nan_min(t1.abs(), 1e300)
+    t0 <= t1 + 1e-12 * scale
+}

@@ -1,0 +1,312 @@
+/// Dónde viven los píxeles decodificados: los planos que acaban en la escena, la caché de máscaras compartidas y los
+/// pesos de la última máscara (`MaskCache` de `src/content/image_mask.rs`).
+///
+/// **Memoria.** En Rust los planos son `Arc<[u8]>` y la caché del documento los guarda en débil: viven mientras alguna
+/// imagen los use. En Blood no hay contadores ni `Drop` en lo que es `Copy`, y la arena tiene un tope de 1 GiB por
+/// hilo que aborta. Así que cada plano es un bloque de `calloc` del `Store`, que se abre **uno por página** y se cierra
+/// cuando la escena de esa página ya no se lee: lo mismo que retiene la escena de Rust, ni más (una máscara compartida
+/// se guarda una sola vez) ni menos. Los pesos sí llevan contador: el `Store` guarda solo los últimos y cada usuario
+/// suelta los suyos con `release_weights`.
+///
+/// Todo se puede usar desde varios hilos a la vez.
+namespace image
+
+/// Lo que escribe en `needs` quien decodifica imágenes. Una raíz provee `mem.Sys`, `std.Unsafe`, `source.Sys`,
+/// `document.Heap`, `libm.Libm` y `std.tasks.PoolTasks`.
+pub bundle Io = { document.Io, libm.Libm, std.tasks.Tasks }
+
+/// Lo que necesita leer una imagen: el documento, la arena de sus objetos, el almacén de sus píxeles y los hilos que
+/// reparten un JPX.
+@derive(Copy) pub struct Ctx {
+    pub d: document.Document
+    pub a: mem.Arena
+    pub store: Store
+    pub pool: par.Pool
+}
+
+/// El almacén de píxeles de una página. Son bits: se pasa a otros hilos tal cual.
+@derive(Copy) pub struct Store { priv h: u64 }
+
+@derive(Copy) @repr(C) priv struct RawSlice { addr: u64, len: u64 }
+
+// Palabras de la cabecera del almacén. Los cerrojos ocupan ocho cada uno.
+priv const S_LOCK: u64 = 0
+priv const S_WLOCK: u64 = 8
+priv const S_ALL: u64 = 16
+priv const S_BYTES: u64 = 17
+priv const S_WEIGHTS: u64 = 18
+priv const S_WKEY: u64 = 19
+priv const S_WSOFT: u64 = 20
+priv const S_BUCKETS: u64 = 24
+priv const BUCKETS: u64 = 256
+priv const S_WORDS: u64 = 280
+
+// Palabras de un plano; los bytes van detrás.
+priv const B_NEXT: u64 = 0
+priv const B_CHAIN: u64 = 1
+priv const B_REF: u64 = 2
+priv const B_KIND: u64 = 3
+priv const B_TARGET: u64 = 4
+priv const B_WIDTH: u64 = 5
+priv const B_HEIGHT: u64 = 6
+priv const B_FLAGS: u64 = 7
+priv const B_LEN: u64 = 8
+priv const B_VIA: u64 = 10
+priv const B_HEADER: u64 = 96
+
+// Palabras de un bloque de pesos.
+priv const W_REFS: u64 = 0
+priv const W_WIDTH: u64 = 1
+priv const W_HEIGHT: u64 = 2
+priv const W_LEN: u64 = 3
+priv const W_VIA: u64 = 4
+priv const W_HEADER: u64 = 48
+
+@inline priv fn word(at: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read_at(i) }
+@inline priv fn set_word(at: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write_at(i, v) }
+
+/// La dirección del primer byte de `s`; `via` son 16 bytes que se pueden escribir.
+priv fn address_of(via: u64, s: [u8]) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<[u8]>(via).write(s.clone())
+    std.ffi.Ptr.from_raw<RawSlice>(via).read().addr
+}
+
+/// `len` bytes en `addr` como un trozo sin origen. `via` son 16 bytes que quedan para él.
+priv fn slice_at(via: u64, addr: u64, len: u64) -> [u8] from {} needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RawSlice>(via).write(RawSlice { addr, len })
+    std.ffi.Ptr.from_raw<[u8]>(via).read()
+}
+
+priv fn lock(m: u64) needs { Io } { let rc = mem.Sys.lock(m); assert rc == 0 }
+priv fn unlock(m: u64) needs { Io } { let rc = mem.Sys.unlock(m); assert rc == 0 }
+
+/// Un almacén vacío.
+pub fn Store.open() -> Store needs { Io } {
+    let h = document.Heap.calloc(S_WORDS, 8)
+    assert h != 0 && mem.Sys.lock_init(h, 0) == 0 && mem.Sys.lock_init(h + S_WLOCK * 8, 0) == 0
+    Store { h }
+}
+
+/// Libera todos los planos. Ningún trozo que haya salido del almacén puede leerse después, y nadie puede estar
+/// usándolo.
+pub fn Store.clear(s: Store) needs { Io } {
+    let at = word(s.h, S_ALL)
+    while at != 0 {
+        let next = word(at, B_NEXT)
+        document.Heap.free(at)
+        at = next
+    }
+    set_word(s.h, S_ALL, 0)
+    set_word(s.h, S_BYTES, 0)
+    for i in 0..BUCKETS { set_word(s.h, S_BUCKETS + i, 0) }
+    s.forget_weights()
+}
+
+pub fn Store.close(s: Store) needs { Io } {
+    s.clear()
+    let _ = document.Heap.mutex_destroy(s.h)
+    let _ = document.Heap.mutex_destroy(s.h + S_WLOCK * 8)
+    document.Heap.free(s.h)
+}
+
+/// Bytes de planos guardados.
+pub fn Store.bytes(s: Store) -> u64 needs { Io } {
+    lock(s.h)
+    defer unlock(s.h)
+    word(s.h, S_BYTES)
+}
+
+/// Un bloque nuevo con los bytes de `data`, sin enganchar todavía.
+priv fn new_block(data: [u8]) -> u64 needs { Io } {
+    let len = data.len()
+    let at = document.Heap.calloc(1, B_HEADER + len)
+    assert at != 0
+    set_word(at, B_LEN, len)
+    if len != 0 {
+        let from = address_of(at + B_VIA * 8, data)
+        let _ = mem.Sys.copy(at + B_HEADER, from, len)
+    }
+    let _ = slice_at(at + B_VIA * 8, at + B_HEADER, len)
+    at
+}
+
+/// Los bytes de un bloque.
+priv fn block_bytes(at: u64) -> [u8] from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<[u8]>(at + B_VIA * 8).read() }
+
+/// Engancha un bloque, con el cerrojo cogido.
+priv fn link(h: u64, at: u64) needs { std.Unsafe } {
+    set_word(at, B_NEXT, word(h, S_ALL))
+    set_word(h, S_ALL, at)
+    set_word(h, S_BYTES, word(h, S_BYTES) + word(at, B_LEN))
+}
+
+/// Guarda los bytes de `data` hasta que se cierre el almacén. Se pide el `Vec` y no un trozo, y el que sale se monta
+/// desde el número del bloque: un resultado `from {}` sigue prestado de cualquier trozo local que entre.
+pub fn Store.keep(s: Store, move data: Vec<u8>) -> [u8] from {} needs { Io } {
+    published(s, new_block(data.view_of()))
+}
+
+priv fn published(s: Store, at: u64) -> [u8] from {} needs { Io } {
+    lock(s.h)
+    link(s.h, at)
+    unlock(s.h)
+    block_bytes(at)
+}
+
+// La caché de máscaras.
+
+/// Qué máscara es: su objeto, si es `/SMask` y a qué tamaño se leyó.
+@derive(Copy) pub struct MaskKey {
+    pub reference: syntax.ObjRef
+    pub soft: bool
+    pub target: Option<(u32, u32)>
+}
+
+priv fn ref_word(r: syntax.ObjRef) -> u64 { (r.num.to_u64() << 16) | r.gen.to_u64() }
+priv fn kind_word(k: MaskKey) -> u64 {
+    let soft: u64 = if k.soft { 1 } else { 0 }
+    if k.target is .Some(_) { soft | 2 } else { soft }
+}
+priv fn target_word(k: MaskKey) -> u64 {
+    if k.target is .Some(size) { (size.0.to_u64() << 32) | size.1.to_u64() } else { 0 }
+}
+priv fn bucket(k: MaskKey) -> u64 { S_BUCKETS + (ref_word(k.reference).wrapping_mul(0x9E3779B97F4A7C15) >> 56) }
+
+priv fn find(h: u64, k: MaskKey) -> u64 needs { std.Unsafe } {
+    let e = word(h, bucket(k))
+    let r = ref_word(k.reference)
+    let kind = kind_word(k)
+    let target = target_word(k)
+    while e != 0 && !(word(e, B_REF) == r && word(e, B_KIND) == kind && word(e, B_TARGET) == target) { e = word(e, B_CHAIN) }
+    e
+}
+
+priv fn alpha_of(e: u64) -> scene.ImageAlpha from {} needs { std.Unsafe } {
+    let flags = word(e, B_FLAGS)
+    scene.ImageAlpha {
+        width: word(e, B_WIDTH).to_u32()
+        height: word(e, B_HEIGHT).to_u32()
+        interpolate: (flags & 1) != 0
+        replaces_soft_mask: (flags & 2) != 0
+        data: block_bytes(e)
+        levels: scene.AlphaLevels.none()
+    }
+}
+
+/// La máscara `key`, si ya se ha leído.
+pub fn Store.mask(s: Store, key: MaskKey) -> Option<scene.ImageAlpha> from {} needs { Io } {
+    lock(s.h)
+    let e = find(s.h, key)
+    unlock(s.h)
+    if e == 0 { return .None }
+    .Some(alpha_of(e))
+}
+
+/// Guarda la máscara recién decodificada; si otro hilo se adelantó, devuelve la suya.
+pub fn Store.insert_mask(s: Store, key: MaskKey, width: u32, height: u32, interpolate: bool, replaces: bool, move data: Vec<u8>) -> scene.ImageAlpha from {} needs { Io } {
+    let at = new_block(data.view_of())
+    set_word(at, B_REF, ref_word(key.reference))
+    set_word(at, B_KIND, kind_word(key))
+    set_word(at, B_TARGET, target_word(key))
+    set_word(at, B_WIDTH, width.to_u64())
+    set_word(at, B_HEIGHT, height.to_u64())
+    let flags: u64 = if interpolate { 1 } else { 0 }
+    set_word(at, B_FLAGS, if replaces { flags | 2 } else { flags })
+    lock(s.h)
+    let first = find(s.h, key)
+    if first == 0 {
+        link(s.h, at)
+        set_word(at, B_CHAIN, word(s.h, bucket(key)))
+        set_word(s.h, bucket(key), at)
+    }
+    unlock(s.h)
+    if first != 0 {
+        document.Heap.free(at)
+        return alpha_of(first)
+    }
+    alpha_of(at)
+}
+
+// Pesos.
+
+/// Dos pesos por byte; solo es cero el de un píxel que no se ve. Quien los tiene los suelta con
+/// `Store.release_weights`.
+@derive(Copy) pub struct Weights {
+    pub width: u64
+    pub height: u64
+    priv block: u64
+}
+
+/// Los pesos en sí, que viven mientras quede una referencia.
+pub fn Weights.data(w: Weights) -> [u8] from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<[u8]>(w.block + W_VIA * 8).read() }
+
+/// Unos pesos con una sola referencia, copiados de `data`.
+pub fn Store.new_weights(_s: Store, width: u64, height: u64, data: [u8]) -> Weights from {} needs { Io } {
+    let len = data.len()
+    let at = document.Heap.calloc(1, W_HEADER + len)
+    assert at != 0
+    set_word(at, W_REFS, 1)
+    set_word(at, W_WIDTH, width)
+    set_word(at, W_HEIGHT, height)
+    set_word(at, W_LEN, len)
+    if len != 0 {
+        let from = address_of(at + W_VIA * 8, data)
+        let _ = mem.Sys.copy(at + W_HEADER, from, len)
+    }
+    let _ = slice_at(at + W_VIA * 8, at + W_HEADER, len)
+    weights_at(at)
+}
+
+priv fn weights_at(at: u64) -> Weights from {} needs { std.Unsafe } {
+    Weights { width: word(at, W_WIDTH), height: word(at, W_HEIGHT), block: at }
+}
+
+/// Con el cerrojo cogido.
+priv fn drop_reference(at: u64) needs { Io } {
+    let left = word(at, W_REFS) - 1
+    set_word(at, W_REFS, left)
+    if left == 0 { document.Heap.free(at) }
+}
+
+pub fn Store.release_weights(s: Store, weights: Option<Weights>) needs { Io } {
+    let .Some(w) = weights else { return }
+    lock(s.h)
+    drop_reference(w.block)
+    unlock(s.h)
+}
+
+/// Olvida los pesos guardados.
+pub fn Store.forget_weights(s: Store) needs { Io } {
+    lock(s.h)
+    let at = word(s.h, S_WEIGHTS)
+    if at != 0 { drop_reference(at) }
+    set_word(s.h, S_WEIGHTS, 0)
+    unlock(s.h)
+}
+
+/// Coge el cerrojo de los pesos: se calculan con él, como en Rust.
+pub fn Store.lock_weights(s: Store) needs { Io } { lock(s.h + S_WLOCK * 8) }
+pub fn Store.unlock_weights(s: Store) needs { Io } { unlock(s.h + S_WLOCK * 8) }
+
+/// Los pesos guardados, si son de la máscara `reference`, con una referencia más.
+pub fn Store.cached_weights(s: Store, reference: syntax.ObjRef, soft: bool) -> Option<Weights> from {} needs { Io } {
+    lock(s.h)
+    defer unlock(s.h)
+    let at = word(s.h, S_WEIGHTS)
+    let flag: u64 = if soft { 1 } else { 0 }
+    if at == 0 || word(s.h, S_WKEY) != ref_word(reference) || word(s.h, S_WSOFT) != flag { return .None }
+    set_word(at, W_REFS, word(at, W_REFS) + 1)
+    .Some(weights_at(at))
+}
+
+/// Deja `w` como los últimos pesos.
+pub fn Store.cache_weights(s: Store, reference: syntax.ObjRef, soft: bool, w: Weights) needs { Io } {
+    lock(s.h)
+    defer unlock(s.h)
+    let old = word(s.h, S_WEIGHTS)
+    if old != 0 { drop_reference(old) }
+    set_word(w.block, W_REFS, word(w.block, W_REFS) + 1)
+    set_word(s.h, S_WEIGHTS, w.block)
+    set_word(s.h, S_WKEY, ref_word(reference))
+    set_word(s.h, S_WSOFT, if soft { 1 } else { 0 })
+}

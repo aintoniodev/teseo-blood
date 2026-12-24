@@ -1,0 +1,120 @@
+/// Color de un píxel sobre una celda, tabulado (`leaf.rs`).
+///
+/// En un nivel dado el color de un píxel solo depende de su huella (la parte lineal del paso a la celda) y de dónde cae
+/// su centro dentro de un periodo: es la media de la celda sobre un paralelogramo, una función periódica y suave. Se
+/// guarda en una rejilla que se rellena según se pide y se interpola.
+namespace nido
+
+/// Nodos por lado del periodo: los que ponen `NODES_PER_SIDE` en un lado de la huella, entre estos límites. Con huellas
+/// estrechas manda el tope: con 1/16 de celda quedan 6 por lado.
+priv const MIN_GRID: u64 = 32
+priv const MAX_GRID: u64 = 96
+priv const NODES_PER_SIDE: f64 = 10.0
+/// Ancho mínimo de la huella, en celdas, que la rejilla resuelve: 1/16 de celda son cuatro pasos de rejilla como poco.
+pub const MIN_WIDTH: f64 = 0.0625
+/// Con periodo entero en píxeles se evalúa un solo periodo: las huellas de menos de 1/8 de celda no dan para amortizar su
+/// rejilla.
+pub const MIN_WIDTH_PERIODIC: f64 = 0.125
+/// Tablas que guarda un modelo (72 KiB como mucho cada una).
+pub const MAX_TABLES: u64 = 256
+/// Pasos por celda con que se cuantiza una huella.
+priv const QUANTA: f64 = 1e7
+/// Bit que marca un nodo ya calculado.
+pub const READY: u64 = 0x8000_0000_0000_0000
+priv const CHANNEL_MAX: u64 = 0x1F_FFFF
+
+/// Celda y huella cuantizada.
+@derive(Copy, Eq) pub struct TableKey { pub cell: u32, pub quanta: [i64; 4] }
+
+@inline priv fn quantize(value: f64, step: f64) -> i64 { (value / step * QUANTA).round().to_i64() }
+
+pub fn TableKey.of(index: u32, cell: Cell, f: [f64; 4]) -> TableKey {
+    TableKey { cell: index, quanta: [quantize(f[0], cell.step_x), quantize(f[1], cell.step_y), quantize(f[2], cell.step_x), quantize(f[3], cell.step_y)] }
+}
+
+/// Huella que representa a una clave. Las tablas se calculan con ella y no con la del primer píxel que las pide: su valor
+/// no depende de quién llegó antes.
+pub fn TableKey.footprint(k: TableKey, cell: Cell) -> [f64; 4] {
+    [
+        k.quanta[0].to_f64() / QUANTA * cell.step_x
+        k.quanta[1].to_f64() / QUANTA * cell.step_y
+        k.quanta[2].to_f64() / QUANTA * cell.step_x
+        k.quanta[3].to_f64() / QUANTA * cell.step_y
+    ]
+}
+
+/// Cuadrado del ancho menor, en celdas, del paralelogramo de lados `(a, b)` y `(c, d)`.
+@inline(always)
+pub fn width_squared(cell: Cell, f: [f64; 4]) -> f64 {
+    let ux = f[0] * cell.inv_step_x
+    let uy = f[1] * cell.inv_step_y
+    let vx = f[2] * cell.inv_step_x
+    let vy = f[3] * cell.inv_step_y
+    let longest = geom.max(ux * ux + uy * uy, vx * vx + vy * vy)
+    let cross = ux * vy - uy * vx
+    cross * cross / longest
+}
+
+/// Nodos por lado para una huella de ancho (al cuadrado, en celdas) `width`.
+pub fn grid_for(width: f64) -> u64 {
+    let n = (NODES_PER_SIDE / width.sqrt()).ceil().to_u64()
+    std.num.min(std.num.max(n, MIN_GRID), MAX_GRID)
+}
+
+/// Una tabla compartida, en la arena: sus nodos se rellenan con orden relajado.
+@derive(Copy) pub struct SharedTable {
+    pub key: TableKey
+    /// Nodos por lado.
+    pub grid: u64
+    /// Imágenes en la celda de los dos lados de la huella: `(a, b)` y `(c, d)`.
+    pub footprint: [f64; 4]
+    pub nodes: [Atomic<u64>]
+}
+
+pub fn SharedTable.new(a: mem.Arena, key: TableKey, cell: Cell) -> SharedTable from {} needs { mem.Mem } {
+    let footprint = key.footprint(cell)
+    let grid = grid_for(width_squared(cell, footprint))
+    SharedTable { key, grid, footprint, nodes: a.zeroed<Atomic<u64>>(grid * grid) }
+}
+
+/// Una tabla de quien la pide, cuando las compartidas ya no caben.
+pub struct OwnTable { pub grid: u64, pub footprint: [f64; 4], pub nodes: Vec<u64> }
+
+pub fn OwnTable.new(key: TableKey, cell: Cell) -> OwnTable {
+    let footprint = key.footprint(cell)
+    let grid = grid_for(width_squared(cell, footprint))
+    OwnTable { grid, footprint, nodes: std.Vec.filled(grid * grid, 0u64) }
+}
+
+/// Nodo anterior a un punto en su periodo y fracción hasta el siguiente.
+@derive(Copy) pub struct NodeAt { pub node: u64, pub part: f32 }
+
+@inline(always)
+pub fn node_of(point: f64, lo: f64, inv_step: f64, grid: u64) -> NodeAt {
+    let turns = (point - lo) * inv_step
+    let at = (turns - turns.floor()) * grid.to_f64()
+    let node = std.num.min(at.to_u64(), grid - 1)
+    NodeAt { node, part: (at - node.to_f64()).to_f32() }
+}
+
+@inline priv fn channel(v: f64) -> u64 {
+    let x = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    (x * CHANNEL_MAX.to_f64()).round().to_u64()
+}
+
+pub fn pack(color: [f64; 3]) -> u64 { READY | channel(color[0]) | (channel(color[1]) << 21) | (channel(color[2]) << 42) }
+
+@inline(always) priv fn unpack(packed: u64, shift: u64) -> f32 { ((packed >> shift) & CHANNEL_MAX).to_f32() / CHANNEL_MAX.to_f32() }
+
+/// Interpola los cuatro nodos ya empaquetados.
+@inline(always)
+pub fn blend_nodes(p: u64, q: u64, r: u64, s: u64, fx: f32, fy: f32) -> [f32; 3] {
+    let out: [f32; 3] = [0.0f32; 3]
+    for k in 0..3u64 {
+        let shift = 21 * k
+        let low = unpack(p, shift) + fx * (unpack(q, shift) - unpack(p, shift))
+        let high = unpack(r, shift) + fx * (unpack(s, shift) - unpack(r, shift))
+        out[k] = low + fy * (high - low)
+    }
+    out
+}

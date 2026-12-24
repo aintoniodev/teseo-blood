@@ -1,0 +1,204 @@
+/// Filtros de flujo (ISO 32000-1, 7.4) en cadena, siempre con tope de salida. Portado de `src/filters.rs`.
+///
+/// Cada decodificador produce como mucho un byte más del tope: así quien llama distingue un flujo que cabe de uno que
+/// se pasa sin llegar a guardarlo.
+namespace filters
+
+/// Tope de bytes descomprimidos de un flujo cuando quien lo lee no sabe uno mejor. El mayor contenido legítimo medido
+/// ronda los 550 MB.
+pub const STREAM_LIMIT: u64 = 1073741824
+
+/// Filtros encadenados como mucho.
+priv const MAX_FILTERS: u64 = 32
+
+/// A partir de este tamaño comprimido Flate se reparte entre núcleos (medido: 6 MB 22,6 ms en paralelo frente a 17,8 en
+/// serie; 12 MB 29,6 frente a 35,2).
+pub const PARALLEL_INFLATE_THRESHOLD: u64 = 8388608
+
+/// Cuánta salida se quiere y qué hacer con lo que sobre.
+@derive(Copy, Eq, Show) pub struct Cap {
+    pub bytes: u64
+    /// Quedarse con los primeros `bytes` en vez de dar error.
+    pub truncate: bool
+}
+
+/// Error si el flujo pasa de `bytes`.
+pub fn Cap.strict(bytes: u64) -> Cap { Cap { bytes, truncate: false } }
+
+/// Solo los primeros `bytes`: lo que un consumidor de tamaño fijo usa.
+pub fn Cap.truncated(bytes: u64) -> Cap { Cap { bytes, truncate: true } }
+
+priv fn Cap.apply(c: Cap, move data: Vec<u8>) -> Vec<u8> fails { error.Error } {
+    if data.len() > c.bytes {
+        if !c.truncate {
+            let bytes = c.bytes
+            fail .Invalid("el flujo descomprimido pasa de $bytes bytes")
+        }
+        data.truncate(c.bytes)
+    }
+    data
+}
+
+/// Tope de una etapa intermedia: la siguiente puede encoger (hexadecimal a la mitad, un predictor quita un byte por
+/// fila).
+priv fn Cap.intermediate(c: Cap) -> Cap {
+    let bytes = std.u64.saturating_add(std.u64.saturating_mul(c.bytes, 2), 1048576)
+    Cap { bytes: std.num.min<u64>(bytes, std.num.max<u64>(STREAM_LIMIT, c.bytes)), truncate: c.truncate }
+}
+
+/// Un filtro con sus parámetros ya sin referencias indirectas.
+@derive(Copy, Eq) pub struct Filter {
+    pub name: [u8]
+    pub parms: syntax.Dict
+}
+
+/// Nombre completo de un filtro escrito con su abreviatura (tabla 94).
+pub fn full_name(name: [u8]) -> [u8] from { name } {
+    if name == b"AHx" { return b"ASCIIHexDecode" }
+    if name == b"A85" { return b"ASCII85Decode" }
+    if name == b"LZW" { return b"LZWDecode" }
+    if name == b"Fl" { return b"FlateDecode" }
+    if name == b"RL" { return b"RunLengthDecode" }
+    if name == b"CCF" { return b"CCITTFaxDecode" }
+    if name == b"DCT" { return b"DCTDecode" }
+    name
+}
+
+/// Lee `/Filter` y `/DecodeParms` de `dict`. `deref` resuelve las referencias indirectas y devuelve lo demás tal cual;
+/// se llama en el mismo orden que en Rust y sus errores salen sin tocar.
+///
+/// El resultado vive en la arena `a`, como lo que dé `deref`.
+pub fn parse(a: mem.Arena, dict: syntax.Dict, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> [Filter] from {} needs { mem.Mem } fails { error.Error, E } {
+    let names: mem.List<[u8]> = mem.List.new()
+    if dict.get(b"Filter") is .Some(raw) {
+        match deref(raw.clone())? {
+            .Null => {}
+            .Name(n) => names.push(a, full_name(n))
+            .Array(items) => for item in items {
+                let .Name(n) = deref(item)? else { fail .Invalid("/Filter en array no es nombre") }
+                names.push(a, full_name(n))
+            }
+            _ => fail .Invalid("/Filter no válido")
+        }
+    }
+    let count = names.len()
+    if count > MAX_FILTERS { fail .Invalid("demasiados filtros encadenados") }
+    if count == 0 { return a.keep([]) }
+    let parms: syntax.Obj = if dict.get(b"DecodeParms") is .Some(raw) { deref(raw.clone())? } else { .Null }
+    let items: mem.List<syntax.Obj> = mem.List.new()
+    match parms {
+        .Null => for _i in 0..count { items.push(a, syntax.Obj.Null) }
+        .Dict(d) if count == 1 => items.push(a, syntax.Obj.Dict(d))
+        .Array(values) if values.len() == count => for value in values {
+            let item = deref(value)?
+            items.push(a, item)
+        }
+        _ => fail .Invalid("/DecodeParms no casa con /Filter")
+    }
+    let out: mem.List<Filter> = mem.List.new()
+    for i in 0..count {
+        let entries: mem.List<syntax.Entry> = mem.List.new()
+        match items.get(i) {
+            .Null => {}
+            .Dict(d) => for e in d.entries {
+                let value = deref(e.value)?
+                entries.push(a, syntax.Entry { key: e.key, value })
+            }
+            _ => fail .Invalid("elemento de /DecodeParms no válido")
+        }
+        let parms = syntax.Dict { entries: entries.drain(a, 0) }
+        out.push(a, Filter { name: names.get(i), parms })
+    }
+    out.drain(a, 0)
+}
+
+/// Aplica la cadena de filtros a `raw`.
+pub fn decode(chain: [Filter], raw: [u8], cap: Cap) -> Vec<u8> fails { error.Error } {
+    let n = chain.len()
+    if n == 0 { return cap.apply(raw.to_vec())? }
+    let data = decode_one(chain[0], raw, if n == 1 { cap } else { cap.intermediate() })?
+    for i in 1..n {
+        let next = decode_one(chain[i], data[0..data.len()], if i == n - 1 { cap } else { cap.intermediate() })?
+        data = move next
+    }
+    data
+}
+
+/// Como `decode`, con los hilos y los búferes de `fl`: los Flate de 8 MiB o más se reparten entre núcleos y los demás
+/// reutilizan las tablas. El resultado y los errores son los mismos.
+pub fn decode_on(fl: inflate.Flate, chain: [Filter], raw: [u8], cap: Cap) -> Vec<u8> needs { inflate.Io } fails { error.Error } {
+    let n = chain.len()
+    if n == 0 { return cap.apply(raw.to_vec())? }
+    let data = one_on(fl, chain[0], raw, if n == 1 { cap } else { cap.intermediate() })?
+    for i in 1..n {
+        let next = one_on(fl, chain[i], data[0..data.len()], if i == n - 1 { cap } else { cap.intermediate() })?
+        data = move next
+    }
+    data
+}
+
+priv fn one_on(fl: inflate.Flate, filter: Filter, input: [u8], cap: Cap) -> Vec<u8> needs { inflate.Io } fails { error.Error } {
+    if filter.name != b"FlateDecode" { return decode_one(filter, input, cap)? }
+    let predictor = Predictor.parse(filter.parms)?
+    let limit = encoded(predictor, cap.bytes)
+    let data = if input.len() >= PARALLEL_INFLATE_THRESHOLD {
+        fl.inflate_limited(input, .None, limit)?
+    } else {
+        fl.serial(input, .None, limit)?
+    }
+    unpredict(move data, predictor, cap)?
+}
+
+priv fn decode_one(filter: Filter, input: [u8], cap: Cap) -> Vec<u8> fails { error.Error } {
+    let parms = filter.parms
+    let name = filter.name
+    // El cifrado ya lo quita quien entrega los bytes del flujo (7.4.10).
+    if name == b"Crypt" { return cap.apply(input.to_vec())? }
+    if name == b"FlateDecode" { return flate_stage(input, parms, cap)? }
+    if name == b"LZWDecode" { return lzw_stage(input, parms, cap)? }
+    if name == b"BrotliDecode" { return brotli_stage(input, parms, cap)? }
+    if name == b"ASCIIHexDecode" { return cap.apply(ascii_hex(input, cap.bytes)?)? }
+    if name == b"ASCII85Decode" { return cap.apply(ascii_base85(input, cap.bytes)?)? }
+    if name == b"RunLengthDecode" { return cap.apply(run_length(input, cap.bytes))? }
+    if name == b"JBIG2Decode" {
+        let globals: [u8] = if parms.get(b"JBIG2Globals") is .Some(.Str(bytes)) { bytes } else { b"" }
+        return cap.apply(jbig2.decode(input, globals, cap.bytes)?)?
+    }
+    if name == b"CCITTFaxDecode" {
+        let params = ccitt.Params.parse(parms)?
+        return cap.apply(ccitt.decode(input, params, cap.bytes)?)?
+    }
+    let shown = std.text.from_utf8_lossy(name)
+    fail .Unsupported("filtro $shown")
+}
+
+priv fn encoded(predictor: Option<Predictor>, decoded: u64) -> u64 {
+    match predictor { .Some(p) => p.encoded_limit(decoded), .None => decoded }
+}
+
+priv fn flate_stage(input: [u8], parms: syntax.Dict, cap: Cap) -> Vec<u8> fails { error.Error } {
+    let predictor = Predictor.parse(parms)?
+    let limit = encoded(predictor, cap.bytes)
+    let data = flate.inflate_limited(input, .None, limit)?
+    unpredict(move data, predictor, cap)?
+}
+
+priv fn brotli_stage(input: [u8], parms: syntax.Dict, cap: Cap) -> Vec<u8> fails { error.Error } {
+    let predictor = Predictor.parse(parms)?
+    let limit = encoded(predictor, cap.bytes)
+    let data = brotli.decode(input, limit)?
+    unpredict(move data, predictor, cap)?
+}
+
+priv fn lzw_stage(input: [u8], parms: syntax.Dict, cap: Cap) -> Vec<u8> fails { error.Error } {
+    let predictor = Predictor.parse(parms)?
+    let limit = encoded(predictor, cap.bytes)
+    let early = !(parms.get(b"EarlyChange") is .Some(.Int(n)) && n == 0)
+    let data = lzw(input, early, limit)?
+    unpredict(move data, predictor, cap)?
+}
+
+priv fn unpredict(move data: Vec<u8>, predictor: Option<Predictor>, cap: Cap) -> Vec<u8> fails { error.Error } {
+    if predictor is .Some(p) { p.apply(mut data)? }
+    cap.apply(move data)?
+}

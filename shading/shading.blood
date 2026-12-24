@@ -1,0 +1,938 @@
+/// Sombreados PDF de tipos 1 a 7 ya leídos (`src/shading.rs`).
+///
+/// Las mallas de tipos 4, 6 y 7 se dividen en triángulos al leerlas (ver `freeform.blood`) y quedan como `LatticeMesh`.
+///
+/// El tipo 5 se decodifica de un flujo binario. Cada vértice debe ocupar un número entero de bytes (por ejemplo
+/// 12 + 12 + 8·3); si los bits por vértice no son múltiplo de 8 se devuelve `Unsupported`. Con 16 bits por coordenada,
+/// 8 por componente y RGB se guarda el flujo empaquetado (ver `MeshVertices`); al leerlo da exactamente los mismos
+/// vértices que el camino general. El tipo 1 usa `Domain` `[0 1 0 1]` cuando falta.
+///
+/// `Shading.color_at` recibe, en el tipo 1, coordenadas del DOMINIO: no aplica `Matrix` (el dibujante lleva la serie con
+/// la inversa de `Matrix` antes de llamarla). En el tipo 3 recibe coordenadas del espacio del sombreado y el parámetro de
+/// los círculos es `s` en [0,1]; la función se evalúa en `t = t0 + s (t1 - t0)` y se aplica `Extend` fuera de ese
+/// intervalo. Gana la mayor `s` válida con radio no negativo; si no hay ninguna raíz válida, devuelve `.None` (el
+/// llamador usará el fondo).
+///
+/// Lo que se lee va en la arena que dé quien llama; `Shading` es `Copy` y lo leen todos los hilos.
+namespace shading
+
+/// Forma de un sombreado.
+@derive(Copy) pub enum ShadingKind {
+    /// Sombreado tipo 1: función sobre el dominio. `function` es un trozo de una.
+    FunctionBased { domain: [f64; 4], matrix: geom.Matrix, function: [function.Function] }
+    /// Sombreado tipo 2: axial, con los extremos del eje.
+    Axial { coords: [f64; 4], domain: [f64; 2], function: [function.Function], extend: [bool; 2] }
+    /// Sombreado tipo 3: radial, con coordenadas de los dos círculos.
+    Radial { coords: [f64; 6], domain: [f64; 2], function: [function.Function], extend: [bool; 2] }
+    /// Sombreado tipo 5: malla de vértices en rejilla, por filas.
+    LatticeMesh { columns: u32, rows: u32, vertices: MeshVertices }
+}
+
+/// Sombreado ya analizado.
+@derive(Copy) pub struct Shading { pub kind: ShadingKind, pub background: Option<[f32; 3]>, pub bbox: Option<geom.Rect> }
+
+/// Analiza un diccionario de sombreado.
+pub fn Shading.parse(d: document.Document, a: mem.Arena, obj: syntax.Obj) -> Shading from {}
+    needs { document.Io, libm.Libm } fails { error.Error }
+{
+    Shading.parse_within(d, a, obj.clone(), MAX_PAGE_VERTICES)?
+}
+
+/// Como `parse`, con sitio para `room` vértices de retícula: la que no quepa se diezma.
+pub fn Shading.parse_within(d: document.Document, a: mem.Arena, obj: syntax.Obj, room: u64) -> Shading from {}
+    needs { document.Io, libm.Libm } fails { error.Error }
+{
+    // El objeto y su diccionario salen de una `mem.List`, que no presta: lo que se lea de ellos no queda atado a locales.
+    let held: mem.List<syntax.Obj> = mem.List.new()
+    held.push(a, d.deref(a, obj.clone())?)
+    let resolved = held.get(0)
+    let .Some(found) = resolved.as_dict() else { fail .Invalid("sombreado sin diccionario") }
+    let dicts: mem.List<syntax.Dict> = mem.List.new()
+    dicts.push(a, found)
+    let dict = dicts.get(0)
+    let type_obj = required(d, a, dict.clone(), b"ShadingType", "ShadingType")?
+    let .Some(shading_type) = type_obj.as_i64() else { fail .Invalid("ShadingType no es entero") }
+    if shading_type < 1 || shading_type > 7 { fail .Unsupported("ShadingType $shading_type") }
+    let cs = parse_color_space(d, a, dict.clone())?
+    let background = parse_background(d, a, dict.clone(), cs)?
+    let bbox = parse_bbox(d, a, dict.clone())?
+    // Cada forma pasa por una `mem.List`, que no presta: si no, quedaría atada a `resolved` y `dict`.
+    let kind: mem.List<ShadingKind> = mem.List.new()
+    push_kind(d, a, resolved.clone(), dict.clone(), shading_type, cs, room, mut kind)?
+    Shading { kind: kind.get(0), background, bbox }
+}
+
+priv fn push_kind(
+    d: document.Document,
+    a: mem.Arena,
+    resolved: syntax.Obj,
+    dict: syntax.Dict,
+    shading_type: i64,
+    cs: ColorSpace,
+    room: u64,
+    mut kind: mem.List<ShadingKind>,
+) needs { document.Io, libm.Libm } fails { error.Error } {
+    if shading_type == 1 {
+        kind.push(a, parse_function_based(d, a, dict, cs)?)
+    } else if shading_type == 2 {
+        kind.push(a, parse_axial(d, a, dict, cs)?)
+    } else if shading_type == 3 {
+        kind.push(a, parse_radial(d, a, dict, cs)?)
+    } else if shading_type == 5 {
+        kind.push(a, parse_lattice(d, a, resolved, dict, cs, room)?)
+    } else {
+        kind.push(a, parse_freeform(d, a, resolved, dict, shading_type, cs)?)
+    }
+}
+
+priv fn parse_function_based(d: document.Document, a: mem.Arena, dict: syntax.Dict, cs: ColorSpace) -> ShadingKind
+    from {} needs { document.Io, libm.Libm } fails { error.Error }
+{
+    let domain = parse_domain4(d, a, dict.clone())?
+    let matrix = parse_matrix(d, a, dict.clone())?
+    let f_obj = required(d, a, dict.clone(), b"Function", "Function")?
+    let function = parse_shading_function(d, a, f_obj.clone(), 2, cs)?
+    .FunctionBased { domain, matrix, function }
+}
+
+priv fn parse_radial(d: document.Document, a: mem.Arena, dict: syntax.Dict, cs: ColorSpace) -> ShadingKind from {}
+    needs { document.Io, libm.Libm } fails { error.Error }
+{
+    let domain = parse_domain2(d, a, dict.clone())?
+    let coords = parse_coords(d, a, dict.clone())?
+    let f_obj = required(d, a, dict.clone(), b"Function", "Function")?
+    let function = parse_shading_function(d, a, f_obj.clone(), 1, cs)?
+    let extend = parse_extend(d, a, dict.clone())?
+    .Radial { coords, domain, function, extend }
+}
+
+priv fn parse_lattice(
+    d: document.Document,
+    a: mem.Arena,
+    resolved: syntax.Obj,
+    dict: syntax.Dict,
+    cs: ColorSpace,
+    room: u64,
+) -> ShadingKind from {} needs { document.Io } fails { error.Error } {
+    if dict.get(b"Function") is .Some(_) { fail .Unsupported("ShadingType 5 con /Function") }
+    let .Some(stream) = resolved.as_stream() else { fail .Invalid("sombreado tipo 5 sin flujo") }
+    let bits_coord = field_int(d, a, dict.clone(), b"BitsPerCoordinate", "BitsPerCoordinate")?
+    if bits_coord < 1 || bits_coord > 32 { fail .Invalid("BitsPerCoordinate fuera de 1 a 32") }
+    let bits_comp = field_int(d, a, dict.clone(), b"BitsPerComponent", "BitsPerComponent")?
+    if bits_comp < 1 || bits_comp > 16 { fail .Invalid("BitsPerComponent fuera de 1 a 16") }
+    let vpr = field_int(d, a, dict.clone(), b"VerticesPerRow", "VerticesPerRow")?
+    if vpr <= 0 || vpr > std.u32.MAX.to_i64() { fail .Invalid("VerticesPerRow no válido") }
+    let decode = parse_decode(d, a, dict.clone(), cs.components())?
+    let params = MeshParams {
+        bits_per_coordinate: bits_coord.to_u32(),
+        bits_per_component: bits_comp.to_u32(),
+        components: cs.components(),
+        decode: a.keep(move decode),
+        vertices_per_row: vpr.to_u32(),
+    }
+    let held: mem.List<LatticeMesh> = mem.List.new()
+    held.push(a, lattice(d, a, stream.clone(), params.clone(), room)?)
+    let mesh = held.get(0)
+    .LatticeMesh { columns: mesh.columns, rows: mesh.rows, vertices: mesh.vertices }
+}
+
+/// Parámetro `t` de la función en los tipos 2 y 3.
+priv fn Shading.parameter(s: Shading, p: geom.Point) -> Option<f64> {
+    match s.kind {
+        .Radial { coords, domain, function, extend } => radial_parameter(p, coords, domain, extend)
+        .Axial { coords, domain, function, extend } => axial_parameter(p, coords, domain, extend)
+        .FunctionBased { .. } => .None
+        .LatticeMesh { .. } => .None
+    }
+}
+
+priv fn inside_domain(domain: [f64; 4], p: geom.Point) -> bool {
+    !(p.x < domain[0] || p.x > domain[1] || p.y < domain[2] || p.y > domain[3])
+}
+
+/// El color de la función en `input`, o `.None` si falla.
+priv fn eval_color(f: function.Function, mut stack: [function.Value], input: [f64]) -> Option<[f32; 3]>
+    needs { libm.Libm }
+{
+    let tmp: [f64; 3] = [0.0; 3]
+    try { f.eval_on(mut stack, input, mut tmp[0..3])? } catch { _ => return .None }
+    .Some([tmp[0].to_f32(), tmp[1].to_f32(), tmp[2].to_f32()])
+}
+
+priv fn Shading.color_with(s: Shading, mut stack: [function.Value], p: geom.Point) -> Option<[f32; 3]>
+    needs { libm.Libm }
+{
+    match s.kind {
+        .FunctionBased { domain, matrix, function } => {
+            if !inside_domain(domain, p) { return .None }
+            let input: [f64; 2] = [p.x, p.y]
+            eval_color(function[0], mut stack, input[0..2])
+        }
+        .Radial { function, .. } => s.color_of_parameter(function[0], mut stack, p)
+        .Axial { function, .. } => s.color_of_parameter(function[0], mut stack, p)
+        .LatticeMesh { .. } => .None
+    }
+}
+
+priv fn Shading.color_of_parameter(s: Shading, f: function.Function, mut stack: [function.Value], p: geom.Point)
+    -> Option<[f32; 3]> needs { libm.Libm }
+{
+    let .Some(t) = s.parameter(p) else { return .None }
+    let input: [f64; 1] = [t]
+    eval_color(f, mut stack, input[0..1])
+}
+
+/// Color en un punto para los tipos 1, 2 y 3, o `.None` si no se pinta.
+///
+/// En el tipo 1 el punto está en coordenadas del dominio y se evalúa contra `Domain`; `Matrix` no se aplica aquí. En el
+/// tipo 3 el punto está en coordenadas del espacio del sombreado. Fuera del dominio o de la extensión devuelve `.None`.
+pub fn Shading.color_at(s: Shading, p: geom.Point) -> Option<[f32; 3]> needs { libm.Libm } {
+    let stack = [function.Value.Int(0); 256]
+    s.color_with(mut stack[0..256], p)
+}
+
+/// `color_at` con la pila de quien llama (256 valores), para no prepararla en cada punto.
+pub fn Shading.color_on(s: Shading, mut stack: [function.Value], p: geom.Point) -> Option<[f32; 3]> needs { libm.Libm } {
+    s.color_with(mut stack, p)
+}
+
+/// Lo mismo que `color_at` en cada punto, con la función ya preparada (`batch.BatchFunction.new` de la función del
+/// sombreado): los puntos con color se evalúan juntos.
+pub fn Shading.colors_at(s: Shading, b: batch.BatchFunction, points: [geom.Point], mut out: [Option<[f32; 3]>])
+    needs { mem.Mem, libm.Libm }
+{
+    assert points.len() == out.len()
+    let coords: Vec<f64> = Vec.with_capacity(points.len() * 2)
+    let indices: Vec<u64> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        out[i] = .None
+        let p = points[i]
+        if s.kind is .FunctionBased { domain, .. } {
+            if !inside_domain(domain, p) { continue }
+            coords.push(p.x)
+            coords.push(p.y)
+        } else {
+            let .Some(t) = s.parameter(p) else { continue }
+            coords.push(t)
+        }
+        indices.push(i)
+    }
+    if indices.is_empty() { return }
+    if indices.len() == points.len() {
+        b.eval_flat(coords[..], mut out)
+        return
+    }
+    let found: Vec<Option<[f32; 3]>> = Vec.filled(indices.len(), .None)
+    b.eval_flat(coords[..], mut found[..])
+    for k in 0..indices.len() { out[indices[k]] = found[k] }
+}
+
+// Tipo 5: malla de vértices.
+
+/// Parámetros de decodificación de una malla de tipo 5. `decode` son los pares (mínimo, máximo) para x, y y cada
+/// componente de color.
+@derive(Copy) pub struct MeshParams {
+    pub bits_per_coordinate: u32
+    pub bits_per_component: u32
+    pub components: u64
+    pub decode: [[f64; 2]]
+    pub vertices_per_row: u32
+}
+
+/// Malla de tipo 5 decodificada.
+@derive(Copy) pub struct LatticeMesh { pub columns: u32, pub rows: u32, pub vertices: MeshVertices }
+
+pub fn LatticeMesh.decode(a: mem.Arena, bytes: [u8], params: MeshParams) -> LatticeMesh from {} needs { mem.Mem }
+    fails { error.Error }
+{
+    let fast = params.bits_per_coordinate == 16 && params.bits_per_component == 8 && params.components == 3
+    decode_mesh(a, bytes, params, !fast)?
+}
+
+priv fn vertex_bits(params: MeshParams) -> u64 {
+    params.bits_per_coordinate.to_u64() * 2 + params.bits_per_component.to_u64() * params.components
+}
+
+priv fn all_finite(pairs: [[f64; 2]]) -> bool {
+    for p in pairs { if !p[0].is_finite() || !p[1].is_finite() { return false } }
+    true
+}
+
+pub fn decode_mesh(a: mem.Arena, bytes: [u8], params: MeshParams, general: bool) -> LatticeMesh from {}
+    needs { mem.Mem } fails { error.Error }
+{
+    if params.bits_per_coordinate < 1 || params.bits_per_coordinate > 32 { fail .Invalid("BitsPerCoordinate fuera de 1 a 32") }
+    if params.bits_per_component < 1 || params.bits_per_component > 16 { fail .Invalid("BitsPerComponent fuera de 1 a 16") }
+    if params.components != 1 && params.components != 3 { fail .Invalid("componentes de color no válidos") }
+    if params.decode.len() != 2 + params.components { fail .Invalid("Decode de malla no válido") }
+    if !all_finite(params.decode) { fail .Invalid("Decode no finito") }
+    let vpr = params.vertices_per_row
+    if vpr < 2 { fail .Invalid("VerticesPerRow debe ser al menos 2") }
+    let bits = vertex_bits(params)
+    if bits % 8 != 0 { fail .Unsupported("malla tipo 5 con $bits bits por vértice; solo se admiten múltiplos de 8") }
+    let total = bytes.len() * 8 / bits
+    if total == 0 { fail .Invalid("malla tipo 5 vacía") }
+    let vpr_wide = vpr.to_u64()
+    if total % vpr_wide != 0 { fail .Invalid("filas incompletas en malla tipo 5") }
+    let rows = total / vpr_wide
+    if rows > std.u32.MAX.to_u64() { fail .Invalid("demasiadas filas en malla tipo 5") }
+    if !general && bits == 56 && params.bits_per_coordinate == 16 && params.components == 3 {
+        let kept = a.dup(bytes[0..total * PACKED_VERTEX_BYTES])
+        let tables = VertexTables.new(a, params.decode)
+        return LatticeMesh { columns: vpr, rows: rows.to_u32(), vertices: .Packed(PackedVertices.new(kept, tables)) }
+    }
+    let vertices = decode_vertices(bytes, params, total)?
+    LatticeMesh { columns: vpr, rows: rows.to_u32(), vertices: .Decoded(a.keep(move vertices)) }
+}
+
+priv fn decode_vertices(bytes: [u8], params: MeshParams, total: u64) -> Vec<MeshVertex> fails { error.Error } {
+    let bpc = params.bits_per_coordinate.to_u64()
+    let bpc_comp = params.bits_per_component.to_u64()
+    let gray = params.components == 1
+    let dx = params.decode[0]
+    let dy = params.decode[1]
+    let dr = params.decode[2]
+    let dg = if gray { dr } else { params.decode[3] }
+    let db = if gray { dr } else { params.decode[4] }
+    let vertices: Vec<MeshVertex> = Vec.with_capacity(total)
+    let reader = BitReader.new(bytes)
+    for _i in 0..total {
+        let .Some(xr) = reader.read(bpc) else { fail .Invalid("malla truncada") }
+        let .Some(yr) = reader.read(bpc) else { fail .Invalid("malla truncada") }
+        let x = decode_value(xr, bpc, dx).to_f32()
+        let y = decode_value(yr, bpc, dy).to_f32()
+        let color: [u8; 3] = [0; 3]
+        if gray {
+            let .Some(g) = reader.read(bpc_comp) else { fail .Invalid("malla truncada") }
+            let value = byte_color(decode_value(g, bpc_comp, dr))
+            color = [value, value, value]
+        } else {
+            let .Some(r) = reader.read(bpc_comp) else { fail .Invalid("malla truncada") }
+            let .Some(g) = reader.read(bpc_comp) else { fail .Invalid("malla truncada") }
+            let .Some(b) = reader.read(bpc_comp) else { fail .Invalid("malla truncada") }
+            color = [
+                byte_color(decode_value(r, bpc_comp, dr)),
+                byte_color(decode_value(g, bpc_comp, dg)),
+                byte_color(decode_value(b, bpc_comp, db)),
+            ]
+        }
+        vertices.push(MeshVertex { x, y, color })
+    }
+    vertices
+}
+
+/// La retícula entera si cabe en `room` vértices; si no, diezmada.
+priv fn lattice(
+    d: document.Document,
+    a: mem.Arena,
+    stream: syntax.Stream,
+    params: MeshParams,
+    room: u64,
+) -> LatticeMesh from {} needs { document.Io } fails { error.Error } {
+    let size = ceil_div(vertex_bits(params), 8)
+    // Una malla pequeña entra entera aunque la página haya gastado las suyas.
+    let most_vertices = std.num.max<u64>(room, LEAST_THINNED)
+    let most = std.u64.saturating_mul(most_vertices, size)
+    match decode_flate_stream(d, a, stream, params, most)? {
+        .Mesh(mesh) => return mesh
+        .TooLarge => {}
+        .NotApplicable => if whole(d, a, stream, params, most)? is .Some(mesh) { return mesh }
+    }
+    thinned(d, a, stream, params, budget(most_vertices))?
+}
+
+/// La retícula entera por el camino general, o `.None` si pasa de `most` bytes.
+priv fn whole(
+    d: document.Document,
+    a: mem.Arena,
+    stream: syntax.Stream,
+    params: MeshParams,
+    most: u64,
+) -> Option<LatticeMesh> from {} needs { document.Io } fails { error.Error } {
+    let cap = filters.Cap.truncated(std.u64.saturating_add(most, 1))
+    let data = d.stream_data_capped(a, stream, cap)?
+    if data.len() > most { return .None }
+    let held: mem.List<LatticeMesh> = mem.List.new()
+    held.push(a, LatticeMesh.decode(a, data.view_of(), params)?)
+    .Some(held.get(0))
+}
+
+/// Lee por filas una retícula que no cabe: un flujo Flate sin más, sin tenerlo descomprimido; los demás, desde sus
+/// datos.
+priv fn thinned(
+    d: document.Document,
+    a: mem.Arena,
+    stream: syntax.Stream,
+    params: MeshParams,
+    most: u64,
+) -> LatticeMesh from {} needs { document.Io } fails { error.Error } {
+    let bits = vertex_bits(params)
+    if bits % 8 != 0 {
+        // `decode` da el error de siempre.
+        return LatticeMesh.decode(a, b"", params)?
+    }
+    let width = params.vertices_per_row.to_u64()
+    let size = bits / 8
+    let held: mem.List<LatticeMesh> = mem.List.new()
+    if plain_flate(d, a, stream.dict) {
+        let decoder = flate.Decoder.new(d.raw_stream(a, stream)?)?
+        let (data, columns) = thin({ out => try decoder.read(mut out) }, width, size, most)?
+        held.push(a, decode_thinned(a, data.view_of(), params, columns)?)
+    } else {
+        let source = d.stream_data(a, stream)?
+        let (data, columns) = thin_slice(source.view_of(), width, size, most)?
+        held.push(a, decode_thinned(a, data.view_of(), params, columns)?)
+    }
+    held.get(0)
+}
+
+priv fn thin_slice(data: [u8], width: u64, size: u64, most: u64) -> (Vec<u8>, u64) fails { error.Error } {
+    let at: u64 = 0
+    thin({
+        out => {
+            let n = std.num.min<u64>(out.len(), data.len() - at)
+            let _ = std.slice.copy_from(mut out[0..n], data[at..at + n])
+            at += n
+            .Ok(n)
+        }
+    }, width, size, most)?
+}
+
+priv fn decode_thinned(a: mem.Arena, data: [u8], params: MeshParams, columns: u64) -> LatticeMesh from {}
+    needs { mem.Mem } fails { error.Error }
+{
+    LatticeMesh.decode(a, data, MeshParams { vertices_per_row: columns.to_u32(), ..params })?
+}
+
+/// Lo que sale del camino rápido.
+@derive(Copy) priv enum Flate {
+    NotApplicable
+    Mesh(LatticeMesh)
+    /// Pasa de los bytes que caben.
+    TooLarge
+}
+
+/// Comprueba que el flujo lleva solo el filtro Flate y sin predictor.
+priv fn plain_flate(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> bool needs { document.Io } {
+    let .Some(raw) = dict.get(b"Filter") else { return false }
+    let is_flate = false
+    try {
+        let obj = d.deref(a, raw.clone())?
+        match obj {
+            .Name(name) => is_flate = name == b"FlateDecode"
+            .Array(items) => if items.len() == 1 {
+                let item = d.deref(a, items[0].clone())?
+                if item is .Name(name) { is_flate = name == b"FlateDecode" }
+            }
+            _ => {}
+        }
+    } catch { _ => return false }
+    if !is_flate { return false }
+    let .Some(parms) = dict.get(b"DecodeParms") else { return true }
+    let is_null = false
+    try { is_null = d.deref(a, parms.clone())? is .Null } catch { _ => return false }
+    is_null
+}
+
+/// Bytes descomprimidos en vuelo mientras se monta una malla.
+priv const MESH_IN_FLIGHT: u64 = 12582912
+
+/// Adónde van los trozos inflados de una malla. Lo que no cabe en `most` ni se guarda: se diezmará.
+@derive(Copy) priv struct MeshFeed { sink: CompactSink, most: u64 }
+
+/// Recibe un trozo en el hilo que lo infló. La dirección de esta función la da `document.Heap.mesh_chunk`.
+@c_fn("shading_mesh_chunk") pub fn mesh_chunk(arg: u64) -> u64 {
+    provide { mem.Sys, std.Unsafe } {
+        let c = inflate.Slice.of(arg)
+        let feed = c.context<MeshFeed>()
+        if c.pos + c.bytes.len() <= feed.most { feed.sink.push_chunk(c.pos, c.bytes) }
+    }
+    1
+}
+
+/// El error de Flate sin hilos propios (`Flate.none()`: `from_slice` y las pruebas). Rust reparte siempre entre los
+/// suyos y lo da como `Invalid`; el lector en serie de aquí, como `.Io`. Con un `Engine`, el texto ya es el de Rust con
+/// los mismos hilos.
+priv fn flate_error(move e: error.Error) -> error.Error {
+    if e is .Io(text) {
+        try {
+            let detail = std.text.strip_prefix(text, "valor no válido: ")?
+            return .Invalid(detail)
+        } catch { _ => {} }
+    }
+    e
+}
+
+/// Pasa el flujo Flate por `feed`, repartido entre los hilos, y devuelve cuántos bytes descomprimidos tiene.
+priv fn inflate_into(fl: inflate.Flate, raw: [u8], feed: MeshFeed) -> u64 needs { document.Io } fails { error.Error } {
+    let estimate = std.u64.saturating_mul(raw.len(), 13) / 10
+    fl.chunks_bounded(raw, .Some(estimate), MESH_IN_FLIGHT, document.Heap.mesh_chunk(), feed)?
+}
+
+/// Guarda una malla del camino rápido sin descomprimirla entera: compacta si puede, empaquetada si no.
+/// `.NotApplicable` si hay que seguir el camino general.
+priv fn decode_flate_stream(
+    d: document.Document,
+    a: mem.Arena,
+    stream: syntax.Stream,
+    params: MeshParams,
+    most: u64,
+) -> Flate from {} needs { document.Io } fails { error.Error } {
+    let fast = params.bits_per_coordinate == 16 && params.bits_per_component == 8 && params.components == 3
+    if !fast
+        || params.vertices_per_row < 2
+        || params.decode.len() != 5
+        || !all_finite(params.decode)
+        || !plain_flate(d, a, stream.dict)
+    {
+        return .NotApplicable
+    }
+    let raw = d.raw_stream(a, stream)?
+    let vpr = params.vertices_per_row.to_u64()
+    let builder = CompactBuilder.new(a, vpr)
+    // Si ni una fila cabe, no puede salir una malla entera: que las losas no se reserven.
+    let room = if vpr * PACKED_VERTEX_BYTES <= most { most } else { 0 }
+    let fl = d.flate()
+    let inflated = try inflate_into(fl, raw, MeshFeed { sink: builder.sink(), most: room })
+    let total_bytes: u64 = 0
+    match move inflated {
+        .Ok(n) => { total_bytes = n }
+        .Err(e) => {
+            builder.close()
+            if fl.pool() is .None { fail flate_error(move e) }
+            fail e
+        }
+    }
+    fl.clear_pools()
+    let file = d.source()
+    try { file.advise(.DontNeed, 0, file.len())? } catch { _ => {} }
+    if total_bytes > most {
+        builder.close()
+        return .TooLarge
+    }
+    let total_vertices = total_bytes / PACKED_VERTEX_BYTES
+    let rows = total_vertices / vpr
+    let wrong: Option<str> = if total_vertices == 0 {
+        .Some("malla tipo 5 vacía")
+    } else if total_vertices % vpr != 0 {
+        .Some("filas incompletas en malla tipo 5")
+    } else if rows > std.u32.MAX.to_u64() {
+        .Some("demasiadas filas en malla tipo 5")
+    } else {
+        .None
+    }
+    if move wrong is .Some(text) {
+        builder.close()
+        fail .Invalid(text)
+    }
+    let tables = VertexTables.new(a, params.decode)
+    let valid_bytes = total_vertices * PACKED_VERTEX_BYTES
+    if builder.finish(a, valid_bytes, rows, tables) is .Some(compact) {
+        return .Mesh(LatticeMesh { columns: params.vertices_per_row, rows: rows.to_u32(), vertices: .Compact(compact) })
+    }
+    let bytes = fl.inflate(raw, .Some(total_bytes))?
+    fl.clear_pools()
+    bytes.truncate(valid_bytes)
+    let packed = PackedVertices.new(a.keep(move bytes), tables)
+    .Mesh(LatticeMesh { columns: params.vertices_per_row, rows: rows.to_u32(), vertices: .Packed(packed) })
+}
+
+/// Lector de enteros de 1 a 32 bits, el más significativo primero.
+struct BitReader { bytes: [u8], bit_pos: u64, total_bits: u64 }
+
+fn BitReader.new(bytes: [u8]) -> BitReader from { bytes } {
+    BitReader { bytes, bit_pos: 0, total_bits: bytes.len() * 8 }
+}
+
+fn BitReader.read(mut r: BitReader, bits: u64) -> Option<u64> {
+    if bits == 0 || bits > 32 { return .None }
+    let remaining = bits
+    if r.bit_pos + remaining > r.total_bits { return .None }
+    let v: u64 = 0
+    while remaining > 0 {
+        let byte_idx = r.bit_pos >> 3
+        let bit_off = r.bit_pos & 7
+        let take = std.num.min<u64>(8 - bit_off, remaining)
+        let byte = r.bytes[byte_idx].to_u64()
+        let shift = 8 - bit_off - take
+        let mask = if take == 8 { 0xff } else { (1u64 << take) - 1 }
+        v = (v << take) | ((byte >> shift) & mask)
+        r.bit_pos += take
+        remaining -= take
+    }
+    .Some(v)
+}
+
+// Geometría del tipo 3.
+
+priv fn valid_root(s: f64, r0: f64, dr: f64, extend: [bool; 2]) -> bool {
+    if !s.is_finite() { return false }
+    let radius = r0 + s * dr
+    if !radius.is_finite() || radius < 0.0 { return false }
+    if s < 0.0 { extend[0] } else if s > 1.0 { extend[1] } else { true }
+}
+
+priv fn consider(mut best: Option<f64>, s: f64, r0: f64, dr: f64, extend: [bool; 2]) {
+    if !valid_root(s, r0, dr, extend) { return }
+    if best is .Some(found) {
+        if !(s > found) { return }
+    }
+    best = .Some(s)
+}
+
+pub fn radial_parameter(p: geom.Point, coords: [f64; 6], domain: [f64; 2], extend: [bool; 2]) -> Option<f64> {
+    let x0 = coords[0]
+    let y0 = coords[1]
+    let r0 = coords[2]
+    let x1 = coords[3]
+    let y1 = coords[4]
+    let r1 = coords[5]
+    let t0 = domain[0]
+    let t1 = domain[1]
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dr = r1 - r0
+    let ux = p.x - x0
+    let uy = p.y - y0
+    let a = dx * dx + dy * dy - dr * dr
+    let b = -2.0 * (ux * dx + uy * dy + r0 * dr)
+    let c = ux * ux + uy * uy - r0 * r0
+
+    let best: Option<f64> = .None
+    if a == 0.0 {
+        if b != 0.0 { consider(mut best, -c / b, r0, dr, extend) }
+    } else {
+        let disc = b * b - 4.0 * a * c
+        if disc < 0.0 {
+            let scale = b * b + (4.0 * a * c).abs()
+            if disc >= -1e-12 * scale { disc = 0.0 }
+        }
+        if disc >= 0.0 {
+            let sd = disc.sqrt()
+            let q = -0.5 * (b + if b >= 0.0 { sd } else { -sd })
+            if q == 0.0 {
+                consider(mut best, -b / (2.0 * a), r0, dr, extend)
+            } else {
+                consider(mut best, q / a, r0, dr, extend)
+                consider(mut best, c / q, r0, dr, extend)
+            }
+        }
+    }
+
+    let .Some(s) = best else { return .None }
+    if s < 0.0 { .Some(t0) } else if s > 1.0 { .Some(t1) } else { .Some(t0 + s * (t1 - t0)) }
+}
+
+// Lectura del diccionario de sombreado.
+
+@derive(Copy) enum ColorSpace { Rgb, Gray }
+
+fn ColorSpace.components(cs: ColorSpace) -> u64 { match cs { .Rgb => 3, .Gray => 1 } }
+
+priv fn required(d: document.Document, a: mem.Arena, dict: syntax.Dict, key: [u8], what: str) -> syntax.Obj from {}
+    needs { document.Io } fails { error.Error }
+{
+    let .Some(v) = dict.get(key) else { fail .Missing(what.clone()) }
+    let obj = d.deref(a, v.clone())?
+    if obj is .Null { fail .Missing(what.clone()) }
+    obj
+}
+
+priv fn optional(d: document.Document, a: mem.Arena, dict: syntax.Dict, key: [u8]) -> Option<syntax.Obj> from {}
+    needs { document.Io } fails { error.Error }
+{
+    let .Some(v) = dict.get(key) else { return .None }
+    let obj = d.deref(a, v.clone())?
+    if obj is .Null { return .None }
+    .Some(obj)
+}
+
+priv fn number(obj: syntax.Obj, what: str) -> f64 fails { error.Error } {
+    let .Some(v) = obj.as_f64() else { fail .Invalid("$what no es número") }
+    if !v.is_finite() { fail .Invalid("$what no finito") }
+    v
+}
+
+priv fn parse_numbers(d: document.Document, a: mem.Arena, obj: syntax.Obj, what: str) -> Vec<f64>
+    needs { document.Io } fails { error.Error }
+{
+    let .Some(items) = obj.as_array() else { fail .Invalid("$what no es un array") }
+    let out: Vec<f64> = Vec.with_capacity(items.len())
+    for item in items {
+        let v = d.deref(a, item.clone())?
+        out.push(number(v, what)?)
+    }
+    out
+}
+
+priv fn parse_color_space(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> ColorSpace needs { document.Io }
+    fails { error.Error }
+{
+    let obj = required(d, a, dict, b"ColorSpace", "ColorSpace")?
+    let found = obj
+    if obj is .Array(items) {
+        if items.is_empty() { fail .Invalid("ColorSpace vacío") }
+        found = d.deref(a, items[0].clone())?
+    }
+    let .Some(name) = found.as_name() else { fail .Invalid("ColorSpace no válido") }
+    if name == b"DeviceRGB" { return .Rgb }
+    if name == b"DeviceGray" { return .Gray }
+    let text = std.text.from_utf8_lossy(name)
+    fail .Unsupported("ColorSpace /$text")
+}
+
+priv fn parse_background(d: document.Document, a: mem.Arena, dict: syntax.Dict, cs: ColorSpace) -> Option<[f32; 3]>
+    needs { document.Io } fails { error.Error }
+{
+    let .Some(obj) = optional(d, a, dict, b"Background")? else { return .None }
+    let vals = parse_numbers(d, a, obj.clone(), "Background")?
+    match cs {
+        .Gray => {
+            if vals.len() != 1 { fail .Invalid("Background gris debe tener un valor") }
+            let g = vals[0].to_f32()
+            .Some([g, g, g])
+        }
+        .Rgb => {
+            if vals.len() != 3 { fail .Invalid("Background RGB debe tener tres valores") }
+            .Some([vals[0].to_f32(), vals[1].to_f32(), vals[2].to_f32()])
+        }
+    }
+}
+
+priv fn parse_bbox(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> Option<geom.Rect> needs { document.Io }
+    fails { error.Error }
+{
+    let .Some(obj) = optional(d, a, dict, b"BBox")? else { return .None }
+    let vals = parse_numbers(d, a, obj.clone(), "BBox")?
+    if vals.len() != 4 { fail .Invalid("BBox debe tener cuatro valores") }
+    .Some(geom.Rect.new(vals[0], vals[1], vals[2], vals[3]))
+}
+
+priv fn parse_domain4(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> [f64; 4] needs { document.Io }
+    fails { error.Error }
+{
+    let .Some(obj) = optional(d, a, dict, b"Domain")? else { return [0.0, 1.0, 0.0, 1.0] }
+    let vals = parse_numbers(d, a, obj.clone(), "Domain")?
+    if vals.len() != 4 { fail .Invalid("Domain debe tener cuatro valores") }
+    if vals[0] > vals[1] || vals[2] > vals[3] { fail .Invalid("Domain desordenado") }
+    [vals[0], vals[1], vals[2], vals[3]]
+}
+
+priv fn parse_domain2(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> [f64; 2] needs { document.Io }
+    fails { error.Error }
+{
+    let .Some(obj) = optional(d, a, dict, b"Domain")? else { return [0.0, 1.0] }
+    let vals = parse_numbers(d, a, obj.clone(), "Domain")?
+    if vals.len() != 2 { fail .Invalid("Domain debe tener dos valores") }
+    if vals[0] > vals[1] { fail .Invalid("Domain desordenado") }
+    [vals[0], vals[1]]
+}
+
+priv fn parse_matrix(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> geom.Matrix needs { document.Io }
+    fails { error.Error }
+{
+    let .Some(obj) = optional(d, a, dict, b"Matrix")? else { return geom.Matrix.identity() }
+    let vals = parse_numbers(d, a, obj.clone(), "Matrix")?
+    if vals.len() != 6 { fail .Invalid("Matrix debe tener seis valores") }
+    geom.Matrix.new(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
+}
+
+priv fn parse_coords(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> [f64; 6] needs { document.Io }
+    fails { error.Error }
+{
+    let obj = required(d, a, dict, b"Coords", "Coords")?
+    let vals = parse_numbers(d, a, obj.clone(), "Coords")?
+    if vals.len() != 6 { fail .Invalid("Coords debe tener seis valores") }
+    if vals[2] < 0.0 || vals[5] < 0.0 { fail .Invalid("radio negativo en Coords") }
+    [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]
+}
+
+priv fn parse_extend(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> [bool; 2] needs { document.Io }
+    fails { error.Error }
+{
+    let .Some(obj) = optional(d, a, dict, b"Extend")? else { return [false, false] }
+    let .Some(items) = obj.as_array() else { fail .Invalid("Extend no es un array") }
+    if items.len() != 2 { fail .Invalid("Extend debe tener dos valores") }
+    let first = d.deref(a, items[0].clone())?
+    let second = d.deref(a, items[1].clone())?
+    let .Some(ea) = first.as_bool() else { fail .Invalid("Extend no es booleano") }
+    let .Some(eb) = second.as_bool() else { fail .Invalid("Extend no es booleano") }
+    [ea, eb]
+}
+
+priv fn parse_decode(d: document.Document, a: mem.Arena, dict: syntax.Dict, components: u64) -> Vec<[f64; 2]>
+    needs { document.Io } fails { error.Error }
+{
+    let obj = required(d, a, dict, b"Decode", "Decode")?
+    let vals = parse_numbers(d, a, obj.clone(), "Decode")?
+    let expected = 2 * (2 + components)
+    if vals.len() != expected { fail .Invalid("Decode no coincide con las componentes") }
+    let out: Vec<[f64; 2]> = Vec.with_capacity(2 + components)
+    for i in 0..2 + components { out.push([vals[2 * i], vals[2 * i + 1]]) }
+    out
+}
+
+priv fn field_int(d: document.Document, a: mem.Arena, dict: syntax.Dict, key: [u8], what: str) -> i64
+    needs { document.Io } fails { error.Error }
+{
+    let obj = required(d, a, dict, key, what)?
+    let .Some(v) = obj.as_i64() else { fail .Invalid("$what no es entero") }
+    v
+}
+
+/// `Function.parse` contra el documento. La función pasa por una `mem.List`, que no presta: el compilador ata el
+/// resultado a las clausuras que leen.
+priv fn parse_function(d: document.Document, a: mem.Arena, obj: syntax.Obj) -> function.Function from {}
+    needs { document.Io } fails { error.Error }
+{
+    let held: mem.List<function.Function> = mem.List.new()
+    held.push(
+        a,
+        function.Function.parse(
+            a,
+            obj.clone(),
+            { x => d.deref(a, x.clone())? },
+            { s, cap => d.stream_data_capped(a, s, cap)? },
+        )?,
+    )
+    held.get(0)
+}
+
+/// La función del sombreado, con sus tres salidas: un trozo de una.
+priv fn parse_shading_function(d: document.Document, a: mem.Arena, obj: syntax.Obj, inputs: u64, cs: ColorSpace)
+    -> [function.Function] from {} needs { document.Io } fails { error.Error }
+{
+    let resolved = d.deref(a, obj.clone())?
+    let func = if resolved is .Array(items) {
+        let funcs: mem.List<function.Function> = mem.List.new()
+        for item in items {
+            let f = parse_function(d, a, item.clone())?
+            if f.outputs() != 1 { fail .Invalid("cada función del array debe tener una salida") }
+            funcs.push(a, f)
+        }
+        function.Function.array(a, funcs.view(a))?
+    } else {
+        parse_function(d, a, obj.clone())?
+    }
+    if func.inputs() != inputs { fail .Invalid("número de entradas de la función no coincide") }
+    if func.outputs() != cs.components() { fail .Invalid("número de salidas no coincide con el espacio de color") }
+    // Por una `mem.List`, que no presta: si no, lo que sale quedaría atado a las locales.
+    let held: mem.List<function.Function> = mem.List.new()
+    held.push(a, func)
+    if !(cs is .Gray) { return held.view(a) }
+    let out: mem.List<function.Function> = mem.List.new()
+    out.push(a, held.get(0).gray_to_rgb(a)?)
+    out.view(a)
+}
+
+// La igualdad de `Debug` de Rust: distingue -0.0 de 0.0 y todos los NaN son iguales.
+
+priv fn same64(a: f64, b: f64) -> bool { a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()) }
+priv fn same32(a: f32, b: f32) -> bool { a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()) }
+priv fn same64s(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same64(a[i], b[i]) { return false } }
+    true
+}
+priv fn same32s(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same32(a[i], b[i]) { return false } }
+    true
+}
+priv fn same_matrix(a: geom.Matrix, b: geom.Matrix) -> bool {
+    same64(a.a, b.a) && same64(a.b, b.b) && same64(a.c, b.c) && same64(a.d, b.d) && same64(a.e, b.e) && same64(a.f, b.f)
+}
+priv fn same_functions(a: [function.Function], b: [function.Function]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].same(b[i]) { return false } }
+    true
+}
+priv fn same_extend(a: [bool; 2], b: [bool; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+priv fn same_tables(a: [VertexTables], b: [VertexTables]) -> bool {
+    let s = a[0]
+    let t = b[0]
+    same32s(s.x, t.x) && same32s(s.y, t.y) && s.r == t.r && s.g == t.g && s.b == t.b
+}
+
+/// El `Debug` de Rust de un almacén compacto solo enseña las longitudes de sus losas.
+priv fn same_compact(x: CompactVertices, y: CompactVertices) -> bool {
+    if x.cols != y.cols || x.rows != y.rows || x.spans_per_row != y.spans_per_row { return false }
+    if x.endpoints_per_row != y.endpoints_per_row || x.slabs.len() != y.slabs.len() { return false }
+    for i in 0..x.slabs.len() {
+        let p = x.slabs[i]
+        let q = y.slabs[i]
+        if p.endpoints.len() != q.endpoints.len() || p.residuals.len() != q.residuals.len() { return false }
+        if p.overflows.len() != q.overflows.len() { return false }
+    }
+    same_tables(x.tables, y.tables)
+}
+
+priv fn same_vertices(a: MeshVertices, b: MeshVertices) -> bool {
+    match a {
+        .Decoded(x) => {
+            let .Decoded(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                let p = x[i]
+                let q = y[i]
+                if !same32(p.x, q.x) || !same32(p.y, q.y) || p.color != q.color { return false }
+            }
+            true
+        }
+        .Packed(x) => {
+            let .Packed(y) = b else { return false }
+            x.bytes == y.bytes && same_tables(x.tables, y.tables)
+        }
+        .Compact(x) => {
+            let .Compact(y) = b else { return false }
+            same_compact(x, y)
+        }
+    }
+}
+
+priv fn same_kind(a: ShadingKind, b: ShadingKind) -> bool {
+    match a {
+        .FunctionBased { domain, matrix, function } => {
+            let .FunctionBased { domain: d, matrix: m, function: f } = b else { return false }
+            same64s(domain[0..4], d[0..4]) && same_matrix(matrix, m) && same_functions(function, f)
+        }
+        .Axial { coords, domain, function, extend } => {
+            let .Axial { coords: c, domain: d, function: f, extend: e } = b else { return false }
+            same64s(coords[0..4], c[0..4]) && same64s(domain[0..2], d[0..2]) && same_functions(function, f) && same_extend(extend, e)
+        }
+        .Radial { coords, domain, function, extend } => {
+            let .Radial { coords: c, domain: d, function: f, extend: e } = b else { return false }
+            same64s(coords[0..6], c[0..6]) && same64s(domain[0..2], d[0..2]) && same_functions(function, f) && same_extend(extend, e)
+        }
+        .LatticeMesh { columns, rows, vertices } => {
+            let .LatticeMesh { columns: c, rows: r, vertices: v } = b else { return false }
+            columns == c && rows == r && same_vertices(vertices, v)
+        }
+    }
+}
+
+priv fn same_background(a: Option<[f32; 3]>, b: Option<[f32; 3]>) -> bool {
+    match a {
+        .None => b is .None
+        .Some(x) => {
+            let .Some(y) = b else { return false }
+            same32s(x[0..3], y[0..3])
+        }
+    }
+}
+
+priv fn same_bbox(a: Option<geom.Rect>, b: Option<geom.Rect>) -> bool {
+    match a {
+        .None => b is .None
+        .Some(x) => {
+            let .Some(y) = b else { return false }
+            same64(x.x0(), y.x0()) && same64(x.y0(), y.y0()) && same64(x.x1(), y.x1()) && same64(x.y1(), y.y1())
+        }
+    }
+}
+
+/// Si dos sombreados tienen el mismo texto de `Debug` en Rust.
+pub fn Shading.same(a: Shading, b: Shading) -> bool {
+    same_kind(a.kind, b.kind) && same_background(a.background, b.background) && same_bbox(a.bbox, b.bbox)
+}

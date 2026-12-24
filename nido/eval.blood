@@ -1,0 +1,415 @@
+/// Evaluación de un mosaico anidado por cobertura de área (`eval.rs`).
+///
+/// El color de un píxel es la media del dibujo sobre su cuadrado. Cada píxel baja de nivel mientras mida 6 celdas o menos
+/// y, al pasar de ahí, toma el color medio exacto de la celda (`model.blood`). Es el modelo de `ref_babel` en
+/// `medir/referencia.py` de pdf-arena (`babel_medias`, corte 600), pero sin copiar su muestreo: sirve para cualquier
+/// referencia más fina.
+///
+/// Cada fila baja por los niveles y avanza de golpe mientras la huella del píxel caiga entera en las mismas casillas. Si
+/// son lisas, o ya pasó del umbral, el tramo tiene un solo color. Un píxel a caballo de varias casillas sale de una tabla
+/// por fase (`leaf.blood`) si su huella mide al menos 1/16 de celda de ancho. Si es más estrecha, se recorta contra la
+/// celda (`area.blood`).
+///
+/// Coste de un píxel, con cualquier fichero: la bajada (`common`, `row`) sigue un solo hijo por nivel, así que es lineal
+/// en los niveles (128 como mucho). Solo ramifica por hijo el recorte, que se hace como mucho una vez, o cuatro si son
+/// nodos de una tabla, y cada uno con `PIXEL_WORK` de trabajo.
+namespace nido
+
+/// Margen del cuadrado, por cada lado, al probar si cae en una sola casilla: un borde que lo roce no lo parte.
+priv const HULL_MARGIN: f64 = 0.00390625
+/// Huellas que un bloque tiene a mano.
+priv const BLOCK_TABLES: u64 = 32
+
+/// Mapa afín del dispositivo a una celda: `p = L * (d - origen) + t`.
+@derive(Copy) pub struct Frame {
+    cell: u32
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    tx: f64
+    ty: f64
+    /// Área de un píxel en unidades de esta celda.
+    area: f64
+}
+
+@inline(always) priv fn Frame.px(f: Frame, ux: f64, uy: f64) -> f64 { f.a * ux + f.c * uy + f.tx }
+@inline(always) priv fn Frame.py(f: Frame, ux: f64, uy: f64) -> f64 { f.b * ux + f.d * uy + f.ty }
+
+/// Baja al hijo de la celda desde la baldosa con desplazamiento `off`.
+priv fn Frame.descend(f: Frame, child: Child, off_x: f64, off_y: f64) -> Frame {
+    let inv = child.inv
+    let dx = f.tx - off_x
+    let dy = f.ty - off_y
+    Frame {
+        cell: child.cell
+        a: inv.a * f.a + inv.c * f.b
+        b: inv.b * f.a + inv.d * f.b
+        c: inv.a * f.c + inv.c * f.d
+        d: inv.b * f.c + inv.d * f.d
+        tx: inv.a * dx + inv.c * dy + inv.e
+        ty: inv.b * dx + inv.d * dy + inv.f
+        area: f.area * child.det_abs
+    }
+}
+
+/// Casillas de un mismo contenido que contienen la huella de un píxel.
+@derive(Copy) priv struct Found {
+    slot: Slot
+    /// Desplazamiento de su baldosa.
+    off_x: f64
+    off_y: f64
+    /// Caja de la huella, relativa a la baldosa.
+    min_x: f64
+    min_y: f64
+    max_x: f64
+    max_y: f64
+    /// Esquinas de las casillas.
+    low_x: f64
+    low_y: f64
+    high_x: f64
+    high_y: f64
+}
+
+@inline(always) priv fn steps(step: f64, min: f64, max: f64, low: f64, high: f64) -> f64 {
+    if step > 0.0 { (high - max) / step } else if step < 0.0 { (low - min) / step } else { std.f64.INFINITY }
+}
+
+/// Píxeles seguidos de la fila, contando este, cuya huella sigue dentro.
+@inline(always)
+priv fn Found.run(found: Found, frame: Frame) -> i64 {
+    let more = geom.min(
+        steps(frame.a, found.min_x, found.max_x, found.low_x, found.high_x),
+        steps(frame.b, found.min_y, found.max_y, found.low_y, found.high_y),
+    )
+    // La conversión satura: un tramo enorme o un NaN no desbordan.
+    std.num.min(geom.max(more, 0.0).to_i32().to_i64() + 1, 2147483647)
+}
+
+/// Un mosaico anidado colocado en el dispositivo.
+@derive(Copy) pub struct Instance {
+    model: Model
+    root: Frame
+    origin_x: f64
+    origin_y: f64
+    /// Con periodo entero en píxeles solo se evalúa un periodo y se tabulan menos huellas.
+    periodic: bool
+}
+
+/// `pattern_to_device` lleva el espacio del patrón raíz a píxeles.
+pub fn Instance.new(model: Model, root: u32, pattern_to_device: geom.Matrix) -> Option<Instance> {
+    let inv = pattern_to_device.invert()?
+    let area = inv.determinant().abs()
+    if !(area.is_finite() && area > 0.0) { return .None }
+    let instance = Instance {
+        model
+        root: Frame { cell: root, a: inv.a, b: inv.b, c: inv.c, d: inv.d, tx: 0.0, ty: 0.0, area }
+        origin_x: pattern_to_device.e
+        origin_y: pattern_to_device.f
+        periodic: false
+    }
+    let periodic = !(instance.period(pattern_to_device) is .None)
+    .Some(Instance { periodic, ..instance })
+}
+
+@derive(Copy) pub struct Period { pub x: u64, pub y: u64 }
+
+priv fn whole(value: f64) -> Option<u64> {
+    let near = value.round()
+    if (value - near).abs() < 1e-9 && near >= 1.0 && near <= 1024.0 { .Some(near.to_u64()) } else { .None }
+}
+
+/// Periodo en píxeles si es entero en los dos ejes y no hay giro: el color del píxel `(x, y)` es entonces el de
+/// `(x mod px, y mod py)`.
+pub fn Instance.period(it: Instance, m: geom.Matrix) -> Option<Period> {
+    if !(m.b == 0.0 && m.c == 0.0) { return .None }
+    let cell = it.model.cells[it.root.cell.to_u64()]
+    let x = whole((cell.step_x * m.a).abs())?
+    let y = whole((cell.step_y * m.d).abs())?
+    .Some(Period { x, y })
+}
+
+/// Cómo se cubre un píxel a caballo de casillas.
+@derive(Copy) priv enum Kind {
+    Mean
+    Exact
+    /// Posición entre las tablas compartidas del modelo.
+    Shared(u32)
+    /// Posición entre las del bloque.
+    Own(u32)
+}
+
+/// Celda y huella (en bits) de las que depende un `Kind`.
+@derive(Copy) priv struct Seen { cell: u32, bits: [u64; 4], kind: Kind }
+
+/// Lo ya resuelto por un bloque, para no repetirlo en cada píxel.
+pub struct Kinds { seen: Vec<Seen>, last: u64, own: Vec<OwnTable> }
+
+pub fn Kinds.new() -> Kinds { Kinds { seen: Vec.new(), last: 0, own: Vec.new() } }
+
+@inline(always) priv fn same_bits(s: Seen, cell: u32, bits: [u64; 4]) -> bool {
+    s.cell == cell && s.bits[0] == bits[0] && s.bits[1] == bits[1] && s.bits[2] == bits[2] && s.bits[3] == bits[3]
+}
+
+/// Destino de un bloque de colores: filas de `stride` píxeles, con `(x_base, y_base)` en el primero.
+@derive(Copy) pub struct Block { pub stride: u64, pub x_base: i32, pub y_base: i32 }
+
+/// Pinta `[x0, x1)` de la fila `y` de un color.
+@inline(always)
+priv fn fill_row(block: Block, mut out: [u8], y: i32, x0: i64, x1: i64, color: [u8; 3]) {
+    let row = (y - block.y_base).to_u64() * block.stride
+    let from = (row + (x0 - block.x_base.to_i64()).to_u64()) * 3
+    let to = (row + (x1 - block.x_base.to_i64()).to_u64()) * 3
+    let at = from
+    while at + 3 <= to {
+        out[at] = color[0]
+        out[at + 1] = color[1]
+        out[at + 2] = color[2]
+        at += 3
+    }
+}
+
+// `as` satura en 0 y 255; el medio de más redondea.
+@inline(always) priv fn to_byte(v: f64) -> u8 { (v * 255.0 + 0.5).to_u8() }
+@inline(always) priv fn to_bytes(c: [f64; 3]) -> [u8; 3] { [to_byte(c[0]), to_byte(c[1]), to_byte(c[2])] }
+@inline(always) priv fn bytes_of(c: [f32; 3]) -> [u8; 3] { [to_byte(c[0].to_f64()), to_byte(c[1].to_f64()), to_byte(c[2].to_f64())] }
+@inline(always) priv fn widen3(c: [f32; 3]) -> [f64; 3] { [c[0].to_f64(), c[1].to_f64(), c[2].to_f64()] }
+
+/// Esquina del píxel `(x, y)` respecto al origen del patrón.
+@inline(always) priv fn Instance.corner_x(it: Instance, x: i64) -> f64 { x.to_f64() - it.origin_x }
+@inline(always) priv fn Instance.corner_y(it: Instance, y: i32) -> f64 { y.to_f64() - it.origin_y }
+
+/// Escribe en `out` los colores del bloque `[x0, x1) × [y0, y1)`, fila a fila.
+pub fn Instance.render_block(
+    it: Instance, a: mem.Arena, block: Block, mut out: [u8], mut kinds: Kinds, x0: i32, y0: i32, x1: i32, y1: i32,
+) needs { mem.Mem } {
+    let frame = it.common(x0, y0, (x1 - x0).to_f64(), (y1 - y0).to_f64())
+    for y in y0..y1 {
+        it.row(a, frame, block, mut out, mut kinds, y, x0.to_i64(), x1.to_i64())
+    }
+}
+
+/// El nivel más hondo cuya celda hija contiene entero el rectángulo de `w × h` píxeles con esquina en `(x, y)`: con mucho
+/// aumento se bajan así decenas de niveles una sola vez.
+priv fn Instance.common(it: Instance, x: i32, y: i32, w: f64, h: f64) -> Frame {
+    let frame = it.root
+    loop {
+        let cell = it.model.cells[frame.cell.to_u64()]
+        let .Some(found) = it.uniform(cell, frame, it.corner_x(x.to_i64()), it.corner_y(y), w, h) else { return frame }
+        let .Child(index) = found.slot else { return frame }
+        if !(frame.area <= STOP_AREA * cell.area) { return frame }
+        frame = frame.descend(cell.children[index.to_u64()], found.off_x, found.off_y)
+    }
+}
+
+/// Píxeles `[x0, x1)` de la fila `y`, todos dentro de la celda de `frame`. Mientras la huella siga en las mismas casillas
+/// se avanza de golpe; solo los píxeles a caballo de casillas distintas se cubren uno a uno.
+priv fn Instance.row(
+    it: Instance, a: mem.Arena, frame: Frame, block: Block, mut out: [u8], mut kinds: Kinds, y: i32, x0: i64, x1: i64,
+) needs { mem.Mem } {
+    let cell = it.model.cells[frame.cell.to_u64()]
+    if frame.area > STOP_AREA * cell.area {
+        fill_row(block, mut out, y, x0, x1, bytes_of(cell.mean))
+        return
+    }
+    let x = x0
+    while x < x1 {
+        let ux = it.corner_x(x)
+        let uy = it.corner_y(y)
+        let .Some(found) = it.uniform(cell, frame, ux, uy, 1.0, 1.0) else {
+            let color = it.straddling(a, frame, mut kinds, ux, uy)
+            fill_row(block, mut out, y, x, x + 1, to_bytes(color))
+            x += 1
+            continue
+        }
+        let end = std.num.min(x1, x + found.run(frame))
+        match found.slot {
+            .Solid(color) => fill_row(block, mut out, y, x, end, bytes_of(color))
+            .Child(index) => {
+                let child = frame.descend(cell.children[index.to_u64()], found.off_x, found.off_y)
+                it.row(a, child, block, mut out, mut kinds, y, x, end)
+            }
+        }
+        x = end
+    }
+}
+
+/// Cómo se cubre un píxel a caballo de casillas en la celda de `frame`: solo depende de la celda y de la huella.
+priv fn Instance.kind(it: Instance, a: mem.Arena, frame: Frame, mut kinds: Kinds) -> Kind needs { mem.Mem } {
+    let cell = it.model.cells[frame.cell.to_u64()]
+    let footprint: [f64; 4] = [frame.a, frame.b, frame.c, frame.d]
+    if !affordable(cell, footprint) { return .Mean }
+    // Una huella muy estrecha la emborrona la rejilla.
+    let from = if it.periodic { MIN_WIDTH_PERIODIC } else { MIN_WIDTH }
+    if width_squared(cell, footprint) < from * from { return .Exact }
+    let key = TableKey.of(frame.cell, cell, footprint)
+    if it.model.table(a, key, cell) is .Some(slot) { return .Shared(slot) }
+    kinds.own.push(OwnTable.new(key, cell))
+    .Own((kinds.own.len() - 1).to_u32())
+}
+
+priv fn Instance.kind_of(it: Instance, a: mem.Arena, frame: Frame, mut kinds: Kinds) -> Kind needs { mem.Mem } {
+    let bits: [u64; 4] = [frame.a.to_bits(), frame.b.to_bits(), frame.c.to_bits(), frame.d.to_bits()]
+    if kinds.last < kinds.seen.len() && same_bits(kinds.seen[kinds.last], frame.cell, bits) { return kinds.seen[kinds.last].kind }
+    for i in 0..kinds.seen.len() {
+        if same_bits(kinds.seen[i], frame.cell, bits) {
+            kinds.last = i
+            return kinds.seen[i].kind
+        }
+    }
+    if kinds.seen.len() >= BLOCK_TABLES {
+        kinds.seen.truncate(0)
+        kinds.own.truncate(0)
+    }
+    let kind = it.kind(a, frame, mut kinds)
+    kinds.seen.push(Seen { cell: frame.cell, bits, kind })
+    kinds.last = kinds.seen.len() - 1
+    kind
+}
+
+/// Casilla única que contiene la huella del rectángulo de `w × h` píxeles con esquina en `(ux, uy)`.
+@inline(always)
+priv fn Instance.uniform(it: Instance, cell: Cell, frame: Frame, ux: f64, uy: f64, w: f64, h: f64) -> Option<Found> {
+    let margin = HULL_MARGIN * geom.min(geom.min(w, h), 1.0)
+    let inner_w = w - 2.0 * margin
+    let inner_h = h - 2.0 * margin
+    let bx = frame.px(ux + margin, uy + margin)
+    let by = frame.py(ux + margin, uy + margin)
+    // Las cuatro esquinas de la huella; basta su caja y la baldosa de sus extremos, porque la baldosa crece con la
+    // coordenada.
+    let e = frame.a * inner_w
+    let f = frame.c * inner_h
+    let min_x = bx + geom.min(e, 0.0) + geom.min(f, 0.0)
+    let max_x = bx + geom.max(e, 0.0) + geom.max(f, 0.0)
+    let g = frame.b * inner_w
+    let h2 = frame.d * inner_h
+    let min_y = by + geom.min(g, 0.0) + geom.min(h2, 0.0)
+    let max_y = by + geom.max(g, 0.0) + geom.max(h2, 0.0)
+    let tx = tile_of(min_x, cell.bbox.x0(), cell.inv_step_x)
+    let ty = tile_of(min_y, cell.bbox.y0(), cell.inv_step_y)
+    if tx != tile_of(max_x, cell.bbox.x0(), cell.inv_step_x) || ty != tile_of(max_y, cell.bbox.y0(), cell.inv_step_y) { return .None }
+    let off_x = tx * cell.step_x
+    let off_y = ty * cell.step_y
+    let lx = min_x - off_x
+    let ly = min_y - off_y
+    let hx = max_x - off_x
+    let hy = max_y - off_y
+    let nx = cell.xs.len() - 1
+    let ix0 = cell.axis_x.index(lx)
+    let ix1 = cell.axis_x.index(hx)
+    let iy0 = cell.axis_y.index(ly)
+    let iy1 = cell.axis_y.index(hy)
+    let slot = cell.slots[iy0 * nx + ix0]
+    for iy in iy0..iy1 + 1 {
+        for ix in ix0..ix1 + 1 {
+            if !cell.slots[iy * nx + ix].same(slot) { return .None }
+        }
+    }
+    .Some(Found {
+        slot, off_x, off_y, min_x: lx, min_y: ly, max_x: hx, max_y: hy
+        low_x: cell.xs[ix0], low_y: cell.ys[iy0], high_x: cell.xs[ix1 + 1], high_y: cell.ys[iy1 + 1]
+    })
+}
+
+/// Color de un píxel a caballo de varias casillas de la celda de `frame`.
+priv fn Instance.straddling(it: Instance, a: mem.Arena, frame: Frame, mut kinds: Kinds, ux: f64, uy: f64) -> [f64; 3] needs { mem.Mem } {
+    let cell = it.model.cells[frame.cell.to_u64()]
+    let cx = frame.px(ux + 0.5, uy + 0.5)
+    let cy = frame.py(ux + 0.5, uy + 0.5)
+    match it.kind_of(a, frame, mut kinds) {
+        .Mean => widen3(cell.mean)
+        .Shared(slot) => widen3(it.shared_color(a, it.model.shared_table(slot), cell, frame.cell, cx, cy))
+        .Own(at) => widen3(it.own_color(a, mut kinds.own, at.to_u64(), cell, frame.cell, cx, cy))
+        .Exact => it.integrate(a, frame.cell, frame.area, cx, cy, [frame.a, frame.b, frame.c, frame.d])
+    }
+}
+
+/// Media de la celda `index` sobre el paralelogramo de lados `(a, b)` y `(c, d)` centrado en `(x, y)`.
+priv fn Instance.integrate(it: Instance, a: mem.Arena, index: u32, area: f64, x: f64, y: f64, footprint: [f64; 4]) -> [f64; 3] needs { mem.Mem } {
+    let cell = it.model.cells[index.to_u64()]
+    if !walkable(cell, x, y, footprint[2], footprint[3]) { return widen3(cell.mean) }
+    let polygon = Polygon.parallelogram(x, y, footprint)
+    let work = PIXEL_WORK
+    area_mean(a, it.model.cells, index, area, polygon, mut work)
+}
+
+/// Color del nodo `(ix, iy)` de una tabla de huella `f`, sin empaquetar.
+priv fn Instance.node_color(
+    it: Instance, a: mem.Arena, cell: Cell, index: u32, grid: u64, f: [f64; 4], ix: u64, iy: u64,
+) -> u64 needs { mem.Mem } {
+    let x = cell.bbox.x0() + ix.to_f64() * cell.step_x / grid.to_f64()
+    let y = cell.bbox.y0() + iy.to_f64() * cell.step_y / grid.to_f64()
+    pack(it.integrate(a, index, (f[0] * f[3] - f[1] * f[2]).abs(), x, y, f))
+}
+
+/// Nodo de una tabla compartida. Dos hilos que lo calculen a la vez guardan el mismo valor, así que basta el orden
+/// relajado.
+@inline(always)
+priv fn Instance.shared_node(it: Instance, a: mem.Arena, t: SharedTable, cell: Cell, index: u32, ix: u64, iy: u64) -> u64 needs { mem.Mem } {
+    let at = iy * t.grid + ix
+    let packed = t.nodes[at].load(.Relaxed)
+    if packed & READY != 0 { return packed }
+    let made = it.node_color(a, cell, index, t.grid, t.footprint, ix, iy)
+    t.nodes[at].store(made, .Relaxed)
+    made
+}
+
+/// Valor de la tabla compartida en `(px, py)`.
+priv fn Instance.shared_color(it: Instance, a: mem.Arena, t: SharedTable, cell: Cell, index: u32, px: f64, py: f64) -> [f32; 3] needs { mem.Mem } {
+    let x = node_of(px, cell.bbox.x0(), cell.inv_step_x, t.grid)
+    let y = node_of(py, cell.bbox.y0(), cell.inv_step_y, t.grid)
+    let jx = (x.node + 1) % t.grid
+    let jy = (y.node + 1) % t.grid
+    let p = it.shared_node(a, t, cell, index, x.node, y.node)
+    let q = it.shared_node(a, t, cell, index, jx, y.node)
+    let r = it.shared_node(a, t, cell, index, x.node, jy)
+    let s = it.shared_node(a, t, cell, index, jx, jy)
+    blend_nodes(p, q, r, s, x.part, y.part)
+}
+
+@inline(always)
+priv fn Instance.own_node(it: Instance, a: mem.Arena, mut own: Vec<OwnTable>, table: u64, cell: Cell, index: u32, ix: u64, iy: u64) -> u64 needs { mem.Mem } {
+    let at = iy * own[table].grid + ix
+    let packed = own[table].nodes[at]
+    if packed & READY != 0 { return packed }
+    let made = it.node_color(a, cell, index, own[table].grid, own[table].footprint, ix, iy)
+    own[table].nodes[at] = made
+    made
+}
+
+priv fn Instance.own_color(
+    it: Instance, a: mem.Arena, mut own: Vec<OwnTable>, table: u64, cell: Cell, index: u32, px: f64, py: f64,
+) -> [f32; 3] needs { mem.Mem } {
+    let grid = own[table].grid
+    let x = node_of(px, cell.bbox.x0(), cell.inv_step_x, grid)
+    let y = node_of(py, cell.bbox.y0(), cell.inv_step_y, grid)
+    let jx = (x.node + 1) % grid
+    let jy = (y.node + 1) % grid
+    let p = it.own_node(a, mut own, table, cell, index, x.node, y.node)
+    let q = it.own_node(a, mut own, table, cell, index, jx, y.node)
+    let r = it.own_node(a, mut own, table, cell, index, x.node, jy)
+    let s = it.own_node(a, mut own, table, cell, index, jx, jy)
+    blend_nodes(p, q, r, s, x.part, y.part)
+}
+
+/// Color del píxel `(x, y)`, como lo daría `render_block`. Solo para pruebas.
+pub fn Instance.pixel(it: Instance, a: mem.Arena, x: i32, y: i32) -> [u8; 3] needs { mem.Mem } {
+    let kinds = Kinds.new()
+    let ux = it.corner_x(x.to_i64())
+    let uy = it.corner_y(y)
+    let frame = it.root
+    loop {
+        let cell = it.model.cells[frame.cell.to_u64()]
+        if frame.area > STOP_AREA * cell.area { return bytes_of(cell.mean) }
+        let .Some(found) = it.uniform(cell, frame, ux, uy, 1.0, 1.0) else {
+            return to_bytes(it.straddling(a, frame, mut kinds, ux, uy))
+        }
+        match found.slot {
+            .Solid(color) => return bytes_of(color)
+            .Child(index) => frame = frame.descend(cell.children[index.to_u64()], found.off_x, found.off_y)
+        }
+    }
+}
+
+/// Baldosa que contiene `point`.
+@inline(always) priv fn tile_of(point: f64, lo: f64, inv_step: f64) -> f64 { ((point - lo) * inv_step).floor() }

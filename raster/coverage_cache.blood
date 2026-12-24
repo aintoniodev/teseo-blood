@@ -1,0 +1,226 @@
+/// Cobertura de rellenos que se repiten de una página a otra (membretes, cenefas, marcos, filetes de una plantilla).
+///
+/// La cobertura de un relleno solo depende del trazado, de su matriz, de la región y de la regla: con los cuatro
+/// iguales, los tramos son los mismos y no hace falta aplanar ni rasterizar. La clave se compara entera, así que un
+/// acierto no cambia ni un byte del dibujo. Solo se guarda a la segunda vez que aparece una figura: lo que no se repite
+/// paga una huella y nada más.
+///
+/// En Rust es un almacén único del proceso tras un cerrojo que no se espera. Aquí es un valor del llamador (uno por
+/// trabajador, o uno solo tras su propio cerrojo): cambia cuántas veces se acierta, nunca lo que sale. Lo guardado va
+/// en vectores planos, con el mismo tope de bytes, y se vacía todo al pasarlo.
+namespace raster
+
+/// Con menos puntos, rasterizar cuesta poco más que buscar.
+priv const MIN_POINTS: u64 = 16
+/// Con más puntos, la copia de la clave no compensa.
+priv const MAX_POINTS: u64 = 8192
+/// Bytes como mucho entre claves y coberturas; al pasarlos se vacía todo.
+priv const MAX_BYTES: u64 = 8388608
+/// Huellas vistas una vez como mucho; al pasarlas se olvidan.
+priv const MAX_SEEN: u64 = 65536
+/// `size_of::<Entry>()` en Rust: cuenta para el tope igual que allí.
+priv const ENTRY_HEADER: u64 = 168
+
+/// Lo que decide la cobertura, además del trazado.
+@derive(Copy) priv struct Placement {
+    matrix: [u64; 6]
+    area: [i32; 4]
+    even_odd: bool
+}
+
+@derive(Copy) priv struct CacheEntry {
+    at: Placement
+    verbs_from: u64
+    verbs_to: u64
+    points_from: u64
+    points_to: u64
+    spans_from: u64
+    spans_to: u64
+    alphas_from: u64
+    alphas_to: u64
+}
+
+/// Los bits de un punto.
+@derive(Copy) priv struct PointBits { x: u64, y: u64 }
+
+/// Coberturas de rellenos ya rasterizados.
+pub struct CoverageCache {
+    /// Se mezcla con la huella antes de entrar en las tablas: un valor que el archivo no conozca evita que fabrique
+    /// colisiones en ellas. No cambia qué aciertos hay.
+    priv salt: u64
+    priv held: std.Map<u64, u64>
+    priv seen: std.Set<u64>
+    priv entries: Vec<CacheEntry>
+    priv verbs: Vec<u8>
+    priv points: Vec<PointBits>
+    priv spans: Vec<Span>
+    priv alphas: Vec<u16>
+    priv bytes: u64
+}
+
+/// Qué hay de una figura.
+@derive(Copy, Eq, Show) pub enum Cached {
+    /// Estaba guardada: su cobertura ya está en `out`.
+    Hit
+    /// No se guarda: hay que rasterizarla.
+    Draw
+    /// Ya se había visto: hay que rasterizarla y pasar la clave a `keep`.
+    Keep(u64)
+}
+
+pub fn CoverageCache.new(salt: u64) -> CoverageCache {
+    CoverageCache {
+        salt
+        held: std.Map.new()
+        seen: std.Set.new()
+        entries: Vec.new()
+        verbs: Vec.new()
+        points: Vec.new()
+        spans: Vec.new()
+        alphas: Vec.new()
+        bytes: 0
+    }
+}
+
+/// Bytes contados entre claves y coberturas.
+pub fn CoverageCache.bytes(c: CoverageCache) -> u64 { c.bytes }
+/// Figuras guardadas.
+pub fn CoverageCache.len(c: CoverageCache) -> u64 { c.held.len() }
+
+fn placement(m: geom.Matrix, even_odd: bool, clip: Region) -> Placement {
+    Placement {
+        matrix: [m.a.to_bits(), m.b.to_bits(), m.c.to_bits(), m.d.to_bits(), m.e.to_bits(), m.f.to_bits()]
+        area: [clip.x0, clip.y0, clip.x1, clip.y1]
+        even_odd
+    }
+}
+
+priv fn same_placement(a: Placement, b: Placement) -> bool {
+    for i in 0..6u64 {
+        if a.matrix[i] != b.matrix[i] { return false }
+    }
+    for i in 0..4u64 {
+        if a.area[i] != b.area[i] { return false }
+    }
+    a.even_odd == b.even_odd
+}
+
+@inline(always) @overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (((h << 5) | (h >> 59)) ^ v) * 0x517c_c1b7_2722_0a95
+}
+
+/// Huella de la clave: mezcla multiplicativa palabra a palabra.
+@overflow(wrap)
+fn fingerprint(at: Placement, path: scene.PathRef) -> u64 {
+    let h: u64 = if at.even_odd { 1 } else { 0 }
+    for i in 0..6u64 { h = mix(h, at.matrix[i]) }
+    for i in 0..4u64 { h = mix(h, at.area[i].to_i64().to_u64()) }
+    for v in path.verbs { h = mix(h, v.to_u64()) }
+    for p in path.points { h = mix(mix(h, p.x.to_bits()), p.y.to_bits()) }
+    h
+}
+
+/// La finalización de splitmix64 (biyectiva): la clave de las tablas.
+@overflow(wrap)
+priv fn scramble(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let w = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    w ^ (w >> 31)
+}
+
+priv fn entry_bytes(verbs: u64, points: u64, spans: u64, alphas: u64) -> u64 {
+    ENTRY_HEADER + verbs + points * 16 + spans * 16 + alphas * 2
+}
+
+fn CoverageCache.matches(c: CoverageCache, e: CacheEntry, at: Placement, path: scene.PathRef) -> bool {
+    if !same_placement(e.at, at) { return false }
+    if e.verbs_to - e.verbs_from != path.verbs.len() || e.points_to - e.points_from != path.points.len() { return false }
+    let verbs = c.verbs.view_of()
+    for i in 0..path.verbs.len() {
+        if verbs[e.verbs_from + i] != path.verbs[i] { return false }
+    }
+    let points = c.points.view_of()
+    for i in 0..path.points.len() {
+        let a = points[e.points_from + i]
+        if a.x != path.points[i].x.to_bits() || a.y != path.points[i].y.to_bits() { return false }
+    }
+    true
+}
+
+/// Deja en `out` la cobertura guardada de `path` con la matriz `m` en `clip`, o dice si hay que rasterizarla y si
+/// además hay que devolverla con `keep`.
+pub fn CoverageCache.lookup(mut c: CoverageCache, path: scene.PathRef, m: geom.Matrix, even_odd: bool, clip: Region, mut out: Coverage) -> Cached {
+    let count = path.points.len()
+    if count < MIN_POINTS || count > MAX_POINTS { return .Draw }
+    let at = placement(m, even_odd, clip)
+    let key = fingerprint(at, path)
+    let slot = scramble(key ^ c.salt)
+    if c.held.lookup(slot) is .Some(index) {
+        let e = c.entries[index]
+        // Otra figura con la misma huella: se dibuja y se queda la primera.
+        if !c.matches(e, at, path) { return .Draw }
+        out.clear()
+        let spans = c.spans.view_of()
+        for i in e.spans_from..e.spans_to { out.spans.push(spans[i]) }
+        let alphas = c.alphas.view_of()
+        for i in e.alphas_from..e.alphas_to { out.alphas.push(alphas[i]) }
+        return .Hit
+    }
+    if c.seen.len() >= MAX_SEEN { c.seen.clear() }
+    if c.seen.insert(slot) { .Draw } else { .Keep(key) }
+}
+
+/// Guarda la cobertura recién rasterizada de una figura por la que `lookup` respondió `.Keep(key)`.
+pub fn CoverageCache.keep(mut c: CoverageCache, key: u64, path: scene.PathRef, m: geom.Matrix, even_odd: bool, clip: Region, out: Coverage) {
+    let spans = out.spans()
+    let alphas = out.alphas()
+    let size = entry_bytes(path.verbs.len(), path.points.len(), spans.len(), alphas.len())
+    if size > MAX_BYTES { return }
+    if c.bytes + size > MAX_BYTES {
+        c.held.clear()
+        c.entries.truncate(0)
+        c.verbs.truncate(0)
+        c.points.truncate(0)
+        c.spans.truncate(0)
+        c.alphas.truncate(0)
+        c.bytes = 0
+    }
+    c.bytes += size
+    let verbs_from = c.verbs.len()
+    let points_from = c.points.len()
+    let spans_from = c.spans.len()
+    let alphas_from = c.alphas.len()
+    for v in path.verbs { c.verbs.push(v) }
+    for p in path.points { c.points.push(PointBits { x: p.x.to_bits(), y: p.y.to_bits() }) }
+    for s in spans { c.spans.push(s) }
+    for a in alphas { c.alphas.push(a) }
+    let index = c.entries.len()
+    c.entries.push(CacheEntry {
+        at: placement(m, even_odd, clip)
+        verbs_from
+        verbs_to: c.verbs.len()
+        points_from
+        points_to: c.points.len()
+        spans_from
+        spans_to: c.spans.len()
+        alphas_from
+        alphas_to: c.alphas.len()
+    })
+    let slot = scramble(key ^ c.salt)
+    if c.held.lookup(slot) is .Some(old) {
+        let e = c.entries[old]
+        c.bytes -= entry_bytes(e.verbs_to - e.verbs_from, e.points_to - e.points_from, e.spans_to - e.spans_from, e.alphas_to - e.alphas_from)
+    }
+    c.held.insert(slot, index)
+}
+
+/// Deja en `out` la cobertura de `path` con la matriz `m` en `clip`, guardada o aplanada y rasterizada con `ras`
+/// (`lines` es memoria de trabajo): lo que hace `BandState::fill_coverage`.
+pub fn CoverageCache.fill(mut c: CoverageCache, path: scene.PathRef, m: geom.Matrix, even_odd: bool, clip: Region, mut out: Coverage, mut ras: Rasterizer, mut lines: Vec<Line>) needs { libm.Libm } {
+    let found = c.lookup(path, m, even_odd, clip, mut out)
+    if found is .Hit { return }
+    flatten(path, m, clip, mut lines)
+    ras.fill_shape(lines.view_of(), even_odd, clip, mut out)
+    if found is .Keep(key) { c.keep(key, path, m, even_odd, clip, out) }
+}

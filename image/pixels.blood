@@ -1,0 +1,585 @@
+/// Imágenes en cualquier espacio de color y profundidad, o comprimidas con DCTDecode: se convierten a RGB de 8 bits al
+/// leerlas. Portado de `src/content/pixels.rs`.
+namespace image
+
+/// Colores distintos que se recuerdan de una imagen.
+priv const CACHE_LIMIT: u64 = 65536
+
+/// Indica si el último filtro de la imagen es DCTDecode.
+pub fn is_dct(c: Ctx, dict: syntax.Dict) -> bool needs { Io } fails { error.Error } {
+    last_filter_is(c, dict, b"DCTDecode")?
+}
+
+/// Indica si el último filtro de la imagen es `name`.
+pub fn last_filter_is(c: Ctx, dict: syntax.Dict, name: [u8]) -> bool needs { Io } fails { error.Error } {
+    let .Some(filter) = values.get_optional(c.d, c.a, dict, b"Filter")? else { return false }
+    let last: syntax.Obj = match filter {
+        .Array(items) => {
+            if items.len() == 0 { return false }
+            c.d.deref(c.a, items[items.len() - 1].clone())?
+        }
+        _ => filter
+    }
+    let .Name(found) = last else { return false }
+    filters.full_name(found) == name
+}
+
+/// Lee una imagen de `size` a RGB; con `target`, reducida a ese tamaño mientras se lee, pesando el color por
+/// `weights` si tiene máscara. Los pesos siguen siendo de quien los pasa.
+pub fn decode_image(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64, target: Option<(u32, u32)>, weights: Option<Weights>) -> scene.ImageData from {} needs { Io } fails { error.Error } {
+    let rgb = read_plane(c, dict, input, size, bits, 3, target, weights)?
+    .Rgb(c.store.keep(move rgb))
+}
+
+/// Como `decode_image`, quedándose con las `channels` primeras componentes de cada píxel RGB: con una, el plano de alfa
+/// de una `/SMask`.
+pub fn decode_plane(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64, target: Option<(u32, u32)>, channels: u64) -> Vec<u8> needs { Io } fails { error.Error } {
+    read_plane(c, dict, input, size, bits, channels, target, .None)?
+}
+
+priv fn read_plane(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64, channels: u64, target: Option<(u32, u32)>, weights: Option<Weights>) -> Vec<u8> needs { Io } fails { error.Error } {
+    let sink = PlaneSink.plane(size.0.to_u64() * size.1.to_u64() * channels)
+    if target is .Some(reduced) {
+        sink = PlaneSink.reduced(size, reduced, channels)
+        sink.reducer.weighted(weights)
+    }
+    let streamed = target is .Some(_)
+    let done = plane_rows(c, dict, input, size, bits, streamed, channels, move sink)?
+    done.finish()
+}
+
+// Adónde van las filas.
+
+/// El destino de las filas de una imagen: un plano entero, uno reducido o los pesos de una máscara.
+pub struct PlaneSink {
+    priv kind: u8
+    priv data: Vec<u8>
+    priv reducer: AreaReducer
+    priv weights: WeightsBuilder
+    priv expected: u64
+}
+
+priv const SINK_PLANE: u8 = 0
+priv const SINK_REDUCED: u8 = 1
+priv const SINK_WEIGHTS: u8 = 2
+
+/// Un plano entero de `expected` bytes.
+pub fn PlaneSink.plane(expected: u64) -> PlaneSink {
+    PlaneSink { kind: SINK_PLANE, data: [], reducer: AreaReducer.none(), weights: WeightsBuilder.none(), expected }
+}
+
+pub fn PlaneSink.reduced(size: (u32, u32), target: (u32, u32), channels: u64) -> PlaneSink {
+    PlaneSink { kind: SINK_REDUCED, data: [], reducer: AreaReducer.new(size, target, channels), weights: WeightsBuilder.none(), expected: 0 }
+}
+
+pub fn PlaneSink.weighing(move builder: WeightsBuilder) -> PlaneSink {
+    PlaneSink { kind: SINK_WEIGHTS, data: [], reducer: AreaReducer.none(), weights: move builder, expected: 0 }
+}
+
+pub fn PlaneSink.push(mut s: PlaneSink, line: [u8]) needs { std.Unsafe } {
+    if s.kind == SINK_REDUCED {
+        s.reducer.push(line)
+    } else if s.kind == SINK_PLANE {
+        // Se reserva con la primera fila: las muestras ya se han comprobado.
+        if s.data.len() == 0 { s.data.reserve(s.expected) }
+        s.data.push_bytes(line)
+    } else {
+        s.weights.push(line)
+    }
+}
+
+/// El plano, entero o reducido.
+pub fn PlaneSink.finish(mut s: PlaneSink) -> Vec<u8> {
+    if s.kind == SINK_REDUCED { return s.reducer.take() }
+    std.mem.replace(mut s.data, [])
+}
+
+/// Los pesos, con una referencia para quien los pide.
+pub fn PlaneSink.weights(s: PlaneSink, store: Store) -> Weights from {} needs { Io } {
+    s.weights.finish(store)
+}
+
+/// Las filas de muestras de una imagen y qué se hace con ellas: convertirlas a color o compararlas con una clave.
+pub struct Rows {
+    priv keyed: bool
+    priv converter: Converter
+    /// Los rangos de la clave de color.
+    priv bounds: Vec<i64>
+    priv components: u64
+    priv channels: u64
+    priv line: Vec<u8>
+    priv samples: Vec<u16>
+    pub sink: PlaneSink
+}
+
+/// El alfa de una clave de color: 0 donde todas las componentes caen en su rango.
+pub fn Rows.keying(move bounds: Vec<i64>, components: u64, move sink: PlaneSink) -> Rows {
+    Rows { keyed: true, converter: Converter.none(), bounds: move bounds, components, channels: 1, line: [], samples: [], sink: move sink }
+}
+
+/// 0 donde todas las componentes del píxel caen en su rango.
+priv fn outside_range(mut line: [u8], samples: [u16], bounds: [i64]) {
+    let components = bounds.len() / 2
+    for x in 0..line.len() {
+        let inside = true
+        for k in 0..components {
+            let v = samples[x * components + k].to_i64()
+            if v < bounds[2 * k] || v > bounds[2 * k + 1] { inside = false; break }
+        }
+        line[x] = if inside { 0 } else { 255 }
+    }
+}
+
+/// Se queda con los `channels` primeros de cada píxel RGB.
+priv fn keep_channels(mut line: [u8], pixels: u64, channels: u64) {
+    // Con una sola, que es el caso de las `/SMask`, sin bucle de dentro.
+    if channels == 1 {
+        for i in 0..pixels { line[i] = line[i * 3] }
+        return
+    }
+    for i in 0..pixels {
+        for k in 0..channels { line[i * channels + k] = line[i * 3 + k] }
+    }
+}
+
+/// Una fila empaquetada de `count` muestras de `bits` bits. El búfer se reserva con la primera: un ancho descomunal
+/// con los datos rotos no cuesta memoria.
+pub fn Rows.packed(mut r: Rows, packed: [u8], count: u64, bits: u64) needs { libm.Libm, std.Unsafe, mem.Mem } fails { error.Error } {
+    let samples = std.mem.replace(mut r.samples, [])
+    if samples.len() != count {
+        samples.reserve(count)
+        while samples.len() < count { samples.push(0u16) }
+    }
+    unpack(packed, bits, mut samples.slice_mut(0, count))
+    r.row(samples.view_of())?
+    r.samples = move samples
+}
+
+pub fn Rows.row(mut r: Rows, samples: [u16]) needs { libm.Libm, std.Unsafe, mem.Mem } fails { error.Error } {
+    if r.keyed {
+        let components = r.components
+        let pixels = samples.len() / components
+        let line = std.mem.replace(mut r.line, [])
+        if line.len() != pixels { line.resize_u8(pixels, 0u8) }
+        outside_range(mut line.slice_mut(0, pixels), samples, r.bounds[0..components * 2])
+        r.sink.push(line.view_of())
+        r.line = move line
+        return
+    }
+    let length = r.converter.bytes_for(samples.len())
+    let line = std.mem.replace(mut r.line, [])
+    if line.len() < length { line.resize_u8(length, 0u8) }
+    r.converter.write(samples, mut line.slice_mut(0, length))?
+    if r.channels < 3 {
+        let pixels = length / 3
+        keep_channels(mut line.slice_mut(0, length), pixels, r.channels)
+        length = pixels * r.channels
+    }
+    r.sink.push(line[0..length])
+    r.line = move line
+}
+
+/// Las filas de la imagen ya convertidas, hacia `sink`; con `streamed`, sin guardar entero lo que se pueda leer por
+/// filas.
+pub fn plane_rows(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64, streamed: bool, channels: u64, move sink: PlaneSink) -> PlaneSink needs { Io } fails { error.Error } {
+    let width = size.0
+    let height = size.1
+    let pixels = width.to_u64() * height.to_u64()
+    let most = if streamed { MOST_SOURCE_PIXELS } else { jpeg.MAX_PIXELS }
+    if pixels > most { fail .Invalid("imagen demasiado grande") }
+    // El objeto va sin nombre: con un `let`, el espacio queda prestado de él. Y se usa en otra función, como parámetro.
+    converted_rows(c, dict, input, size, bits, streamed, channels, move sink, color.Space.parse(c.d, c.a, values.required(c.d, c.a, dict, b"ColorSpace", "Image /ColorSpace")?)?)?
+}
+
+priv fn converted_rows(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64, streamed: bool, channels: u64, move sink: PlaneSink, space: color.Space) -> PlaneSink needs { Io } fails { error.Error } {
+    let width = size.0
+    let height = size.1
+    let depth: u64 = if is_dct(c, dict)? { 8 } else { checked_bits(bits)? }
+    let converter = Converter.new(c, dict, space, depth.to_u32())?
+    let components = converter.count
+    // Las filas convertidas, quedándose con `channels` componentes por píxel.
+    let rows = Rows { keyed: false, converter: move converter, bounds: [], components, channels, line: [], samples: [], sink: move sink }
+    if streamed {
+        reduced_rows(c, dict, input, components, width.to_u64(), height.to_u64(), depth, mut rows)?
+    } else {
+        sample_rows(c, dict, input, components, width.to_u64(), height.to_u64(), depth, mut rows)?
+    }
+    std.mem.replace(mut rows.sink, PlaneSink.plane(0))
+}
+
+/// `filters.for_each_row` con la cadena y los bytes como parámetros: con ellos en un `let`, el préstamo no cierra.
+priv fn stream_rows(chain: [filters.Filter], raw: [u8], row_bytes: u64, height: u64, per_row: u64, bits: u64, mut rows: Rows) -> bool needs { libm.Libm, std.Unsafe, mem.Mem } fails { error.Error } {
+    filters.for_each_row(chain, raw, row_bytes, height, { packed => rows.packed(packed, per_row, bits)? })?
+}
+
+/// Como `sample_rows`, sin guardar entero lo que se pueda leer por filas: un Flate con o sin predictor. Lo demás se
+/// decodifica como siempre.
+pub fn reduced_rows(c: Ctx, dict: syntax.Dict, input: Input, components: u64, width: u64, height: u64, bits: u64, mut rows: Rows) needs { Io } fails { error.Error } {
+    if !is_dct(c, dict)? {
+        let per_row = width * components
+        let doc: document.Document = c.d
+        let arena: mem.Arena = c.a
+        let chain = filters.parse(arena, dict, { obj => doc.deref(arena, obj)? })?
+        let raw = input.raw(c)?
+        let row_bytes = (per_row * bits + 7) / 8
+        let streamed = stream_rows(chain, raw, row_bytes, height, per_row, bits, mut rows)?
+        if streamed { return }
+    }
+    sample_rows(c, dict, input, components, width, height, bits, mut rows)?
+}
+
+pub fn checked_bits(bits: i64) -> u64 fails { error.Error } {
+    if bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 16 { return bits.to_u64() }
+    fail .Invalid("BitsPerComponent $bits")
+}
+
+/// Entrega, fila a fila, las muestras enteras de la imagen, aún sin `/Decode`. `bits` ya está comprobado; con DCT son
+/// siempre 8.
+pub fn sample_rows(c: Ctx, dict: syntax.Dict, input: Input, components: u64, width: u64, height: u64, bits: u64, mut rows: Rows) needs { Io } fails { error.Error } {
+    if is_dct(c, dict)? {
+        jpeg_rows(c, dict, input, components, width, height, mut rows)?
+        return
+    }
+    let per_row = width * components
+    let row_bytes = (per_row * bits + 7) / 8
+    let data = packed_samples(c, dict, input, row_bytes, height)?
+    let samples: Vec<u16> = Vec.filled(per_row, 0u16)
+    for y in 0..height {
+        let at = y * row_bytes
+        unpack(data[at..at + row_bytes], bits, mut samples.slice_mut(0, per_row))
+        rows.row(samples.view_of())?
+    }
+}
+
+/// Las muestras ya sin filtros, todas las que pide la imagen.
+priv fn packed_samples(c: Ctx, dict: syntax.Dict, input: Input, row_bytes: u64, height: u64) -> Vec<u8> needs { Io } fails { error.Error } {
+    let expected: u64 = 0
+    try {
+        expected = row_bytes.checked_mul(height)?
+    } catch { std.Overflow { .. } => fail .Invalid("imagen demasiado grande") }
+    let data = input.samples(c, dict, expected)?
+    if data.len() < expected { fail .Invalid("imagen truncada") }
+    data
+}
+
+@overflow(wrap)
+priv fn unpack(row: [u8], bits: u64, mut samples: [u16]) {
+    let n = samples.len()
+    if bits == 8 {
+        let count = std.num.min(n, row.len())
+        let from = row[0..count]
+        for i in 0..count { samples[i] = from[i].to_u16() }
+    } else if bits == 16 {
+        let count = std.num.min(n, row.len() / 2)
+        let from = row[0..count * 2]
+        for i in 0..count { samples[i] = (from[2 * i].to_u16() << 8) | from[2 * i + 1].to_u16() }
+    } else {
+        let mask = (1u8 << bits.to_u8()) - 1
+        for i in 0..n {
+            let shift = 8 - bits - (i * bits) % 8
+            samples[i] = ((row[i * bits / 8] >> shift.to_u8()) & mask).to_u16()
+        }
+    }
+}
+
+priv fn jpeg_rows(c: Ctx, dict: syntax.Dict, input: Input, components: u64, width: u64, height: u64, mut rows: Rows) needs { Io } fails { error.Error } {
+    let coded = coded_data(c, dict, input)?
+    let decoder = jpeg.Decoder.new(coded.data())?
+    if decoder.width() != width || decoder.height() != height { fail .Invalid("el JPEG no mide lo que dice la imagen") }
+    if decoder.components() != components { fail .Invalid("el JPEG no tiene las componentes de su ColorSpace") }
+    let per_row = width * components
+    let samples: Vec<u16> = Vec.filled(per_row, 0u16)
+    let failure: Option<error.Error> = .None
+    let transform = coded.transform
+    decoder.decode(transform, { _, decoded =>
+        unpack(decoded, 8, mut samples.slice_mut(0, per_row))
+        if failure is .None {
+            try { rows.row(samples.view_of())? } catch { e => failure = .Some(e) }
+        }
+    })?
+    if failure is .Some(e) { fail e }
+}
+
+/// Los datos de un filtro de imagen: un trozo del archivo o lo que dan los filtros de delante.
+pub struct Coded {
+    priv raw: [u8]
+    priv owned: Vec<u8>
+    priv prefixed: bool
+    /// `/ColorTransform`.
+    pub transform: Option<bool>
+}
+
+pub fn Coded.data(c: Coded) -> [u8] { if c.prefixed { c.owned.view_of() } else { c.raw } }
+
+/// Aplica los filtros anteriores al de imagen (DCT o JPX) y devuelve sus datos y `/ColorTransform`.
+pub fn coded_data(c: Ctx, dict: syntax.Dict, input: Input) -> Coded from { input } needs { Io } fails { error.Error } {
+    let filter = values.get_optional(c.d, c.a, dict, b"Filter")?
+    let prefix: [syntax.Obj] = []
+    if filter is .Some(found) {
+        if found is .Array(items) {
+            if items.len() > 1 { prefix = c.a.dup(items[0..items.len() - 1]) }
+        }
+    }
+    let parameters = values.get_optional(c.d, c.a, dict, b"DecodeParms")?
+    let own: Option<syntax.Obj> = .None
+    let previous: syntax.Obj = .Null
+    if parameters is .Some(found) {
+        if found is .Array(items) {
+            if prefix.len() < items.len() { own = .Some(c.d.deref(c.a, items[prefix.len()].clone())?) }
+            previous = .Array(c.a.dup(items[0..std.num.min(prefix.len(), items.len())]))
+        } else {
+            own = .Some(found)
+        }
+    }
+    let transform: Option<bool> = .None
+    if own is .Some(found) {
+        if found is .Dict(parms) {
+            if values.get_optional(c.d, c.a, parms, b"ColorTransform")? is .Some(v) {
+                if v.as_f64() is .Some(number) { transform = .Some(number != 0.0) }
+            }
+        }
+    }
+    // Quita a los datos del fichero los filtros de delante del de imagen.
+    let raw = input.raw(c)?
+    if prefix.len() == 0 { return Coded { raw, owned: [], prefixed: false, transform } }
+    let owned = apply_prefix(c, dict, raw, prefix, previous)?
+    Coded { raw, owned: move owned, prefixed: true, transform }
+}
+
+priv fn apply_prefix(c: Ctx, dict: syntax.Dict, raw: [u8], prefix: [syntax.Obj], parameters: syntax.Obj) -> Vec<u8> needs { Io } fails { error.Error } {
+    let entries: Vec<syntax.Entry> = Vec.with_capacity(dict.len() + 2)
+    for e in dict.entries {
+        if e.key != b"Filter" && e.key != b"DecodeParms" { entries.push(e.clone()) }
+    }
+    entries.push(syntax.Entry { key: c.a.dup(b"Filter"), value: .Array(prefix) })
+    entries.push(syntax.Entry { key: c.a.dup(b"DecodeParms"), value: parameters.clone() })
+    let partial = syntax.Dict { entries: c.a.keep(move entries) }
+    let doc: document.Document = c.d
+    let arena: mem.Arena = c.a
+    let chain = filters.parse(arena, partial, { obj => doc.deref(arena, obj)? })?
+    filters.decode(chain, raw, filters.Cap.strict(filters.STREAM_LIMIT))?
+}
+
+// De muestras enteras a RGB pasando por `/Decode` y el espacio de color.
+
+priv const MODE_DIRECT: u8 = 0
+priv const MODE_TABLE: u8 = 1
+priv const MODE_RGB: u8 = 2
+priv const MODE_CMYK: u8 = 3
+priv const MODE_CACHED: u8 = 4
+
+/// Un color ya convertido: `0x01RRGGBB`; 0 es un hueco.
+priv const SEEN: u32 = 0x1000000
+
+/// Las muestras de un píxel, cuatro por palabra.
+@derive(std.Eq, std.Hash, Copy) priv struct CacheKey { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64 }
+
+pub struct Converter {
+    /// El espacio, guardado en la arena: un `Converter` sin trozos puede recibir otros en `mut` sin quedárselos.
+    priv space: Option<mem.Held<color.Space>>
+    pub count: u64
+    priv low: [f64; 32]
+    priv high: [f64; 32]
+    priv max: f64
+    priv mode: u8
+    /// Con un componente, el RGB de cada valor posible ya visto.
+    priv table: Vec<u32>
+    priv cache: std.Map<CacheKey, u32>
+    priv remembered: u64
+}
+
+priv fn Converter.none() -> Converter {
+    Converter { space: .None, count: 1, low: [0.0; 32], high: [1.0; 32], max: 1.0, mode: MODE_DIRECT, table: [], cache: std.Map.new(), remembered: 0 }
+}
+
+priv fn number(c: Ctx, object: syntax.Obj) -> f64 needs { Io } fails { error.Error } {
+    let v = c.d.deref(c.a, object)?.as_f64()
+    let .Some(x) = v else { fail .Invalid("Image /Decode no numérico") }
+    if !x.is_finite() { fail .Invalid("Image /Decode no numérico") }
+    x
+}
+
+pub fn Converter.new(c: Ctx, dict: syntax.Dict, space: color.Space, bits: u32) -> Converter needs { Io } fails { error.Error } {
+    let count = space.components()
+    if count == 0 || count > color.MAX_COMPONENTS { fail .Invalid("componentes de imagen no válidas") }
+    let low: [f64; 32] = [0.0; 32]
+    let high: [f64; 32] = [0.0; 32]
+    let given = values.get_optional(c.d, c.a, dict, b"Decode")?
+    if given is .Some(found) {
+        let .Array(items) = found else { fail .Invalid("Image /Decode no válido") }
+        if items.len() != count * 2 { fail .Invalid("Image /Decode no válido") }
+        for i in 0..count {
+            low[i] = number(c, items[2 * i].clone())?
+            high[i] = number(c, items[2 * i + 1].clone())?
+        }
+    } else {
+        for i in 0..count {
+            let (from, to) = space.default_decode(i, bits)
+            low[i] = from
+            high[i] = to
+        }
+    }
+    let table: Vec<u32> = []
+    if count == 1 { table = Vec.filled(1u64 << bits.to_u64(), 0u32) }
+    let plain = space is .Gray || space is .Rgb
+    let identity = true
+    for i in 0..count { if low[i] != 0.0 || high[i] != 1.0 { identity = false } }
+    let mode = if bits == 8 && plain && identity {
+        MODE_DIRECT
+    } else if count == 1 {
+        MODE_TABLE
+    } else if space is .Rgb {
+        MODE_RGB
+    } else if space is .Cmyk {
+        MODE_CMYK
+    } else {
+        MODE_CACHED
+    }
+    let max = ((1u64 << bits.to_u64()) - 1).to_f64()
+    let held: mem.Held<color.Space> = c.a.hold(c.a.one(space.clone()))
+    Converter { space: .Some(held), count, low, high, max, mode, table: move table, cache: std.Map.new(), remembered: 0 }
+}
+
+/// `(v * 255.0 + 0.5) as u8`.
+@inline
+priv fn byte(v: f32) -> u8 { (v * 255.0f32 + 0.5f32).to_u8() }
+
+/// El canal `i` de una muestra, ya recortado a `[0, 1]`.
+@inline
+priv fn unit(sample: u16, low: f64, high: f64, max: f64) -> f32 {
+    color.clamp(low + sample.to_f64() * (high - low) / max, 0.0, 1.0).to_f32()
+}
+
+/// Los bytes que da una fila de `samples` muestras.
+pub fn Converter.bytes_for(c: Converter, samples: u64) -> u64 {
+    if c.mode == MODE_DIRECT && c.count != 1 { samples } else { samples / c.count * 3 }
+}
+
+/// Deja en `out`, que mide `bytes_for`, el RGB de una fila de muestras.
+pub fn Converter.write(mut c: Converter, samples: [u16], mut out: [u8]) needs { libm.Libm, mem.Mem } fails { error.Error } {
+    let pixels = samples.len() / c.count
+    let single = c.mode == MODE_DIRECT && c.count == 1
+    let bytes = out.len()
+    if c.mode == MODE_DIRECT {
+        if single { triple(samples, mut out[0..bytes]) } else { narrow(samples, mut out[0..bytes]) }
+    } else if c.mode == MODE_RGB {
+        c.rgb_row(samples, mut out[0..bytes])
+    } else if c.mode == MODE_CMYK {
+        c.cmyk_row(samples, mut out[0..bytes])
+    } else if c.mode == MODE_TABLE {
+        for x in 0..pixels {
+            let slot = samples[x].to_u64()
+            let seen: u32 = if slot < c.table.len() { c.table[slot] } else { 0 }
+            if seen == 0 {
+                seen = c.convert(samples[x..x + 1])?
+                if slot < c.table.len() { c.table[slot] = seen }
+            }
+            out[3 * x] = (seen >> 16).to_u8()
+            out[3 * x + 1] = (seen >> 8).to_u8()
+            out[3 * x + 2] = seen.to_u8()
+        }
+    } else {
+        let count = c.count
+        let last: [u64; 8] = [0; 8]
+        let found: u32 = 0
+        for x in 0..pixels {
+            let pixel = samples[x * count..x * count + count]
+            let key: [u64; 8] = [0; 8]
+            for k in 0..count { key[k / 4] = key[k / 4] | (pixel[k].to_u64() << ((k % 4) * 16)) }
+            if found == 0 || !same_key(key, last) {
+                last = key
+                let packed = CacheKey { a: key[0], b: key[1], c: key[2], d: key[3], e: key[4], f: key[5], g: key[6], h: key[7] }
+                if c.cache.lookup(packed) is .Some(seen) {
+                    found = seen
+                } else {
+                    found = c.convert(pixel)?
+                    if c.remembered < CACHE_LIMIT {
+                        c.cache.insert(packed, found)
+                        c.remembered += 1
+                    }
+                }
+            }
+            out[3 * x] = (found >> 16).to_u8()
+            out[3 * x + 1] = (found >> 8).to_u8()
+            out[3 * x + 2] = found.to_u8()
+        }
+    }
+}
+
+@inline
+priv fn same_key(a: [u64; 8], b: [u64; 8]) -> bool {
+    let differ: u64 = 0
+    for i in 0..8 { differ = differ | (a[i] ^ b[i]) }
+    differ == 0
+}
+
+@overflow(wrap)
+priv fn triple(samples: [u16], mut out: [u8]) {
+    let n = std.num.min(samples.len(), out.len() / 3)
+    let from = samples[0..n]
+    for i in 0..n {
+        let v = from[i].to_u8()
+        out[3 * i] = v
+        out[3 * i + 1] = v
+        out[3 * i + 2] = v
+    }
+}
+
+@overflow(wrap)
+priv fn narrow(samples: [u16], mut out: [u8]) {
+    let n = std.num.min(samples.len(), out.len())
+    let from = samples[0..n]
+    for i in 0..n { out[i] = from[i].to_u8() }
+}
+
+@overflow(wrap)
+priv fn Converter.rgb_row(c: Converter, samples: [u16], mut out: [u8]) {
+    let n = out.len() / 3 * 3
+    let from = samples[0..n]
+    let max = c.max
+    let l0 = c.low[0]
+    let l1 = c.low[1]
+    let l2 = c.low[2]
+    let h0 = c.high[0]
+    let h1 = c.high[1]
+    let h2 = c.high[2]
+    let i: u64 = 0
+    while i < n {
+        out[i] = byte(unit(from[i], l0, h0, max))
+        out[i + 1] = byte(unit(from[i + 1], l1, h1, max))
+        out[i + 2] = byte(unit(from[i + 2], l2, h2, max))
+        i += 3
+    }
+}
+
+/// `1 - (tinta + k).min(1)`.
+@inline
+priv fn under(ink: f32, k: f32) -> f32 {
+    let sum = ink + k
+    1.0f32 - (if sum < 1.0f32 { sum } else { 1.0f32 })
+}
+
+@overflow(wrap)
+priv fn Converter.cmyk_row(c: Converter, samples: [u16], mut out: [u8]) {
+    let pixels = out.len() / 3
+    let from = samples[0..pixels * 4]
+    let max = c.max
+    let low = c.low
+    let high = c.high
+    for x in 0..pixels {
+        let k = unit(from[4 * x + 3], low[3], high[3], max)
+        out[3 * x] = byte(under(unit(from[4 * x], low[0], high[0], max), k))
+        out[3 * x + 1] = byte(under(unit(from[4 * x + 1], low[1], high[1], max), k))
+        out[3 * x + 2] = byte(under(unit(from[4 * x + 2], low[2], high[2], max), k))
+    }
+}
+
+priv fn Converter.convert(c: Converter, pixel: [u16]) -> u32 needs { libm.Libm, mem.Mem } fails { error.Error } {
+    let components: [f64; 32] = [0.0; 32]
+    let n = pixel.len()
+    for i in 0..n { components[i] = c.low[i] + pixel[i].to_f64() * (c.high[i] - c.low[i]) / c.max }
+    let .Some(held) = c.space else { fail .Unsupported("Image en un color sin tinta") }
+    let space = held.get()[0]
+    let .Some(rgb) = space.to_rgb(components[0..n])? else { fail .Unsupported("Image en un color sin tinta") }
+    SEEN | (byte(rgb[0]).to_u32() << 16) | (byte(rgb[1]).to_u32() << 8) | byte(rgb[2]).to_u32()
+}

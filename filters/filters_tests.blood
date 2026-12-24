@@ -1,0 +1,876 @@
+namespace filters
+
+priv fn filter(a: mem.Arena, name: [u8], entries: [syntax.Entry]) -> Filter from {} needs { mem.Mem } {
+    Filter { name: a.dup(name), parms: syntax.Dict { entries: a.dup(entries) } }
+}
+priv fn int(key: [u8], value: i64) -> syntax.Entry from { key } { syntax.Entry { key, value: .Int(value) } }
+
+priv fn run1(f: Filter, input: [u8]) -> Vec<u8> fails { error.Error } {
+    let chain: [Filter; 1] = [f]
+    decode(chain, input, Cap.strict(1 << 24))?
+}
+
+/// El texto del error de `decode`, o vacío si va bien.
+priv fn refused(f: Filter, input: [u8], cap: Cap) -> str {
+    let chain: [Filter; 1] = [f]
+    try { let _ = decode(chain, input, cap)? } catch { e => return e.text() }
+    ""
+}
+
+priv fn same(x: [u8], y: [u8]) -> bool { x == y }
+
+@overflow(wrap)
+priv fn sample(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..len { out.push((((i * i) % 251) ^ (i / 7)).to_u8()) }
+    out
+}
+
+/// zlib con bloques sin comprimir.
+@overflow(wrap)
+priv fn zlib_stored(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x78)
+    out.push(0x01)
+    let at: u64 = 0
+    loop {
+        let len = std.num.min<u64>(data.len() - at, 0xffff)
+        let last = at + len == data.len()
+        out.push(if last { 1u8 } else { 0u8 })
+        out.push(len.to_u8())
+        out.push((len >> 8).to_u8())
+        out.push((~len).to_u8())
+        out.push((~len >> 8).to_u8())
+        out.push_bytes(data[at..at + len])
+        at += len
+        if last { break }
+    }
+    let x: u32 = 1
+    let y: u32 = 0
+    for i in 0..data.len() {
+        x = (x + data[i].to_u32()) % 65521
+        y = (y + x) % 65521
+    }
+    let sum = (y << 16) | x
+    for k in 0..4u32 { out.push((sum >> (24 - 8 * k)).to_u8()) }
+    out
+}
+
+struct BitWriter { bytes: Vec<u8>, bit: u64 }
+
+priv fn BitWriter.push(mut w: BitWriter, one: bool) {
+    if w.bit % 8 == 0 { w.bytes.push(0) }
+    if one {
+        let n = w.bytes.len()
+        w.bytes[n - 1] |= 1u8 << (w.bit % 8).to_u8()
+    }
+    w.bit += 1
+}
+priv fn BitWriter.lsb(mut w: BitWriter, value: u32, count: u32) { for i in 0..count { w.push((value >> i) & 1 != 0) } }
+priv fn BitWriter.msb(mut w: BitWriter, value: u32, count: u32) { for i in 0..count { w.push((value >> (count - 1 - i)) & 1 != 0) } }
+
+/// zlib muy compresible: un cero y `repeats` copias de 258 bytes.
+priv fn zlib_bomb(repeats: u64) -> Vec<u8> {
+    let bits = BitWriter { bytes: [], bit: 0 }
+    bits.lsb(0b011, 3)
+    bits.msb(0b0011_0000, 8)
+    for _i in 0..repeats {
+        bits.msb(0b1100_0101, 8)
+        bits.msb(0, 5)
+    }
+    bits.msb(0, 7)
+    let out: Vec<u8> = []
+    out.push(0x78)
+    out.push(0x01)
+    out.push_bytes(bits.bytes[0..bits.bytes.len()])
+    out.push_bytes(b"\x00\x00\x00\x00")
+    out
+}
+
+struct LzwWriter { out: Vec<u8>, acc: u64, held: u64, width: u64 }
+
+@overflow(wrap)
+priv fn LzwWriter.emit(mut w: LzwWriter, code: u64, width: u64) {
+    w.acc = (w.acc << width) | code
+    w.held += width
+    while w.held >= 8 {
+        w.held -= 8
+        w.out.push((w.acc >> w.held).to_u8())
+    }
+}
+
+/// Codificador LZW de `LZWDecode`, con o sin cambio de ancho adelantado.
+priv fn lzw_encode(data: [u8], early: u64) -> Vec<u8> {
+    let w = LzwWriter { out: [], acc: 0, held: 0, width: 9 }
+    // `code * 256 + byte` -> código más largo; 0 es que no está.
+    let table: Vec<u16> = Vec.filled(1048576, 0u16)
+    let next: u64 = 258
+    let current: u64 = 0
+    let started = false
+    let width: u64 = 9
+    w.emit(256, width)
+    for i in 0..data.len() {
+        let byte = data[i].to_u64()
+        if !started {
+            current = byte
+            started = true
+            continue
+        }
+        let key = current * 256 + byte
+        if table[key] != 0 {
+            current = table[key].to_u64()
+            continue
+        }
+        w.emit(current, width)
+        table[key] = next.to_u16()
+        next += 1
+        // El decodificador añade cada entrada un código más tarde.
+        if next - 1 + early >= (1u64 << width) && width < 12 { width += 1 }
+        if next >= 4094 {
+            w.emit(256, width)
+            for k in 0..1048576u64 { table[k] = 0 }
+            next = 258
+            width = 9
+        }
+        current = byte
+    }
+    if started {
+        w.emit(current, width)
+        next += 1
+        if next - 1 + early >= (1u64 << width) && width < 12 { width += 1 }
+    }
+    w.emit(257, width)
+    w.emit(0, 7)
+    let out = std.mem.replace(mut w.out, [])
+    out
+}
+
+test "ascii_hex_basico" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let f = filter(a, b"ASCIIHexDecode", a.keep([]))
+        let out = run1(f, b" 48 6F\n6C61 7>ignorado")?
+        assert same(out[0..out.len()], b"Hola\x70")
+        assert refused(f, b"4z>", Cap.strict(100)) != ""
+        let odd = run1(f, b"414")?
+        assert same(odd[0..odd.len()], b"A@")
+        a.close()
+    }
+}
+
+test "ascii_85_basico" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let f = filter(a, b"ASCII85Decode", a.keep([]))
+        let man = run1(f, b"<~9jqo^~>")?
+        assert same(man[0..man.len()], b"Man ")
+        let z = run1(f, b"z9j\nqo~>")?
+        assert same(z[0..z.len()], b"\x00\x00\x00\x00Man")
+        assert refused(f, b"9jq{~>", Cap.strict(100)) != ""
+        assert refused(f, b"uuuuu~>", Cap.strict(100)) != ""
+        a.close()
+    }
+}
+
+test "run_length_basico" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let f = filter(a, b"RunLengthDecode", a.keep([]))
+        let out = run1(f, b"\x02\x01\x02\x03\xfe\x09\x80\x07")?
+        assert same(out[0..out.len()], b"\x01\x02\x03\x09\x09\x09")
+        let cut = run1(f, b"\x05\x01\x02")?
+        assert same(cut[0..cut.len()], b"\x01\x02")
+        a.close()
+    }
+}
+
+test "lzw_round_trip_with_both_early_changes" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let data = sample(40000)
+        for early in 0..2u64 {
+            let encoded = lzw_encode(data[0..data.len()], early)
+            let parms: [syntax.Entry; 1] = [int(b"EarlyChange", early.to_i64())]
+            let f = filter(a, b"LZWDecode", parms)
+            let out = run1(f, encoded[0..encoded.len()])?
+            assert same(out[0..out.len()], data[0..data.len()])
+            let cut = run1(f, encoded[0..500])?
+            assert same(cut[0..cut.len()], data[0..cut.len()])
+        }
+        a.close()
+    }
+}
+
+@overflow(wrap)
+priv fn guess_of(tag: u64, left: u8, up: u8, corner: u8) -> u8 {
+    if tag == 1 { return left }
+    if tag == 2 { return up }
+    if tag == 3 { return ((left.to_u32() + up.to_u32()) / 2).to_u8() }
+    if tag != 4 { return 0 }
+    let p = left.to_i32() + up.to_i32() - corner.to_i32()
+    let fa = if p > left.to_i32() { p - left.to_i32() } else { left.to_i32() - p }
+    let fb = if p > up.to_i32() { p - up.to_i32() } else { up.to_i32() - p }
+    let fc = if p > corner.to_i32() { p - corner.to_i32() } else { corner.to_i32() - p }
+    if fa <= fb && fa <= fc { left } else if fb <= fc { up } else { corner }
+}
+
+/// Aplica el filtro PNG, alternando los cinco tipos por fila.
+@overflow(wrap)
+priv fn png_encode(data: [u8], row: u64, pixel: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let above: Vec<u8> = Vec.filled(row, 0u8)
+    let y: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        let len = std.num.min<u64>(row, data.len() - at)
+        let tag = y % 5
+        out.push(tag.to_u8())
+        for i in 0..len {
+            let left: u8 = if i >= pixel { data[at + i - pixel] } else { 0 }
+            let corner: u8 = if i >= pixel { above[i - pixel] } else { 0 }
+            out.push(data[at + i] - guess_of(tag, left, above[i], corner))
+        }
+        for i in 0..len { above[i] = data[at + i] }
+        at += len
+        y += 1
+    }
+    out
+}
+
+@derive(Copy) priv struct Shape { colors: u64, bits: u64, columns: u64 }
+
+priv fn predictor_parms(a: mem.Arena, kind: i64, s: Shape) -> [syntax.Entry] from {} needs { mem.Mem } {
+    let e: Vec<syntax.Entry> = []
+    e.push(int(b"Predictor", kind))
+    e.push(int(b"Colors", s.colors.to_i64()))
+    e.push(int(b"BitsPerComponent", s.bits.to_i64()))
+    e.push(int(b"Columns", s.columns.to_i64()))
+    a.keep(move e)
+}
+
+test "png_predictors_with_several_shapes" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let shapes: [Shape; 5] = [Shape { colors: 1, bits: 8, columns: 17 }, Shape { colors: 3, bits: 8, columns: 10 }, Shape { colors: 4, bits: 16, columns: 5 }, Shape { colors: 1, bits: 1, columns: 33 }, Shape { colors: 2, bits: 4, columns: 9 }]
+        for k in 0..5u64 {
+            let s = shapes[k]
+            let row = (s.colors * s.bits * s.columns + 7) / 8
+            let data = sample(row * 11)
+            let encoded = png_encode(data[0..data.len()], row, (s.colors * s.bits + 7) / 8)
+            let parms = predictor_parms(a, 15, s)
+            let flat = zlib_stored(encoded[0..encoded.len()])
+            let out = run1(filter(a, b"FlateDecode", parms), flat[0..flat.len()])?
+            assert same(out[0..out.len()], data[0..data.len()])
+            let packed = lzw_encode(encoded[0..encoded.len()], 1)
+            let again = run1(filter(a, b"LZWDecode", parms), packed[0..packed.len()])?
+            assert same(again[0..again.len()], data[0..data.len()])
+        }
+        a.close()
+    }
+}
+
+priv fn sample_at(line: [u8], bits: u64, i: u64) -> u32 {
+    let v: u32 = 0
+    for k in 0..bits {
+        let at = i * bits + k
+        v = (v << 1) | ((line[at / 8] >> (7 - at % 8).to_u8()) & 1).to_u32()
+    }
+    v
+}
+
+/// Resta a cada muestra la del mismo color del píxel de la izquierda.
+@overflow(wrap)
+priv fn tiff_encode(data: [u8], s: Shape) -> Vec<u8> {
+    let row = (s.colors * s.bits * s.columns + 7) / 8
+    let out = data.to_vec()
+    let start: u64 = 0
+    while start < data.len() {
+        let source = data[start..start + row]
+        for i in s.colors..s.colors * s.columns {
+            let value = sample_at(source, s.bits, i) - sample_at(source, s.bits, i - s.colors)
+            for k in 0..s.bits {
+                let at = i * s.bits + k
+                let mask = 0x80u8 >> (at % 8).to_u8()
+                out[start + at / 8] &= ~mask
+                if (value >> (s.bits - 1 - k).to_u32()) & 1 != 0 { out[start + at / 8] |= mask }
+            }
+        }
+        start += row
+    }
+    out
+}
+
+test "tiff_predictor_with_several_depths" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let shapes: [Shape; 5] = [Shape { colors: 1, bits: 8, columns: 13 }, Shape { colors: 3, bits: 8, columns: 7 }, Shape { colors: 3, bits: 16, columns: 4 }, Shape { colors: 1, bits: 1, columns: 21 }, Shape { colors: 2, bits: 2, columns: 9 }]
+        for k in 0..5u64 {
+            let s = shapes[k]
+            let row = (s.colors * s.bits * s.columns + 7) / 8
+            let data = sample(row * 6)
+            let diffs = tiff_encode(data[0..data.len()], s)
+            let encoded = zlib_stored(diffs[0..diffs.len()])
+            let out = run1(filter(a, b"FlateDecode", predictor_parms(a, 2, s)), encoded[0..encoded.len()])?
+            assert same(out[0..out.len()], data[0..data.len()])
+        }
+        a.close()
+    }
+}
+
+test "absurd_predictor_parameters_are_errors" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let abc = zlib_stored(b"abc")
+        let cases: [(i64, [u8], i64); 4] = [(12, b"Columns", std.i64.MAX), (12, b"Colors", 0), (2, b"BitsPerComponent", 7), (9, b"Columns", 1)]
+        for k in 0..4u64 {
+            let (kind, key, value) = cases[k]
+            let parms: [syntax.Entry; 2] = [int(b"Predictor", kind), int(key, value)]
+            assert refused(filter(a, b"FlateDecode", parms), abc[0..abc.len()], Cap.strict(100)) != ""
+        }
+        let seven = zlib_stored(b"\x07\x00")
+        let parms: [syntax.Entry; 1] = [int(b"Predictor", 12)]
+        assert refused(filter(a, b"FlateDecode", parms), seven[0..seven.len()], Cap.strict(100)) != ""
+        a.close()
+    }
+}
+
+priv fn parse_text(a: mem.Arena, text: [u8]) -> syntax.Dict from {} needs { mem.Mem } fails { error.Error } {
+    let lx = syntax.Lexer.new(a, a.dup(text), 0)
+    let .Dict(d) = lx.parse_object()? else { fail .Invalid("no es un diccionario") }
+    d
+}
+/// El `deref` de las pruebas: no hay referencias, devuelve lo mismo en la arena.
+priv fn same_obj(a: mem.Arena, o: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } {
+    match o {
+        .Name(n) => .Name(a.hold(n).get())
+        .Array(x) => .Array(a.hold(x).get())
+        .Dict(d) => .Dict(syntax.Dict { entries: a.hold(d.entries).get() })
+        .Int(n) => .Int(n)
+        _ => .Null
+    }
+}
+priv fn chain_of(a: mem.Arena, text: [u8]) -> [Filter] from {} needs { mem.Mem } fails { error.Error } {
+    let d = parse_text(a, text)?
+    parse(a, d) { o => same_obj(a, o.clone()) }?
+}
+
+test "chains_apply_in_order_with_their_parameters" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let data = sample(3000)
+        let encoded = png_encode(data[0..data.len()], 30, 3)
+        let flat = zlib_stored(encoded[0..encoded.len()])
+        let hex: Vec<u8> = []
+        let digits = b"0123456789ABCDEF"
+        for i in 0..flat.len() {
+            hex.push(digits[flat[i] >> 4])
+            hex.push(digits[flat[i] & 15])
+        }
+        hex.push('>')
+        let chain = chain_of(a, b"<< /Filter [/AHx /Fl] /DecodeParms [null << /Predictor 12 /Colors 3 /Columns 10 >>] >>")?
+        assert chain.len() == 2 && chain[0].name == b"ASCIIHexDecode" && chain[1].name == b"FlateDecode"
+        let out = decode(chain, hex[0..hex.len()], Cap.strict(3000))?
+        assert same(out[0..out.len()], data[0..data.len()])
+        let refused_at = false
+        try { let _ = decode(chain, hex[0..hex.len()], Cap.strict(2999))? } catch { _ => refused_at = true }
+        assert refused_at
+        let cut = decode(chain, hex[0..hex.len()], Cap.truncated(100))?
+        assert same(cut[0..cut.len()], data[0..100])
+        a.close()
+    }
+}
+
+test "mismatched_parameters_and_unknown_filters_are_errors" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let failed = false
+        try { let _ = chain_of(a, b"<< /Filter /FlateDecode /DecodeParms 3 >>")? } catch { _ => failed = true }
+        assert failed
+        assert refused(filter(a, b"JPXDecode", a.keep([])), b"", Cap.strict(10)) == "no admitido: filtro JPXDecode"
+        a.close()
+    }
+}
+
+test "every_filter_respects_the_cap" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let bomb = zlib_bomb(100000)
+        let flate_filter = filter(a, b"FlateDecode", a.keep([]))
+        let caps: [u64; 2] = [1000, 5 << 20]
+        for k in 0..2u64 {
+            let cap = caps[k]
+            assert refused(flate_filter, bomb[0..bomb.len()], Cap.strict(cap)) != ""
+            let chain: [Filter; 1] = [flate_filter]
+            let cut = decode(chain, bomb[0..bomb.len()], Cap.truncated(cap))?
+            assert cut.len() == cap
+        }
+        let zeros: Vec<u8> = Vec.filled(100000, 'z')
+        let blank: Vec<u8> = Vec.filled(1 << 20, 0u8)
+        let packed = lzw_encode(blank[0..blank.len()], 1)
+        let runs: Vec<u8> = []
+        for _i in 0..10000u64 { runs.push(129); runs.push(0) }
+        assert refused(filter(a, b"ASCII85Decode", a.keep([])), zeros[0..zeros.len()], Cap.strict(1000)) != ""
+        assert refused(filter(a, b"LZWDecode", a.keep([])), packed[0..packed.len()], Cap.strict(1000)) != ""
+        assert refused(filter(a, b"RunLengthDecode", a.keep([])), runs[0..runs.len()], Cap.strict(1000)) != ""
+        a.close()
+    }
+}
+
+// --- CCITT ---
+
+priv const RUNS: [u64; 16] = [1, 2, 3, 5, 9, 17, 40, 63, 64, 70, 130, 200, 700, 1800, 2000, 2700]
+
+priv struct Lcg { state: u64 }
+@overflow(wrap)
+priv fn Lcg.next(mut g: Lcg) -> u64 {
+    g.state = (g.state * 1103515245 + 12345) & 0x7fffffff
+    g.state >> 16
+}
+
+/// Una imagen de prueba: un byte por píxel, fila a fila.
+struct Picture { pixels: Vec<u8>, width: u64, height: u64 }
+
+/// Las mismas filas que generó los vectores con libtiff.
+priv fn fax_rows(width: u64, height: u64, seed: u64) -> Picture {
+    let g = Lcg { state: seed }
+    let px: Vec<u8> = []
+    for y in 0..height {
+        if y > 0 && g.next() % 5 < 3 {
+            for i in 0..width { let v = px[(y - 1) * width + i]; px.push(v) }
+            for _k in 0..g.next() % 5 {
+                let i = g.next() % width
+                let n = g.next() % 5 + 1
+                for j in i..std.num.min<u64>(width, i + n) { px[y * width + j] ^= 1 }
+            }
+            continue
+        }
+        let len: u64 = 0
+        let bit: u8 = 1
+        while len < width {
+            let n = if y > 0 { RUNS[g.next() % 16] } else { g.next() % 30 + 1 }
+            let upto = std.num.min<u64>(width, len + n)
+            for _j in len..upto { px.push(bit) }
+            len = upto
+            bit ^= 1
+        }
+    }
+    Picture { pixels: px, width, height }
+}
+
+priv fn packed(p: Picture, invert: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..p.height {
+        let x: u64 = 0
+        while x < p.width {
+            let n = std.num.min<u64>(8, p.width - x)
+            let byte: u8 = 0
+            for i in 0..n { byte |= p.pixels[y * p.width + x + i] << (7 - i).to_u8() }
+            let used = 0xffu8 << (8 - n).to_u8()
+            out.push(if invert { byte ^ used } else { byte })
+            x += n
+        }
+    }
+    out
+}
+
+/// Sin los bits de relleno del final de cada fila.
+priv fn trim(mut data: Vec<u8>, width: u64) {
+    if width % 8 != 0 {
+        let used = 0xffu8 << (8 - width % 8).to_u8()
+        let stride = (width + 7) / 8
+        let at = stride - 1
+        while at < data.len() { data[at] &= used; at += stride }
+    }
+}
+
+const SMALL_G31: str = "0013510c0009a86a8009a93818b001350d5001350d500135ac6e0f70009ad6b1383dc0026b5ac4e0f70009ad6b1383de38009a86a8009a8770f630013512b0a0"
+const SMALL_G32: str = "0019a886000521aa6a00335270316002890cd350019a86a800a6b23720f70019ad6b1383dc002ffc0066b5ac4e0f78e0028888b0019a8770f63001411ac280"
+const SMALL_G4: str = "26a264354d649c818b890cd35e6b23720f7e567fffffac4445c87721ef046b0a002002"
+const WIDE_G31: str = "0013534822b0fc060b92802fa06cd41a020656a14b82270833d4345860b8174066970cf30ca0cc0817a067260c7865ab0d8a0510c0c0bab1f2020cc560df0309c7589a1cc36040c7052e061383f0b5065ea19890141c0c1005c80683005e6690337c2880d8060d0a044010303a704261b350e60338e09a0342811206806182632026814987182ea19980ba055011cc18eb0516fc1a0306806c7ce16b3481a061818373f5a4e19c997067a0300619b448060206520175025605cb8180c328b91c33d60460674e1b2a6e197302fa3e0d9e19838dc0bb82289d88d40651702e3024c1f506e4c32c7aa02f00a120659c32a00b81020409a8bc062a0b5834502d618b05130cb42e1e050c5a817d433e819978c0680c17185e12c69da7061c0c0402e745ca632605c40304c330b9501786600bf83d01c307a80c2b780930c0c060004d4d208ac3f0182e4a00be81b3506808195a852e089c20cf50d16182e05d019a5c33cc328330205e819c9831e196ac362814430302eac7c8083315837c0c271d6268730d81031c14b8184e0fc2d4197a8662405070304017201a0c01799a40cdf0a20360183428110040c0e9c10986cd43980ce382680d0a04481a0186098c809a05261c60ba866602e81540473063ac145bf0680c1a01b1f385acd2068186060dcfd693867265c19e80c01866d1201808194805d40958172e06030ca2e470cf5811819d386ca9b865cc088b47c1b3c33071b817704513b11cd901945c0b8c09307d41b930cb1ea80bc0284819670ca802e04081026a2f018a82d60d140b5862c144c32d0b87814316a05f50cfa0665e301a0305c61784b1a769c187030100b9d17298c9817100c130cc2e5405e19802fe0f4070c1ea030ade024c3030180013534822b0fc060b92802fa06cd41a020656a14b82270833d4345860b8174066970cf30ca0cc0817a067260c7865ab0d8a0510c0c0bab1f2020cc560df0309c7589a1cc36040c7052e061383f0b5065ea19890141c0c1005c80683005e6690337c2880d8060d0a044010303a704261b350e60338e09a0342811206806182632026814987182ea19980ba055011cc18eb0516fc1a0306806c7ce16b3481a061818373f5a4e19c997067a0300619b448060206520175025605cb8180c328b91c33d60460674e1b2a6e19730222d1f06cf0cc1c6e05dc1144ec473640651702e3024c1f506e4c32c7a7601780509032ce195005c0810204d45e031505ac1a2816b122b05130cb42e1e050c5a817d433e819978c0680c17185e12c69da7061c0c0402e745ca632619758304c330b9501786600bf83d01c307a80c2b780930c0c060004d4cd3012a807c3203e012c360009a99a6025500f86407c02586c00135334d36346b96809013e06481c381a017c02586c001350c8e14653380815d1a201f9109798648a6c60004d432301f9102008989804d0c0009a81e55a674b0671c094058e9c0f201130102c9c320300026a0d99809540205a65205bc004d4182906004aab66a21a293890191ecd419c706793dbe0c914044c0da0a80026a04a02cc12b0624e0c4008159d2c3245290619d2ce4e22f310d0d9820004d44344689c1b0701f0c80fb350679388e0786f27b00f2011336e30004d40940595831be01029a00f8640793c"
+const WIDE_G32: str = "0019a9a411587e0305c94017d0366a0d01032b50a5c1138419ea1a2c305c0ba0334b8679865066040bd03393063c32d586c5028860605d58f9010662b06f8184e3ac4d0e61b0206382970309c1f85a832f50cc480a0e060802e40341802f334819be14406c030685022008181d382130d9a873019c704d01a14089034030c131901340a4c38c1750ccc05d02a808e60c75828b7e0d018340363e70b59a40d030c0c1b9fad270ce4cb833d018030cda240301032900ba812b02e5c0c061945c8e19eb023033a70d95370cb9817d1f06cf0cc1c6e05dc1144ec46a0328b817181260fa837261963d501780509032ce195005c0810204d45e031505ac1a2816b0c58289865a170f02862d40bea19f40ccbc6034060b8c2f09634ed3830e06020173a2e5319302e2018261985ca80bc33005fc1e80e183d40615bc0498606030002fffffffffffffffffffffffffffffffffffffffffffffffffffffff90223ffff99bffffffffffffffffffffffffffffc0066a6904561f80c1725005f40d9a834040cad4297044e1067a868b0c1702e80cd2e19e6194198102f40ce4c18f0cb561b140a2181817563e404198ac1be06138eb1343986c0818e0a5c0c2707e16a0cbd433120283818200b900d0600bccd2066f85101b00c1a140880206074e084c366a1cc0671c134068502240d00c304c6404d02930e305d433301740aa0239831d60a2df834060d00d8f9c2d6690340c30306e7eb49c33932e0cf40600c3368900c040ca402ea04ac0b9703018651723867ac08c0ce9c3654dc32e60445a3e0d9e19838dc0bb82289d88e6c80ca2e05c604983ea0dc98658f4ec02f00a120659c32a00b81020409a8bc062a0b5834502d624560a2619685c3c0a18b502fa867d0332f180d0182e30bc258d3b4e0c38180805ce8b94c64c32eb0609866172a02f0cc017f07a03860f501856f012618180c000b10ce0255088888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888890d4c1111111111111111111111111800cd4cd3012a807c3203e012c36000bca6c68e404809f086481c3f0019a86470a3299c040ae8d100fc884bcc32453630002c444444b35021011310e0134300033503cab4ce960ce381280b1d381e4022602059386406000520d987012a88081687291800cd4182906004aab66a21a293890191ecd419c706793dbe0c914044c0da0a8002890255844ac8312720c4088888903c3433a590c914a4830ce964e4e445e6443426cc100033510d11a2706c1c07c3203ecd419e4e2381e1bc9ec03c8044cdb8c0014444481b05ac831be2020534111111219019e4f0"
+const WIDE_G4: str = "26a6520855873c0609722a00b9d0361d41a0840ca3a8525c10a708466750d06c304b817280cd25c339986510cc8102e6819c93060f8659561b0a81488640c0b95633c8810661560dce060a719ac43a19986c2103078292e060a7073c29a832cea19852028270304802e480682600b99994819a7c29101b081834150214010460729c10930d8750e4c06723821d01a0a810a40d04186093192021d029261c8c14ea19870172814a8085cc8319ac141b67c1a0860d041b23e4e14d6652068230c8183727cd68a70ce4991e0ce680c1030cd344500c108194500b95021ac0b92e060861944b91386735810703394e1b0d4cb865998173a33c1b0f86611c65c0b97042a22ec88ca80ca25c0b91810cc1cea0dc930cb23c6a02e60141481964e194600b9020421021d453c060d414d60d06814d618360a0cc32ca11e19c0a4314d40b9d4339d0330de4603410c172308f8436329d94e0c17030420172744b9198c9302e440304986612e4680b9864c0173e0e680e4307350182ad9c04330c1180c7ffffffffffffffffffffffffffffffffffffffffffffffffffffffc8111ffffccdfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff99dffffff2247ffffffffffe0ffffffff10ce0255088888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888890d4c1111111111111111111111111fff94d8d1c809013e10c90387f120cd0541ca4ce4040ae51a1403f220a5e6432453631888888966a042022621c02686240f2aca674b20ce39025016394e40f201131206c06693e41b30e025510102d0e5239060a483002551b66a44342a4e4482191ecd48338e419e4e6df10c914044f1204ab089590624e4188111111207868674b219229490619d2c9c9c88bcc88684d9822443428d0a720d838888901a0cdb3520cf27223903c37939b081e402264db8c888890360b590637c4040a68222222432033c9e0020020"
+
+priv fn unhex(text: str) -> Vec<u8> fails { error.Error } {
+    let t: Vec<u8> = []
+    for i in 0..text.len() { t.push(text.byte(i)) }
+    ascii_hex(t[0..t.len()], 1 << 24)?
+}
+
+priv fn fax_parms(a: mem.Arena, k: i64, width: u64, rows: Option<u64>, black_is_1: bool, byte_align: bool, eol: bool) -> Filter from {} needs { mem.Mem } {
+    let e: Vec<syntax.Entry> = []
+    e.push(int(b"K", k))
+    e.push(int(b"Columns", width.to_i64()))
+    if rows is .Some(n) { e.push(int(b"Rows", n.to_i64())) }
+    e.push(syntax.Entry { key: b"BlackIs1", value: .Bool(black_is_1) })
+    e.push(syntax.Entry { key: b"EncodedByteAlign", value: .Bool(byte_align) })
+    e.push(syntax.Entry { key: b"EndOfLine", value: .Bool(eol) })
+    Filter { name: b"CCITTFaxDecode", parms: syntax.Dict { entries: a.keep(move e) } }
+}
+
+priv fn check_libtiff(a: mem.Arena, width: u64, height: u64, seed: u64, k: i64, text: str) needs { mem.Mem } fails { error.Error } {
+    let p = fax_rows(width, height, seed)
+    let input = unhex(text)?
+    for black in 0..2u64 {
+        let out = run1(fax_parms(a, k, width, .Some(height), black == 1, false, false), input[0..input.len()])?
+        trim(mut out, width)
+        // libtiff codifica el 0 de la muestra como blanco del fax.
+        let want = packed(p, black == 0)
+        assert same(out[0..out.len()], want[0..want.len()])
+    }
+}
+
+test "ccitt_matches_libtiff" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        check_libtiff(a, 37, 12, 1, 0, SMALL_G31)?
+        check_libtiff(a, 37, 12, 1, 4, SMALL_G32)?
+        check_libtiff(a, 37, 12, 1, -1, SMALL_G4)?
+        check_libtiff(a, 5500, 14, 7, 0, WIDE_G31)?
+        check_libtiff(a, 5500, 14, 7, 4, WIDE_G32)?
+        check_libtiff(a, 5500, 14, 7, -1, WIDE_G4)?
+        a.close()
+    }
+}
+
+priv fn push_str(mut to: Vec<u8>, s: str) { for i in 0..s.len() { to.push(s.byte(i)) } }
+
+priv fn to_bytes(bits: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled((bits.len() + 7) / 8, 0u8)
+    for i in 0..bits.len() {
+        if bits[i] == '1' { out[i / 8] |= 0x80u8 >> (i % 8).to_u8() }
+    }
+    out
+}
+
+test "ccitt_without_end_of_line_and_byte_aligned" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        // Códigos de 8 píxeles: todo blanco (10011) y 4 blancos más 4 negros (1011011).
+        let plain = to_bytes(b"100111011011")
+        let parms: [syntax.Entry; 2] = [int(b"Columns", 8), int(b"Rows", 2)]
+        let out = run1(filter(a, b"CCITTFaxDecode", parms), plain[0..plain.len()])?
+        assert same(out[0..out.len()], b"\xff\xf0")
+        let aligned = to_bytes(b"10011000")
+        let half = to_bytes(b"1011011")
+        aligned.push_bytes(half[0..half.len()])
+        let three: [syntax.Entry; 3] = [int(b"Columns", 8), int(b"Rows", 2), syntax.Entry { key: b"EncodedByteAlign", value: .Bool(true) }]
+        let got = run1(filter(a, b"CCITTFaxDecode", three), aligned[0..aligned.len()])?
+        assert same(got[0..got.len()], b"\xff\xf0")
+        a.close()
+    }
+}
+
+test "ccitt_pads_short_data_and_rejects_garbage" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let parms: [syntax.Entry; 2] = [int(b"Columns", 8), int(b"Rows", 3)]
+        let f = filter(a, b"CCITTFaxDecode", parms)
+        let half = to_bytes(b"1011011")
+        let out = run1(f, half[0..half.len()])?
+        assert same(out[0..out.len()], b"\xf0\xff\xff")
+        assert refused(f, b"\x00\x00", Cap.strict(100)) != ""
+        let wide: [syntax.Entry; 1] = [int(b"Columns", 1 << 40)]
+        assert refused(filter(a, b"CCITTFaxDecode", wide), b"\x00", Cap.strict(100)) != ""
+        let none: [syntax.Entry; 1] = [int(b"Columns", 0)]
+        assert refused(filter(a, b"CCITTFaxDecode", none), b"\x00", Cap.strict(100)) != ""
+        let endless: [syntax.Entry; 2] = [int(b"Columns", 1 << 20), int(b"Rows", std.i64.MAX)]
+        assert refused(filter(a, b"CCITTFaxDecode", endless), b"\x80", Cap.strict(1 << 20)) != ""
+        a.close()
+    }
+}
+
+@overflow(wrap)
+priv fn noise_step(state: u32) -> u32 { state * 1664525 + 1013904223 }
+
+test "hostile_noise_never_panics" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let state: u32 = 9
+        for round in 0..600u64 {
+            let noise: Vec<u8> = []
+            for _i in 0..round % 97 {
+                state = noise_step(state)
+                noise.push((state >> 24).to_u8())
+            }
+            let n = noise[0..noise.len()]
+            let names: [[u8]; 4] = [b"ASCIIHexDecode", b"ASCII85Decode", b"RunLengthDecode", b"LZWDecode"]
+            for k in 0..4u64 { let _ = refused(filter(a, names[k], a.keep([])), n, Cap.strict(1 << 24)) }
+            for k in 0..3u64 {
+                let ks: [i64; 3] = [-1, 0, 2]
+                let parms: [syntax.Entry; 2] = [int(b"K", ks[k]), int(b"Columns", (round % 71 + 1).to_i64())]
+                let _ = refused(filter(a, b"CCITTFaxDecode", parms), n, Cap.strict(1 << 24))
+            }
+        }
+        a.close()
+    }
+}
+
+// --- Codificador de referencia de T.4 / T.6, escrito a partir de las tablas ---
+
+/// Código de una longitud: relleno (T.4 tabla 3 y 3b) y terminación (tabla 2).
+priv fn t4_run(mut out: Vec<u8>, length: u64, black: bool) {
+    let run = length
+    while run >= 2560 {
+        push_str(mut out, ccitt.EXTENDED_CODES[12])
+        run -= 2560
+    }
+    if run >= 1792 {
+        let index = (run - 1792) / 64
+        push_str(mut out, ccitt.EXTENDED_CODES[index])
+        run -= 1792 + 64 * index
+    } else if run >= 64 {
+        push_str(mut out, if black { ccitt.BLACK_CODES[63 + run / 64] } else { ccitt.WHITE_CODES[63 + run / 64] })
+        run = run % 64
+    }
+    push_str(mut out, if black { ccitt.BLACK_CODES[run] } else { ccitt.WHITE_CODES[run] })
+}
+
+/// Elementos de cambio de una fila de píxeles (1 es negro).
+priv fn change_list(row: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in 0..row.len() {
+        let before: u8 = if x > 0 { row[x - 1] } else { 0 }
+        if row[x] != before { out.push(x) }
+    }
+    out
+}
+
+/// Primer cambio de `list` a la derecha de `after`, o el ancho.
+priv fn first_after(list: [u64], after: i64, width: u64) -> u64 {
+    for i in 0..list.len() { if list[i].to_i64() > after { return list[i] } }
+    width
+}
+
+/// Una fila en dos dimensiones (T.6, 2.2): pasos, horizontales y verticales.
+priv fn encode_2d(mut out: Vec<u8>, row: [u8], reference: [u8]) {
+    let width = row.len()
+    let changes = change_list(row)
+    let ref_changes = change_list(reference)
+    let a0: i64 = -1
+    let color: u8 = 0
+    while a0 < width.to_i64() {
+        let a1 = first_after(changes[0..changes.len()], a0, width)
+        let b1 = width
+        for i in 0..ref_changes.len() {
+            let x = ref_changes[i]
+            if x.to_i64() > a0 && reference[x] != color { b1 = x; break }
+        }
+        let b2 = first_after(ref_changes[0..ref_changes.len()], b1.to_i64(), width)
+        let off = a1.to_i64() - b1.to_i64()
+        if b2 < a1 {
+            push_str(mut out, "0001")
+            a0 = b2.to_i64()
+        } else if off >= -3 && off <= 3 {
+            push_str(mut out, match off { 0 => "1", 1 => "011", 2 => "000011", 3 => "0000011", -1 => "010", -2 => "000010", _ => "0000010" })
+            a0 = a1.to_i64()
+            color ^= 1
+        } else {
+            let a2 = first_after(changes[0..changes.len()], a1.to_i64(), width)
+            push_str(mut out, "001")
+            t4_run(mut out, a1 - (if a0 < 0 { 0u64 } else { a0.to_u64() }), color == 1)
+            t4_run(mut out, a2 - a1, color == 0)
+            a0 = a2.to_i64()
+        }
+    }
+}
+
+/// Una fila en una dimensión: carreras alternas, la primera blanca.
+priv fn encode_1d(mut out: Vec<u8>, row: [u8]) {
+    let at: u64 = 0
+    let black = false
+    while at < row.len() {
+        let end = at
+        while end < row.len() && (row[end] == 1) == black { end += 1 }
+        t4_run(mut out, end - at, black)
+        at = end
+        black = !black
+    }
+}
+
+/// `k`: negativo es T.6, cero T.4 1D y positivo T.4 2D. `fill`: ceros de relleno antes de cada `EOL` para que acabe en
+/// frontera de byte. `end_block`: fin de bloque (`EOFB` o `RTC`).
+@derive(Copy) priv struct Layout { k: i64, eol: bool, byte_align: bool, fill: bool, end_block: bool }
+
+priv fn layout(k: i64, eol: bool, byte_align: bool, fill: bool, end_block: bool) -> Layout { Layout { k, eol, byte_align, fill, end_block } }
+
+priv fn layouts() -> Vec<Layout> {
+    let v: Vec<Layout> = []
+    v.push(layout(-1, false, false, false, true))
+    v.push(layout(-1, false, false, false, false))
+    v.push(layout(-1, false, true, false, true))
+    v.push(layout(0, false, false, false, false))
+    v.push(layout(0, false, true, false, false))
+    v.push(layout(0, true, false, false, true))
+    v.push(layout(0, true, false, true, false))
+    v.push(layout(4, true, false, false, true))
+    v.push(layout(3, true, false, true, false))
+    v.push(layout(0, true, true, true, true))
+    v.push(layout(2, false, true, false, false))
+    v
+}
+
+/// Pasa el flujo a bytes, alineando donde diga la disposición con ceros.
+priv fn encode_fax(p: Picture, l: Layout) -> Vec<u8> {
+    let bits: Vec<u8> = []
+    let blank: Vec<u8> = Vec.filled(p.width, 0u8)
+    for y in 0..p.height {
+        if l.k >= 0 && l.eol {
+            if l.fill { while (bits.len() + 12) % 8 != 0 { bits.push('0') } }
+            push_str(mut bits, "000000000001")
+        }
+        if l.byte_align && (l.k < 0 || !l.eol) { while bits.len() % 8 != 0 { bits.push('0') } }
+        let one_d = l.k == 0 || (l.k > 0 && y.to_i64() % l.k == 0)
+        if l.k > 0 { bits.push(if one_d { '1' } else { '0' }) }
+        let row = p.pixels[y * p.width..(y + 1) * p.width]
+        if l.k < 0 || (l.k > 0 && !one_d) {
+            let reference = if y > 0 { p.pixels[(y - 1) * p.width..y * p.width] } else { blank[0..p.width] }
+            encode_2d(mut bits, row, reference)
+        } else {
+            encode_1d(mut bits, row)
+        }
+    }
+    if l.end_block {
+        for _i in 0..(if l.k < 0 { 2u64 } else { 6 }) {
+            push_str(mut bits, "000000000001")
+            if l.k > 0 { bits.push('1') }
+        }
+    }
+    to_bytes(bits[0..bits.len()])
+}
+
+struct Mul { state: u64 }
+@overflow(wrap)
+priv fn Mul.next(mut g: Mul, bound: u64) -> u64 {
+    g.state = g.state * 6364136223846793005 + 1
+    (g.state >> 33) % bound
+}
+
+priv const SIZES: [u64; 18] = [1, 2, 3, 6, 7, 9, 31, 63, 64, 65, 127, 128, 200, 1727, 1728, 1729, 2560, 2561]
+
+/// Filas de prueba: de todo un poco, con carreras de 0, ≥ 64, cambios en el borde derecho y filas idénticas.
+priv fn mixed_rows(width: u64, height: u64, seed: u64) -> Picture {
+    let g = Mul { state: seed }
+    let px: Vec<u8> = []
+    for y in 0..height {
+        let pick = g.next(8)
+        if y == 0 || pick == 0 {
+            let color = g.next(2).to_u8()
+            let len: u64 = 0
+            while len < width {
+                let size = SIZES[g.next(18)]
+                let n = std.num.min<u64>(size, 1 + g.next(width))
+                let upto = std.num.min<u64>(width, len + n)
+                for _j in len..upto { px.push(color) }
+                len = upto
+                color ^= 1
+            }
+        } else if pick == 1 || pick == 2 {
+            for _j in 0..width { px.push((pick - 1).to_u8()) }
+        } else {
+            for i in 0..width { let v = px[(y - 1) * width + i]; px.push(v) }
+            if pick > 4 {
+                // La anterior con unos pocos píxeles cambiados, bordes incluidos.
+                for _k in 0..1 + g.next(4) {
+                    let edges: [u64; 3] = [0, width - 1, g.next(width)]
+                    let at = edges[g.next(3)]
+                    let end = std.num.min<u64>(width, at + 1 + g.next(70))
+                    for j in at..end { px[y * width + j] ^= 1 }
+                }
+            }
+        }
+    }
+    Picture { pixels: px, width, height }
+}
+
+test "ccitt_matches_reference_encoder" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let widths: [u64; 10] = [1, 7, 8, 9, 64, 65, 513, 1729, 2600, 5000]
+        let all = layouts()
+        for w in 0..10u64 {
+            let width = widths[w]
+            for seed in 0..11u64 {
+                let l = all[seed]
+                let p = mixed_rows(width, 24, seed * 31 + width)
+                let input = encode_fax(p, l)
+                for black in 0..2u64 {
+                    let want = packed(p, black == 0)
+                    for known in 0..2u64 {
+                        // Sin /Rows solo se sabe parar con el fin de bloque.
+                        if known == 1 && !l.end_block { continue }
+                        let rows: Option<u64> = if known == 0 { .Some(24) } else { .None }
+                        let out = run1(fax_parms(a, l.k, width, rows, black == 1, l.byte_align, l.eol), input[0..input.len()])?
+                        trim(mut out, width)
+                        assert out.len() >= want.len()
+                        assert same(out[0..want.len()], want[0..want.len()])
+                    }
+                }
+            }
+        }
+        a.close()
+    }
+}
+
+test "ccitt_zero_length_runs_cancel_in_the_reference_line" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        // Fila 1: H(blanco 2, negro 0), H(blanco 1, negro 2), V0 → negro en 3..5.
+        // Fila 2: tres V0 que copian la fila 1 solo si los cambios de la referencia no cuentan la carrera de longitud cero.
+        let bits = to_bytes(b"00101110000110111001000111111111000000000001000000000001")
+        let parms: [syntax.Entry; 3] = [int(b"K", -1), int(b"Columns", 8), int(b"Rows", 2)]
+        let out = run1(filter(a, b"CCITTFaxDecode", parms), bits[0..bits.len()])?
+        assert same(out[0..out.len()], b"\xe7\xe7")
+        a.close()
+    }
+}
+
+test "ccitt_cut_and_corrupt_data_terminate" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let p = mixed_rows(300, 16, 5)
+        let all = layouts()
+        for i in 0..11u64 {
+            let l = all[i]
+            let input = encode_fax(p, l)
+            let f = fax_parms(a, l.k, 300, .None, false, l.byte_align, false)
+            for cut in 0..input.len() { let _ = refused(f, input[0..cut], Cap.strict(1 << 22)) }
+            let state: u32 = 7
+            for _r in 0..200u64 {
+                let bad = input[0..input.len()].to_vec()
+                for _k in 0..3u64 {
+                    state = noise_step(state)
+                    let at = (state >> 8).to_u64() % bad.len()
+                    bad[at] ^= 1u8 << (state >> 29).to_u8()
+                }
+                let _ = refused(f, bad[0..bad.len()], Cap.strict(1 << 22))
+            }
+        }
+        a.close()
+    }
+}
+
+test "brotli_takes_the_flate_predictors" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        // `brotli -q 11` de dos filas con el predictor «Up» de PNG.
+        let parms: [syntax.Entry; 2] = [int(b"Predictor", 12), int(b"Columns", 2)]
+        let out = run1(filter(a, b"BrotliDecode", parms), b"\x8f\x02\x80\x02\x01\x02\x02\x01\x01\x03")?
+        assert same(out[0..out.len()], b"\x01\x02\x02\x03")
+        a.close()
+    }
+}
+
+test "rows_entrega_las_mismas_filas" {
+    provide { mem.Sys, std.Unsafe } {
+        let a = mem.Arena.open()
+        let data = sample(30 * 17)
+        let encoded = png_encode(data[0..data.len()], 30, 3)
+        let flat = zlib_stored(encoded[0..encoded.len()])
+        let chain = chain_of(a, b"<< /Filter /FlateDecode /DecodeParms << /Predictor 12 /Colors 3 /Columns 10 >> >>")?
+        let got: Vec<u8> = []
+        assert for_each_row(chain, flat[0..flat.len()], 30, 17) { r => got.push_bytes(r) }?
+        assert same(got[0..got.len()], data[0..data.len()])
+        assert !for_each_row(chain, flat[0..flat.len()], 29, 17) { r => got.push_bytes(r) }?
+        a.close()
+    }
+}

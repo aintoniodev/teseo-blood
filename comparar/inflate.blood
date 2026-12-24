@@ -1,0 +1,356 @@
+/// `comparar inflate ARCHIVO`: cada caso (longitud u32, semilla u32, bytes) pasa por todas las entradas del inflado en
+/// paralelo con 1, 2, 3 y 8 hilos. Cada línea es `operación hilos`, un tabulador y lo que salió; si al repetir sale otra
+/// cosa, van todas.
+namespace comparar
+
+pub shareable extern service InflateJobs {
+    fn paste(to: u64, from: [u8]) -> u64 = "memcpy";
+    @c_symbol("comparar_inflate_sink") fn sink() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("comparar_inflate_ignore") fn ignore() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Destino de los trozos: dirección, sitio y bytes recibidos.
+@derive(Copy) pub struct Page { to: u64, room: u64, got: [std.sync.Atomic<u64>] }
+
+@c_fn("comparar_inflate_sink") pub fn comparar_inflate_sink(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { InflateJobs } {
+        let s = inflate.Slice.of(arg)
+        let p = s.context<Page>()
+        if s.pos + s.bytes.len() <= p.room { let _ = InflateJobs.paste(p.to + s.pos, s.bytes) }
+        let _ = p.got[0].fetch_add(s.bytes.len(), .Relaxed)
+    } }
+    1
+}
+
+@overflow(wrap)
+priv fn inflate_digest(h0: u64, data: [u8]) -> u64 {
+    let h = h0
+    let i: u64 = 0
+    let n = data.len()
+    while i + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(data, i)) * 0x0000_0100_0000_01b3
+        h ^= h >> 29
+        i += 8
+    }
+    while i < n {
+        h = (h ^ data[i].to_u64()) * 0x0000_0100_0000_01b3
+        i += 1
+    }
+    h
+}
+priv const SEED: u64 = 0xcbf2_9ce4_8422_2325
+
+struct InflateDice { s: u64 }
+@overflow(wrap)
+priv fn InflateDice.next(mut d: InflateDice) -> u64 {
+    d.s ^= d.s << 13
+    d.s ^= d.s >> 7
+    d.s ^= d.s << 17
+    d.s
+}
+priv fn InflateDice.below(mut d: InflateDice, n: u64) -> u64 { d.next() % n }
+
+priv fn told(e: error.Error) -> str { "E ${e.text()}" }
+priv fn read_told(e: error.Error) -> str { if e is .Io(text) { "E ${text}" } else { "E (no es de E/S) ${e.text()}" } }
+priv fn whole(data: [u8]) -> str { "${data.len()} ${inflate_digest(SEED, data)}" }
+
+priv fn told_whole(move r: Result<Vec<u8>, error.Error>) -> str {
+    match r {
+        .Ok(v) => whole(v)
+        .Err(e) => told(e)
+    }
+}
+
+priv fn inflate_hint(mut g: InflateDice, size: u64) -> Option<u64> {
+    match g.below(9) {
+        0 => .Some(0)
+        1 => .Some(1)
+        2 => .Some(size)
+        3 => .Some(size + 1)
+        4 => .Some(size.saturating_sub(1))
+        5 => .Some(g.below(3_000_000))
+        6 => .Some(1 << 40)
+        _ => .None
+    }
+}
+priv fn inflate_limit(mut g: InflateDice, size: u64) -> u64 {
+    match g.below(9) {
+        0 => 0
+        1 => 1
+        2 => g.below(size + 1)
+        3 => size.saturating_sub(1)
+        4 => size
+        5 => size + 1
+        6 => 65536
+        7 => g.below(2_000_000)
+        _ => size / 2
+    }
+}
+
+/// Qué se hace: la operación y sus parámetros, iguales en los dos programas.
+@derive(Copy) priv struct Ask { op: u8, hint: Option<u64>, limit: u64, ahead: u64, step: u64, stop: u64, cfg: inflate.Config }
+
+priv fn ordered_run(move opened: inflate.OrderedReader, q: Ask, texts: bool) -> str needs { inflate.Io } {
+    let r = move opened
+    let got: u64 = 0
+    let mixed: Vec<u8> = []
+    let out = ""
+    loop {
+        let part = try r.next_slice(q.step)
+        match part {
+            .Ok(p) => {
+                if p.len() == 0 { out = "${got} ${inflate_digest(SEED, mixed)}"; break }
+                got += p.len()
+                mixed.push_bytes(p)
+                // Los tramos no tienen por qué medir lo mismo: se compara justo hasta donde se deja.
+                if got >= q.stop { out = "${q.stop} ${inflate_digest(SEED, mixed[0..q.stop])} dejado"; break }
+            }
+            .Err(e) => { out = if texts { read_told(e) } else { "${got} ${inflate_digest(SEED, mixed)} ${read_told(e)}" }; break }
+        }
+    }
+    r.close()
+    out
+}
+
+priv fn received(got: [std.sync.Atomic<u64>]) -> u64 { got[0].load(.Relaxed) }
+
+priv fn attempt(fl: inflate.Flate, input: [u8], q: Ask, size: u64) -> str needs { inflate.Io, InflateJobs } {
+    match q.op {
+        'W' => told_whole(try fl.inflate(input, q.hint))
+        'L' => told_whole(try fl.inflate_limited(input, q.hint, q.limit))
+        'T' => told_whole(try { let (v, _) = fl.inflate_with(input, q.hint, std.u64.MAX, q.cfg)?; v })
+        'O' => ordered_run(fl.ordered(input), q, false)
+        'H' => ordered_run(fl.ordered_ahead(input, q.ahead), q, false)
+        'P' => ordered_run(fl.ordered_with(input, inflate.Config { expansion_percent: 400, shake: q.cfg.shake, ..inflate.Config.of(393216, fl.threads(), 1048576) }, 8388608), q, false)
+        'U' => ordered_run(fl.ordered_with(input, q.cfg, 1 + q.ahead), q, true)
+        _ => {
+            let buf = std.Vec.zeroed_u8(size + 1)
+            let got = std.Vec.zeroed_atomic_u64(1)
+            let page = Page { to: inflate.Sys.address(buf, 0, 0), room: size, got }
+            let done = match q.op {
+                'C' => try fl.chunks(input, InflateJobs.sink(), page)
+                'B' => try fl.chunks_bounded(input, q.hint, q.limit, InflateJobs.sink(), page)
+                'A' => try fl.chunks_windowed(input, q.hint, q.limit, q.ahead, InflateJobs.sink(), page)
+                _ => try { let (n, _) = fl.chunks_with(input, q.cfg, q.ahead, InflateJobs.sink(), page)?; n }
+            }
+            match move done {
+                .Ok(n) => "${n} ${received(got.view_of())} ${whole(buf)}"
+                .Err(e) => told(e)
+            }
+        }
+    }
+}
+
+priv fn inflate_case(mut o: std.bytes.Bytes, engines: [inflate.Flate], input: [u8], seed: u64, repeat: u64) needs { inflate.Io, InflateJobs } {
+    let g = InflateDice { s: (seed << 1) | 1 }
+    let size: u64 = 0
+    let plain = try flate.inflate(input, .None)
+    if plain is .Ok(v) { size = v.len() }
+    let q = Ask {
+        op: 'W', hint: inflate_hint(mut g, size), limit: inflate_limit(mut g, size), ahead: g.below(400_000), step: 1 + g.below(200_000),
+        stop: if g.below(3) == 0 { 1 + g.below(size + 1) } else { std.u64.MAX },
+        // Topes muy pequeños a menudo: son los que cortan un trozo antes de que tenga ventana propia.
+        cfg: inflate.Config.of(64 + g.below(6000), 2 + g.below(7), 1 + g.below([300u64, 5000, 60_000][g.below(3)])),
+    }
+    q.cfg.shake = if g.below(2) == 0 { seed + 1 } else { 0 }
+    q.cfg.in_flight_limit = if g.below(3) == 0 { .Some(g.below(300_000)) } else { .None }
+    let limit = q.limit
+    let stop = q.stop
+    for t in 0..engines.len() {
+        for op in b"WLCBAOHPTUX" {
+            // Los flujos grandes pasan solo por una de cada cuatro combinaciones.
+            if input.len() > 30000 && (seed + op.to_u64() * 7 + t * 3) % 4 != 0 { continue }
+            q.op = op
+            // El tope de bytes en vuelo puede ser cualquiera, también cero.
+            q.limit = if op == 'L' { limit } else { limit * 7 }
+            // Dejarlo a medias en un flujo que falla depende de cuánto mida un trozo, y los de `U` son otros.
+            q.stop = if op == 'U' && size == 0 { std.u64.MAX } else { stop }
+            let seen: Vec<str> = []
+            for _ in 0..repeat {
+                let text = attempt(engines[t], input, q, size)
+                let known = false
+                for s in seen { if s == text { known = true } }
+                if !known { seen.push(move text) }
+            }
+            o.push_byte(op)
+            o.push_byte(' ')
+            o.push_u64(engines[t].threads())
+            for s in seen { o.push_byte('\t'); o.push_str(s) }
+            o.push_byte('\n')
+        }
+    }
+}
+
+priv fn inflate_repeats() -> u64 needs { std.sys.Env } {
+    let text = try std.os.env("REPETIR")
+    if text is .Ok(t) { std.num.parse_u64(t) ?? 2 } else { 2 }
+}
+
+priv fn inflate_cases(path: str) -> u8 needs { inflate.Io, InflateJobs, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let file: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 1 }
+    let repeat = inflate_repeats()
+    let pools: Vec<par.Pool> = []
+    let engines: Vec<inflate.Engine> = Vec.new_linear()
+    let handles: Vec<inflate.Flate> = []
+    engine_set([1, 2, 3, 8], mut pools, mut engines, mut handles)
+    let o = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let n: u64 = 0
+    while at + 8 <= file.len() {
+        let len = std.bytes.load_u32_le(file, at).to_u64()
+        let seed = std.bytes.load_u32_le(file, at + 4).to_u64()
+        o.push_str("caso ")
+        o.push_u64(n)
+        o.push_byte('\n')
+        inflate_case(mut o, handles, file[at + 8..at + 8 + len], seed, repeat)
+        at += 8 + len
+        n += 1
+    }
+    for e in move engines { e.close() }
+    for p in pools { p.close() }
+    std.sys.Stdio.write_out(o) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn engine_set(ns: [u64], mut pools: Vec<par.Pool>, mut engines: Vec<inflate.Engine>, mut handles: Vec<inflate.Flate>) needs { inflate.Io } {
+    for n in ns {
+        let pool = par.Pool.with_threads(n)
+        let e = inflate.Engine.open(pool)
+        handles.push(e.flate())
+        engines.push_linear(move e)
+        pools.push(pool)
+    }
+}
+
+priv fn image_parms(a: mem.Arena, file: [u8], at: u64) -> Option<filters.Predictor> needs { mem.Mem } {
+    let text = std.bytes.Bytes.new()
+    text.push_str("<< /Predictor ")
+    text.push_u64(std.bytes.load_u32_le(file, at).to_u64())
+    text.push_str(" /Colors ")
+    text.push_u64(std.bytes.load_u32_le(file, at + 4).to_u64())
+    text.push_str(" /BitsPerComponent ")
+    text.push_u64(std.bytes.load_u32_le(file, at + 8).to_u64())
+    text.push_str(" /Columns ")
+    text.push_u64(std.bytes.load_u32_le(file, at + 12).to_u64())
+    text.push_str(" >>")
+    let lx = syntax.Lexer.new(a, a.dup(text.view_of()), 0)
+    let parsed = try lx.parse_object()
+    if parsed is .Ok(o) { if o is .Dict(d) { let found = try filters.Predictor.parse(d); if found is .Ok(p) { return p } } }
+    .None
+}
+
+/// `comparar inflate-image ARCHIVO`: imágenes con predictor deshechas mientras se inflan. Cada caso lleva la longitud,
+/// el predictor, los colores, los bits, las columnas, los bytes que se piden (seis u32) y el flujo.
+priv fn inflate_images(path: str) -> u8 needs { inflate.Io, InflateJobs, filters.PredictorJobs, mem.Sys, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let file: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 1 }
+    let repeat = inflate_repeats()
+    let pools: Vec<par.Pool> = []
+    let engines: Vec<inflate.Engine> = Vec.new_linear()
+    let handles: Vec<inflate.Flate> = []
+    engine_set([1, 2, 3, 8], mut pools, mut engines, mut handles)
+    let a = mem.Arena.open()
+    let o = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let n: u64 = 0
+    while at + 24 <= file.len() {
+        let len = std.bytes.load_u32_le(file, at).to_u64()
+        let expected = std.bytes.load_u32_le(file, at + 20).to_u64()
+        o.push_str("caso ")
+        o.push_u64(n)
+        o.push_byte('\n')
+        if image_parms(a, file, at + 4) is .Some(p) {
+            for fl in handles {
+                let seen: Vec<str> = []
+                for _ in 0..repeat {
+                    let buf = std.Vec.zeroed_u8(expected + 1)
+                    let got = std.Vec.zeroed_atomic_u64(1)
+                    let page = Page { to: inflate.Sys.address(buf, 0, 0), room: expected, got }
+                    let done = try filters.inflate_predicted(fl, file[at + 24..at + 24 + len], p, expected, InflateJobs.sink(), page)
+                    let text = match move done {
+                        .Ok(enough) => "${enough} ${received(got.view_of())} ${whole(buf)}"
+                        .Err(e) => told(e)
+                    }
+                    let known = false
+                    for s in seen { if s == text { known = true } }
+                    if !known { seen.push(move text) }
+                }
+                o.push_str("I ")
+                o.push_u64(fl.threads())
+                for s in seen { o.push_byte('\t'); o.push_str(s) }
+                o.push_byte('\n')
+            }
+        } else { o.push_str("sin predictor\n") }
+        at += 24 + len
+        n += 1
+    }
+    a.close()
+    for e in move engines { e.close() }
+    for p in pools { p.close() }
+    std.sys.Stdio.write_out(o) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+@c_fn("comparar_inflate_ignore") pub fn comparar_inflate_ignore(_arg: u64) -> u64 { 1 }
+
+priv fn read_all(move opened: inflate.OrderedReader, mut buf: Vec<u8>) -> u64 needs { inflate.Io } {
+    let r = move opened
+    let n: u64 = 0
+    loop {
+        let part = try r.read(mut buf.slice_mut(0, 1048576))
+        let got: u64 = if part is .Ok(k) { k } else { 0 }
+        if got == 0 { break }
+        n += got
+    }
+    r.close()
+    n
+}
+
+/// `comparar inflate-bench MODO HILOS VECES ARCHIVO [DESDE BYTES]`: infla el tramo del archivo y escribe la longitud.
+/// El tiempo lo mide quien lo llama.
+priv fn inflate_bench(args: [str]) -> u8 needs { inflate.Io, InflateJobs, mem.Sys, std.sys.Stdio } {
+    let a = mem.Arena.open()
+    let path = std.bytes.of_str(args[4])
+    let opened = try source.Source.open(a, path)
+    let .Ok(src) = move opened else { return 1 }
+    let from: u64 = if args.len() > 5 { std.num.parse_u64(args[5]) ?? 0 } else { 0 }
+    let len: u64 = if args.len() > 6 { std.num.parse_u64(args[6]) ?? 0 } else { src.bytes.len() - from }
+    let input = src.bytes[from..from + len]
+    let pool = par.Pool.with_threads(std.num.parse_u64(args[2]) ?? 1)
+    let e = inflate.Engine.open(pool)
+    let held = [src]
+    let fl = e.flate().over(held)
+    let mode = args[1]
+    let total: u64 = 0
+    let buf: Vec<u8> = Vec.filled(1048576, 0u8)
+    for _ in 0..std.num.parse_u64(args[3]) ?? 1 {
+        if mode == "whole" { total = inflate_length(try fl.inflate(input, .None)) }
+        else if mode == "serial" { total = inflate_length(try fl.serial(input, .None, std.u64.MAX)) }
+        else if mode == "casos" { total = inflate_each(fl, input) }
+        else if mode == "chunks" { total = try { fl.chunks(input, InflateJobs.ignore(), 0u64)? } catch { _ => 0 } }
+        else if mode == "windowed" { total = try { fl.chunks_windowed(input, .None, 67108864, 33554432, InflateJobs.ignore(), 0u64)? } catch { _ => 0 } }
+        else { total = read_all(fl.ordered(input), mut buf) }
+    }
+    fl.forget_file()
+    e.close()
+    pool.close()
+    src.close()
+    a.close()
+    let o = std.bytes.Bytes.new()
+    o.push_u64(total)
+    o.push_byte('\n')
+    std.sys.Stdio.write_out(o) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+priv fn inflate_length(move r: Result<Vec<u8>, error.Error>) -> u64 { match r { .Ok(v) => v.len(), .Err(_) => 0 } }
+
+/// Los flujos de un archivo de casos, uno tras otro, como los inflan `filters` y `document`.
+priv fn inflate_each(fl: inflate.Flate, file: [u8]) -> u64 needs { inflate.Io } {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at + 8 <= file.len() {
+        let len = std.bytes.load_u32_le(file, at).to_u64()
+        n += inflate_length(try fl.serial(file[at + 8..at + 8 + len], .None, std.u64.MAX))
+        at += 8 + len
+    }
+    n
+}

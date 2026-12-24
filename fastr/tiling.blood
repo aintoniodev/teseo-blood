@@ -1,0 +1,138 @@
+/// Mosaicos: se dibujan las celdas que tocan la región visible, en el mismo orden que el modo exacto, con una capa
+/// aislada por celda.
+namespace fastr
+
+/// Desplazamiento de una celda; con índice cero no se resta nada.
+@inline
+pub fn cell_offset(index: i64, step: f64) -> f64 { if index == 0 { 0.0 } else { index.to_f64() * step } }
+
+/// Cómo se pinta una figura: con qué opacidad, mezcla, recorte y máscara.
+@derive(Copy) pub struct Ink { pub alpha: f32, pub blend: scene.Blend, pub clip: ClipMask, pub mask: MaskMul }
+
+/// Lo común a las celdas de un relleno.
+@derive(Copy) priv struct Cells {
+    tiling: scene.Tiling
+    to_device: geom.Matrix
+    skip_bbox: bool
+    depth: u64
+    shape: u32
+    limits: raster.Region
+}
+
+priv fn Band.cell_bbox_coverage(b: Band, mut st: BandState, shifted: geom.Rect, m: geom.Matrix, rect: raster.Region) -> bool {
+    let w = rect.width().to_u64()
+    let need = w * rect.height().to_u64()
+    flatten_rect_edges(shifted, m, rect, mut st.lines)
+    st.rasterize(false, rect)
+    let out = std.mem.replace(mut st.cell_cov, Vec.new())
+    out.truncate(need)
+    std.slice.fill(mut out[0..out.len()], 0u16)
+    while out.len() < need { out.push(0u16) }
+    let any = false
+    let alphas = st.coverage.alphas()
+    for span in st.coverage.spans() {
+        let at = span.y.to_u64() * w + span.x.to_u64()
+        for i in 0..span.len.to_u64() {
+            let v: u16 = if span.is_full() { 65535 } else { alphas[span.alpha.to_u64() + i] }
+            if v != 0 { any = true }
+            out[at + i] = v
+        }
+    }
+    st.cell_cov = out
+    any
+}
+
+/// Pinta la cobertura de un relleno de mosaico celda a celda.
+pub fn Band.paint_tiling_cells(
+    b: Band, mut st: BandState, id: scene.TilingId, cov: raster.Coverage, area: raster.Region, ink: Ink, node_to_device: geom.Matrix, depth: u64,
+) needs { Draw } fails { error.Error } {
+    let tiling = b.scene.tilings[id.index()]
+    if tiling.to_node.invert() is .None { return }
+    let to_device = tiling.to_node.then(node_to_device)
+    if tiling.x_step == 0.0 || tiling.y_step == 0.0 { fail .Invalid("el paso del patrón es cero") }
+    let .Some(inverse) = to_device.invert() else { return }
+    let .Some(clip_bounds) = ink.clip.bounds(b.area) else { return }
+    let shape = st.bufs.take(b.width * b.rows)
+    let .Some(box) = cover_dense(cov, area, b.width, b.top, b.rows, .None, mut st.bufs.data[shape.to_u64()]) else {
+        st.bufs.release(shape)
+        return
+    }
+    let pat = geom.Rect.new(box.x0.to_f64(), box.y0.to_f64(), box.x1.to_f64(), box.y1.to_f64()).transform_bbox(inverse)
+    let xs = cells_over_interval(pat.x0(), pat.x1(), tiling.bbox.x0(), tiling.bbox.x1(), tiling.x_step)?
+    let ys = cells_over_interval(pat.y0(), pat.y1(), tiling.bbox.y0(), tiling.bbox.y1(), tiling.y_step)?
+    if xs.count() == 0 || ys.count() == 0 {
+        st.bufs.release(shape)
+        return
+    }
+    if product(xs.count(), ys.count()) > MAX_CELLS { fail .Unsupported(MOSAIC_MESSAGE.clone()) }
+    let c = Cells {
+        tiling
+        to_device
+        skip_bbox: same_bbox(b.scene.nodes[tiling.cell.index()].bbox, tiling.bbox)
+        depth
+        shape
+        limits: intersect(box, clip_bounds)
+    }
+    for cy in ys.low..ys.high + 1 {
+        for cx in xs.low..xs.high + 1 { b.paint_one_cell(mut st, c, cx, cy, ink)? }
+    }
+    st.bufs.release(shape)
+}
+
+priv fn same_bbox(a: Option<geom.Rect>, r: geom.Rect) -> bool {
+    let .Some(x) = a else { return false }
+    x == r
+}
+
+priv fn Band.paint_one_cell(b: Band, mut st: BandState, c: Cells, cx: i64, cy: i64, ink: Ink) needs { Draw } fails { error.Error } {
+    let t = c.tiling
+    let dx = cell_offset(cx, t.x_step)
+    let dy = cell_offset(cy, t.y_step)
+    let shifted = geom.Rect.new(t.bbox.x0() + dx, t.bbox.y0() + dy, t.bbox.x1() + dx, t.bbox.y1() + dy)
+    let box = pixel_box(shifted.transform_bbox(c.to_device), b.width.to_u32(), b.height.to_u32())
+    let rect = intersect(intersect(intersect(b.area, box), c.limits), b.top_rect(st))
+    if rect.is_empty() { return }
+    let cell_m = if dx == 0.0 && dy == 0.0 { c.to_device } else { geom.Matrix.translate(dx, dy).then(c.to_device) }
+    if !b.cell_bbox_coverage(mut st, shifted, c.to_device, rect) { return }
+    if b.scene.nodes[t.cell.index()].group is .Some(g) {
+        if g.knockout { fail .Unsupported("grupo knockout") }
+    }
+    // Una celda con mosaicos dentro usa este mismo búfer.
+    let cell_cov = std.mem.replace(mut st.cell_cov, Vec.new())
+    let layer = st.spare()
+    layer.init_isolated(rect)
+    st.stack.push(move layer)
+    b.render_node(mut st, t.cell, cell_m, [], true, c.depth + 1, c.skip_bbox)?
+    let cell = st.pop_layer()
+    let parent = st.pop_layer()
+    composite_cell(
+        b, mut parent, cell, cell_cov.view_of(), st.bufs.view(c.shape), st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf()), ink
+    )
+    st.stack.push(move parent)
+    st.free.push(move cell)
+    st.cell_cov = cell_cov
+}
+
+priv fn composite_cell(b: Band, mut parent: Layer, cell: Layer, cell_cov: [u16], shape: [f32], clip: [f32], mask: [f32], ink: Ink) {
+    let r = cell.rect
+    let lw = r.width().to_u64()
+    for row in r.y0..r.y1 {
+        let line = (row - b.top).to_u64() * b.width
+        let first = (row - r.y0).to_u64() * lw
+        for col in r.x0..r.x1 {
+            let shape_a = shape[line + col.to_u64()]
+            if shape_a <= 0.0f32 { continue }
+            let clip_a = ink.clip.alpha_at(clip, col, row, b.top, b.width)
+            if clip_a <= 0.0f32 { continue }
+            let local = first + (col - r.x0).to_u64()
+            let bbox_a = cell_cov[local].to_f32() / 65535.0f32
+            if bbox_a <= 0.0f32 { continue }
+            let p = cell.rgba[local * 4..local * 4 + 4]
+            let ca = unit(p[3])
+            if ca <= 0.0f32 { continue }
+            let cs: [f32; 3] = [unit(p[0] / ca), unit(p[1] / ca), unit(p[2] / ca)]
+            let alpha = ca * ink.alpha * ink.mask.at(mask, col, row) * shape_a * clip_a * bbox_a
+            if alpha > 0.0f32 { parent.composite(col, row, cs, alpha, ink.blend) }
+        }
+    }
+}

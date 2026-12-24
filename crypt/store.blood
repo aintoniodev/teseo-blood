@@ -1,0 +1,180 @@
+/// El descifrado de un documento abierto: las cadenas se descifran al leer su objeto y los flujos, la primera vez que se
+/// piden sus bytes. Portado de `src/crypt/store.rs`.
+namespace crypt
+
+/// Holgura sobre el tamaño del fichero para los flujos descifrados guardados.
+priv const HELD_SLACK: u64 = 1048576
+
+/// Árbol de 16 ramas por número de objeto: hondo como mucho 8, sin mover nunca lo guardado, así que se pueden prestar
+/// sus bytes. Cada nodo es el `Slot` de Rust: `data` es a la vez su `OnceLock` y su `Mutex` de «ocupado» (si varios
+/// hilos piden el mismo flujo, se descifra y se cuenta una sola vez; un fallo no guarda nada y el siguiente lo
+/// reintenta), y `children` son las ramas, que se crean sin cerrojo. Un nodo y unos datos se apuntan con `mem.Held`,
+/// que se lee sin origen.
+@derive(Copy) struct Slot { data: mem.Once<mem.Held<u8>>, children: mem.Cache<mem.Held<Slot>> }
+
+priv fn new_slot(a: mem.Arena) -> mem.Held<Slot> needs { mem.Mem } { a.hold(a.one(Slot { data: a.once(), children: a.cache(16) })) }
+
+/// El nodo del objeto `num` (una porción de uno).
+priv fn slot_of(a: mem.Arena, root: mem.Held<Slot>, num: u32) -> [Slot] from {} needs { mem.Mem } {
+    let slot = root
+    let rest = num
+    while rest != 0 {
+        let node = slot.get()
+        slot = node[0].children.get_or(a, (rest & 15).to_u64()) { new_slot(a) }
+        rest >>= 4
+    }
+    slot.get()
+}
+
+/// Lo de un descifrado que tiene trozos: la seguridad y los bytes descifrados que se guardan.
+@derive(Copy) struct Opened { security: Security, held: [Atomic<u64>] }
+
+/// El descifrado de un documento. Es `Copy`, son bits sin préstamos (lo que tiene trozos se guarda con `mem.Held`, así
+/// el compilador no lo ata a nadie) y deja los flujos descifrados en la arena del documento.
+@derive(Copy) pub struct Decryption {
+    priv a: mem.Arena
+    priv opened: mem.Held<Opened>
+    /// Objeto del propio `/Encrypt`, que no va cifrado.
+    priv encrypt: Option<u32>
+    priv streams: mem.Held<Slot>
+    /// Tope de los bytes descifrados que se guardan: con flujos que se solapan, un fichero pequeño podría pedir gigas.
+    priv limit: u64
+}
+
+/// Abre el `/Encrypt` de `trailer` con la contraseña vacía; `.None` si no está cifrado. `deref` resuelve sin descifrar.
+/// `a` es la arena del documento.
+pub fn Decryption.open(a: mem.Arena, trailer: syntax.Dict, file_len: u64, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> Option<Decryption> from {} needs { mem.Mem } fails { error.Error, E } {
+    let .Some(value) = trailer.get(b"Encrypt") else { return .None }
+    if value is .Null { return .None }
+    let target = deref(value)?
+    let dict = match target { .Dict(d) => d, _ => fail .Unsupported("Encrypt") }
+    let id: [u8] = a.keep([])
+    if trailer.get(b"ID") is .Some(raw) {
+        if deref(raw)? is .Array(items) && items.len() > 0 {
+            if deref(items[0])? is .Str(s) { id = s }
+        }
+    }
+    let encrypt: Option<u32> = if value is .Ref(r) { .Some(r.num) } else { .None }
+    let security = open_security(a, dict, id, deref)?
+    .Some(Decryption {
+        a
+        opened: a.hold(a.one(Opened { security, held: a.zeroed(1) }))
+        encrypt
+        streams: new_slot(a)
+        limit: file_len.saturating_mul(2).saturating_add(HELD_SLACK)
+    })
+}
+
+/// El objeto `id`, leído del fichero fuera de un object stream, con sus cadenas descifradas. Lo nuevo queda en `a`, que
+/// es la arena donde viva el objeto.
+pub fn Decryption.object(d: Decryption, a: mem.Arena, id: syntax.ObjRef, obj: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } fails { error.Error } {
+    let opened = d.opened.get()
+    let clear = (d.encrypt is .Some(num) && num == id.num) || opened[0].security.strf == .Identity || (obj is .Dict(dict) && is_xref(dict))
+    if clear { return same(a, obj) }
+    d.strings(a, id, obj)?
+}
+
+/// El diccionario del flujo `id` con sus cadenas descifradas.
+pub fn Decryption.dict(d: Decryption, a: mem.Arena, id: syntax.ObjRef, dict: syntax.Dict) -> syntax.Dict from {} needs { mem.Mem } fails { error.Error } {
+    let opened = d.opened.get()
+    if opened[0].security.strf == .Identity || is_xref(dict) { return same_dict(a, dict) }
+    // El `/Contents` de una firma va en claro (ISO 32000-2, 7.6.2).
+    let signature = dict.get(b"ByteRange") is .Some(_)
+    let out: mem.List<syntax.Entry> = mem.List.new()
+    for e in dict.entries {
+        let value = if signature && e.key == b"Contents" { same(a, e.value) } else { d.strings(a, id, e.value)? }
+        out.push(a, syntax.Entry { key: lasting(a, e.key), value })
+    }
+    syntax.Dict { entries: out.drain(a, 0) }
+}
+
+// Sin el préstamo de quien lo trae: los trozos de un objeto ya son de la arena o de la entrada, que viven lo que el
+// documento, y `mem.Held` los devuelve sin origen.
+
+priv fn lasting<T: std.Copy>(a: mem.Arena, xs: [T]) -> [T] from {} needs { mem.Mem } { a.hold(xs).get() }
+
+priv fn same_dict(a: mem.Arena, d: syntax.Dict) -> syntax.Dict from {} needs { mem.Mem } { syntax.Dict { entries: lasting(a, d.entries) } }
+
+priv fn same(a: mem.Arena, obj: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } {
+    match obj {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Real(r) => .Real(r)
+        .Str(s) => .Str(lasting(a, s))
+        .Name(n) => .Name(lasting(a, n))
+        .Array(items) => .Array(lasting(a, items))
+        .Dict(d) => .Dict(same_dict(a, d))
+        .Stream(s) => .Stream(lasting(a, s))
+        .Ref(r) => .Ref(r)
+    }
+}
+
+/// Hondura acotada por la del analizador que construyó `obj`.
+priv fn Decryption.strings(d: Decryption, a: mem.Arena, id: syntax.ObjRef, obj: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } fails { error.Error } {
+    match obj {
+        .Str(s) => {
+            let opened = d.opened.get()
+            let plain = opened[0].security.decrypt(opened[0].security.strf, id, s)?
+            .Str(a.keep(move plain))
+        }
+        .Array(items) => {
+            let out: mem.List<syntax.Obj> = mem.List.new()
+            for item in items {
+                let value = d.strings(a, id, item)?
+                out.push(a, value)
+            }
+            .Array(out.drain(a, 0))
+        }
+        .Dict(dict) => .Dict(d.dict(a, id, dict)?)
+        _ => same(a, obj)
+    }
+}
+
+/// Los bytes de `stream` sin cifrar; `raw` son los del fichero.
+///
+/// **La costura con `filters`.** `crypt_parms` recibe el diccionario del flujo, que tiene `/Filter`, y da los
+/// parámetros (`/DecodeParms`, sin referencias) del primer filtro `Crypt`, o `.None` si no lo hay. Es el
+/// `filters::parse` de Rust seguido de la búsqueda de `Crypt`, con la resolución de referencias ya capturada: sus
+/// errores salen tal cual y solo se llama cuando Rust llamaría a `filters::parse`.
+pub fn Decryption.stream(d: Decryption, stream: syntax.Stream, raw: [u8], crypt_parms: (syntax.Dict) -> Option<syntax.Dict> from {} fails E) -> [u8] from { raw } needs { mem.Mem } fails { error.Error, E } {
+    let slot = slot_of(d.a, d.streams, stream.id.num)
+    if slot[0].data.get() is .Some(data) { return data.get() }
+    let method = d.stream_method(stream.dict, crypt_parms)?
+    if method == .Identity { return raw }
+    let data = slot[0].data.get_or(d.a) { d.charge(method, stream.id, raw)? }?
+    data.get()
+}
+
+/// Descifra un flujo y lo apunta en la cuenta de lo guardado, si cabe.
+priv fn Decryption.charge(d: Decryption, method: Method, id: syntax.ObjRef, raw: [u8]) -> mem.Held<u8> needs { mem.Mem } fails { error.Error } {
+    let opened = d.opened.get()
+    let plain = opened[0].security.decrypt(method, id, raw)?
+    let len = plain.len()
+    let total = opened[0].held
+    let held = total[0].fetch_add(len, .Relaxed)
+    if held.saturating_add(len) > d.limit {
+        let _ = total[0].fetch_sub(len, .Relaxed)
+        fail .Invalid("demasiados flujos cifrados solapados")
+    }
+    d.a.hold(d.a.keep(move plain))
+}
+
+priv fn Decryption.stream_method(d: Decryption, dict: syntax.Dict, crypt_parms: (syntax.Dict) -> Option<syntax.Dict> from {} fails E) -> Method needs { mem.Mem } fails { error.Error, E } {
+    let opened = d.opened.get()
+    let metadata = dict.get(b"Type") is .Some(.Name(kind)) && kind == b"Metadata"
+    if is_xref(dict) || (metadata && !opened[0].security.encrypt_metadata) { return .Identity }
+    if dict.get(b"Filter") is .Some(_) {
+        if crypt_parms(dict)? is .Some(parms) {
+            let name: [u8] = if parms.get(b"Name") is .Some(.Name(n)) { n } else { b"Identity" }
+            return opened[0].security.filter(name)?
+        }
+    }
+    opened[0].security.stm
+}
+
+/// Las xref en flujo nunca van cifradas.
+priv fn is_xref(dict: syntax.Dict) -> bool { dict.get(b"Type") is .Some(.Name(n)) && n == b"XRef" }
+
+/// La arena del documento, donde quedan los flujos descifrados.
+pub fn Decryption.arena(d: Decryption) -> mem.Arena { d.a }

@@ -1,0 +1,348 @@
+/// Pruebas de la tabla de celdas y de la GPU: la de `src/function/rounds/table.rs` (con sus fallos provocados), las de
+/// GPU y tabla de `tests.rs` y `mixed_tests.rs`, y las de quién cierra qué.
+namespace batch
+
+priv const CELLS: u64 = 4 * GPU_LEAST
+
+/// Rondas de `standard`, con un fallo provocado.
+priv fn faulty(a: mem.Arena, f: function.Function, fault: Fault) -> Vec<Rounds> needs { mem.Mem } {
+    let out = recognized(a, f)
+    out[0] = Rounds { fault, ..out[0] }
+    out
+}
+
+/// Dos tiras de `CELLS` celdas en la arena.
+@derive(Copy) priv struct Strips { a: [i32], b: [i32], at_a: u64, at_b: u64 }
+
+priv fn strips(a: mem.Arena) -> Strips from {} needs { mem.Mem } {
+    let first: Vec<i32> = Vec.with_capacity(CELLS)
+    let second: Vec<i32> = Vec.with_capacity(CELLS)
+    for i in 0..CELLS {
+        first.push((i % 301).to_i32())
+        second.push((i / 301 % 301).to_i32())
+    }
+    let x = a.keep(move first)
+    let y = a.keep(move second)
+    Strips { a: x, b: y, at_a: mem.address(a, x), at_b: mem.address(a, y) }
+}
+
+/// Las tiras reducidas: lo que no depende de quién calculó cada celda.
+priv fn reduced(r: Rounds, s: Strips) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(2 * s.a.len())
+    for i in 0..s.a.len() {
+        let (x, y) = r.residues(s.a[i], s.b[i])
+        out.push(x)
+        out.push(y)
+    }
+    out
+}
+
+/// Las rondas en serie, celda a celda por bloques: la referencia.
+priv fn expected(a: mem.Arena, count: u64) -> Vec<i32> needs { mem.Mem } fails { error.Error } {
+    let f = square_function(a, standard_program(count).view_of(), 300.0)?
+    let r = faulty(a, f, .None)
+    let s = strips(a)
+    let x: [i32; 192] = [0i32; 192]
+    let y: [i32; 192] = [0i32; 192]
+    let out: Vec<i32> = Vec.with_capacity(2 * CELLS)
+    let at: u64 = 0
+    while at < CELLS {
+        for i in 0..192u64 { x[i] = s.a[at + i]; y[i] = s.b[at + i] }
+        r[0].apply(mut x[..], mut y[..])
+        for i in 0..192u64 {
+            let (p, q) = r[0].residues(x[i], y[i])
+            out.push(p)
+            out.push(q)
+        }
+        at += 192
+    }
+    out
+}
+
+/// Hace las rondas de unas tiras con `threads` hilos y el fallo pedido; devuelve los envíos a la GPU.
+priv fn run_with(fault: Fault, count: u64, threads: u64) -> u64 needs { Driving, libm.Libm } fails { error.Error } {
+    let a = mem.Arena.open()
+    let pool = par.Pool.with_threads(4)
+    let f = square_function(a, standard_program(count).view_of(), 300.0)?
+    let r = faulty(a, f, fault)
+    let s = strips(a)
+    let sent = r[0].run(pool, s.at_a, s.at_b, CELLS, threads, true)
+    assert reduced(r[0], s) == expected(a, count)?
+    pool.close()
+    a.close()
+    sent
+}
+
+test "without a gpu every cell is computed on the cpu" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, gpu.Metal, TableSys } {
+        try {
+            assert run_with(.Open, 2000, 4)? == 0
+            // Sin dispositivo, el hilo de la GPU abre la puerta y la CPU lo hace todo.
+            assert run_with(.Refuse, 2000, 4)? == 0
+            // Con un solo hilo la GPU no se usa.
+            assert run_with(.None, 2000, 1)? == 0
+            for threads in [2u64, 3, 8] { let _ = run_with(.None, 2000, threads)? }
+        } catch { _ => assert false }
+    } }
+}
+
+/// La CPU acaba antes de que la GPU esté lista: `run` no la espera, y el hilo que la prepara termina después de cerrados
+/// el pool y la arena.
+test "a gpu that is not ready in time is abandoned" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, gpu.Metal, TableSys } {
+        try {
+            let from = std.perf.now_ns()
+            for _i in 0..4u64 { assert run_with(.Slow, 64, 4)? == 0 }
+            // Cada hilo de la GPU duerme 300 ms: esperarlos serían 1,2 s. El margen es para un equipo cargado.
+            let spent = std.perf.now_ns() - from
+            let _ = TableSys.pause(900000)
+            assert spent < 1200000000
+        } catch { _ => assert false }
+    } }
+}
+
+/// Abre la GPU para los tramos, la lleva sobre unas tiras como el hilo de la GPU y la cierra. `false` si no hay.
+priv fn drive_strips(board: Board, signal: par.Signal) -> bool needs { Driving } {
+    let found = gpu_stages(board.rounds.stages)
+    let .Some(stages) = move found else { return false }
+    let ran = false
+    try {
+        let device = gpu.Gpu.open(stages.view_of(), GPU_CELLS)?
+        let good = drive(board, signal, mut device)
+        gpu.Gpu.close(move device)
+        assert good == (board.rounds.fault != Fault.Run)
+        if !good { drain_cpu(board, W_QUEUE) }
+        ran = true
+    } catch { e => assert e == gpu.OpenError.NoDevice }
+    drop_stages(move stages)
+    ran
+}
+
+/// La GPU ya está lista: hace todos los envíos, o falla en el primero y sus celdas se rehacen en la CPU. Sin GPU en la
+/// máquina no hay envío que hacer fallar.
+priv fn drive_with(fault: Fault) needs { Driving, libm.Libm } fails { error.Error } {
+    let a = mem.Arena.open()
+    let pool = par.Pool.with_threads(4)
+    let f = square_function(a, standard_program(2000).view_of(), 300.0)?
+    let r = faulty(a, f, fault)
+    let s = strips(a)
+    let at = new_words()
+    let words = words_at(at)
+    words[W_QUEUE].store(CELLS, .Relaxed)
+    let board = Board { rounds: r[0], pool, threads: 4, at_a: s.at_a, at_b: s.at_b, words }
+    let signal = pool.signal()
+    if drive_strips(board, signal) {
+        assert reduced(r[0], s) == expected(a, 2000)?
+        let sent = words[W_SENT].load(.Relaxed)
+        if fault == Fault.Run { assert sent == 0 } else { assert sent > 0 }
+    }
+    signal.close()
+    par.Threads.free(at)
+    pool.close()
+    a.close()
+}
+
+test "a failed submission is redone on the cpu" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, gpu.Metal, TableSys } {
+        try { drive_with(.Run)? } catch { _ => assert false }
+    } }
+}
+
+test "the gpu computes the cells it takes" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, gpu.Metal, TableSys } {
+        try { drive_with(.None)? } catch { _ => assert false }
+    } }
+}
+
+/// Aplica `stages` en la GPU. `false` si no hay; una biblioteca que no compila es un fallo.
+priv fn on_device(stages: [Stage], mut a: Vec<i32>, mut b: Vec<i32>) -> bool needs { gpu.Metal } {
+    let found = gpu_stages(stages)
+    let .Some(words) = move found else { return false }
+    let ran = false
+    try {
+        let device = gpu.Gpu.open(words.view_of(), a.len())?
+        let done = device.run(mut a, mut b)
+        gpu.Gpu.close(move device)
+        assert done
+        ran = true
+    } catch { e => assert e == gpu.OpenError.NoDevice }
+    drop_stages(move words)
+    ran
+}
+
+priv fn gpu_lanes() -> (Vec<i32>, Vec<i32>) {
+    let a: Vec<i32> = [i % 1001 for i in 0..384i32]
+    let b: Vec<i32> = [1000 - i * 7 % 1001 for i in 0..384i32]
+    (move a, move b)
+}
+
+/// Las rondas en la GPU dan, reducidas, lo mismo que en la CPU. Sin GPU no hay nada que comparar.
+test "gpu rounds match cpu rounds" {
+    provide { std.Unsafe } { provide { mem.Sys, gpu.Metal } {
+        // Número de rondas suelto, para pasar por las que no llenan una vuelta. Con `squares`, todas las rondas son
+        // `y² + k`, que llevan núcleo propio.
+        let counts: [u64; 7] = [101, 5003, 10001, 77, 101, 5003, 78]
+        let firsts: [i64; 7] = [4093, 4095, 64, 4093, 4093, 4095, 4093]
+        let seconds: [i64; 7] = [4093, 4095, 64, 1009, 4093, 4095, 1009]
+        for n in 0..7u64 {
+            let squares = n >= 4
+            let a = mem.Arena.open()
+            let table: Vec<[i32; 4]> = []
+            let inverses: Vec<i32> = []
+            for i in 0..counts[n] {
+                let m = if i % 2 == 0 { firsts[n] } else { seconds[n] }
+                let k = (round_key(i) % m - m / 2).to_i32()
+                // Cuadráticas y lineales mezcladas.
+                let linear = !squares && round_key(i / 2) % 2 == 0
+                let c = if linear { (i.to_i64() * 37 % (m / 2)).to_i32() } else { 0 }
+                table.push([k, c, if linear { 0 } else { 1 }, m.to_i32()])
+                inverses.push((((1i64 << 31) + m / 2) / m).to_i32())
+            }
+            let last = table[counts[n] - 1][3]
+            let stage = Stage.Modular {
+                table: a.keep(move table), inverses: a.keep(move inverses), exact: firsts[n] != seconds[n], shift: [0, 0],
+            }
+            let stages: [Stage; 1] = [stage]
+            let (x, y) = gpu_lanes()
+            let cx = x.clone()
+            let cy = y.clone()
+            if on_device(stages[..], mut x, mut y) {
+                stage.run(mut cx[..], mut cy[..])
+                for i in 0..384u64 {
+                    assert (x[i] % last + last) % last == (cx[i] % last + last) % last
+                    assert (y[i] % last + last) % last == (cy[i] % last + last) % last
+                }
+            }
+            a.close()
+        }
+    } }
+}
+
+/// La GPU y la CPU dejan los mismos valores con todos los núcleos. Sin GPU no hay nada que comparar.
+test "gpu stages match cpu stages" {
+    provide { std.Unsafe } { provide { mem.Sys, gpu.Metal } {
+        let mixed: [Piece; 1] = [Piece { count: 5003, family: 2 }]
+        let masked: [Piece; 1] = [Piece { count: 10001, family: 1 }]
+        for program in 0..4u64 {
+            let source = if program == 0 {
+                halves_program(7)
+            } else if program == 1 {
+                every_program(8, 30)
+            } else if program == 2 {
+                random_program(9, mixed[..], 1)
+            } else {
+                random_program(10, masked[..], 1)
+            }
+            let a = mem.Arena.open()
+            try {
+                let f = square_function(a, source.view_of(), 1000.0)?
+                let found = recognized(a, f)
+                assert found.len() == 1
+                let r = found[0]
+                let (x, y) = gpu_lanes()
+                let cx = x.clone()
+                let cy = y.clone()
+                // Los módulos diminutos dejan la GPU fuera.
+                if on_device(r.stages, mut x, mut y) {
+                    r.apply(mut cx[..], mut cy[..])
+                    for i in 0..384u64 {
+                        let (p, q) = r.residues(x[i], y[i])
+                        let (s, t) = r.residues(cx[i], cy[i])
+                        assert p == s && q == t
+                    }
+                }
+            } catch { _ => assert false }
+            a.close()
+        }
+    } }
+}
+
+/// Con la tabla calculada de antemano los colores no cambian, tampoco fuera del dominio ni con un dominio que no es
+/// cuadrado.
+test "precomputed cells give the same colors" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, gpu.Metal, TableSys } {
+        let a = mem.Arena.open()
+        let pool = par.Pool.with_threads(4)
+        try {
+            let domain: Vec<[f64; 2]> = [[0.0, 300.0], [3.0, 190.0]]
+            let kept = a.keep(move domain)
+            let f = round_function(a, standard_program(40000).view_of(), kept)?
+            let direct = recognized(a, f)
+            let table = recognized(a, f)
+            let points: Vec<f64> = []
+            for i in 0..2000u64 {
+                points.push((i * 37 % 320).to_f64() - 5.0)
+                points.push((i * 11 % 200).to_f64() - 2.5)
+            }
+            // Una página pequeña no la merece.
+            table[0].fill_table(pool, 1000, 4, true)
+            assert table[0].states.get(0) is .None
+            table[0].fill_table(pool, 301 * 188, 4, true)
+            assert !(table[0].states.get(0) is .None)
+            // La segunda vez ya está.
+            table[0].fill_table(pool, 301 * 188, 4, true)
+            let want = colors_of(direct[0], points[..])
+            let got = colors_of(table[0], points[..])
+            assert same_colors(got[..], want[..])
+        } catch { _ => assert false }
+        pool.close()
+        a.close()
+    } }
+}
+
+/// El penúltimo valor se reduce con el módulo de su ronda, no con el de la última, tanto punto a punto como en la tabla.
+test "each exit value keeps the modulus of its round" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, gpu.Metal, TableSys } {
+        let pool = par.Pool.with_threads(4)
+        for swap in 0..2u64 {
+            let before: i64 = if swap == 0 { 4093 } else { 251 }
+            let last: i64 = if swap == 0 { 251 } else { 4093 }
+            let o = open_program()
+            for i in 0..40000u64 {
+                standard_round(mut o, i, if i == 39998 { before } else if i == 39999 { last } else { 4093 })
+                o.push_byte(' ')
+            }
+            close_program(mut o)
+            let a = mem.Arena.open()
+            try {
+                assert_matches(o.view_of())?
+                let f = square_function(a, o.view_of(), 300.0)?
+                let r = recognized(a, f)
+                r[0].fill_table(pool, 301 * 301, 4, true)
+                assert !(r[0].states.get(0) is .None)
+                let flat: Vec<f64> = [(i * 37 % 301).to_f64() for i in 0..600u64]
+                let got = colors_of(r[0], flat[..])
+                let want = interpreted(f, flat[..])
+                assert same_colors(got[..], want[..])
+            } catch { _ => assert false }
+            a.close()
+        }
+        pool.close()
+    } }
+}
+
+/// Las constantes que se mueven al desplazamiento de cada valor no cambian los colores, tampoco con la tabla.
+test "mixed rounds keep their colors in the precomputed table" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, gpu.Metal, TableSys } {
+        let a = mem.Arena.open()
+        let pool = par.Pool.with_threads(4)
+        try {
+            let f = square_function(a, mixed_program(40001).view_of(), 300.0)?
+            let r = recognized(a, f)
+            assert r[0].count == 40001
+            let .Some(pending) = r[0].stages[0].pending() else { assert false; return }
+            let (shift, _) = pending
+            assert shift[0] != 0 || shift[1] != 0
+            let flat: Vec<f64> = [(i * 37 % 301).to_f64() for i in 0..600u64]
+            let want = interpreted(f, flat[..])
+            let got = colors_of(r[0], flat[..])
+            assert same_colors(got[..], want[..])
+            r[0].fill_table(pool, 301 * 301, 4, true)
+            assert !(r[0].states.get(0) is .None)
+            let again = colors_of(r[0], flat[..])
+            assert same_colors(again[..], want[..])
+        } catch { _ => assert false }
+        pool.close()
+        a.close()
+    } }
+}

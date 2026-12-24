@@ -1,0 +1,124 @@
+/// Pruebas de las piezas del búfer de visibilidad (`fast/mesh/block_tests.rs` y `vertex_cache.rs`). Las que dibujan páginas
+/// enteras están en `mesh_tests.blood`.
+namespace fastr
+
+/// Malla suave con un salto en un vértice de cada siete filas, para que haya tramos en bruto además de tramos con residuos.
+priv fn sample_bytes(cols: u64, rows: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.new()
+    for row in 0..rows {
+        for col in 0..cols {
+            let jump: u64 = if row % 7 == 3 && col == row % cols { 9000 } else { 0 }
+            let x = 1000 + col * 61 + row * 3 + jump
+            let y = 40000 - row * 47 + (col * col) % 11
+            for b in [x >> 8 & 255, x & 255, y >> 8 & 255, y & 255, col & 255, row & 255, 7] { bytes.push(b.to_u8()) }
+        }
+    }
+    bytes
+}
+
+/// Sus vértices compactos. Si no se compactan quedan empaquetados, y la prueba lo ve.
+priv fn compact_sample(a: mem.Arena, bytes: [u8], tables: [shading.VertexTables], cols: u64, rows: u64) -> shading.MeshVertices from { bytes, tables } needs { mem.Mem } {
+    let builder = shading.CompactBuilder.new(a, cols)
+    // Trozos que parten tramos y filas, entregados del último al primero.
+    let left = shading.ceil_div(bytes.len(), 101)
+    while left > 0 {
+        left -= 1
+        builder.push_chunk(left * 101, bytes[left * 101..std.num.min((left + 1) * 101, bytes.len())])
+    }
+    let .Some(compact) = move builder.finish(a, bytes.len(), rows, tables) else { return .Packed(shading.PackedVertices.new(bytes, tables)) }
+    .Compact(compact)
+}
+
+test "packed extents give the same boxes as the vertices" {
+    provide { std.Unsafe } { provide { mem.Sys } {
+        let wide: [f64; 2] = [0.0, 655.35]
+        let unit_range: [f64; 2] = [0.0, 1.0]
+        let decode: [[f64; 2]; 5] = [wide, wide, unit_range, unit_range, unit_range]
+        // Escalas negativas: el mínimo crudo es el máximo en dispositivo.
+        let matrix = geom.Matrix.new(-0.7, 0.0, 0.0, 1.3, 500.0, -20.0)
+        let sizes: [[u64; 2]; 6] = [[8, 3], [31, 4], [32, 3], [33, 70], [40, 9], [133, 67]]
+        for size in sizes {
+            let a = mem.Arena.open()
+            let cells_x = size[0]
+            let rows = size[1]
+            let cols = cells_x + 1
+            let bytes = sample_bytes(cols, rows)
+            let tables = shading.VertexTables.new(a, a.dup(decode[0..5]))
+            let device = DevicePoints.tabulated(a, compact_sample(a, bytes, tables, cols, rows), matrix) ?? DevicePoints.Points([])
+            assert device is .CompactAxis { .. }
+            let count = block_count(cells_x, rows - 1)
+            let base: [MeshBox] = a.zeroed(count)
+            write_boxes(device, cols, rows, 0, if cells_x < BLOCK_CELLS { count } else { rows - 1 }, std.ffi.MutPtr.from_raw<MeshBox>(mem.address(a, base)))
+            let next: u64 = 0
+            for i in 0..count {
+                let r = block_range(cells_x, rows - 1, i)
+                assert r[0] == next
+                next = r[1]
+                assert base[i] == device.cells_box(cols, r[0], r[1])
+                // Y vértice a vértice, sin los atajos por fila.
+                let slow = MeshBox.empty()
+                for cell in r[0]..r[1] {
+                    let pair: [[f32; 2]; 2] = [[0.0f32; 2]; 2]
+                    for below in 0..2u64 {
+                        device.read_row(cols, cell / cells_x + below, cell % cells_x, mut pair[0..2])
+                        for p in pair { slow = slow.join(MeshBox { min_x: p[0], min_y: p[1], max_x: p[0], max_y: p[1] }) }
+                    }
+                }
+                assert base[i] == slow
+            }
+            assert next == cells_x * (rows - 1)
+            a.close()
+        }
+    } }
+}
+
+/// El rango de píxeles de una caja es exactamente el de los que acepta `box_meets_pixel`, también con bordes sobre enteros y
+/// fuera de la tesela.
+test "met pixels matches the closed pixel test" {
+    let edges: [f32; 13] = [
+        -3.0f32, -1.0f32, -0.5f32, 0.0f32, 0.25f32, 1.0f32, 1.0000001192092896f32, 2.5f32, 4.0f32, 7.75f32, 8.0f32, 9.0f32, 20.0f32
+    ]
+    let windows: [[u64; 2]; 2] = [[0, 8], [4, 4]]
+    for w in windows {
+        for min in edges {
+            for max in edges {
+                if max < min { continue }
+                let met = met_pixels(min, max, w[0], w[1])
+                for p in w[0]..w[0] + w[1] {
+                    let inside = p.to_i64() >= met[0] && p.to_i64() <= met[1]
+                    assert inside == box_meets_pixel(MeshBox { min_x: min, max_x: max, min_y: 0.0f32, max_y: 0.0f32 }, p.to_f32(), 0.0f32)
+                }
+                if met[0] <= met[1] { assert met[0] >= w[0].to_i64() && met[1] < (w[0] + w[1]).to_i64() }
+            }
+        }
+    }
+}
+
+test "colliding slots never return another vertex" {
+    provide { std.Unsafe } { provide { mem.Sys } {
+        let a = mem.Arena.open()
+        defer a.close()
+        // Dos mallas de colores y posiciones distintos, de 60 columnas.
+        let scratch = SampleScratch.new(2)
+        let meshes: Vec<MeshColors> = Vec.new()
+        for which in 0..2u64 {
+            let v: Vec<shading.MeshVertex> = Vec.new()
+            for i in 0..1200u64 { v.push(shading.MeshVertex { x: (which * 100000 + i).to_f32(), y: 0.0f32, color: [(i & 255).to_u8(); 3] }) }
+            meshes.push(MeshColors { cols: 60, inv_device: geom.Matrix.identity(), vertices: .Decoded(a.keep(move v)) })
+        }
+        // Columnas y filas que caen en el mismo hueco, en las dos mallas.
+        let places: [[u64; 2]; 5] = [[0, 0], [8, 0], [0, 16], [0, 15], [3, 40]]
+        for round in 0..3u64 {
+            for which in 0..2u64 {
+                let g = meshes[which]
+                for at in places {
+                    let col = at[1] + round % 2
+                    let index = at[0] * 60 + col
+                    assert scratch.vertex(which, g, at[0], col) == g.vertices.get(index)
+                    let pair = scratch.vertex_pair(which, g, at[0], col)
+                    assert pair[0] == g.vertices.get(index) && pair[1] == g.vertices.get(index + 1)
+                }
+            }
+        }
+    } }
+}

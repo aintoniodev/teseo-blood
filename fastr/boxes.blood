@@ -1,0 +1,167 @@
+/// Cajas en píxeles de cada operación.
+namespace fastr
+
+/// Pasos a partir de los cuales las cajas se calculan en paralelo: con pocos, repartirlos cuesta más que calcularlos, y
+/// despertar hilos puede tardar milisegundos.
+priv const PARALLEL_BOX_STEPS: u64 = 2000
+/// Pasos de cada pieza cuando se reparten.
+priv const BOX_CHUNK: u64 = 512
+
+priv fn empty() -> raster.Region { raster.Region { x0: 0, y0: 0, x1: 0, y1: 0 } }
+
+priv fn finalize(rect: geom.Rect, ctx: Context, clip: Option<geom.Rect>, width: u32, height: u32) -> raster.Region {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 { return empty() }
+    // Un corte vacío da `.None`, que cortado con lo que sigue es lo que sigue, como en Rust.
+    let .Some(r) = intersect_bounds(intersect_bounds(.Some(rect), ctx.bounds), clip) else { return empty() }
+    if r.width() > 0.0 && r.height() > 0.0 { pixel_box(r, width, height) } else { empty() }
+}
+
+priv fn grown(r: geom.Rect, by: f64) -> geom.Rect { geom.Rect.new(r.x0() - by, r.y0() - by, r.x1() + by, r.y1() + by) }
+
+/// Un trazo de ancho cero dibuja un píxel de dispositivo: la caja de una línea horizontal o vertical no puede quedar
+/// vacía, y las uniones sobresalen.
+priv fn hairline_pad(r: geom.Rect, style: scene.StrokeStyle) -> geom.Rect {
+    if style.width != 0.0 { return r }
+    let miter = if style.miter_limit.is_finite() { clamp64(style.miter_limit.abs(), 2.0, 1e4) } else { 1e4 }
+    grown(r, 1.0 + 0.5 * miter)
+}
+
+/// Caja de los glifos de un renglón en su espacio.
+priv fn run_box(t: GlyphTables, items: [scene.RunGlyph]) -> Option<geom.Rect> {
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    let any = false
+    for item in items {
+        let .Some(r) = t.bbox(item.glyph) else { continue }
+        any = true
+        let x = item.x.to_f64()
+        min_x = geom.min(min_x, x + r.x0())
+        max_x = geom.max(max_x, x + r.x1())
+        min_y = geom.min(min_y, r.y0())
+        max_y = geom.max(max_y, r.y1())
+    }
+    if any { .Some(geom.Rect.new(min_x, min_y, max_x, max_y)) } else { .None }
+}
+
+/// `glyphs`, `w` y `h` son los del plan; el camino de subpíxeles la llama sin plan.
+pub fn op_box(glyphs: GlyphTables, w: u32, h: u32, s: scene.Scene, op: scene.Op, ctx: Context, clip: Option<geom.Rect>) -> raster.Region {
+    match op {
+        .Fill { path, to_node, .. } => {
+            let to_mat = s.matrices[to_node.index()]
+            if !invertible(to_mat) { return empty() }
+            let .Some(data) = s.paths.get(path) else { return empty() }
+            let .Some(r) = data.bbox() else { return empty() }
+            finalize(r.transform_bbox(to_mat.then(ctx.node_to_device)), ctx, clip, w, h)
+        }
+        .Stroke { path, to_node, style, .. } => {
+            let to_mat = s.matrices[to_node.index()]
+            if !invertible(to_mat) { return empty() }
+            let .Some(data) = s.paths.get(path) else { return empty() }
+            let .Some(r) = data.bbox() else { return empty() }
+            if style.index() >= s.strokes.len() { return empty() }
+            let pen = s.strokes[style.index()]
+            let margin = pen.width.abs() * (geom.max(pen.miter_limit.abs(), 2.0) + 1.0)
+            finalize(hairline_pad(grown(r, margin).transform_bbox(to_mat.then(ctx.node_to_device)), pen), ctx, clip, w, h)
+        }
+        .Shade { shading, to_node, .. } => {
+            let to_mat = s.matrices[to_node.index()]
+            if !invertible(to_mat) || shading.index() >= s.shadings.len() { return empty() }
+            let shade = s.shadings[shading.index()]
+            let local = shade.bbox
+            if local is .None {
+                if shade.kind is .LatticeMesh { vertices, .. } { local = vertices.bounds() }
+            }
+            let .Some(r) = local else { return finalize(geom.Rect.new(0.0, 0.0, w.to_f64(), h.to_f64()), ctx, clip, w, h) }
+            finalize(r.transform_bbox(to_mat.then(ctx.node_to_device)), ctx, clip, w, h)
+        }
+        .Image { image, to_node, .. } => {
+            let to_mat = s.matrices[to_node.index()]
+            if !invertible(to_mat) || image.index() >= s.images.len() { return empty() }
+            let img = s.images[image.index()]
+            if img.width == 0 || img.height == 0 { return empty() }
+            finalize(geom.Rect.new(0.0, 0.0, 1.0, 1.0).transform_bbox(to_mat.then(ctx.node_to_device)), ctx, clip, w, h)
+        }
+        .Glyphs { run, .. } => {
+            if run.index() >= s.runs.len() { return empty() }
+            let line = s.runs[run.index()]
+            if line.first >= line.end || !invertible(line.to_node) { return empty() }
+            let end = std.num.min(line.end.to_u64(), s.glyphs.len())
+            let first = std.num.min(line.first.to_u64(), end)
+            let .Some(r) = run_box(glyphs, s.glyphs[first..end]) else { return empty() }
+            finalize(r.transform_bbox(line.to_node.then(ctx.node_to_device)), ctx, clip, w, h)
+        }
+        .Child { .. } => empty()
+    }
+}
+
+priv fn step_box(p: Plan, s: scene.Scene, index: u64) -> raster.Region {
+    let .Draw { op, ctx, clip } = p.steps[index] else { return empty() }
+    let limits: Option<geom.Rect> = .None
+    if clip != CLIP_NONE {
+        if clip.to_u64() >= p.clip_links.len() { return empty() }
+        limits = .Some(p.clip_links[clip.to_u64()].bounds)
+    }
+    op_box(p.glyphs, p.width, p.height, s, op, p.contexts[ctx.to_u64()], limits)
+}
+
+@derive(Copy) priv struct BoxJob { p: Plan, s: scene.Scene, out: std.ffi.MutPtr<raster.Region> }
+
+/// Calcula la caja de píxeles de cada paso.
+pub fn compute_boxes(pool: par.Pool, a: mem.Arena, p: Plan, s: scene.Scene) -> [raster.Region] from {} needs { par.Par, mem.Mem, Jobs } {
+    let n = p.steps.len()
+    let boxes = a.keep(std.Vec.filled(n, empty()))
+    if n == 0 { return boxes }
+    let job = BoxJob { p, s, out: std.ffi.MutPtr.from_raw<raster.Region>(mem.address(a, boxes)) }
+    if n <= PARALLEL_BOX_STEPS || pool.threads() == 1 {
+        fill_boxes(job, 0, n)
+    } else {
+        pool.each((n + BOX_CHUNK - 1) / BOX_CHUNK, Jobs.boxes(), job)
+    }
+    boxes
+}
+
+priv fn fill_boxes(job: BoxJob, from: u64, to: u64) needs { std.Unsafe } {
+    // Cada pieza escribe solo sus cajas.
+    for i in from..to { job.out.write_at(i, step_box(job.p, job.s, i)) }
+}
+
+@c_fn("fastr_boxes") pub fn fastr_boxes(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let job = t.context<BoxJob>()
+        while t.next() is .Some(piece) {
+            let from = piece * BOX_CHUNK
+            fill_boxes(job, from, std.num.min(from + BOX_CHUNK, job.p.steps.len()))
+        }
+    }
+    1
+}
+
+/// Caja de una operación suelta en el nodo raíz, sin recorte, como en el plano compacto de `subpixel.blood`. Con `other`, la
+/// operación que pinta el trazado `id` usa `data` en su lugar: la página en flujo lo tiene fuera de la escena.
+pub fn simple_op_box(glyphs: GlyphTables, view: surface.View, s: scene.Scene, op: scene.Op, other: Option<PathOverride>) -> raster.Region {
+    let ctx = Context { node_to_device: view.page_to_pixel, in_cell: false, depth: 0u32, bounds: .None }
+    if other is .Some(o) {
+        match op {
+            .Fill { path, to_node, rule, paint, state } => if path == o.id {
+                let swapped = scene.Op.Fill { path: scene.PathId { id: 0u32 }, to_node, rule, paint, state }
+                return swapped_box(glyphs, view, s, swapped, ctx, o.path)
+            }
+            .Stroke { path, to_node, style, paint, state } => if path == o.id {
+                let swapped = scene.Op.Stroke { path: scene.PathId { id: 0u32 }, to_node, style, paint, state }
+                return swapped_box(glyphs, view, s, swapped, ctx, o.path)
+            }
+            _ => {}
+        }
+    }
+    op_box(glyphs, view.width, view.height, s, op, ctx, .None)
+}
+
+/// La caja de `op`, que pinta el trazado 0, sobre una escena cuyo único trazado es `data`.
+priv fn swapped_box(glyphs: GlyphTables, view: surface.View, s: scene.Scene, op: scene.Op, ctx: Context, data: scene.PathRef) -> raster.Region {
+    let spans: [scene.PathSpan; 1] = [scene.PathSpan { verbs_from: 0, verbs_to: data.verbs.len(), points_from: 0, points_to: data.points.len() }]
+    let only = scene.Scene { paths: scene.PathStore { verbs: data.verbs, points: data.points, spans: spans[0..1] }, ..s }
+    op_box(glyphs, view.width, view.height, only, op, ctx, .None)
+}

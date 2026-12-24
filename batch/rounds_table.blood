@@ -1,0 +1,499 @@
+/// Estado final de todas las celdas de entrada de unas rondas, repartido entre la CPU y, si la hay, la GPU
+/// (`src/function/rounds/table.rs`).
+///
+/// Con mezclas y restos cualesquiera las rondas no siempre son reversibles, pero no hay atajo conocido para saltarse
+/// ninguna: solo queda hacerlas deprisa. Las dos aritméticas son enteras y exactas: el resultado, reducido a `[0, m)`,
+/// no depende de quién calcule cada celda.
+///
+/// Quién abre y cierra cada cosa (lo que en Rust hacen `OnceLock`, `Gate`, el `Drop` de `Opener` y el canal):
+///
+/// - La tabla vive en la arena. `precompute` la calcula con `gate` cogido y la publica en `states` al final; no vuelve
+///   hasta que nadie más escribe en ella.
+/// - La GPU la abre, la usa y la cierra un solo hilo, el `driver`, suelto (`pthread_detach`). Nunca cambia de hilo.
+/// - El bloque de control (`Board` y lo que necesita el `driver`) está fuera de la arena y tiene dos dueños:
+///   `precompute` y el `driver`. Lo libera el último que lo suelta.
+/// - El `driver` empieza en `GPU_OPENING` y solo toca las celdas si pasa él mismo a `GPU_DRIVING`. Si la CPU acaba antes,
+///   `precompute` lo pasa a `GPU_ABANDONED` y vuelve sin esperar: el `driver` cierra la GPU y suelta el bloque cuando
+///   termine de compilar, sin leer la arena ni el pool.
+/// - La puerta (`gate`) la abren el `driver`, cuando sabe si hay GPU, y cualquier hilo de la CPU que encuentre la cola
+///   vacía: ninguno puede quedarse esperando.
+/// - Un trap en un hilo acaba el proceso, como el pánico de `scoped` en Rust.
+/// - Blood 0.0.19 no libera la caché de bloques que hace en un hilo creado con `pthread_create`: cada `driver` deja
+///   unos 3 KB (950 KB tras 300 tablas, medido con `leaks`). `std.rt.buf_flush` no se puede llamar desde aquí.
+/// - `TESEO_GPU` lo lee `precompute`; lo de debajo recibe `with_gpu`, porque una prueba no puede tener `std.sys.Env`.
+namespace batch
+
+/// Celdas que toma de una vez un hilo de la CPU.
+const CPU_CELLS: u64 = 192
+/// Celdas por envío a la GPU, como máximo y como mínimo.
+const GPU_CELLS: u64 = 1024 * CPU_CELLS
+const GPU_LEAST: u64 = 64 * CPU_CELLS
+/// Con más celdas la tabla ocupa demasiado.
+const MAX_CELLS: u64 = 4194304
+/// Carriles por ronda por debajo de los cuales no compensa la tabla.
+const MIN_WORK: u64 = 2147483648
+/// Módulo mínimo con el que el cociente en `float` de la GPU es fiable.
+priv const GPU_MIN_MODULUS: i32 = 64
+/// Núcleos que se dejan libres mientras arranca la GPU. Compilar el kernel pasa en otro proceso, que sin núcleos libres
+/// tarda más del doble.
+priv const GPU_SPARED: u64 = 2
+/// Pila del hilo de la GPU.
+priv const DRIVER_STACK: u64 = 8388608
+
+/// Fallos de la GPU que las pruebas provocan.
+@derive(Copy, Eq) pub enum Fault {
+    None
+    /// No se llega a abrir el hilo de la GPU.
+    Open
+    /// Un envío termina con error.
+    Run
+    /// El hilo de la GPU no encuentra dispositivo.
+    Refuse
+    /// La GPU tarda en estar lista: la CPU acaba antes y la abandona.
+    Slow
+}
+
+// Palabras del bloque de control.
+/// Dueños del bloque.
+priv const W_REFS: u64 = 0
+/// En qué anda el hilo de la GPU.
+priv const W_STATE: u64 = 1
+/// Celdas sin repartir: `(primera << 32) | fin`. La CPU toma por delante y la GPU por detrás.
+const W_QUEUE: u64 = 2
+/// La cola de las celdas de un envío fallido.
+priv const W_REDO: u64 = 3
+/// Hilos de la CPU que han llegado.
+priv const W_ARRIVED: u64 = 4
+/// La puerta: 1 abierta.
+priv const W_GATE: u64 = 5
+/// Envíos a la GPU que terminaron bien, para las pruebas.
+const W_SENT: u64 = 6
+priv const W_LEN: u64 = 8
+
+priv const GPU_OPENING: u64 = 0
+priv const GPU_DRIVING: u64 = 1
+priv const GPU_DONE: u64 = 2
+priv const GPU_ABANDONED: u64 = 3
+priv const GPU_FAILED: u64 = 4
+
+/// Lo que la tabla pide a C.
+pub shareable extern service TableSys {
+    fn load(@ptr mut dst: [i32], src: u64, bytes: u64) -> u64 = "memcpy";
+    fn store(dst: u64, @ptr src: [i32], bytes: u64) -> u64 = "memcpy";
+    fn put_words(dst: u64, @ptr src: [[u32; 4]], bytes: u64) -> u64 = "memcpy";
+    fn take_words(@ptr mut dst: [[u32; 4]], src: u64, bytes: u64) -> u64 = "memcpy";
+    fn detach(id: u64) -> i32 = "pthread_detach";
+    fn pause(us: u32) -> i32 = "usleep";
+    @c_symbol("batch_rounds_cells") fn cells_job() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("batch_rounds_driver") fn driver_job() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Lo que escribe en `needs` quien calcula la tabla. La raíz:
+/// `provide { std.Unsafe } { provide { mem.Sys, par.Threads, par.Indirect, gpu.Metal, batch.TableSys } { .. } }`.
+pub bundle Precompute = { mem.Sys, par.Threads, par.Indirect, std.Unsafe, gpu.Metal, std.sys.Env, TableSys }
+/// Lo mismo sin el entorno: solo `precompute` lo lee.
+bundle Driving = { mem.Sys, par.Threads, par.Indirect, std.Unsafe, gpu.Metal, TableSys }
+
+/// Par final de cada par inicial, tal como lo deja el núcleo.
+@derive(Copy) pub struct States { pub low: [i32; 2], pub width: u64, pub a: [i32], pub b: [i32] }
+
+pub fn States.get(s: States, a: i32, b: i32) -> (i32, i32) {
+    let at = (b - s.low[1]).to_u64() * s.width + (a - s.low[0]).to_u64()
+    (s.a[at], s.b[at])
+}
+
+/// Lo que comparten los hilos de una tabla: las reglas, las celdas y el bloque de control. Bits corrientes.
+@derive(Copy) pub struct Board {
+    pub rounds: Rounds
+    pub pool: par.Pool
+    pub threads: u64
+    /// Direcciones de las dos tiras de celdas.
+    pub at_a: u64
+    pub at_b: u64
+    /// Palabras del bloque de control.
+    pub words: [Atomic<u64>]
+}
+
+@derive(Copy) priv struct Job {
+    board: Board
+    /// La cola de la que se toma.
+    queue: u64
+    /// Si hay GPU en camino: los hilos que pasan de `busy` la esperan.
+    gated: bool
+    busy: u64
+    signal: par.Signal
+}
+
+/// Lo que se lleva el hilo de la GPU. `stages` es la copia de sus tablas: `[cuántos]` y, por tramo,
+/// `[núcleo][rondas][palabras]` y las palabras.
+@derive(Copy) priv struct Driver {
+    board: Board
+    signal: par.Signal
+    stages: u64
+    /// La cabecera de `board.words`, para liberarlo.
+    words_at: u64
+}
+
+@derive(Copy) @repr(C) priv struct WordsHeader { addr: u64, len: u64 }
+
+/// Celdas de la entrada `input`: la primera y cuántas.
+pub fn Rounds.span(r: Rounds, input: u64) -> (i32, u64) {
+    let lo = r.domain[input][0].to_i32()
+    let hi = r.domain[input][1].to_i32()
+    (lo, (hi - lo).to_u64() + 1)
+}
+
+/// Calcula la tabla si la página, de `pixels` píxeles, es comparable al número de celdas y el trabajo lo merece. Usa
+/// hasta `threads` hilos de `pool`, contando este, y la GPU si la hay. Vuelve con la tabla puesta.
+pub fn Rounds.precompute(r: Rounds, pool: par.Pool, pixels: u64, threads: u64) needs { Precompute } {
+    r.fill_table(pool, pixels, threads, !gpu.disabled())
+}
+
+/// `precompute` sin leer el entorno, que una prueba de Blood no puede pedir: `with_gpu` es lo que diga `TESEO_GPU`.
+pub fn Rounds.fill_table(r: Rounds, pool: par.Pool, pixels: u64, threads: u64, with_gpu: bool) needs { Driving } {
+    let (low_a, width) = r.span(r.start[0])
+    let (low_b, height) = r.span(r.start[1])
+    let cells = width.saturating_mul(height)
+    let work = cells.saturating_mul(r.count)
+    if cells > std.num.min<u64>(MAX_CELLS, pixels.saturating_mul(2)) || work < MIN_WORK { return }
+    if r.states.get(0) is .Some(_) { return }
+    r.gate.acquire()
+    defer r.gate.release()
+    if r.states.get(0) is .Some(_) { return }
+    let padded = (cells + CPU_CELLS - 1) / CPU_CELLS * CPU_CELLS
+    let a: [i32] = r.arena.zeroed(padded)
+    let b: [i32] = r.arena.zeroed(padded)
+    let at_a = mem.address(r.arena, a)
+    let at_b = mem.address(r.arena, b)
+    let to_a = std.ffi.MutPtr.from_raw<i32>(at_a)
+    let to_b = std.ffi.MutPtr.from_raw<i32>(at_b)
+    for row in 0..height {
+        for column in 0..width {
+            to_a.write_at(row * width + column, low_a + column.to_i32())
+            to_b.write_at(row * width + column, low_b + row.to_i32())
+        }
+    }
+    let _ = r.run(pool, at_a, at_b, padded, threads, with_gpu)
+    let _ = r.states.put(r.arena, 0, States { low: [low_a, low_b], width, a, b })
+}
+
+/// Hace las rondas de las `len` celdas (múltiplo de `CPU_CELLS`) que hay en `at_a` y `at_b`. Devuelve los envíos que
+/// hizo la GPU.
+pub fn Rounds.run(r: Rounds, pool: par.Pool, at_a: u64, at_b: u64, len: u64, threads: u64, with_gpu: bool) -> u64 needs { Driving } {
+    let at = new_words()
+    let words = words_at(at)
+    words[W_QUEUE].store(len, .Relaxed)
+    let board = Board { rounds: r, pool, threads, at_a, at_b, words }
+    let signal = pool.signal()
+    if !(with_gpu && open_gpu(board, signal, at)) {
+        run_cpu(board, W_QUEUE, signal)
+        signal.close()
+        par.Threads.free(at)
+        return 0
+    }
+    // Los primeros en llegar calculan ya; el resto espera a la GPU. El hilo que la lleva duerme casi siempre: va de más.
+    let spare = if threads > GPU_SPARED { threads - GPU_SPARED } else { 0 }
+    let job = Job { board, queue: W_QUEUE, gated: true, busy: std.num.max(spare, 2), signal }
+    pool.share(threads, TableSys.cells_job(), job)
+    // Sin celdas por repartir no hay nada que esperar.
+    open_gate(words, signal)
+    let (_, abandoned) = words[W_STATE].compare_exchange(GPU_OPENING, GPU_ABANDONED, .AcqRel, .Acquire)
+    if !abandoned { wait_driver(words, signal) }
+    let sent = words[W_SENT].load(.Acquire)
+    release_board(words, signal, at)
+    sent
+}
+
+/// Toda la tabla en la CPU, con `threads` hilos contando este.
+priv fn run_cpu(board: Board, queue: u64, signal: par.Signal) needs { Driving } {
+    let job = Job { board, queue, gated: false, busy: 0, signal }
+    board.pool.share(std.num.max(board.threads, 1), TableSys.cells_job(), job)
+}
+
+/// Un bloque de control a cero; devuelve su dirección, que es la de la cabecera.
+fn new_words() -> u64 needs { par.Threads, std.Unsafe } {
+    let at = par.Threads.calloc(W_LEN + 2, 8)
+    assert at != 0
+    std.ffi.MutPtr.from_raw<WordsHeader>(at).write(WordsHeader { addr: at + 16, len: W_LEN })
+    at
+}
+
+fn words_at(at: u64) -> [Atomic<u64>] from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<[Atomic<u64>]>(at).read() }
+
+priv fn open_gate(words: [Atomic<u64>], signal: par.Signal) needs { par.Threads, std.Unsafe } {
+    words[W_GATE].store(1, .SeqCst)
+    signal.notify()
+}
+
+priv fn wait_gate(words: [Atomic<u64>], signal: par.Signal) needs { par.Threads, std.Unsafe } {
+    loop {
+        let seen = signal.epoch()
+        if words[W_GATE].load(.SeqCst) != 0 { return }
+        signal.park(seen)
+    }
+}
+
+priv fn wait_driver(words: [Atomic<u64>], signal: par.Signal) needs { par.Threads, std.Unsafe } {
+    loop {
+        let seen = signal.epoch()
+        let state = words[W_STATE].load(.Acquire)
+        if state == GPU_DONE || state == GPU_FAILED { return }
+        signal.park(seen)
+    }
+}
+
+/// Un dueño menos; el último libera el bloque.
+priv fn release_board(words: [Atomic<u64>], signal: par.Signal, at: u64) needs { par.Threads, std.Unsafe } {
+    if words[W_REFS].fetch_sub(1, .AcqRel) != 1 { return }
+    signal.close()
+    par.Threads.free(at)
+}
+
+/// Toma celdas de la cola: `CPU_CELLS` por delante o, para la GPU, la mitad de lo que queda por detrás (la CPU sigue
+/// con el resto y los dos acaban a la vez). Devuelve la primera y cuántas; cero cuando no queda nada.
+priv fn take_cells(words: [Atomic<u64>], queue: u64, back: bool) -> (u64, u64) {
+    loop {
+        let v = words[queue].load(.Acquire)
+        let front = v >> 32
+        let end = v & 0xffff_ffff
+        let left = end - front
+        if left == 0 { return (0, 0) }
+        let wanted = if back {
+            let half = std.num.max(std.num.min(left / 2, GPU_CELLS), GPU_LEAST)
+            (half + CPU_CELLS - 1) / CPU_CELLS * CPU_CELLS
+        } else {
+            CPU_CELLS
+        }
+        let count = std.num.min(wanted, left)
+        let next = if back { (front << 32) | (end - count) } else { ((front + count) << 32) | end }
+        let (_, won) = words[queue].compare_exchange(v, next, .AcqRel, .Acquire)
+        if won { return (if back { end - count } else { front }, count) }
+    }
+}
+
+/// Calcula bloques en la CPU hasta vaciar la cola.
+fn drain_cpu(board: Board, queue: u64) needs { TableSys } {
+    let a: [i32; 192] = [0i32; 192]
+    let b: [i32; 192] = [0i32; 192]
+    loop {
+        let (from, count) = take_cells(board.words, queue, false)
+        if count == 0 { return }
+        let _ = TableSys.load(mut a[..], board.at_a + from * 4, count * 4)
+        let _ = TableSys.load(mut b[..], board.at_b + from * 4, count * 4)
+        board.rounds.apply(mut a[0..count], mut b[0..count])
+        let _ = TableSys.store(board.at_a + from * 4, a[..], count * 4)
+        let _ = TableSys.store(board.at_b + from * 4, b[..], count * 4)
+    }
+}
+
+@c_fn("batch_rounds_cells") pub fn rounds_cells_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { par.Threads, par.Indirect, TableSys } {
+        let task = par.Task.of(arg)
+        let job = task.context<Job>()
+        if job.gated && job.board.words[W_ARRIVED].fetch_add(1, .Relaxed) >= job.busy {
+            wait_gate(job.board.words, job.signal)
+        }
+        drain_cpu(job.board, job.queue)
+        if job.gated { open_gate(job.board.words, job.signal) }
+    } }
+    1
+}
+
+// El hilo de la GPU.
+
+/// Los tramos para la GPU, con el paso que deja exacto cada tramo modular que no es el último. `.None` si algún módulo
+/// es demasiado pequeño para ella.
+pub fn gpu_stages(stages: [Stage]) -> Option<Vec<gpu.GpuStage>> {
+    let out: Vec<gpu.GpuStage> = Vec.new_linear()
+    for i in 0..stages.len() {
+        let stage = stages[i]
+        match stage {
+            .Modular { table, exact, .. } => {
+                for r in table { if r[3] < GPU_MIN_MODULUS { drop_stages(move out); return .None } }
+                let words: Vec<[u32; 4]> = Vec.with_capacity(table.len())
+                for r in table {
+                    words.push([r[0].to_f32().to_bits(), r[1].to_f32().to_bits(), r[2].to_f32().to_bits(), r[3].to_f32().to_bits()])
+                }
+                let kernel: gpu.GpuKernel = .Modular { fixed: !exact, squares: kernels.squares_only(table) }
+                out.push_linear(gpu.GpuStage { kernel, table: move words, rounds: table.len() })
+            }
+            .Mask(table) => {
+                let words: Vec<[u32; 4]> = Vec.with_capacity(table.len())
+                for r in table {
+                    words.push([
+                        r[0].to_u32() | (r[1].to_u32() << 16), r[2].to_u32() | (r[3].to_u32() << 16),
+                        r[4].to_u32() | (r[5].to_u32() << 16), r[6].to_u32() | (r[7].to_u32() << 16),
+                    ])
+                }
+                out.push_linear(gpu.GpuStage { kernel: .Mask, table: move words, rounds: table.len() })
+            }
+            .General(table) => {
+                let words: Vec<[u32; 4]> = Vec.with_capacity(2 * table.len())
+                for r in table {
+                    words.push([r[0].to_u32(), r[1].to_u32(), r[2].to_u32(), r[3].to_u32()])
+                    words.push([r[4].to_u32(), r[5].to_u32(), r[6].to_u32(), r[7].to_u32()])
+                }
+                out.push_linear(gpu.GpuStage { kernel: .General, table: move words, rounds: table.len() })
+            }
+        }
+        if stage.pending() is .Some(found) && i + 1 < stages.len() {
+            let (d, m) = found
+            let words: Vec<[u32; 4]> = [[d[0].to_u32(), d[1].to_u32(), m[0].to_u32(), m[1].to_u32()]]
+            out.push_linear(gpu.GpuStage { kernel: .Settle, table: move words, rounds: 1 })
+        }
+    }
+    .Some(move out)
+}
+
+fn drop_stages(move stages: Vec<gpu.GpuStage>) {
+    for s in move stages { let gpu.GpuStage { .. } = move s }
+}
+
+priv fn kernel_number(k: gpu.GpuKernel) -> u64 {
+    match k {
+        .Modular { fixed, squares } => (if fixed { 1u64 } else { 0 }) + (if squares { 2u64 } else { 0 })
+        .Mask => 4
+        .General => 5
+        .Settle => 6
+    }
+}
+
+priv fn kernel_of(n: u64) -> gpu.GpuKernel {
+    if n == 4 { return .Mask }
+    if n == 5 { return .General }
+    if n == 6 { return .Settle }
+    .Modular { fixed: n & 1 != 0, squares: n & 2 != 0 }
+}
+
+/// Copia de las tablas fuera de la arena: el hilo de la GPU puede vivir más que ella.
+priv fn pack_stages(move stages: Vec<gpu.GpuStage>) -> u64 needs { par.Threads, std.Unsafe, TableSys } {
+    let size: u64 = 1
+    for i in 0..stages.len() { size += 3 + 2 * stages[i].table.len() }
+    let at = par.Threads.calloc(size, 8)
+    assert at != 0
+    let to = std.ffi.MutPtr.from_raw<u64>(at)
+    to.write(stages.len())
+    let next: u64 = 1
+    for i in 0..stages.len() {
+        let rows = stages[i].table.len()
+        to.write_at(next, kernel_number(stages[i].kernel))
+        to.write_at(next + 1, stages[i].rounds)
+        to.write_at(next + 2, rows)
+        let _ = TableSys.put_words(at + (next + 3) * 8, stages[i].table.view_of(), rows * 16)
+        next += 3 + 2 * rows
+    }
+    drop_stages(move stages)
+    at
+}
+
+priv fn unpack_stages(at: u64) -> Vec<gpu.GpuStage> needs { std.Unsafe, TableSys } {
+    let from = std.ffi.Ptr.from_raw<u64>(at)
+    let out: Vec<gpu.GpuStage> = Vec.new_linear()
+    let next: u64 = 1
+    for _i in 0..from.read() {
+        let kernel = kernel_of(from.read_at(next))
+        let rounds = from.read_at(next + 1)
+        let rows = from.read_at(next + 2)
+        let table: Vec<[u32; 4]> = Vec.filled(rows, [0u32; 4])
+        let _ = TableSys.take_words(mut table[..], at + (next + 3) * 8, rows * 16)
+        out.push_linear(gpu.GpuStage { kernel, table: move table, rounds })
+        next += 3 + 2 * rows
+    }
+    out
+}
+
+/// Arranca en un hilo suelto lo que prepara y lleva la GPU: compilar puede tardar cientos de milisegundos la primera vez
+/// y la CPU no lo espera. Con un solo hilo no se usa. `false` si no habrá GPU.
+priv fn open_gpu(board: Board, signal: par.Signal, words_at: u64) -> bool needs { Driving } {
+    if board.threads < 2 || board.rounds.fault == Fault.Open { return false }
+    let found = gpu_stages(board.rounds.stages)
+    let .Some(stages) = move found else { return false }
+    let packed = pack_stages(move stages)
+    let at = par.Threads.calloc(1, std.mem.size_of<Driver>() + 8)
+    assert at != 0
+    std.ffi.MutPtr.from_raw<Driver>(at).write(Driver { board, signal, stages: packed, words_at })
+    board.words[W_REFS].store(2, .Release)
+    let attr = par.Threads.calloc(32, 8)
+    assert attr != 0 && par.Threads.attr_init(attr) == 0 && par.Threads.attr_stack(attr, DRIVER_STACK) == 0
+    let id: u64 = 0
+    let rc = par.Threads.create(mut id, attr, TableSys.driver_job(), at)
+    let _ = par.Threads.attr_destroy(attr)
+    par.Threads.free(attr)
+    if rc != 0 {
+        par.Threads.free(packed)
+        par.Threads.free(at)
+        return false
+    }
+    let _ = TableSys.detach(id)
+    true
+}
+
+/// Un envío a la GPU; `false` deja las celdas como estaban.
+priv fn submit(board: Board, mut device: gpu.Gpu, mut a: [i32], mut b: [i32]) -> bool needs { gpu.Metal } {
+    if board.rounds.fault == Fault.Run { return false }
+    device.run(mut a, mut b)
+}
+
+/// Lleva la GPU hasta vaciar la cola. Si un envío falla, rehace sus celdas en la CPU y devuelve `false`: no se vuelve a
+/// usar.
+fn drive(board: Board, signal: par.Signal, mut device: gpu.Gpu) -> bool needs { Driving } {
+    let a: Vec<i32> = Vec.filled(GPU_CELLS, 0i32)
+    let b: Vec<i32> = Vec.filled(GPU_CELLS, 0i32)
+    loop {
+        let (from, count) = take_cells(board.words, W_QUEUE, true)
+        if count == 0 { return true }
+        let _ = TableSys.load(mut a[..], board.at_a + from * 4, count * 4)
+        let _ = TableSys.load(mut b[..], board.at_b + from * 4, count * 4)
+        if !submit(board, mut device, mut a[0..count], mut b[0..count]) {
+            board.words[W_REDO].store((from << 32) | (from + count), .Release)
+            run_cpu(board, W_REDO, signal)
+            return false
+        }
+        let _ = board.words[W_SENT].fetch_add(1, .Release)
+        let _ = TableSys.store(board.at_a + from * 4, a[..], count * 4)
+        let _ = TableSys.store(board.at_b + from * 4, b[..], count * 4)
+    }
+}
+
+/// Abre la GPU y, si aún hace falta, la lleva. La abre y la cierra esta función.
+priv fn gpu_thread(d: Driver, stages: [gpu.GpuStage]) needs { Driving } {
+    let words = d.board.words
+    let fault = d.board.rounds.fault
+    if fault == Fault.Slow { let _ = TableSys.pause(300000) }
+    try {
+        if fault == Fault.Refuse { fail gpu.OpenError.NoDevice }
+        let device = gpu.Gpu.open(stages, GPU_CELLS)?
+        let (_, driving) = words[W_STATE].compare_exchange(GPU_OPENING, GPU_DRIVING, .AcqRel, .Acquire)
+        // Abandonada: la CPU ya ha terminado.
+        let good = true
+        if driving {
+            open_gate(words, d.signal)
+            good = drive(d.board, d.signal, mut device)
+        }
+        gpu.Gpu.close(move device)
+        // Tras un envío fallido, este hilo sigue como uno más de la CPU.
+        if !good { drain_cpu(d.board, W_QUEUE) }
+        if driving {
+            words[W_STATE].store(GPU_DONE, .Release)
+            d.signal.notify()
+        }
+    } catch {
+        _ => {
+            let (_, _) = words[W_STATE].compare_exchange(GPU_OPENING, GPU_FAILED, .AcqRel, .Acquire)
+            open_gate(words, d.signal)
+        }
+    }
+}
+
+@c_fn("batch_rounds_driver") pub fn rounds_driver_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { mem.Sys, par.Threads, par.Indirect, gpu.Metal, TableSys } {
+        let d = std.ffi.Ptr.from_raw<Driver>(arg).read()
+        par.Threads.free(arg)
+        let stages = unpack_stages(d.stages)
+        par.Threads.free(d.stages)
+        gpu_thread(d, stages.view_of())
+        drop_stages(move stages)
+        release_board(d.board.words, d.signal, d.words_at)
+    } }
+    0
+}

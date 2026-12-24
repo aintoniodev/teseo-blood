@@ -1,0 +1,249 @@
+/// El reparto entre hilos y la entrada de la trama (`hatch/mod.rs`, `render_recognizing` y `Bands` de `hatch/fast.rs`).
+namespace hatch
+
+/// Filas de cada pieza. Pequeñas: los núcleos de eficiencia van más despacio y con un reparto fijo el último en acabar
+/// marcaba el tiempo.
+priv const BAND_ROWS: u64 = 8
+/// Bytes de más al final del búfer de una pieza: el modelo por centros escribe uno.
+priv const SPARE: u64 = 8
+
+/// Lo que se dibuja por filas: el centro de cada píxel o las coberturas por fila.
+@derive(Copy) pub enum Model { Center(Center), Fast(Fast) }
+
+/// Una imagen repartida en piezas de `rows` filas; `out` es la dirección de sus bytes.
+@derive(Copy) pub struct DrawJob { pub model: Model, pub width: u64, pub height: u64, pub rows: u64, pub out: u64, pub next: [std.sync.Atomic<u32>] }
+
+/// La puerta donde esperan los hilos lanzados antes de saber si la escena es una trama.
+@derive(Copy) pub struct Gate { pub job: mem.Cache<DrawJob>, pub closed: [std.sync.Atomic<u32>], pub signal: par.Signal }
+
+@derive(Copy) pub struct SweepJob { pub sweep: Sweep, pub rows: u64, pub out: u64 }
+@derive(Copy) pub struct TraceJob { pub data: Fallback, pub height: u64, pub rows: u64, pub out: u64 }
+
+/// Los trabajos que se reparten.
+pub shareable extern service Jobs {
+    @c_symbol("hatch_rows") fn rows() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("hatch_wait") fn wait() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("hatch_legacy") fn legacy() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("hatch_strips") fn strips() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+@c_fn("hatch_rows") pub fn rows_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { libm.Libm } { draw_bands(par.Task.of(arg).context<DrawJob>()) } }
+    1
+}
+
+@c_fn("hatch_wait") pub fn wait_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { libm.Libm, par.Threads } {
+        let gate = par.Task.of(arg).context<Gate>()
+        loop {
+            let seen = gate.signal.epoch()
+            if gate.job.get(0) is .Some(job) {
+                draw_bands(job)
+                return 1
+            }
+            if gate.closed[0].load(.Acquire) != 0 { return 1 }
+            gate.signal.wait(seen, 0)
+        }
+    } }
+    1
+}
+
+@c_fn("hatch_legacy") pub fn legacy_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let job = t.context<SweepJob>()
+        let row_bytes = job.sweep.width * 3
+        while t.next() is .Some(i) {
+            let from = i * job.rows
+            let to = std.num.min(from + job.rows, job.sweep.height)
+            let band: Vec<u8> = std.Vec.filled((to - from) * row_bytes, 0u8)
+            job.sweep.render_rows(from, to, mut band)
+            copy_out(band, band.len(), job.out + from * row_bytes)
+        }
+    }
+    1
+}
+
+@c_fn("hatch_strips") pub fn strips_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let job = t.context<TraceJob>()
+        let row_bytes = job.data.width * 3
+        let tracer = Tracer.new(job.data.width)
+        let band: Vec<u8> = std.Vec.filled(job.rows * row_bytes, 0u8)
+        while t.next() is .Some(i) {
+            let from = i * job.rows
+            let to = std.num.min(from + job.rows, job.height)
+            for row in from..to { tracer.render_row(job.data, row, mut band, (row - from) * row_bytes) }
+            copy_out(band, (to - from) * row_bytes, job.out + from * row_bytes)
+        }
+    }
+    1
+}
+
+/// Copia los `len` primeros bytes de `from` a la dirección `to`, que nadie más escribe.
+priv fn copy_out(from: [u8], len: u64, to: u64) needs { std.Unsafe } {
+    let words = std.ffi.MutPtr.from_raw<u64>(to)
+    let at: u64 = 0
+    while at + 8 <= len {
+        words.byte_add(at).write(std.bytes.load_u64_le(from, at))
+        at += 8
+    }
+    let bytes = std.ffi.MutPtr.from_raw<u8>(to)
+    while at < len {
+        bytes.write_at(at, from[at])
+        at += 1
+    }
+}
+
+/// Dibuja piezas hasta que no quedan.
+priv fn draw_bands(job: DrawJob) needs { libm.Libm, std.Unsafe } {
+    let row_bytes = job.width * 3
+    let count = par.parts(job.height, job.rows)
+    // La memoria del hilo se pide con la primera pieza: el que llega tarde no gasta nada.
+    let band: Vec<u8> = Vec.new()
+    let worker = Worker.new(if job.model is .Fast(_) { job.width } else { 0 })
+    loop {
+        let i = job.next[0].fetch_add(1, .Relaxed).to_u64()
+        if i >= count { return }
+        if band.len() == 0 { band = std.Vec.filled(job.rows * row_bytes + SPARE, 0u8) }
+        let from = i * job.rows
+        let to = std.num.min(from + job.rows, job.height)
+        match job.model {
+            .Center(c) => for row in from..to { c.render_row(row, mut band, (row - from) * row_bytes) }
+            .Fast(d) => for row in from..to { worker.render_row(d, row, mut band, (row - from) * row_bytes) }
+        }
+        copy_out(band, (to - from) * row_bytes, job.out + from * row_bytes)
+    }
+}
+
+/// Reconoce la trama y la dibuja; `.None` si la escena no es una trama.
+///
+/// Con varios hilos, los demás se despiertan antes de reconocer y esperan en la puerta: reconocer cuesta menos que
+/// despertarlos.
+pub fn recognize_and_render(pool: par.Pool, a: mem.Arena, s: scene.Scene, view: surface.View) -> Option<surface.Image>
+    needs { Render } fails { error.Error }
+{
+    if !only_strokes(s) { return .None }
+    let height = view.height.to_u64()
+    let threads = pool.threads()
+    if threads <= 1 || height <= BAND_ROWS || view.width == 0 {
+        let .Some(h) = recognize(s, view) else { return .None }
+        return .Some(h.render(pool, a)?)
+    }
+    let workers = std.num.min(threads, par.parts(height, band_rows(height, threads)))
+    let gate = Gate { job: a.cache(1), closed: a.zeroed(1), signal: pool.signal() }
+    // Hasta `join` no se puede salir: los hilos esperan en la puerta.
+    let crew = pool.start(workers - 1, .Revoke, Jobs.wait(), gate)
+    let found = recognize(s, view)
+    let rgb: Vec<u8> = Vec.new()
+    let drawn = false
+    if found is .Some(h) {
+        if model_of(a, h) is .Some(model) {
+            rgb = std.Vec.filled(view.width.to_u64() * height * 3, 0u8)
+            let job = gate.job.put(a, 0, draw_job(a, model, h, threads, mem.address(a, rgb.view_of())))
+            gate.signal.notify()
+            draw_bands(job)
+            drawn = true
+        }
+    }
+    gate.closed[0].store(1, .Release)
+    gate.signal.notify()
+    crew.join()
+    gate.signal.close()
+    if drawn { return .Some(surface.Image.new(view.width, view.height, move rgb)?) }
+    let .Some(h) = move found else { return .None }
+    .Some(h.render(pool, a)?)
+}
+
+priv fn band_rows(height: u64, threads: u64) -> u64 { std.num.max(std.num.min(BAND_ROWS, par.parts(height, threads)), 1) }
+
+/// Cómo se dibuja por filas la trama, o `.None` si va por las subfilas o por `fallback`.
+priv fn model_of(a: mem.Arena, h: Hatch) -> Option<Model> from {} needs { mem.Mem, libm.Libm } {
+    if h.center { return .Some(.Center(Center.new(a, h))) }
+    if h.fast && phases_synchronized(h) { return .Some(.Fast(Fast.new(a, h))) }
+    .None
+}
+
+priv fn draw_job(a: mem.Arena, model: Model, h: Hatch, threads: u64, out: u64) -> DrawJob from { model } needs { mem.Mem } {
+    let height = h.height.to_u64()
+    DrawJob { model, width: h.width.to_u64(), height, rows: band_rows(height, threads), out, next: a.zeroed(1) }
+}
+
+/// Dibuja la trama reconocida.
+pub fn Hatch.render(mut h: Hatch, pool: par.Pool, a: mem.Arena) -> surface.Image needs { Render } fails { error.Error } {
+    if h.center || h.fast { return h.render_fast(pool, a)? }
+    h.render_legacy(pool, a)?
+}
+
+/// Por filas: el modelo por centros, las coberturas o, si las fases de las franjas no coinciden, `fallback`.
+pub fn Hatch.render_fast(h: Hatch, pool: par.Pool, a: mem.Arena) -> surface.Image needs { Render } fails { error.Error } {
+    let .Some(model) = model_of(a, h) else { return h.render_fallback(pool, a)? }
+    let height = h.height.to_u64()
+    let rgb: Vec<u8> = std.Vec.filled(h.width.to_u64() * height * 3, 0u8)
+    if rgb.len() != 0 {
+        let job = draw_job(a, model, h, pool.threads(), mem.address(a, rgb.view_of()))
+        let workers = std.num.min(pool.threads(), par.parts(height, job.rows))
+        if workers <= 1 { draw_bands(job) } else { pool.share(workers, Jobs.rows(), job) }
+    }
+    surface.Image.new(h.width, h.height, move rgb)?
+}
+
+/// Por franjas, sin suponer que comparten fase.
+pub fn Hatch.render_fallback(h: Hatch, pool: par.Pool, a: mem.Arena) -> surface.Image needs { Render } fails { error.Error } {
+    let height = h.height.to_u64()
+    let rgb: Vec<u8> = std.Vec.filled(h.width.to_u64() * height * 3, 0u8)
+    if rgb.len() != 0 {
+        let threads = pool.threads()
+        let rows = if threads <= 1 || height <= 16 { std.num.min(height, 16) } else { par.parts(height, threads * 2) }
+        pool.each(par.parts(height, rows), Jobs.strips(), TraceJob { data: Fallback.new(a, h), height, rows, out: mem.address(a, rgb.view_of()) })
+    }
+    surface.Image.new(h.width, h.height, move rgb)?
+}
+
+/// Por subfilas.
+pub fn Hatch.render_legacy(mut h: Hatch, pool: par.Pool, a: mem.Arena) -> surface.Image needs { Render } fails { error.Error } {
+    let width = h.width.to_u64()
+    let height = h.height.to_u64()
+    let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
+    if rgb.len() != 0 {
+        let lines: Vec<Lines> = Vec.with_capacity(MAX_FAMILIES)
+        for f in 0..h.families.len() {
+            lines.push(Lines {
+                normal: h.families[f].normal, inv_nx: h.families[f].inv_nx, strips: h.families[f].strips.view_of(), pieces: h.families[f].pieces.view_of()
+            })
+        }
+        if h.subrows == 0 { h.subrows = choose_subrows(lines, h.relation, h.width, h.height) }
+        let rows = par.parts(height, pool.threads() * 2)
+        let sweep = Sweep { width, height, subrows: h.subrows, families: lines.view_of(), relation: h.relation }
+        pool.each(par.parts(height, rows), Jobs.legacy(), SweepJob { sweep, rows, out: mem.address(a, rgb.view_of()) })
+    }
+    surface.Image.new(h.width, h.height, move rgb)?
+}
+
+/// Dibuja la trama sobre un dibujo ya hecho, `under` (tres bytes por píxel).
+///
+/// La trama es afín en el papel (cada tira compone `fondo·(1 − tinta) + color·tinta`): se dibuja sobre blanco, y de nuevo
+/// con toda la tinta negra, que deja lo que cada píxel permite ver del papel.
+pub fn Hatch.render_over(move h: Hatch, pool: par.Pool, a: mem.Arena, under: [u8]) -> surface.Image needs { Render } fails { error.Error } {
+    let image = h.render(pool, a)?
+    for f in 0..h.families.len() {
+        for i in 0..h.families[f].strips.len() { h.families[f].strips[i].color = [0.0; 3] }
+    }
+    let clear = h.render(pool, a)?
+    let n = std.num.min(image.rgb.len(), under.len())
+    for i in 0..n {
+        let own = image.rgb[i].to_f32() - clear.rgb[i].to_f32()
+        image.rgb[i] = nearest_byte(own + under[i].to_f32() * clear.rgb[i].to_f32() / 255.0f32)
+    }
+    image
+}
+
+/// `v.round().clamp(0.0, 255.0) as u8`.
+@inline
+priv fn nearest_byte(v: f32) -> u8 {
+    if v >= 255.0f32 { return 255 }
+    if v <= 0.0f32 { return 0 }
+    let floor = v.floor()
+    (if v - floor >= 0.5f32 { floor + 1.0f32 } else { floor }).to_u8()
+}

@@ -1,0 +1,105 @@
+/// Tamaños de trozo y topes de memoria. Portado de `src/flate/parallel/mod.rs`.
+namespace inflate
+
+/// Flujos menores que esto van por el camino en serie.
+const SERIAL_THRESHOLD: u64 = 1024
+/// Tamaño mínimo de trozo cuando se elige de forma adaptativa.
+priv const MIN_CHUNK: u64 = 64
+/// Tamaño máximo de trozo cuando se elige de forma adaptativa.
+priv const MAX_CHUNK: u64 = 2097152
+/// Flujos comprimidos mayores que esto usan trozos y topes propios.
+priv const HUGE_STREAM: u64 = 218103808
+/// Estimación inicial de expansión al reservar la salida de un trozo.
+priv const EXPANSION_ESTIMATE: u64 = 3
+/// Presupuesto de memoria propia con 10 hilos: cuerpos en `u16`, búferes de entrega y copias de ventana. Se reparte
+/// entre los trozos en vuelo.
+priv const MEMORY_BUDGET: u64 = 314572800
+/// Tope absoluto de salida por trozo, para flujos que se expanden muchísimo.
+priv const MAX_CHUNK_OUTPUT_CAP: u64 = 33554432
+/// Mínimo de salida por trozo para no trocear en exceso con muchos hilos.
+priv const MIN_CHUNK_OUTPUT_CAP: u64 = 1048576
+/// Tope de bytes decodificados y aún sin entregar, contando `u16` como dos bytes. Deja margen para las decodificaciones
+/// en curso y los grupos de búferes dentro de los 400 MB de memoria propia.
+priv const IN_FLIGHT_BUDGET: u64 = 201326592
+/// El mismo tope en los flujos enormes, donde manda la memoria máxima.
+priv const HUGE_IN_FLIGHT_BUDGET: u64 = 100663296
+/// Reserva mínima de memoria por decodificación en curso.
+priv const MIN_DECODE_RESERVE: u64 = 4194304
+/// Tope de trozo al escribir en un destino ya reservado. Lo que cada hilo tiene a medio entregar crece con el trozo y se
+/// suma al destino en la memoria máxima; `chunks` no reserva la salida y conserva trozos grandes. Por debajo de 512 KiB
+/// hay más comienzos especulativos, con sus búsquedas y marcas que resolver, y en la malla suben la CPU y el tiempo de
+/// página.
+priv const FIXED_OUTPUT_MAX_CHUNK: u64 = 524288
+
+/// Cómo se reparte un flujo. Fuera de las pruebas lo eligen `inflate`, `chunks` y `ordered`.
+@derive(Copy) pub struct Config {
+    /// Bytes comprimidos por trozo.
+    pub chunk_bytes: u64
+    pub threads: u64
+    /// Salida a partir de la cual un trozo para en la siguiente frontera de bloque.
+    pub max_output: u64
+    /// Salida esperada por cada 100 bytes comprimidos, para la reserva inicial de cada trozo.
+    pub expansion_percent: u64
+    /// Tope propio de bytes en vuelo, o `None` para usar el general.
+    pub in_flight_limit: Option<u64>
+    /// Solo para pruebas: semilla de las pausas que se meten entre los pasos de cada hilo para mover las carreras. 0, sin
+    /// pausas.
+    pub shake: u64
+    /// Solo para pruebas: el plan que acaba en un trap.
+    pub trap_at: Option<u64>
+}
+
+/// Una configuración con lo que cambian las pruebas; lo demás, como en producción.
+pub fn Config.of(chunk_bytes: u64, threads: u64, max_output: u64) -> Config {
+    Config { chunk_bytes, threads, max_output, expansion_percent: EXPANSION_ESTIMATE * 100, in_flight_limit: .None, shake: 0, trap_at: .None }
+}
+
+fn Config.for_fixed_output(cfg: Config, payload_len: u64, size_hint: Option<u64>) -> Config {
+    let out = cfg.clone()
+    out.chunk_bytes = std.num.min<u64>(cfg.chunk_bytes, FIXED_OUTPUT_MAX_CHUNK)
+    // Reservar de más se paga en memoria, porque el búfer se pone a cero; quedarse corto solo cuesta agrandarlo.
+    if size_hint is .Some(hint) {
+        if hint > 0 {
+            out.expansion_percent = std.num.clamp(std.u64.saturating_mul(hint, 100) / std.num.max<u64>(payload_len, 1), 100, EXPANSION_ESTIMATE * 100)
+        }
+    }
+    out
+}
+
+/// Tamaño máximo de salida por trozo. Con más hilos entran más trozos en vuelo y el cupo por trozo baja para que la suma
+/// quede dentro del presupuesto.
+fn default_max_output(threads: u64) -> u64 {
+    std.num.clamp(MEMORY_BUDGET / (std.num.max<u64>(threads, 1) * 5), MIN_CHUNK_OUTPUT_CAP, MAX_CHUNK_OUTPUT_CAP)
+}
+
+/// La configuración de un flujo de `payload_len` bytes con `threads` hilos.
+pub fn default_config(payload_len: u64, threads: u64) -> Config {
+    // Los flujos enormes usan el presupuesto de memoria más estrecho (96 MiB): trozos de unos 2,7 MiB de salida con 10
+    // hilos dejan reserva para que todos decodifiquen a la vez y no parten en exceso la cadena, cuyo avance va con el
+    // cerrojo tomado. Con menos bytes en vuelo los hilos esperan a la cadena. En flujos menores el tope es 192 MiB y
+    // compensan trozos mayores, que ahorran cabeceras y entregas en flujos muy comprimidos.
+    let max_output = if payload_len > HUGE_STREAM {
+        std.num.clamp(MEMORY_BUDGET / (std.num.max<u64>(threads, 1) * 11), MIN_CHUNK_OUTPUT_CAP, MAX_CHUNK_OUTPUT_CAP)
+    } else {
+        default_max_output(threads)
+    }
+    // Con un solo hilo no hay reparto que equilibrar y trozos algo mayores ahorran búsquedas; con más hilos se prioriza
+    // que quepan en caché. En los flujos enormes los trozos mayores ahorran algo de CPU, pero cada hilo retiene una
+    // ventana y una salida más grandes.
+    let target = (payload_len + threads * 8 - 1) / std.num.max<u64>(threads * 8, 1)
+    let max_chunk = if threads == 1 { 3145728 } else { MAX_CHUNK }
+    Config.of(std.num.clamp(target, MIN_CHUNK, max_chunk), threads, max_output)
+}
+
+/// Reserva por decodificación en curso. Un trozo puede pasarse de `max_output` en su última frontera de bloque y, antes
+/// de cambiar a bytes, su prefijo ocupa dos bytes por valor: tres veces `max_output` cubre el cuerpo más grande medido
+/// antes de cambiar la reserva por el tamaño real.
+fn Config.decode_reserve(cfg: Config) -> u64 {
+    if cfg.in_flight_limit is .Some(_) { return std.num.max<u64>(std.u64.saturating_mul(cfg.max_output, 2), 2097152) }
+    std.num.max<u64>(std.u64.saturating_mul(cfg.max_output, 3), MIN_DECODE_RESERVE)
+}
+
+fn Config.in_flight(cfg: Config, payload_len: u64) -> u64 {
+    if cfg.in_flight_limit is .Some(n) { return n }
+    if payload_len > HUGE_STREAM { HUGE_IN_FLIGHT_BUDGET } else { IN_FLIGHT_BUDGET }
+}

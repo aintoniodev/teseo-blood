@@ -1,0 +1,177 @@
+/// Lo que se pasa de un hilo a otro. En Rust son `Arc`, `Mutex`, `Condvar` y canales; aquí, bloques de `calloc` con su
+/// dirección, que no es de nadie: quien la suelta el último la libera.
+namespace visor
+
+/// Las entradas de los hilos del visor, cada una en su archivo.
+pub shareable extern service Jobs {
+    @c_symbol("visor_worker") fn worker() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("visor_tile") fn tile() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("visor_search") fn search() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("visor_text") fn text() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("visor_loader") fn loader() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("visor_open") fn open() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("visor_warm") fn warm() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Llamadas a C por su dirección: las funciones de la ventana (`host.m`).
+pub shareable extern service Calls {
+    @indirect fn call1(fp: u64, a: u64) -> u64;
+    @indirect fn call3(fp: u64, a: u64, b: u64, c: u64) -> u64;
+}
+
+/// Cómo avisar a quien compone de que hay algo nuevo (`notify` de Rust). Sin ventana no se avisa a nadie.
+@derive(Copy) pub struct Wake { pub fp: u64, pub ctx: u64 }
+
+pub fn Wake.none() -> Wake { Wake { fp: 0, ctx: 0 } }
+
+pub fn Wake.ring(w: Wake) needs { Calls } {
+    if w.fp != 0 { let _ = Calls.call1(w.fp, w.ctx) }
+}
+
+/// Pila de los hilos: los marcos de Blood son grandes (64 MiB, como el pool).
+priv const STACK: u64 = 67108864
+
+@derive(Copy) @repr(C) priv struct RawSlice { addr: u64, len: u64 }
+
+/// Un bloque de `bytes` bytes a cero.
+pub fn block(bytes: u64) -> u64 needs { par.Threads } {
+    let at = par.Threads.calloc(std.num.max(bytes, 1), 1)
+    assert at != 0
+    at
+}
+
+pub fn free(at: u64) needs { par.Threads } {
+    if at != 0 { par.Threads.free(at) }
+}
+
+pub fn load<T: std.Copy>(at: u64) -> T from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+
+pub fn store<T: std.Copy>(at: u64, x: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(x.clone()) }
+
+/// Un bloque con una copia de `x`.
+pub fn boxed<T: std.Copy>(x: T) -> u64 needs { par.Threads, std.Unsafe } {
+    let at = block(std.mem.size_of<T>() + 16)
+    store<T>(at, x)
+    at
+}
+
+/// La dirección del primer elemento de `xs`; `via` son 16 bytes que se pueden escribir.
+priv fn address<T>(via: u64, xs: [T]) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<[T]>(via).write(xs.clone())
+    std.ffi.Ptr.from_raw<RawSlice>(via).read().addr
+}
+
+/// La dirección de lo que hay en `xs`.
+pub fn address_of<T>(xs: [T]) -> u64 needs { par.Threads, std.Unsafe } {
+    let via = block(16)
+    let at = address<T>(via, xs)
+    free(via)
+    at
+}
+
+/// Un bloque con una copia de `xs`: `(addr, len)` delante y los elementos detrás.
+pub fn blob<T: std.Copy>(xs: [T]) -> u64 needs { par.Threads, std.Unsafe, mem.Sys } {
+    let bytes = xs.len() * std.mem.size_of<T>()
+    let at = block(bytes + 16)
+    let from = address<T>(at, xs)
+    let _ = mem.Sys.copy(at + 16, from, bytes)
+    store<RawSlice>(at, RawSlice { addr: at + 16, len: xs.len() })
+    at
+}
+
+/// Los elementos de un bloque de `blob`, mientras no se libere.
+pub fn view<T>(at: u64) -> [T] from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<[T]>(at).read() }
+
+/// Palabras atómicas en un bloque propio, para contadores de referencias.
+pub fn counters(n: u64) -> u64 needs { par.Threads, std.Unsafe } {
+    let at = block(n * 8 + 16)
+    store<RawSlice>(at, RawSlice { addr: at + 16, len: n })
+    at
+}
+
+pub fn words(at: u64) -> [Atomic<u64>] from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<[Atomic<u64>]>(at).read() }
+
+/// Un cerrojo nuevo.
+pub fn new_lock() -> u64 needs { par.Threads } {
+    let m = block(128)
+    let rc = par.Threads.mutex_init(m, 0)
+    assert rc == 0
+    m
+}
+
+pub fn new_signal() -> u64 needs { par.Threads } {
+    let c = block(128)
+    let rc = par.Threads.cond_init(c, 0)
+    assert rc == 0
+    c
+}
+
+pub fn lock(m: u64) needs { par.Threads } { let rc = par.Threads.lock(m); assert rc == 0 }
+pub fn unlock(m: u64) needs { par.Threads } { let rc = par.Threads.unlock(m); assert rc == 0 }
+
+pub fn free_lock(m: u64) needs { par.Threads } { let _ = par.Threads.mutex_destroy(m); free(m) }
+pub fn free_signal(c: u64) needs { par.Threads } { let _ = par.Threads.cond_destroy(c); free(c) }
+
+/// Un hilo suelto que ejecuta `entry(arg)` (`std::thread::spawn` sin `join`).
+pub fn spawn(entry: std.ffi.CFn<fn(u64) -> u64>, arg: u64) needs { par.Threads } {
+    let attr = block(256)
+    assert par.Threads.attr_init(attr) == 0 && par.Threads.attr_stack(attr, STACK) == 0
+    let id: u64 = 0
+    let rc = par.Threads.create(mut id, attr, entry, arg)
+    let _ = par.Threads.attr_destroy(attr)
+    free(attr)
+    assert rc == 0
+    let _ = par.Threads.detach(id)
+}
+
+/// Como `spawn`, pero se espera con `join`.
+pub fn spawn_joinable(entry: std.ffi.CFn<fn(u64) -> u64>, arg: u64) -> u64 needs { par.Threads } {
+    let attr = block(256)
+    assert par.Threads.attr_init(attr) == 0 && par.Threads.attr_stack(attr, STACK) == 0
+    let id: u64 = 0
+    let rc = par.Threads.create(mut id, attr, entry, arg)
+    let _ = par.Threads.attr_destroy(attr)
+    free(attr)
+    assert rc == 0
+    id
+}
+
+pub fn join(id: u64) needs { par.Threads } { let _ = par.Threads.join(id, 0) }
+
+/// Calienta el pool en otro hilo (`std::thread::spawn(|| teseo::warm_up(1000))`).
+pub fn warm_up(pool: par.Pool) -> u64 needs { par.Threads, std.Unsafe, mem.Sys, Jobs } {
+    spawn_joinable(Jobs.warm(), boxed<par.Pool>(pool))
+}
+
+/// Una lista que crece en memoria de `calloc` y se puede pasar entre hilos (con el cerrojo de quien la guarda).
+@derive(Copy) pub struct Shelf<T> { pub at: u64, pub len: u64, pub cap: u64 }
+
+pub fn Shelf.new<T>() -> Shelf<T> { Shelf { at: 0, len: 0, cap: 0 } }
+
+pub fn Shelf.push<T: std.Copy>(mut s: Shelf<T>, x: T) needs { par.Threads, std.Unsafe, mem.Sys } {
+    if s.len == s.cap {
+        let cap = if s.cap == 0 { 16 } else { s.cap * 2 }
+        let at = block(cap * std.mem.size_of<T>())
+        if s.len != 0 { let _ = mem.Sys.copy(at, s.at, s.len * std.mem.size_of<T>()) }
+        free(s.at)
+        s.at = at
+        s.cap = cap
+    }
+    std.ffi.MutPtr.from_raw<T>(s.at).write_at(s.len, x.clone())
+    s.len += 1
+}
+
+pub fn Shelf.get<T: std.Copy>(s: Shelf<T>, i: u64) -> T from {} needs { std.Unsafe } {
+    assert i < s.len
+    std.ffi.Ptr.from_raw<T>(s.at).read_at(i)
+}
+
+pub fn Shelf.set<T: std.Copy>(s: Shelf<T>, i: u64, x: T) needs { std.Unsafe } {
+    assert i < s.len
+    std.ffi.MutPtr.from_raw<T>(s.at).write_at(i, x.clone())
+}
+
+pub fn Shelf.close<T>(mut s: Shelf<T>) needs { par.Threads } {
+    free(s.at)
+    s = Shelf.new()
+}

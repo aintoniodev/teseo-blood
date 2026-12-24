@@ -1,0 +1,119 @@
+/// El texto MSL de `sys::metal`, copiado byte a byte de `src/sys.rs`.
+///
+/// Los valores son enteros por debajo de 2^24 y `fma` no redondea, así que la aritmética en `float` es exacta. `rint`
+/// da un resto en `[-0,6 m, 0,6 m]`; con `canonical` se pasa a `[0, m)`.
+namespace gpu
+
+pub const SOURCE: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// `(x, y) -> (x + y (a y + c) + k, y)`, con `table[r] = (k, c, a, m)`: el nuevo
+// valor queda en el primer operando. Con `square`, `a = 1` y `c = 0` en todas.
+#define ROUND(to, from, r) { float4 e = table[r]; \
+    float4 factor = square ? from : fma(from, float4(e.z), float4(e.y)); \
+    float4 s = fma(from, factor, to + e.x); \
+    to = fma(-rint(s * inverse), float4(m), s); }
+
+template <bool square>
+static void fixed_rounds(device int4 *pa, device int4 *pb, const device float4 *table, uint count) {
+    float4 x = float4(*pa), y = float4(*pb);
+    const float m = table[0].w, inverse = 1.0 / m;
+    uint r = 0;
+    // Ocho rondas por vuelta: la GPU pierde menos en el control del bucle.
+    for (; r + 7 < count; r += 8) {
+        ROUND(x, y, r) ROUND(y, x, r + 1) ROUND(x, y, r + 2) ROUND(y, x, r + 3)
+        ROUND(x, y, r + 4) ROUND(y, x, r + 5) ROUND(x, y, r + 6) ROUND(y, x, r + 7)
+    }
+    for (; r < count; r++) {
+        ROUND(x, y, r)
+        float4 last = x;
+        x = y;
+        y = last;
+    }
+    *pa = int4(x);
+    *pb = int4(y);
+}
+
+kernel void fixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device float4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    fixed_rounds<false>((device int4 *)a + i, (device int4 *)b + i, table, count);
+}
+
+kernel void square_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device float4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    fixed_rounds<true>((device int4 *)a + i, (device int4 *)b + i, table, count);
+}
+
+kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device float4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+    float4 x = float4(*pa), y = float4(*pb);
+    for (uint r = 0; r < count; r++) {
+        float4 e = table[r];
+        float4 s = fma(y, fma(y, float4(e.z), float4(e.y)), x + e.x);
+        float4 rest = fma(-rint(s / e.w), float4(e.w), s);
+        x = y;
+        y = select(rest, rest + e.w, rest < 0.0);
+    }
+    *pa = int4(x);
+    *pb = int4(y);
+}
+
+// Rondas con máscara: solo cuentan los 16 bits bajos.
+#define MASKED(to, from, r) { ushort4 e = table[2 * (r)]; \
+    ushort4 s = from * (from * e.z + e.y) + e.x; \
+    to = select(to ^ s, to + s, bool4(e.w != 0)); }
+
+kernel void mask_rounds(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device ushort4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+    ushort4 x = ushort4(*pa), y = ushort4(*pb);
+    uint r = 0;
+    for (; r + 7 < count; r += 8) {
+        MASKED(x, y, r) MASKED(y, x, r + 1) MASKED(x, y, r + 2) MASKED(y, x, r + 3)
+        MASKED(x, y, r + 4) MASKED(y, x, r + 5) MASKED(x, y, r + 6) MASKED(y, x, r + 7)
+    }
+    for (; r < count; r++) {
+        MASKED(x, y, r)
+        ushort4 last = x;
+        x = y;
+        y = last;
+    }
+    ushort mask = table[1].x;
+    *pa = int4(x & mask);
+    *pb = int4(y & mask);
+}
+
+kernel void general_rounds(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device int4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+    int4 x = *pa, y = *pb;
+    for (uint r = 0; r < count; r++) {
+        int4 e = table[2 * r], f = table[2 * r + 1];
+        int4 s = y * (y * e.z + e.y) + e.x;
+        int4 rest = (((x ^ s) + (x & s) * e.w) % f.x) & f.z;
+        x = y;
+        y = rest;
+    }
+    *pa = x;
+    *pb = y;
+}
+
+// Deja exactos los valores de un tramo modular antes de pasar al siguiente:
+// `table` es `(da, db, ma, mb)`.
+kernel void settle(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device int4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+    int4 e = table[0];
+    int4 x = (*pa - e.x) % e.z, y = (*pb - e.y) % e.w;
+    *pa = select(x, x + e.z, x < 0);
+    *pb = select(y, y + e.w, y < 0);
+}
+"#

@@ -1,0 +1,499 @@
+/// Dibujo de las páginas solo de mallas, por teselas (`fast/mesh/accel.rs`, `tiles.rs` y `mod.rs`).
+///
+/// La página se evalúa por muestra: primero se obtiene el triángulo visible de cada malla con un búfer de visibilidad y
+/// después se compone el color en el punto. El pase base trabaja una tesela cada vez: visibilidad de sus esquinas, color en
+/// ellas, detección de pliegues y promedio de los píxeles lisos; los marcados se integran con más muestras. Así los vértices
+/// que la visibilidad acaba de leer siguen en la caché al calcular el color, y no hay búferes de página entera entre fases.
+/// Lo que sale en cada esquina y en cada muestra no depende de la tesela: es el triángulo de mayor índice que la cubre.
+namespace fastr
+
+/// Muestras de los píxeles marcados como pliegue o borde.
+priv const REFINE_SAMPLES: u64 = 16
+/// Salto máximo de celdas de la rejilla entre muestras vecinas de una zona lisa.
+priv const FOLD_CELL_JUMP: u64 = 64
+/// Diferencia máxima, sobre 255, entre las cuatro esquinas de un píxel liso.
+priv const CORNER_COLOR_JUMP: f32 = 24.0f32
+/// Vértices que transforma cada pieza.
+priv const MOVE_CHUNK: u64 = 16384
+
+/// Las posiciones y la jerarquía de una malla, y cuántas celdas tiene por fila y por columna.
+@derive(Copy) priv struct PreparedGeom { points: DevicePoints, blocks: MeshBlocks }
+
+/// Página lista para dibujarse, con un fondo u otro.
+@derive(Copy) pub struct PreparedMesh { priv program: MeshProgram, priv geoms: [PreparedGeom], priv width: u32, priv height: u32, priv side: u64, priv pool: par.Pool, priv a: mem.Arena }
+
+/// Transformar los vértices que no se pueden tabular.
+@derive(Copy) priv struct MoveJob { vertices: shading.MeshVertices, matrix: geom.Matrix, out: std.ffi.MutPtr<[f32; 2]> }
+
+/// Las cajas base de la jerarquía, `chunk` filas (o bloques) por pieza.
+@derive(Copy) priv struct BoxesJob { points: DevicePoints, cols: u64, rows: u64, count: u64, chunk: u64, out: std.ffi.MutPtr<MeshBox> }
+
+/// Un pase por las teselas de la página.
+@derive(Copy) priv struct TileJob {
+    program: MeshProgram
+    geoms: [PreparedGeom]
+    width: u64
+    height: u64
+    side: u64
+    tiles_x: u64
+    /// Posición de cada muestra dentro de un píxel marcado.
+    xs: [f32]
+    ys: [f32]
+    /// Un bit por píxel marcado y una palabra por fila de cada tesela.
+    flags: [u64]
+    flags_at: std.ffi.MutPtr<u64>
+    rgb: u64
+    a: mem.Arena
+    /// Solo repite el refinado de los píxeles ya marcados.
+    again: bool
+}
+
+@derive(Copy) priv enum MeshJob { Move(MoveJob), Boxes(BoxesJob), Tiles(TileJob) }
+
+@c_fn("fastr_mesh") pub fn fastr_mesh(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { mem.Sys } {
+        let t = par.Task.of(arg)
+        match t.context<MeshJob>() {
+            .Move(j) => while t.next() is .Some(i) { j.piece(i) }
+            .Boxes(j) => while t.next() is .Some(i) { write_boxes(j.points, j.cols, j.rows, i * j.chunk, std.num.min((i + 1) * j.chunk, j.count), j.out) }
+            .Tiles(j) => j.work(t)
+        }
+    } }
+    1
+}
+
+priv fn MoveJob.piece(j: MoveJob, i: u64) needs { std.Unsafe } {
+    let from = i * MOVE_CHUNK
+    for k in from..std.num.min(from + MOVE_CHUNK, j.vertices.len()) { j.out.write_at(k, device_point(j.matrix, j.vertices.get(k))) }
+}
+
+/// Lado de las teselas en esquinas: `TESEO_TILE`, de 1 a 64, o 64. El dibujo no depende de él.
+priv fn tile_corners() -> u64 needs { par.Threads } {
+    if par.Threads.getenv(c"TESEO_TILE") is .Some(c) {
+        let text = c.to_str() catch { std.Malformed { .. } => "" }
+        if par.parse_usize(std.bytes.of_str(text)) is .Some(n) { if n >= 1 && n <= TILE_MAX { return n } }
+    }
+    TILE_MAX
+}
+
+/// Las posiciones de los vértices en dispositivo: tabuladas desde el almacén empaquetado si la matriz lo permite, o
+/// transformadas y guardadas.
+priv fn device_points(t: Tools, a: mem.Arena, v: shading.MeshVertices, m: geom.Matrix) -> DevicePoints from { v } needs { par.Par, mem.Mem, Jobs } {
+    if DevicePoints.tabulated(a, v, m) is .Some(d) { return d }
+    let points: [[f32; 2]] = a.zeroed(v.len())
+    let job = MeshJob.Move(MoveJob { vertices: v, matrix: m, out: std.ffi.MutPtr.from_raw<[f32; 2]>(mem.address(a, points)) })
+    t.pool.each(shading.ceil_div(v.len(), MOVE_CHUNK), Jobs.mesh(), job)
+    .Points(points)
+}
+
+priv fn mesh_blocks(t: Tools, a: mem.Arena, d: DevicePoints, cols: u64, rows: u64) -> MeshBlocks from {} needs { par.Par, mem.Mem, Jobs } {
+    let base: [MeshBox] = a.zeroed(block_count(cols - 1, rows - 1))
+    let count = if cols - 1 < BLOCK_CELLS { base.len() } else { rows - 1 }
+    let chunk = shading.ceil_div(count, t.pool.threads() * 8)
+    let job = MeshJob.Boxes(BoxesJob { points: d, cols, rows, count, chunk, out: std.ffi.MutPtr.from_raw<MeshBox>(mem.address(a, base)) })
+    t.pool.each(shading.ceil_div(count, chunk), Jobs.mesh(), job)
+    MeshBlocks.over(a, a.hold(base).get(), cols, rows)
+}
+
+/// Posiciones de dispositivo y jerarquía de cada malla.
+pub fn MeshPage.prepare(m: MeshPage, t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View) -> PreparedMesh from { m, s } needs { par.Par, mem.Mem, Jobs } {
+    let geoms: Vec<PreparedGeom> = Vec.with_capacity(m.specs.len())
+    for i in 0..m.specs.len() {
+        let spec = m.specs[i]
+        let points = device_points(t, a, m.program.geoms[i].vertices, spec.device)
+        geoms.push(PreparedGeom { points, blocks: mesh_blocks(t, a, points, spec.cols, spec.rows) })
+    }
+    // Las esquinas de una tesela de `side` píxeles son una más.
+    let side = std.num.max(tile_corners(), 2) - 1
+    PreparedMesh { program: m.program, geoms: a.keep(move geoms), width: view.width, height: view.height, side, pool: t.pool, a }
+}
+
+/// Muestras por píxel según cuántas celdas de la malla más fina caben en un píxel: con píxeles que cubren mucha rejilla, la
+/// integral pide más. La caja de la raíz ya está en dispositivo: no hay que volver a recorrer los vértices.
+priv fn PreparedMesh.sample_count(m: PreparedMesh) -> u64 {
+    let worst = 0.0
+    for g in m.geoms {
+        let cells = g.blocks.cells_x.to_f64() * g.blocks.cells_y.to_f64()
+        let .Some(e) = g.blocks.root_extent() else { continue }
+        let projected = (e[0] * e[1] / cells).sqrt()
+        if projected > 1e-12 && projected.is_finite() { worst = geom.max(worst, 1.0 / projected) }
+    }
+    if worst <= 3.0 { REFINE_SAMPLES } else { clamp64((32.0 * worst / 3.0).ceil(), 32.0, 64.0).to_u64() }
+}
+
+/// Patrón de muestras en el cuadrado unidad, secuencia R2 (no alineado): la coordenada `axis` de cada una.
+priv fn refine_offsets(a: mem.Arena, count: u64, axis: u64) -> [f32] from {} needs { mem.Mem } {
+    let plastic = 1.324717957244746
+    let step = if axis == 0 { 1.0 / plastic } else { 1.0 / (plastic * plastic) }
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 1..count + 1 {
+        let v = 0.5 + i.to_f64() * step
+        out.push((v - v.floor()).to_f32())
+    }
+    a.keep(move out)
+}
+
+/// Dibuja la página en un pase por teselas. El número de muestras del refinado depende de cuántos píxeles se marcan en toda
+/// la página: el pase usa el de muchos y, si al final no coincide, se repite el refinado con el bueno.
+pub fn PreparedMesh.draw(m: PreparedMesh, backdrop: Option<[f32; 3]>) -> surface.Image needs { par.Par, mem.Mem, Jobs } fails { error.Error } {
+    let width = m.width.to_u64()
+    let height = m.height.to_u64()
+    let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
+    let program = MeshProgram { backdrop, ..m.program }
+    let tiles_x = shading.ceil_div(width, m.side)
+    let tiles = tiles_x * shading.ceil_div(height, m.side)
+    let flags: [u64] = m.a.zeroed(tiles * m.side)
+    let count = m.sample_count()
+    let job = TileJob {
+        program: MeshProgram { simple: program.is_simple(), ..program }, geoms: m.geoms, width, height, side: m.side, tiles_x
+        xs: refine_offsets(m.a, count, 0), ys: refine_offsets(m.a, count, 1)
+        flags, flags_at: std.ffi.MutPtr.from_raw<u64>(mem.address(m.a, flags)), rgb: mem.address(m.a, rgb.view_of()), a: m.a, again: false
+    }
+    m.pool.each(tiles, Jobs.mesh(), MeshJob.Tiles(job))
+    let refined: u64 = 0
+    for word in flags { refined += word.popcount() }
+    if refined > 0 && refined < 8192 && count < 64 {
+        let more = TileJob { xs: refine_offsets(m.a, 64, 0), ys: refine_offsets(m.a, 64, 1), again: true, ..job }
+        m.pool.each(tiles, Jobs.mesh(), MeshJob.Tiles(more))
+    }
+    surface.Image.new(m.width, m.height, move rgb)?
+}
+
+/// Memoria de un hilo para las teselas.
+priv struct TileScratch {
+    /// La clave del triángulo visible de cada malla en cada esquina, o en cada muestra: una malla tras otra.
+    vis: Vec<u32>
+    samples: Vec<u32>
+    /// La celda visible en cada esquina como `(fila << 16) | columna`, o `MAX` donde no hay malla.
+    cells: Vec<u32>
+    /// Lo mismo con `(fila << 32) | columna`, solo para las mallas que no caben en 16 bits.
+    wide: Vec<u64>
+    colors: Vec<[f32; 3]>
+    rgb: Vec<u8>
+    sample: SampleScratch
+    refine: RefineScratch
+    stack: Vec<u64>
+}
+
+/// Hace sitio para `n` valores, todos a cero.
+priv fn clear_to<T: std.Copy>(mut v: Vec<T>, n: u64, zero: T) {
+    if v.len() < n { v = std.Vec.filled(n, zero.clone()) } else { std.slice.fill(mut v[0..n], zero) }
+}
+
+/// Toma teselas hasta que no quedan.
+priv fn TileJob.work(j: TileJob, t: par.Task) needs { mem.Mem } {
+    let s = TileScratch {
+        vis: Vec.new(), samples: Vec.new(), cells: Vec.new(), wide: Vec.new(), colors: Vec.new(), rgb: Vec.new()
+        sample: SampleScratch.new(j.geoms.len()), refine: RefineScratch.new(), stack: Vec.new()
+    }
+    s.rgb = std.Vec.filled(j.side * j.side * 3, 0u8)
+    let a = j.a.on(t.worker)
+    while t.next() is .Some(index) {
+        let x0 = index % j.tiles_x * j.side
+        let y0 = index / j.tiles_x * j.side
+        let tile = MeshTile { x0, y0, w: std.num.min(j.side, j.width - x0), h: std.num.min(j.side, j.height - y0) }
+        let marks: [u64; 64] = [0; 64]
+        if j.again {
+            let any: u64 = 0
+            for lr in 0..tile.h {
+                marks[lr] = j.flags[index * j.side + lr]
+                any |= marks[lr]
+            }
+            if any == 0 { continue }
+            // Lo que no se repite sigue como está en la imagen.
+            let own = mem.address(a, s.rgb.view_of())
+            for lr in 0..tile.h { let _ = mem.Sys.copy(own + lr * tile.w * 3, j.rgb + ((y0 + lr) * j.width + x0) * 3, tile.w * 3) }
+        } else {
+            j.base_tile(tile, mut marks, mut s)
+            for lr in 0..tile.h { j.flags_at.write_at(index * j.side + lr, marks[lr]) }
+        }
+        j.refine_tile(tile, marks[0..tile.h], mut s)
+        // Cada tesela tiene sus propios bytes de la imagen.
+        let own = mem.address(a, s.rgb.view_of())
+        for lr in 0..tile.h { let _ = mem.Sys.copy(j.rgb + ((y0 + lr) * j.width + x0) * 3, own + lr * tile.w * 3, tile.w * 3) }
+    }
+}
+
+/// El byte de un valor no negativo, redondeado como `f64::round`; 0 si es NaN.
+@inline(always)
+priv fn rounded_byte(x: f64) -> u8 {
+    let whole = x.to_u32()
+    let n = if x - whole.to_f64() >= 0.5 { whole + 1 } else { whole }
+    if n > 255 { 255 } else { n.to_u8() }
+}
+
+/// Visibilidad y color de las esquinas de una tesela, sus píxeles lisos y, en `marks`, los que piden refinado.
+priv fn TileJob.base_tile(j: TileJob, tile: MeshTile, mut marks: [u64; 64], mut s: TileScratch) {
+    let corners = MeshTile { x0: tile.x0, y0: tile.y0, w: tile.w + 1, h: tile.h + 1 }
+    let n = corners.w * corners.h
+    clear_to(mut s.vis, n * j.geoms.len(), 0u32)
+    for g in 0..j.geoms.len() { rasterize_corners(j.geoms[g].blocks, j.geoms[g].points, corners, mut s.stack, mut s.vis[g * n..(g + 1) * n]) }
+    s.colors.truncate(0)
+    for row in 0..corners.h {
+        for col in 0..corners.w {
+            let at = geom.Point { x: (tile.x0 + col).to_f64(), y: (tile.y0 + row).to_f64() }
+            s.colors.push(j.program.eval(MeshSample { vis: s.vis.view_of(), stride: n, index: row * corners.w + col, at }, mut s.sample))
+        }
+    }
+    j.pack_cells(n, mut s)
+    for lr in 0..tile.h { marks[lr] = j.fold_row(tile, lr, n, mut s) | average_row(s.colors.view_of(), lr, tile.w, mut s.rgb[lr * tile.w * 3..(lr + 1) * tile.w * 3]) }
+}
+
+/// Promedia las cuatro esquinas de cada píxel de una fila; da los que tienen un salto de color.
+@overflow(wrap)
+priv fn average_row(colors: [[f32; 3]], lr: u64, w: u64, mut out: [u8]) -> u64 {
+    let upper = colors[lr * (w + 1)..(lr + 1) * (w + 1)]
+    let lower = colors[(lr + 1) * (w + 1)..(lr + 2) * (w + 1)]
+    let jumps: u64 = 0
+    for lc in 0..w {
+        let range = 0.0f32
+        for ch in 0..3u64 {
+            let v0 = upper[lc][ch]
+            let v1 = upper[lc + 1][ch]
+            let v2 = lower[lc][ch]
+            let v3 = lower[lc + 1][ch]
+            let gap = upper32(upper32(v0, v1), upper32(v2, v3)) - lower32(lower32(v0, v1), lower32(v2, v3))
+            range = upper32(range, gap)
+            // Un `f32` por 255 cabe exacto en un `f64`, y con medio más también: truncar es redondear.
+            out[lc * 3 + ch] = (((v0 + v1 + v2 + v3) * 0.25f32).to_f64() * 255.0 + 0.5).to_u8()
+        }
+        if range * 255.0f32 > CORNER_COLOR_JUMP { jumps |= 1u64 << lc }
+    }
+    jumps
+}
+
+/// Si las celdas de una malla caben en 16 bits por coordenada.
+@inline
+priv fn is_narrow(b: MeshBlocks) -> bool { b.cells_x < 65536 && b.cells_y < 65536 }
+
+/// Pasa las claves de las `n` esquinas de cada malla a celdas.
+@overflow(wrap)
+priv fn TileJob.pack_cells(j: TileJob, n: u64, mut s: TileScratch) {
+    let total = n * j.geoms.len()
+    if s.cells.len() < total { s.cells = std.Vec.filled(total, 0u32) }
+    for g in 0..j.geoms.len() {
+        let b = j.geoms[g].blocks
+        let vis = s.vis[g * n..(g + 1) * n]
+        if is_narrow(b) {
+            let cells_x = b.cells_x.to_u32()
+            for i in 0..n {
+                let key = vis[i]
+                let cell = (key - 1) >> 1
+                let row = cell / cells_x
+                s.cells[g * n + i] = if key == 0 { std.u32.MAX } else { (row << 16) | (cell - row * cells_x) }
+            }
+        } else {
+            if s.wide.len() < total { s.wide = std.Vec.filled(total, 0u64) }
+            for i in 0..n {
+                let cell = ((vis[i] - 1) >> 1).to_u64()
+                s.wide[g * n + i] = if vis[i] == 0 { std.u64.MAX } else { ((cell / b.cells_x) << 32) | cell % b.cells_x }
+            }
+        }
+    }
+}
+
+/// Cuatro esquinas de un píxel en celdas: si hay alguna sin malla, si lo están todas y si saltan demasiado.
+@derive(Copy) priv struct Corners4 { bare: u64, jumps: bool }
+
+@inline @overflow(wrap)
+priv fn corners4(v: [u64; 4], shift: u64) -> Corners4 {
+    let low = (1u64 << shift) - 1
+    let none = (low << shift) | low
+    let bare: u64 = 0
+    let x0 = std.u64.MAX
+    let y0 = std.u64.MAX
+    let x1: u64 = 0
+    let y1: u64 = 0
+    for c in v {
+        if c == none { bare += 1 }
+        x0 = std.num.min(x0, c & low)
+        x1 = std.num.max(x1, c & low)
+        y0 = std.num.min(y0, c >> shift)
+        y1 = std.num.max(y1, c >> shift)
+    }
+    Corners4 { bare, jumps: bare == 0 && (x1 - x0 > FOLD_CELL_JUMP || y1 - y0 > FOLD_CELL_JUMP) }
+}
+
+/// Los píxeles de una fila que están junto a un pliegue o a un borde de malla.
+@overflow(wrap)
+priv fn TileJob.fold_row(j: TileJob, tile: MeshTile, lr: u64, n: u64, mut s: TileScratch) -> u64 {
+    let stride = tile.w + 1
+    // Primero, de cuatro en cuatro, los que hay que mirar despacio: casi ninguno.
+    let doubt: u64 = 0
+    for g in 0..j.geoms.len() {
+        let at = g * n + lr * stride
+        if !is_narrow(j.geoms[g].blocks) {
+            doubt = std.u64.MAX
+            break
+        }
+        let up = s.cells[at..at + stride]
+        let down = s.cells[at + stride..at + 2 * stride]
+        let lc: u64 = 0
+        while lc + 4 <= tile.w {
+            let a: [u32; 4] = [up[lc], up[lc + 1], up[lc + 2], up[lc + 3]]
+            let b: [u32; 4] = [up[lc + 1], up[lc + 2], up[lc + 3], up[lc + 4]]
+            let c: [u32; 4] = [down[lc], down[lc + 1], down[lc + 2], down[lc + 3]]
+            let d: [u32; 4] = [down[lc + 1], down[lc + 2], down[lc + 3], down[lc + 4]]
+            doubt |= kernels.fold4_u32(a, b, c, d, FOLD_CELL_JUMP.to_u32()).to_u64() << lc
+            lc += 4
+        }
+        while lc < tile.w {
+            doubt |= 1u64 << lc
+            lc += 1
+        }
+    }
+    let folds: u64 = 0
+    while doubt != 0 {
+        let lc = doubt.trailing_zeros()
+        doubt &= doubt - 1
+        if lc >= tile.w { break }
+        if j.is_fold(tile, lc, lr, n, mut s) { folds |= 1u64 << lc }
+    }
+    folds
+}
+
+priv fn TileJob.is_fold(j: TileJob, tile: MeshTile, lc: u64, lr: u64, n: u64, mut s: TileScratch) -> bool {
+    let i = lr * (tile.w + 1) + lc
+    let k = i + tile.w + 1
+    let bare = false
+    for g in 0..j.geoms.len() {
+        let at = g * n
+        let c = if is_narrow(j.geoms[g].blocks) {
+            corners4([s.cells[at + i].to_u64(), s.cells[at + i + 1].to_u64(), s.cells[at + k].to_u64(), s.cells[at + k + 1].to_u64()], 16)
+        } else {
+            corners4([s.wide[at + i], s.wide[at + i + 1], s.wide[at + k], s.wide[at + k + 1]], 32)
+        }
+        if c.jumps || c.bare > 0 && c.bare < 4 { return true }
+        if c.bare == 4 { bare = true }
+    }
+    if !bare { return false }
+    for g in j.geoms { if g.blocks.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.stack) { return true } }
+    false
+}
+
+/// Integra con todas las muestras los píxeles marcados de una tesela y los deja en `s.rgb`.
+priv fn TileJob.refine_tile(j: TileJob, tile: MeshTile, flags: [u64], mut s: TileScratch) {
+    let marked: u64 = 0
+    for word in flags { marked += word.popcount() }
+    if marked == 0 { return }
+    let n = j.xs.len()
+    let stride = marked * n
+    clear_to(mut s.samples, stride * j.geoms.len(), 0u32)
+    let job = RefineJob { tile, flags, xs: j.xs, ys: j.ys }
+    for g in 0..j.geoms.len() {
+        refine_samples(j.geoms[g].blocks, j.geoms[g].points, job, mut s.refine, mut s.stack, mut s.samples[g * stride..(g + 1) * stride])
+    }
+    let inv = 1.0 / n.to_f64()
+    let index: u64 = 0
+    for lr in 0..tile.h {
+        let bits = flags[lr]
+        while bits != 0 {
+            let lc = bits.trailing_zeros()
+            bits &= bits - 1
+            let x = (tile.x0 + lc).to_f64()
+            let y = (tile.y0 + lr).to_f64()
+            let sums: [f64; 3] = [0.0; 3]
+            for k in 0..n {
+                let at = geom.Point { x: x + j.xs[k].to_f64(), y: y + j.ys[k].to_f64() }
+                let c = j.program.eval(MeshSample { vis: s.samples.view_of(), stride, index, at }, mut s.sample)
+                index += 1
+                for ch in 0..3u64 { sums[ch] += unit(c[ch]).to_f64() * 255.0 }
+            }
+            for ch in 0..3u64 { s.rgb[(lr * tile.w + lc) * 3 + ch] = rounded_byte(sums[ch] * inv) }
+        }
+    }
+}
+
+/// `mesh::try_render`: si la página es solo de mallas, la dibuja con el búfer de visibilidad.
+pub fn draw_mesh_page(r: Request) -> Option<surface.Image> needs { par.Par, mem.Mem, Jobs } fails { error.Error } {
+    let .Some(m) = recognize_meshes(r.a, r.scene, .None, r.view)? else { return .None }
+    .Some(m.prepare(r.t, r.a, r.scene, r.view).draw(.None)?)
+}
+
+/// Lo que hay bajo la malla, descrito sin mirar el dibujo: la página transparente, un fondo opaco de un solo color, o
+/// cualquier dibujo (solo si la malla es toda de mezcla normal). Los dibujos son sus bytes RGB.
+@derive(Copy) pub enum MeshUnder {
+    Clear
+    Solid([f32; 3])
+    /// Rectángulos opacos de un mismo color sobre la página transparente, ya dibujados: la cobertura de cada píxel sale de
+    /// la imagen.
+    Tone([f32; 3], [u8])
+    Over([u8])
+}
+
+/// Menor distancia al blanco del canal que fija la cobertura de un tono.
+priv const MIN_TONE_GAP: f32 = 64.0f32
+/// Holgura de la cobertura por el redondeo del tono a ocho bits (medio nivel de `MIN_TONE_GAP`).
+priv const EDGE_COVER: f32 = 0.5f32 / 64.0f32 + 1e-4f32
+
+/// El orden de `f32::total_cmp`.
+priv fn total_key(x: f32) -> i32 {
+    let b = x.to_bits().to_i32()
+    if b < 0 { b ^ std.i32.MAX } else { b }
+}
+
+/// Canal que mejor separa el tono del papel y cuánto. De dos iguales, el último, como `max_by`.
+priv fn tone_channel(tone: [f32; 3]) -> (u64, f32) {
+    let best: u64 = 0
+    let gap = 255.0f32 - tone[0] * 255.0f32
+    for ch in 1..3u64 {
+        let g = 255.0f32 - tone[ch] * 255.0f32
+        if total_key(g) >= total_key(gap) {
+            best = ch
+            gap = g
+        }
+    }
+    (best, gap)
+}
+
+/// El byte de un `f32`, redondeado como `f32::round`.
+priv fn rounded_byte32(x: f32) -> u8 { rounded_byte(x.to_f64()) }
+
+/// Dibuja un tramo de las operaciones de la raíz, ya reconocido, sobre lo de debajo; `.None` si no se sabe componer y hay que
+/// seguir por el camino general.
+///
+/// Sobre un fondo liso la malla se dibuja con él opaco. Sobre un dibujo cualquiera solo se compone si toda la mezcla es
+/// normal: entonces el resultado es afín en lo de debajo, y dos dibujos de la malla (sobre negro y sobre blanco) dan su color
+/// y su opacidad en cada píxel.
+pub fn MeshPage.draw_over(m: MeshPage, r: Request, under: MeshUnder) -> Option<surface.Image> needs { par.Par, mem.Mem, Jobs } fails { error.Error } {
+    let normal = m.program.is_normal(m.program.root)
+    match under {
+        .Clear => .Some(m.prepare(r.t, r.a, r.scene, r.view).draw(.None)?)
+        .Solid(color) => .Some(m.prepare(r.t, r.a, r.scene, r.view).draw(.Some(color))?)
+        .Tone(tone, rgb) => {
+            let (ch, gap) = tone_channel(tone)
+            if !(gap >= MIN_TONE_GAP) { return .None }
+            let n = rgb.len() / 3
+            let cover: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n { cover.push(unit((255.0f32 - rgb[i * 3 + ch].to_f32()) / gap)) }
+            // Con un solo tono, el resultado es afín en la cobertura de lo de debajo si se mezcla una sola vez (o siempre en
+            // modo normal): se interpola entre el dibujo sin fondo y el dibujo con el tono opaco. Con dos mezclas seguidas
+            // deja de serlo, y solo valen los píxeles cubiertos del todo o nada.
+            if !normal && m.program.count_shades(m.program.root) > 1 {
+                for t in cover { if t > EDGE_COVER && t < 1.0f32 - EDGE_COVER { return .None } }
+            }
+            let ready = m.prepare(r.t, r.a, r.scene, r.view)
+            let out = ready.draw(.None)?
+            let solid = ready.draw(.Some(tone))?
+            for i in 0..n {
+                for k in i * 3..i * 3 + 3 {
+                    let c = out.rgb[k].to_f32()
+                    out.rgb[k] = rounded_byte32(c + (solid.rgb[k].to_f32() - c) * cover[i])
+                }
+            }
+            .Some(move out)
+        }
+        .Over(rgb) => {
+            if !normal { return .None }
+            let ready = m.prepare(r.t, r.a, r.scene, r.view)
+            let out = ready.draw(.Some([0.0f32; 3]))?
+            let white = ready.draw(.Some([1.0f32; 3]))?
+            for k in 0..rgb.len() {
+                // negro = a·c; blanco = a·c + (1−a)·255.
+                let black = out.rgb[k].to_f32()
+                out.rgb[k] = rounded_byte32(black + (white.rgb[k].to_f32() - black) * rgb[k].to_f32() / 255.0f32)
+            }
+            .Some(move out)
+        }
+    }
+}

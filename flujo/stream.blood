@@ -1,0 +1,300 @@
+/// Dibujo en flujo: cada bloque aceptado del contenido se rasteriza directamente sobre bandas acumuladoras, sin construir ni
+/// unir la escena entera. Portado de `src/render/fast/stream.rs`.
+///
+/// Cada hilo de bandas conserva el estado de color de las suyas entre bloques, así que la secuencia de pintado por píxel
+/// coincide con la de la escena completa. Si algo no encaja, se abandona y quien llama sigue por el camino general.
+namespace flujo
+
+/// Bloques tras los que se exige un mínimo de operaciones: con pocas, el dibujo por bandas no compensa y conviene volver
+/// pronto al camino general.
+priv const EARLY_BLOCKS: u64 = 4
+
+/// Bytes de cada bloque del directo (`STREAM_BLOCK`).
+priv const DIRECT_BLOCK: u64 = 524288
+
+/// Ajustes del dibujo en flujo. Las pruebas los bajan para que el camino en flujo se use también con contenidos pequeños.
+@derive(Copy) pub struct Tuning {
+    pub threads: u64
+    /// Probar primero el intérprete directo.
+    pub direct: bool
+    /// Operaciones mínimas para quedarse con el dibujo en flujo.
+    pub min_ops: u64
+    /// Operaciones mínimas tras los primeros bloques.
+    pub early_min_ops: u64
+    /// Bytes que el directo debe llevar dibujados para dejar un final al intérprete general; con menos, repetirlo todo en flujo
+    /// cuesta poco.
+    pub tail_after: u64
+    /// Bytes de cada bloque del directo.
+    pub block: u64
+    /// Solo para las pruebas, como los retrasos: bytes de cada bloque del lector general, o 0 para los de siempre.
+    pub general_block: u64
+    pub delays: builder.Delays
+}
+
+pub fn Tuning.of(threads: u64) -> Tuning {
+    Tuning { threads, direct: true, min_ops: fastr.MIN_OPS, early_min_ops: 1000, tail_after: 8388608, block: DIRECT_BLOCK, general_block: 0, delays: builder.Delays.none() }
+}
+
+/// Lo que da el dibujo en flujo, y cómo se llegó a él, que es lo que miran las pruebas.
+pub struct Drawn {
+    /// Ninguna si el contenido o la escena no encajan.
+    pub image: Option<surface.Image>
+    /// Cuántas escenas llegó a guardar el depósito.
+    pub scenes: u64
+    /// La respuesta es del lector directo, y no del general.
+    pub direct: bool
+    /// El directo dejó un final, que el intérprete general pintó encima.
+    pub tail: bool
+    /// Bloques que repitió el directo, valiera o no lo que leyó.
+    pub redone: u64
+}
+
+/// La página y la vista admiten el dibujo en flujo por bandas.
+priv fn fits_streaming(page: pages.PageInfo, v: surface.View) -> bool {
+    page.group is .None && v.width > 0 && v.height > 0 && v.page_to_pixel.invert() is .Some(_) && v.width <= 65535 && v.height <= 65535
+}
+
+/// Reparto de los hilos que quedan tras el que infla y el que acepta.
+@derive(Copy, Eq) struct Splits { interpreters: u64, band_workers: u64 }
+
+fn split_threads(threads: u64) -> Splits {
+    if threads <= 3 { return Splits { interpreters: 1, band_workers: 1 } }
+    let work = threads - 2
+    let interpreters = std.num.max(work / 2, 1)
+    Splits { interpreters, band_workers: std.num.max(work - interpreters, 1) }
+}
+
+/// Lo que comparte un intento de dibujo en flujo con uno de los lectores. `a` dura lo que él.
+@derive(Copy) priv struct Attempt {
+    c: builder.Context
+    page: pages.PageInfo
+    raws: [[u8]]
+    a: mem.Arena
+    target: Target
+    tuning: Tuning
+    shelves: Shelves
+    /// Las fuentes del PDF que dibuja el directo; sin ellas lee el general.
+    fonts: Option<fastr.FontStore>
+}
+
+/// Lo que da un intento.
+priv struct Attempted {
+    /// El lector supo leer el contenido: su respuesta vale, sea una imagen o ninguna.
+    known: bool
+    image: Option<surface.Image>
+    /// Lo que el directo dejó sin dibujar: ninguno o uno.
+    tail: Vec<directo.Tail>
+    redone: u64
+}
+
+/// `render_streaming` de Rust con ajustes dados. `kit` es lo que ya tenga preparado quien llama.
+pub fn render_streaming_tuned(c: builder.Context, page: pages.PageInfo, raws: [[u8]], v: surface.View, tuning: Tuning, kit: Kit) -> Drawn needs { Render } {
+    let drawn = Drawn { image: .None, scenes: 0, direct: false, tail: false, redone: 0 }
+    if !fits_streaming(page, v) { return drawn }
+    let own = mem.Arena.open()
+    let scenes = builder.ScenePool.new()
+    let depot = directo.Depot.new()
+    draw_page(c, page, raws, v, tuning, kit, own, Shelves { scenes: scenes.recycler(), sheets: depot.shelf() }, mut drawn)
+    depot.close()
+    drawn.scenes = scenes.close()
+    own.close()
+    drawn
+}
+
+/// Prueba el lector directo y, si no sabe leer la página o no se puede pintar el final que deja, el general.
+priv fn draw_page(
+    c: builder.Context, page: pages.PageInfo, raws: [[u8]], v: surface.View, tuning: Tuning, kit: Kit, own: mem.Arena, shelves: Shelves, mut drawn: Drawn,
+) needs { Render } {
+    let loaded = try base_tables(c, own, kit)
+    let glyphs = match loaded { .Ok(t) => t.get()[0], .Err(_) => return }
+    let height = fastr.SIMPLE_BAND_HEIGHT
+    let layout = fastr.Layout { count: (v.height.to_u64() + height - 1) / height, height, view_width: v.width, view_height: v.height }
+    let x = Attempt { c: builder.Context { a: own, ..c }, page, raws, a: own, target: Target { view: v, glyphs, layout }, tuning, shelves, fonts: .None }
+    // El directo no sabe de capas: con contenido opcional, ni empieza.
+    if tuning.direct && !gstate.is_declared(c.d, own) {
+        // Suma a las tablas los glifos de las fuentes del PDF.
+        let fonts = fastr.FontStore.new(own, glyphs.areas)
+        let first = Attempt { target: Target { glyphs: glyphs.with_fonts(fonts), ..x.target }, fonts: .Some(fonts), ..x }
+        let Attempted { known, image, tail, redone } = render_with(first)
+        drawn.redone = redone
+        if known && (image is .None || tail.len() == 0) {
+            drawn.image = move image
+            drawn.direct = true
+            return
+        }
+        if image is .Some(base) {
+            if known {
+                if paint_tail(x, tail.view_of(), base, kit.gpu) is .Some(whole) {
+                    drawn.image = .Some(whole)
+                    drawn.direct = true
+                    drawn.tail = true
+                    return
+                }
+            }
+        }
+    }
+    let Attempted { image, .. } = render_with(x)
+    drawn.image = move image
+}
+
+/// Pinta sobre `base` el final que dejó el directo, por el camino general. `.None` si no se puede. Portado de
+/// `src/render/fast/stream/tail.rs`.
+priv fn paint_tail(x: Attempt, tail: [directo.Tail], base: surface.Image, gpu: bool) -> Option<surface.Image> needs { Render } {
+    let font: Option<[u8]> = if tail[0].has_font { .Some(tail[0].font.view_of()) } else { .None }
+    let v = x.target.view
+    let bytes: Vec<Vec<u8>> = [tail[0].bytes.clone()]
+    let built = try builder.build_tail_scene(
+        x.c, x.page, bytes.view_of(), tail[0].state.get()[0], font, view.View { width: v.width, height: v.height, page_to_pixel: v.page_to_pixel }
+    )
+    let s = match built { .Ok(s) => s, .Err(_) => return .None }
+    fastr.render_over(fastr.Tools { pool: x.c.pool, fl: x.c.d.flate(), builtin: x.target.glyphs.builtin, gpu }, s.get()[0], v, base)
+}
+
+/// Las tablas de la letra incluida: las de `kit` o, si no las trae, unas para esta página.
+fn base_tables(c: builder.Context, a: mem.Arena, kit: Kit) -> mem.Held<fastr.GlyphTables> needs { fastr.Draw } fails { error.Error } {
+    if kit.tables is .Some(ready) { return a.hold(a.one(ready)) }
+    let sans = a.hold(a.one(c.fonts.helvetica()?))
+    a.hold(a.one(fastr.GlyphTables.all_winansi(a, sans.get()[0], true)?))
+}
+
+/// Lleva la cuenta de operaciones y bloques, y decide si seguir en flujo.
+struct Progress { ops: u64, blocks: u64 }
+
+/// Anota un bloque; `false` si tras los primeros hay pocas operaciones.
+fn Progress.add(mut p: Progress, ops: u64, early_min_ops: u64) -> bool {
+    p.ops += ops
+    p.blocks += 1
+    p.blocks < EARLY_BLOCKS || p.ops >= early_min_ops
+}
+
+/// Adónde van los bloques preparados: a las bandas de este hilo o al equipo.
+priv struct Sink { bands: Vec<fastr.StreamBands>, crew: Vec<mem.Held<Crew>> }
+
+/// Qué fue de una lectura.
+priv struct Reading {
+    /// El lector supo leerlo todo, o quien dibuja lo paró.
+    known: bool
+    /// Se leyó y se repartió entero, con bastantes operaciones: el dibujo vale.
+    whole: bool
+    tail: Vec<directo.Tail>
+    redone: u64
+}
+
+/// El dibujo en marcha: la cuenta de lo que lleva y la parte ya leída del trazado abierto (ninguna o una), cuando es una
+/// rejilla enorme de rectángulos que cruza muchos bloques.
+priv struct Course { progress: Progress, spill: Vec<fastr.GridSpill> }
+
+/// Lee el contenido entero con el lector que toque y reparte sus bloques.
+priv fn read_all(x: Attempt, interpreters: u64, mut sink: Sink) -> Reading needs { Render } {
+    let course = Course { progress: Progress { ops: 0, blocks: 0 }, spill: [] }
+    let read = if x.fonts is .Some(fonts) { read_direct(x, fonts, interpreters, mut course, mut sink) } else { read_general(x, interpreters, mut course, mut sink) }
+    read.whole = read.whole && course.progress.ops >= x.tuning.min_ops
+    read
+}
+
+priv fn read_general(x: Attempt, interpreters: u64, mut course: Course, mut sink: Sink) -> Reading needs { Render } {
+    let options = builder.StreamOptions { interpreters, preload: true, delays: x.tuning.delays, block: x.tuning.general_block }
+    let r = builder.BlockReader.open(x.c, x.page, x.raws, x.shelves.scenes, options)
+    let open = builder.OpenPath.new()
+    let going = true
+    let fits = true
+    while going && fits {
+        let slot: Vec<builder.Block> = []
+        going = r.next(mut slot, mut open)
+        if slot.try_pop() is .Some(block) {
+            let a = block.arena()
+            let seen = block.shared()
+            fits = take_block(x, .General(block), a, seen.get()[0], mut open, mut course, mut sink)
+        }
+    }
+    Reading { known: true, whole: r.close() && fits, tail: [], redone: 0 }
+}
+
+/// La lectura de una pasada, `stream_direct` de `src/content/parallel/direct`.
+priv fn read_direct(x: Attempt, fonts: fastr.FontStore, interpreters: u64, mut course: Course, mut sink: Sink) -> Reading needs { Render } {
+    let source = directo.DirectSource { c: x.c, page: x.page, raws: x.raws, fonts, block: x.tuning.block, tail_after: x.tuning.tail_after, delays: x.tuning.delays }
+    let r = if interpreters == 0 { directo.stream_direct_serial(source, x.shelves.sheets) } else { directo.stream_direct(source, interpreters, x.shelves.sheets) }
+    let open = builder.OpenPath.new()
+    let going = true
+    let fits = true
+    while going && fits {
+        let slot: Vec<directo.Chunk> = []
+        going = r.next(mut slot, mut open)
+        if slot.try_pop() is .Some(k) {
+            let a = mem.Arena.open_shards(1)
+            let seen = direct_view(k, a)
+            fits = take_block(x, .Direct(k, a), a, seen.get()[0], mut open, mut course, mut sink)
+        }
+    }
+    let directo.Outcome { end, tail, redone } = r.close()
+    // Si lo paró quien dibuja, lo que hubiera detrás ya no importa: la página no va en flujo.
+    Reading { known: !fits || end != .Unsupported, whole: fits && end == .Completed, tail, redone }
+}
+
+/// Un bloque del directo como lo da el general; vale hasta que se suelte.
+priv fn direct_view(k: directo.Chunk, a: mem.Arena) -> mem.Held<builder.Shared> needs { mem.Mem } {
+    let s = k.scene(a)
+    let joined: Option<scene.PathId> = .None
+    let path = scene.PathRef { verbs: a.keep(Vec.new()), points: a.keep(Vec.new()) }
+    if k.joined.len() != 0 {
+        joined = .Some(k.joined_id)
+        path = scene.PathRef { verbs: a.hold(k.joined[0].verbs.view_of()).get(), points: a.hold(k.joined[0].points.view_of()).get() }
+    }
+    a.hold(a.one(builder.Shared { scene: s, ops: s.nodes[0].ops, joined, joined_path: path }))
+}
+
+/// Prepara un bloque y lo dibuja o lo pasa al equipo. `false` si la página no va en flujo; el bloque queda suelto igual.
+priv fn take_block(x: Attempt, move piece: Piece, a: mem.Arena, shared: builder.Shared, mut open: builder.OpenPath, mut course: Course, mut sink: Sink) -> bool
+    needs { Render }
+{
+    let slot: Vec<Piece> = [move piece]
+    let ok = place_block(x, mut slot, a, shared, mut open, mut course, mut sink)
+    // El que no pasó al equipo se acaba aquí.
+    if slot.try_pop() is .Some(done) { done.release(x.shelves) }
+    ok
+}
+
+priv fn place_block(x: Attempt, mut slot: Vec<Piece>, a: mem.Arena, shared: builder.Shared, mut open: builder.OpenPath, mut course: Course, mut sink: Sink) -> bool
+    needs { Render }
+{
+    let prefix: Vec<fastr.GridSpill> = []
+    if course.spill.len() != 0 {
+        if open.reset {
+            std.mem.swap(mut course.spill, mut prefix)
+        } else if shared.joined is .Some(_) {
+            // Sigue abierto y el bloque lo usa sin cerrarlo: faltarían los rectángulos ya leídos.
+            return false
+        }
+    }
+    let .Some(chunk) = prepare_chunk(a, x.target, shared, move prefix) else { return false }
+    if !course.progress.add(shared.ops.len(), x.tuning.early_min_ops) || !absorb(mut course.spill, mut open, x.target.view) { return false }
+    if sink.crew.len() != 0 { return sink.crew[0].get()[0].push(mut slot, chunk) }
+    draw_prepared(mut sink.bands[0], chunk)
+}
+
+priv fn render_with(x: Attempt) -> Attempted needs { Render } { if x.tuning.threads < 2 { render_serial(x) } else { render_parallel(x) } }
+
+/// Todo en el hilo que llama: con un solo hilo, mismo dibujo que en paralelo.
+priv fn render_serial(x: Attempt) -> Attempted needs { Render } {
+    let at = x.target.layout
+    let sink = Sink { bands: [fastr.StreamBands.new(x.target.view, 0, at.count, 1, at.height)], crew: [] }
+    let Reading { known, whole, tail, redone } = read_all(x, 0, mut sink)
+    let image: Option<surface.Image> = .None
+    if whole {
+        if sink.bands.try_pop() is .Some(bands) {
+            let rows = bands.finish()
+            image = assemble_bands(x.target.view, at, rows.view_of())
+        }
+    }
+    Attempted { known, image, tail, redone }
+}
+
+/// Tubería con hilos de intérprete y de bandas.
+priv fn render_parallel(x: Attempt) -> Attempted needs { Render } {
+    let splits = split_threads(x.tuning.threads)
+    let workers = std.num.max(std.num.min(splits.band_workers, x.target.layout.count), 1)
+    let run = CrewRun.start(x.c.pool, x.a, x.target, workers, x.shelves, x.tuning.delays.fault == .Bands)
+    let sink = Sink { bands: [], crew: [run.crew] }
+    let Reading { known, whole, tail, redone } = read_all(x, splits.interpreters, mut sink)
+    Attempted { known, image: run.finish(whole), tail, redone }
+}

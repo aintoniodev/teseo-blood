@@ -1,0 +1,254 @@
+/// Dónde se corta el contenido de una página: siempre detrás de un operador, y sin mirar cuántos hilos hay. Portado de
+/// `src/content/parallel/index.rs`, `src/content/parallel/sync.rs` y los cortes de `src/content/parallel/mod.rs`.
+///
+/// Con poco contenido se recorre la estructura desde el principio (`Scan`); con mucho, se mira solo alrededor de cada
+/// corte (`sync_point`). Los cortes deciden qué tablas salen: no se pueden mover.
+namespace builder
+
+/// Contenido hasta el que se recorre la estructura entera.
+priv const INDEX_LIMIT: u64 = 16777216
+/// Ventana que se examina desde el principio de la línea del corte.
+priv const LOOKAHEAD: u64 = 2048
+/// Lo que se mira antes de ella, para saber el anidamiento de `BT` y `ET`.
+priv const CONTEXT_BACK: u64 = 4096
+/// Veces que se recoloca el inicio si cae dentro de una cadena o un comentario.
+priv const MAX_ATTEMPTS: u64 = 8
+priv const NO_CUT: u64 = 0xffffffffffffffff
+
+fn total_len(chunks: [Vec<u8>]) -> u64 {
+    let total: u64 = 0
+    for i in 0..chunks.len() { total += chunks[i].len() }
+    total
+}
+
+/// Los bordes de los trozos, de 0 a `total`, con un corte cerca de cada múltiplo de `step`.
+fn cut_points(chunks: [Vec<u8>], step: u64) -> Vec<u64> {
+    let total = total_len(chunks)
+    let bounds: Vec<u64> = [0]
+    if total <= INDEX_LIMIT { structural_cuts(chunks, step, total, mut bounds) }
+    else {
+        let approx = step
+        while approx < total {
+            if sync_point(chunks, total, approx) is .Some(cut) { if cut > bounds[bounds.len() - 1] && cut < total { bounds.push(cut) } }
+            approx = std.u64.saturating_add(approx, step)
+        }
+    }
+    if total > bounds[bounds.len() - 1] { bounds.push(total) }
+    bounds
+}
+
+/// El final de operador más cercano a cada múltiplo de `step`, entre los dos primeros que llegan a él. Se recorre el
+/// contenido solo hasta el último múltiplo.
+priv fn structural_cuts(chunks: [Vec<u8>], step: u64, total: u64, mut bounds: Vec<u64>) {
+    if step >= total { return }
+    let scan = Scan { chunk: 0, pos: 0, base: 0, arrays: 0, dicts: 0 }
+    let first = scan.next(chunks)
+    let second = scan.next(chunks)
+    let approx = step
+    while approx < total {
+        while first < approx {
+            first = second
+            second = scan.next(chunks)
+        }
+        let best = NO_CUT
+        for end in [first, second] {
+            if end <= bounds[bounds.len() - 1] || end >= total { continue }
+            if best == NO_CUT || distance(end, approx) < distance(best, approx) { best = end }
+        }
+        if best != NO_CUT { bounds.push(best) }
+        approx = std.u64.saturating_add(approx, step)
+    }
+}
+
+@inline priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Recorre los operadores de fuera de cadenas, arrays, diccionarios y comentarios. No valida nada.
+struct Scan { chunk: u64, pos: u64, base: u64, arrays: u64, dicts: u64 }
+
+@inline priv fn scan_white(b: u8) -> bool { b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 }
+@inline priv fn scan_delimiter(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+/// Dónde acaba el operador siguiente, en bytes de todos los flujos, o `NO_CUT` si no quedan.
+fn Scan.next(mut s: Scan, chunks: [Vec<u8>]) -> u64 {
+    while s.chunk < chunks.len() {
+        let data = chunks[s.chunk].view_of()
+        let end = s.next_in(data)
+        if end != NO_CUT { return s.base + end }
+        s.base += data.len()
+        s.chunk += 1
+        s.pos = 0
+    }
+    NO_CUT
+}
+
+@overflow(wrap)
+priv fn Scan.next_in(mut s: Scan, data: [u8]) -> u64 {
+    let n = data.len()
+    let i = s.pos
+    while i < n {
+        let b = data[i]
+        if scan_white(b) { i += 1; continue }
+        if b == '%' {
+            while i < n && data[i] != '\r' && data[i] != '\n' { i += 1 }
+            i += 1
+        } else if b == '(' {
+            let depth: u64 = 1
+            i += 1
+            while i < n && depth > 0 {
+                let c = data[i]
+                i += 1
+                if c == '\\' { i += 1 }
+                else if c == '(' { depth += 1 }
+                else if c == ')' { depth -= 1 }
+            }
+        } else if b == '<' {
+            if i + 1 < n && data[i + 1] == '<' {
+                s.dicts += 1
+                i += 2
+            } else {
+                while i < n && data[i] != '>' { i += 1 }
+                i += 1
+            }
+        } else if b == '>' {
+            if i + 1 < n && data[i + 1] == '>' {
+                if s.dicts > 0 { s.dicts -= 1 }
+                i += 2
+            } else { i += 1 }
+        } else if b == '[' {
+            s.arrays += 1
+            i += 1
+        } else if b == ']' {
+            if s.arrays > 0 { s.arrays -= 1 }
+            i += 1
+        } else if b == '{' || b == '}' || b == ')' {
+            i += 1
+        } else {
+            let start = i
+            i += 1
+            while i < n && !scan_white(data[i]) && !scan_delimiter(data[i]) { i += 1 }
+            let number = (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+            if b != '/' && !number && s.arrays == 0 && s.dicts == 0 && !is_literal_word(data[start..i]) {
+                s.pos = i
+                return i
+            }
+        }
+    }
+    s.pos = n
+    NO_CUT
+}
+
+priv fn is_literal_word(word: [u8]) -> bool { word == b"true" || word == b"false" || word == b"null" }
+
+/// El byte `offset` de todos los flujos seguidos; está dentro.
+priv fn byte_at(chunks: [Vec<u8>], offset: u64) -> u8 {
+    let left = offset
+    for i in 0..chunks.len() {
+        if left < chunks[i].len() { return chunks[i][left] }
+        left -= chunks[i].len()
+    }
+    0
+}
+
+@inline priv fn is_end_of_line(b: u8) -> bool { b == '\n' || b == '\r' }
+
+priv fn line_start(chunks: [Vec<u8>], total: u64, offset: u64) -> u64 {
+    let pos = std.num.min(offset, total)
+    while pos > 0 && !is_end_of_line(byte_at(chunks, pos - 1)) { pos -= 1 }
+    pos
+}
+
+priv fn next_line_start(chunks: [Vec<u8>], total: u64, offset: u64) -> u64 {
+    let pos = std.num.min(offset + 1, total)
+    while pos < total && !is_end_of_line(byte_at(chunks, pos - 1)) { pos += 1 }
+    pos
+}
+
+/// El final de operador cerca de `approx`, fuera de `BT … ET` y con el menor anidamiento de `q` de su ventana.
+fn sync_point(chunks: [Vec<u8>], total: u64, approx: u64) -> Option<u64> {
+    if total == 0 || approx >= total { return .None }
+    let line = line_start(chunks, total, approx)
+    let window_end = std.num.min(line + LOOKAHEAD, total)
+    let start = line_start(chunks, total, std.u64.saturating_sub(line, CONTEXT_BACK))
+    let attempts: u64 = 0
+    loop {
+        match (try scan_attempt(chunks, total, start, line, window_end, approx)) {
+            .Ok(cut) => {
+                if cut is .Some(_) || start >= line || attempts + 1 >= MAX_ATTEMPTS { return cut }
+                // Sin candidatos y viniendo de más atrás: quizá se empezó en mal sitio.
+                start = line
+            }
+            .Err(_) => {
+                if attempts + 1 >= MAX_ATTEMPTS { return .None }
+                let next = next_line_start(chunks, total, std.num.max(start, line))
+                if next >= window_end { return .None }
+                start = next
+            }
+        }
+        attempts += 1
+    }
+}
+
+/// Falla si el léxico no puede recorrer la ventana desde `start`.
+priv fn scan_attempt(chunks: [Vec<u8>], total: u64, start: u64, line: u64, window_end: u64, approx: u64) -> Option<u64> fails { error.Error } {
+    let lex = content.Lexer.new_range(chunks, start, window_end)
+    let depth: i64 = 0
+    let texts: u64 = 0
+    let baseline: Option<i64> = .None
+    let best: Option<(i64, u64, u64)> = .None
+    loop {
+        let got = try lex.next(chunks)
+        if lex.boundary_bad() { break }
+        let .Some(tok) = got? else { break }
+        let .Keyword(word) = tok.kind else { continue }
+        if is_literal_word(word) || word == b"{" || word == b"}" { continue }
+        if tok.offset >= line && baseline is .None { baseline = .Some(depth) }
+        if word == b"BT" { texts += 1 }
+        else if word == b"ET" && texts > 0 { texts -= 1 }
+        if word == b"BI" { continue }
+        if word == b"q" { depth += 1 }
+        else if word == b"Q" { depth -= 1 }
+        if tok.offset < line || texts != 0 { continue }
+        let end = lex.offset()
+        if end == 0 || end >= total || end > window_end { continue }
+        let level = depth - (baseline ?? 0)
+        let far = distance(end, approx)
+        let better = match best {
+            .None => true
+            .Some((known, dist, at)) => level < known || (level == known && (far < dist || (far == dist && end < at)))
+        }
+        if better { best = .Some((level, far, end)) }
+    }
+    if best is .Some((_, _, end)) { .Some(end) } else { .None }
+}
+
+/// Si rehacer `[start, end)` deja una pieza o unos operandos a medias. `end` no es el final del contenido.
+fn range_end_ok(chunks: [Vec<u8>], start: u64, end: u64) -> bool {
+    if start >= end { return true }
+    let lex = content.Lexer.new_range(chunks, start, end)
+    let done = try operands_left(mut lex, chunks)
+    if lex.boundary_bad() { return false }
+    match done { .Ok(left) => !left, .Err(_) => true }
+}
+
+/// Si al acabar `lex` quedan operandos sin operador. Un contenido mal formado falla, y su error ya saldrá al ejecutarlo.
+priv fn operands_left(mut lex: content.Lexer, chunks: [Vec<u8>]) -> bool fails { error.Error } {
+    let left = false
+    let items: Vec<content.ArrayItem> = []
+    loop {
+        let .Some(tok) = lex.next_common(chunks)? else { return left }
+        match tok.kind {
+            .ArrayStart => {
+                let _ = content.parse_array(mut lex, chunks, mut items, tok.offset)?
+                items.truncate(0)
+                left = true
+            }
+            .DictStart => { content.skip_dict(mut lex, chunks)?; left = true }
+            .ArrayEnd | .DictEnd => return false
+            .Keyword(word) => left = is_literal_word(word) || word == b"{" || word == b"}"
+            _ => left = true
+        }
+    }
+    left
+}

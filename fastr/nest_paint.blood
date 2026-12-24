@@ -1,0 +1,217 @@
+/// Relleno de un trazado con un mosaico anidado, dentro de una banda (`nest/paint.rs`). El modelo y su evaluación son el
+/// paquete `nido`; aquí va lo que toca las bandas, y el camino de `fast::render` que los usa.
+namespace fastr
+
+/// Ancho en píxeles de los bloques que se evalúan juntos.
+priv const NEST_BLOCK: u64 = 16
+
+/// `fast::render` con mosaicos anidados: si la escena tiene alguno, el camino general por bandas con su modelo, sin las
+/// aceleraciones que van detrás ni las bandas de página pequeña. `.None` si no le toca.
+pub fn render_nested(r: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let model = nido.Model.build(r.a, r.scene)
+    if model.is_empty() { return .None }
+    let plan = prepare_with(r.t, r.a, r.scene, r.view, BAND_HEIGHT, model)?
+    .Some(render_bands(r.t.pool, r.a, r.scene, plan, [])?)
+}
+
+/// Pinta la cobertura de un relleno con el mosaico anidado `id`. Devuelve `false` (sin dibujar nada) si ese mosaico no se
+/// compiló.
+pub fn Band.paint_nest(
+    b: Band, mut st: BandState, id: scene.TilingId, cov: raster.Coverage, area: raster.Region, ink: Ink, node_to_device: geom.Matrix,
+) -> bool needs { Draw } {
+    let model = b.plan.nest
+    let .Some(root) = model.root(id) else { return false }
+    let tiling = b.scene.tilings[id.index()]
+    let pattern_to_device = tiling.to_node.then(node_to_device)
+    let .Some(instance) = nido.Instance.new(model, root, pattern_to_device) else { return true }
+    let layer = st.pop_layer()
+    let clip = st.bufs.view(ink.clip.buf())
+    let mask = st.bufs.view(ink.mask.buf())
+    if instance.period(pattern_to_device) is .Some(period) {
+        let strips = model.strips(b.a, root, matrix_bits(pattern_to_device), period.x, period.y)
+        nest_paint_periodic(b, mut layer, instance, strips, cov, area, ink, clip, mask)
+    } else {
+        let colors = b.nest_colors(instance, cov, area)
+        nest_paint_band(b, mut layer, colors.view_of(), cov, area, ink, clip, mask)
+    }
+    st.stack.push(move layer)
+    true
+}
+
+/// Qué columnas de bloques toca la cobertura.
+priv fn Band.needed_columns(b: Band, cov: raster.Coverage, area: raster.Region) -> Vec<bool> {
+    let width = b.width
+    let needed: Vec<bool> = std.Vec.filled((width + NEST_BLOCK - 1) / NEST_BLOCK, false)
+    for span in cov.spans() {
+        let col0 = imax(area.x0 + span.x.to_i32(), 0)
+        let col1 = imin(area.x0 + (span.x + span.len).to_i32(), width.to_i32())
+        if col1 > col0 {
+            let first = col0.to_u64() / NEST_BLOCK
+            let last = (col1 - 1).to_u64() / NEST_BLOCK
+            for k in first..last + 1 { needed[k] = true }
+        }
+    }
+    needed
+}
+
+/// Colores de los bloques de la banda que toca la cobertura.
+priv fn Band.nest_colors(b: Band, instance: nido.Instance, cov: raster.Coverage, area: raster.Region) -> Vec<u8> needs { mem.Mem } {
+    let width = b.width
+    let needed = b.needed_columns(cov, area)
+    let colors: Vec<u8> = std.Vec.filled(width * b.rows * 3, 0u8)
+    let block = nido.Block { stride: width, x_base: 0, y_base: b.top }
+    let kinds = nido.Kinds.new()
+    let y1 = b.top + b.rows.to_i32()
+    let column: u64 = 0
+    // Columnas seguidas van en un solo bloque: las filas avanzan de golpe.
+    while column < needed.len() {
+        let wanted = needed[column]
+        let end = column + 1
+        while end < needed.len() && needed[end] == wanted { end += 1 }
+        if wanted {
+            let x0 = (column * NEST_BLOCK).to_i32()
+            let x1 = std.num.min(end * NEST_BLOCK, width).to_i32()
+            instance.render_block(b.a, block, mut colors.slice_mut(0, colors.len()), mut kinds, x0, b.top, x1, y1)
+        }
+        column = end
+    }
+    colors
+}
+
+/// Una fila de la cobertura: dónde está y cómo se pinta.
+@derive(Copy) priv struct NestSpan { row: i32, col0: i32, len: u64, full: bool, alpha: u32 }
+
+priv fn nest_span(span: raster.Span, area: raster.Region, direct: bool) -> NestSpan {
+    NestSpan {
+        row: area.y0 + span.y.to_i32()
+        col0: area.x0 + span.x.to_i32()
+        len: span.len.to_u64()
+        full: direct && span.is_full()
+        alpha: span.alpha
+    }
+}
+
+/// Opaco, normal, sin máscara ni recorte: un tramo lleno se escribe sin leer lo que había.
+priv fn nest_direct(ink: Ink) -> bool { ink.alpha >= 1.0f32 && ink.blend == .Normal && ink.mask is .None && ink.clip is .Full }
+
+priv fn nest_paint_band(
+    b: Band, mut layer: Layer, colors: [u8], cov: raster.Coverage, area: raster.Region, ink: Ink, clip: [f32], mask: [f32],
+) {
+    let lut = nest_lut()
+    let direct = nest_direct(ink)
+    let spans = cov.spans()
+    let alphas = cov.alphas()
+    for span in spans {
+        let at = nest_span(span, area, direct)
+        let from = ((at.row - b.top).to_u64() * b.width + at.col0.to_u64()) * 3
+        nest_paint_run(b, mut layer, colors[from..from + at.len * 3], at.col0, at, alphas, ink, clip, mask, lut)
+    }
+}
+
+priv fn nest_paint_periodic(
+    b: Band, mut layer: Layer, instance: nido.Instance, strips: nido.Strips, cov: raster.Coverage, area: raster.Region, ink: Ink, clip: [f32], mask: [f32],
+) needs { mem.Mem } {
+    let lut = nest_lut()
+    let direct = nest_direct(ink)
+    let px = strips.period_x.to_i64()
+    let py = strips.period_y.to_i64()
+    let spans = cov.spans()
+    let alphas = cov.alphas()
+    for span in spans {
+        let at = nest_span(span, area, direct)
+        let rem = at.row.to_i64() % py
+        let ty = (if rem < 0 { rem + py } else { rem }).to_u64()
+        let strip = nest_strip_of(b.a, instance, strips, ty)
+        let start = (ty % nido.STRIP_ROWS) * strips.period_x * 3
+        let line = strip[start..start + strips.period_x * 3]
+        let x = at.col0.to_i64()
+        let end = x + at.len.to_i64()
+        while x < end {
+            let back = x % px
+            let tx = if back < 0 { back + px } else { back }
+            let run = std.num.min((end - x).to_u64(), (px - tx).to_u64())
+            nest_paint_run(b, mut layer, line[tx.to_u64() * 3..(tx.to_u64() + run) * 3], x.to_i32(), at, alphas, ink, clip, mask, lut)
+            x += run.to_i64()
+        }
+    }
+}
+
+priv fn nest_lut() -> [f32; 256] {
+    let lut: [f32; 256] = [0.0f32; 256]
+    for v in 0..256u64 { lut[v] = v.to_f32() / 255.0f32 }
+    lut
+}
+
+/// Pinta desde la columna `start` los píxeles `bytes` de la fila de `at`.
+priv fn nest_paint_run(
+    b: Band, mut layer: Layer, bytes: [u8], start: i32, at: NestSpan, alphas: [u16], ink: Ink, clip: [f32], mask: [f32], lut: [f32; 256],
+) {
+    let row = at.row
+    if at.full && layer.nest_opaque_run(start, row, bytes, lut) { return }
+    for k in 0..bytes.len() / 3 {
+        let col = start + k.to_i32()
+        let clip_a = ink.clip.alpha_at(clip, col, row, b.top, b.width)
+        let cover: u16 = if at.alpha == std.u32.MAX || at.full { 65535 } else { alphas[at.alpha.to_u64() + (col - at.col0).to_u64()] }
+        let cov_a = cover.to_f32() / 65535.0f32
+        let mask_a = ink.mask.at(mask, col, row)
+        let alpha = cov_a * ink.alpha * clip_a * mask_a
+        if alpha > 0.0f32 {
+            let color: [f32; 3] = [lut[bytes[k * 3].to_u64()], lut[bytes[k * 3 + 1].to_u64()], lut[bytes[k * 3 + 2].to_u64()]]
+            if alpha >= 1.0f32 && ink.blend == .Normal {
+                layer.nest_opaque(col, row, color)
+            } else {
+                layer.composite(col, row, color, alpha, ink.blend)
+            }
+        }
+    }
+}
+
+/// Pinta un color opaco con mezcla normal sobre el píxel `(x, y)`: lo mismo que `composite` con alfa 1, sin leer lo que
+/// había debajo.
+priv fn Layer.nest_opaque(mut l: Layer, x: i32, y: i32, color: [f32; 3]) {
+    if !l.contains(x, y) { return }
+    let index = l.index_of(x, y)
+    let base = index * 4
+    std.simd.f32x4.store_slice(std.simd.f32x4.from_array([color[0], color[1], color[2], 1.0f32]), mut l.rgba[base..base + 4], 0)
+    if l.track_own { l.own_alpha[index] = 1.0f32 }
+}
+
+/// Pinta un tramo opaco de la fila `y` desde `x0` con los colores RGB de `bytes`, pasados a `[0, 1]` con `lut`. `false`,
+/// sin pintar, si el tramo no cabe entero en la capa.
+priv fn Layer.nest_opaque_run(mut l: Layer, x0: i32, y: i32, bytes: [u8], lut: [f32; 256]) -> bool {
+    let len = bytes.len() / 3
+    if len == 0 || !l.contains(x0, y) || !l.contains(x0 + len.to_i32() - 1, y) { return false }
+    let first = l.index_of(x0, y)
+    nest_expand(bytes, lut, mut l.rgba[first * 4..(first + len) * 4])
+    if l.track_own { std.slice.fill(mut l.own_alpha[first..first + len], 1.0f32) }
+    true
+}
+
+/// Los píxeles RGB de `bytes` sobre `out`, en RGBA opaco. El trozo se corta una vez y cada píxel se guarda entero: índice a
+/// índice sobre la capa, cada `f32` volvía a leer su longitud y a mirar si la compartía alguien.
+@overflow(wrap)
+priv fn nest_expand(bytes: [u8], lut: [f32; 256], mut out: [f32]) {
+    for i in 0..bytes.len() / 3 {
+        let rgb = bytes[i * 3..i * 3 + 3]
+        let px: [f32; 4] = [lut[rgb[0].to_u64()], lut[rgb[1].to_u64()], lut[rgb[2].to_u64()], 1.0f32]
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array(px), mut out, i * 4)
+    }
+}
+
+/// Franja del periodo que contiene la fila `ty`, evaluada la primera vez.
+priv fn nest_strip_of(a: mem.Arena, instance: nido.Instance, strips: nido.Strips, ty: u64) -> [u8] from {} needs { mem.Mem } {
+    let once = strips.rows[ty / nido.STRIP_ROWS]
+    if once.get() is .Some(made) { return made.get() }
+    let held = once.get_or(a, { => nest_make_strip(a, instance, strips, ty / nido.STRIP_ROWS) })
+    held.get()
+}
+
+priv fn nest_make_strip(a: mem.Arena, instance: nido.Instance, strips: nido.Strips, index: u64) -> mem.Held<u8> needs { mem.Mem } {
+    let y0 = index * nido.STRIP_ROWS
+    let y1 = std.num.min(y0 + nido.STRIP_ROWS, strips.period_y)
+    let out: Vec<u8> = std.Vec.filled(strips.period_x * (y1 - y0) * 3, 0u8)
+    let block = nido.Block { stride: strips.period_x, x_base: 0, y_base: y0.to_i32() }
+    let kinds = nido.Kinds.new()
+    instance.render_block(a, block, mut out.slice_mut(0, out.len()), mut kinds, 0, y0.to_i32(), strips.period_x.to_i32(), y1.to_i32())
+    a.hold(a.keep(move out))
+}

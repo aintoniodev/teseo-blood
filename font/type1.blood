@@ -1,0 +1,352 @@
+/// Lector del programa Type 1 (Adobe Type 1 Font Format): parte en claro, cifrado `eexec`, `Subrs`, `CharStrings` y
+/// codificación propia. Portado de `src/fonts/type1.rs`.
+///
+/// ```
+/// let t1 = font.Type1Font.parse(a, a.keep(move program))?
+/// let .Some(gid) = t1.gid_for_name(b"A") else { return }
+/// let glyph = font.run_type1(t1, gid, t1.matrix)?
+/// let advance = glyph.width * t1.matrix.a
+/// ```
+///
+/// Los charstrings descifrados van seguidos en un solo búfer.
+namespace font
+
+priv const MAX_SUBRS: u64 = 65536
+priv const MAX_GLYPHS: u64 = 65536
+
+/// Cifrado de Type 1: `R` inicial 55665 para `eexec` y 4330 para charstrings. Añade a `out` lo descifrado menos los
+/// `skip` primeros bytes.
+priv fn decrypt_into(data: [u8], seed: u32, skip: u64, mut out: Vec<u8>) {
+    let r = seed
+    let n = data.len()
+    let from = std.num.min<u64>(skip, n)
+    for i in 0..from { r = next_key(r, data[i]) }
+    for c in data[from..n] {
+        out.push(c ^ (r >> 8).to_u8())
+        r = next_key(r, c)
+    }
+}
+
+/// La clave siguiente, en 16 bits.
+@inline
+priv fn next_key(r: u32, c: u8) -> u32 {
+    // Cabe en 32 bits: (255 + 65535) * 52845 + 22719.
+    ((((c.to_u32() + r) & 0xffff) * 52845) + 22719) & 0xffff
+}
+
+priv fn find_from(data: [u8], needle: [u8]) -> Option<u64> {
+    let at = std.bytes.find(data, 0, data.len(), needle)
+    if at < data.len() { .Some(at) } else { .None }
+}
+
+priv fn is_ps_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0 || b == 12 }
+
+priv fn ends_word(b: u8) -> bool {
+    is_ps_space(b) || b == '[' || b == ']' || b == '{' || b == '}' || b == '(' || b == ')' || b == '/' || b == '<' || b == '>' || b == '%'
+}
+
+/// Un tramo de un búfer.
+@derive(Copy) priv struct Span { from: u64, to: u64 }
+
+/// Como `str::parse::<f64>` de Rust: `std.num.parse_f64_bytes` no conserva el signo de `-nan`.
+priv fn parse_real(text: [u8]) -> Option<f64> {
+    let value: f64 = 0.0
+    try { value = std.num.parse_f64_bytes(text)? } catch { e => return .None }
+    if value.is_nan() { return .Some(std.f64.from_bits(if text[0] == '-' { 0xfff8_0000_0000_0000 } else { 0x7ff8_0000_0000_0000 })) }
+    .Some(value)
+}
+
+/// Lector de palabras PostScript: lo justo para los diccionarios de Type 1. Guarda solo la posición.
+priv struct Words { pos: u64 }
+
+priv fn Words.next(mut w: Words, data: [u8]) -> Option<Span> {
+    let pos = w.pos
+    let n = data.len()
+    loop {
+        while pos < n && is_ps_space(data[pos]) { pos += 1 }
+        if pos >= n || data[pos] != '%' { break }
+        while pos < n && data[pos] != '\r' && data[pos] != '\n' { pos += 1 }
+    }
+    let start = pos
+    if start >= n {
+        w.pos = pos
+        return .None
+    }
+    let first = data[start]
+    pos += 1
+    if !(first == '[' || first == ']' || first == '{' || first == '}') {
+        while pos < n && !ends_word(data[pos]) { pos += 1 }
+    }
+    w.pos = pos
+    .Some(Span { from: start, to: pos })
+}
+
+priv fn Words.number(mut w: Words, data: [u8]) -> Option<f64> {
+    let .Some(s) = w.next(data) else { return .None }
+    parse_real(data[s.from..s.to])
+}
+
+/// Bytes binarios tras `RD` o `-|`: un espacio y `len` bytes.
+priv fn Words.binary(mut w: Words, data: [u8], len: u64) -> Span fails { error.Error } {
+    let _rd = w.next(data)
+    let start = w.pos + 1
+    if start > data.len() || len > data.len() - start { fail invalid("Type 1: datos binarios truncados") }
+    w.pos = start + len
+    Span { from: start, to: start + len }
+}
+
+priv fn word_is(data: [u8], s: Span, text: [u8]) -> bool { data[s.from..s.to] == text }
+
+/// Quita las cabeceras de segmento de un fichero PFB.
+priv fn strip_pfb(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let pos: u64 = 0
+    while pos <= data.len() && data.len() - pos >= 6 && data[pos] == 0x80 && (data[pos + 1] == 1 || data[pos + 1] == 2) {
+        let len = std.bytes.load_u32_le(data, pos + 2).to_u64()
+        let end = std.num.min<u64>(pos + 6 + len, data.len())
+        out.push_bytes(data[pos + 6..end])
+        pos = end
+    }
+    out
+}
+
+priv fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 16 }
+}
+
+/// La sección cifrada, ya descifrada. Puede venir en binario o en hexadecimal.
+priv fn eexec_plain(input: [u8]) -> Vec<u8> {
+    let start: u64 = 0
+    while start < input.len() && is_ps_space(input[start]) { start += 1 }
+    if start == input.len() { start = 0 }
+    let data = input[start..input.len()]
+    let hex = data.len() >= 4 && hex_value(data[0]) < 16 && hex_value(data[1]) < 16 && hex_value(data[2]) < 16 && hex_value(data[3]) < 16
+    let plain: Vec<u8> = Vec.with_capacity(if hex { data.len() / 2 } else { data.len() })
+    if !hex {
+        decrypt_into(data, 55665, 4, mut plain)
+        return plain
+    }
+    let raw: Vec<u8> = Vec.with_capacity(data.len() / 2)
+    let high: u8 = 0
+    let half = false
+    for b in data {
+        if is_ps_space(b) { continue }
+        let d = hex_value(b)
+        if d > 15 { break }
+        if half { raw.push(high * 16 + d) } else { high = d }
+        half = !half
+    }
+    decrypt_into(raw.view_of(), 55665, 4, mut plain)
+    plain
+}
+
+/// El nombre de un glifo (un tramo del texto descifrado) y su número.
+@derive(Copy) priv struct NameGid { name: Span, gid: u32 }
+
+/// Lo que la codificación propia dice de un código.
+@derive(Copy) priv struct CodeName { set: bool, name: [u8] }
+
+/// Un programa Type 1 ya analizado.
+@derive(Copy) pub struct Type1Font {
+    pub matrix: geom.Matrix
+    priv subrs: [Span]
+    priv glyphs: [Span]
+    /// Subrutinas y glifos descifrados.
+    priv pool: [u8]
+    /// La parte descifrada, de donde salen los nombres.
+    priv text: [u8]
+    /// Nombres en orden de bytes y sin repetir: de cada uno, el último glifo.
+    priv names: [NameGid]
+    priv encoding: [CodeName]
+}
+
+/// `/FontMatrix` y `/Encoding` de la parte en claro. `held` son los mismos bytes en la arena.
+priv fn parse_clear(a: mem.Arena, clear: [u8], mut matrix: geom.Matrix) -> [CodeName] from {} needs { mem.Mem } {
+    let held = a.hold(clear).get()
+    if find_from(clear, b"/FontMatrix") is .Some(at) {
+        let words = Words { pos: at + 11 }
+        let _bracket = words.next(clear)
+        let v: [f64; 6] = [0.0; 6]
+        let count: u64 = 0
+        while count < 6 {
+            let .Some(x) = words.number(clear) else { break }
+            v[count] = x
+            count += 1
+        }
+        if count == 6 { matrix = geom.Matrix.new(v[0], v[1], v[2], v[3], v[4], v[5]) }
+    }
+    let .Some(at) = find_from(clear, b"/Encoding") else { return a.keep(Vec<CodeName>.new()) }
+    let words = Words { pos: at + 9 }
+    let standard = false
+    if words.next(clear) is .Some(s) { standard = word_is(clear, s, b"StandardEncoding") }
+    let encoding: Vec<CodeName> = Vec.with_capacity(256)
+    for c in 0..256 {
+        let entry = CodeName { set: false, name: b"" }
+        if standard {
+            if standard_encoding(c.to_u8()) is .Some(name) {
+                let bytes: [u8] = name
+                entry = CodeName { set: true, name: a.hold(bytes).get() }
+            }
+        }
+        encoding.push(entry)
+    }
+    while words.next(clear) is .Some(word) {
+        if word_is(clear, word, b"readonly") || word_is(clear, word, b"def") { break }
+        if word_is(clear, word, b"dup") {
+            let .Some(code) = words.number(clear) else { continue }
+            let .Some(s) = words.next(clear) else { continue }
+            if clear[s.from] != '/' { continue }
+            if code >= 0.0 && code < 256.0 {
+                encoding[code.to_u64()] = CodeName { set: true, name: held[s.from + 1..s.to] }
+            }
+        }
+    }
+    a.keep(move encoding)
+}
+
+/// Un charstring descifrado (o copiado, sin cifrar) al final de `pool`.
+priv fn plain_into(bytes: [u8], len_iv: i64, mut pool: Vec<u8>) -> Span {
+    let from = pool.len()
+    if len_iv >= 0 { decrypt_into(bytes, 4330, len_iv.to_u64(), mut pool) } else { pool.push_bytes(bytes) }
+    Span { from, to: pool.len() }
+}
+
+priv fn parse_subrs(private: [u8], pos: u64, len_iv: i64, mut pool: Vec<u8>) -> Vec<Span> fails { error.Error } {
+    let words = Words { pos }
+    let listed = words.number(private).unwrap_or(0.0)
+    let count = geom.min(geom.max(listed, 0.0), MAX_SUBRS.to_f64())
+    // Con `clamp`, un NaN sigue siendo NaN y da cero.
+    let n: u64 = if listed.is_nan() { 0 } else { count.to_u64() }
+    let subrs: Vec<Span> = Vec.with_capacity(n)
+    for _ in 0..n { subrs.push(Span { from: 0, to: 0 }) }
+    // Cada entrada es `dup índice longitud RD bytes NP`.
+    while words.next(private) is .Some(word) {
+        // Las fuentes con ajuste para alta resolución traen dos juegos: vale el primero, que puede no acabar en `ND`.
+        if word_is(private, word, b"ND") || word_is(private, word, b"|-") || word_is(private, word, b"def")
+            || word_is(private, word, b"/Subrs") || word_is(private, word, b"/CharStrings") { break }
+        if word_is(private, word, b"dup") {
+            let index = words.number(private)
+            let len = words.number(private)
+            let .Some(i) = index else { continue }
+            let .Some(l) = len else { continue }
+            let bytes = words.binary(private, l.to_u64())?
+            let slot = i.to_u64()
+            if slot < subrs.len() { subrs[slot] = plain_into(private[bytes.from..bytes.to], len_iv, mut pool) }
+        }
+    }
+    subrs
+}
+
+/// Analiza un programa. `data` tiene que vivir tanto como la arena (`a.keep(move program)`): la fuente lee de él.
+pub fn Type1Font.parse(a: mem.Arena, data: [u8]) -> Type1Font from {} needs { mem.Mem } fails { error.Error } {
+    let data: [u8] = if data.len() != 0 && data[0] == 0x80 { a.keep(strip_pfb(data)) } else { a.hold(data).get() }
+    let .Some(at) = find_from(data, b"eexec") else { fail invalid("Type 1 sin eexec") }
+    let matrix = geom.Matrix.new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)
+    let encoding = parse_clear(a, data[0..at], mut matrix)
+    let private = a.keep(eexec_plain(data[at + 5..data.len()]))
+
+    let listed_iv: Option<f64> = .None
+    if find_from(private, b"/lenIV") is .Some(at_iv) {
+        let words = Words { pos: at_iv + 6 }
+        listed_iv = words.number(private)
+    }
+    // Un `lenIV` de -1 significa charstrings sin cifrar.
+    let wanted = listed_iv.unwrap_or(4.0)
+    let len_iv: i64 = if wanted.is_nan() { 0 } else { geom.min(geom.max(wanted, -1.0), 64.0).to_i64() }
+    let pool: Vec<u8> = Vec.new()
+    let subrs: Vec<Span> = Vec.new()
+    if find_from(private, b"/Subrs") is .Some(at_subrs) {
+        subrs = parse_subrs(private, at_subrs + 6, len_iv, mut pool)?
+    }
+    let .Some(at_glyphs) = find_from(private, b"/CharStrings") else { fail invalid("Type 1 sin CharStrings") }
+    let words = Words { pos: at_glyphs + 12 }
+    let glyphs: Vec<Span> = Vec.new()
+    let names: Vec<NameGid> = Vec.new()
+    while words.next(private) is .Some(word) {
+        if word_is(private, word, b"end") { break }
+        if private[word.from] != '/' { continue }
+        let .Some(len) = words.number(private) else { continue }
+        let bytes = words.binary(private, len.to_u64())?
+        if glyphs.len() >= MAX_GLYPHS { fail invalid("Type 1 con demasiados glifos") }
+        names.push(NameGid { name: Span { from: word.from + 1, to: word.to }, gid: glyphs.len().to_u32() })
+        glyphs.push(plain_into(private[bytes.from..bytes.to], len_iv, mut pool))
+    }
+    sort_names(private, mut names)
+    Type1Font {
+        matrix
+        subrs: a.keep(move subrs)
+        glyphs: a.keep(move glyphs)
+        pool: a.keep(move pool)
+        text: private
+        names: a.keep(move names)
+        encoding
+    }
+}
+
+@inline
+priv fn span_of(data: [u8], s: Span) -> [u8] from { data } { data[s.from..s.to] }
+
+priv fn compare_spans(data: [u8], x: Span, y: Span) -> std.Ordering { compare(data[x.from..x.to], data[y.from..y.to]) }
+
+/// Ordena y deja de cada nombre lo último que se puso, como un `insert` repetido.
+priv fn sort_names(data: [u8], mut names: Vec<NameGid>) {
+    let n = names.len()
+    let sorted = true
+    for i in 1..n {
+        if !(compare_spans(data, names[i - 1].name, names[i].name) is .Less) {
+            sorted = false
+            break
+        }
+    }
+    if sorted { return }
+    // Estable: entre iguales manda el orden de llegada.
+    std.slice.sort_by(mut names[0..n], { x, y => compare_spans(data, x.name, y.name) })
+    let kept: u64 = 0
+    for i in 0..n {
+        let e = names[i]
+        if i + 1 < n && compare_spans(data, names[i + 1].name, e.name) is .Equal { continue }
+        names[kept] = e
+        kept += 1
+    }
+    names.truncate(kept)
+}
+
+pub fn Type1Font.glyph_count(f: Type1Font) -> u64 { f.glyphs.len() }
+
+pub fn Type1Font.charstring(f: Type1Font, gid: u64) -> [u8] from { f } fails { error.Error } {
+    if gid >= f.glyphs.len() { fail .Invalid("glifo fuera de rango") }
+    let s = f.glyphs[gid]
+    f.pool[s.from..s.to]
+}
+
+/// Cuántas entradas tiene `Subrs`.
+pub fn Type1Font.subr_count(f: Type1Font) -> u64 { f.subrs.len() }
+
+/// La subrutina de un índice; vacía si el programa no la trae.
+pub fn Type1Font.subr(f: Type1Font, index: u64) -> Option<[u8]> from { f } {
+    if index >= f.subrs.len() { return .None }
+    let s = f.subrs[index]
+    .Some(f.pool[s.from..s.to])
+}
+
+pub fn Type1Font.gid_for_name(f: Type1Font, name: [u8]) -> Option<u64> {
+    let names = f.names
+    let text = f.text
+    let low: u64 = 0
+    let high = names.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if compare(span_of(text, names[mid].name), name) is .Less { low = mid + 1 } else { high = mid }
+    }
+    if low < names.len() && span_of(text, names[low].name) == name { .Some(names[low].gid.to_u64()) } else { .None }
+}
+
+/// Nombre del glifo de un código en la codificación del programa.
+pub fn Type1Font.name_for_code(f: Type1Font, code: u8) -> Option<[u8]> from { f } {
+    if code.to_u64() >= f.encoding.len() { return .None }
+    let e = f.encoding[code.to_u64()]
+    if e.set { .Some(e.name) } else { .None }
+}

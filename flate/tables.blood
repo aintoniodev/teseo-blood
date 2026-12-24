@@ -1,0 +1,461 @@
+/// Lector de bits y tablas de Huffman de Flate. Parte de `src/flate.rs`.
+namespace flate
+
+/// Ventana de historia que exige DEFLATE.
+priv const HISTORY_SIZE: u64 = 32_768
+/// Tamaño total del búfer de trabajo: 32 KiB de historia y 96 KiB de salida.
+priv const BUF_SIZE: u64 = 131_072
+/// Primer trozo de `inflate` sin pista de tamaño; deja sitio a la holgura.
+priv const MIN_FIRST_CHUNK: u64 = 4096
+/// Primera reserva de `inflate` cuando el `size_hint` es enorme.
+priv const MAX_INITIAL_RESERVE: u64 = 8_388_608
+/// Longitud máxima de una coincidencia.
+priv const MAX_MATCH: u64 = 258
+/// Holgura de salida del camino Huffman: el bucle rápido procesa dos símbolos entre recargas y una copia larga del
+/// camino lento puede escribir `MAX_MATCH` bytes con su exceso (`2 * MAX_MATCH + 16`).
+pub const HUFFMAN_SLACK: u64 = 532
+
+pub const LITLEN_PRIMARY_BITS: u64 = 11
+pub const LITLEN_PRIMARY_SIZE: u64 = 2048
+pub const LITLEN_SUB_BITS: u64 = 4
+/// Bits de índice de la tabla combinada.
+pub const COMBINED_BITS: u64 = 12
+pub const COMBINED_SIZE: u64 = 4096
+pub const LITLEN_SUB_SIZE: u64 = 8192
+pub const DIST_PRIMARY_BITS: u64 = 8
+pub const DIST_PRIMARY_SIZE: u64 = 256
+pub const DIST_SUB_BITS: u64 = 7
+pub const DIST_SUB_SIZE: u64 = 4096
+pub const CODE_LEN_BITS: u64 = 7
+pub const CODE_LEN_SIZE: u64 = 128
+
+// Entrada de tabla de literal/longitud y de distancia:
+// - bits 0..7: bits totales que hay que consumir del flujo, código más extra.
+// - bit31: entrada inválida.
+// - bit30: puntero a subtabla; el desplazamiento va en bits 8.. y no se consume.
+// - bit29: fin de bloque (solo literal/longitud).
+// - bit28: longitud (solo literal/longitud); si no, literal en bits 8..15.
+// - longitud: base en bits 8..16, número de bits extra en bits 17..20.
+// - distancia: base en bits 8..22, número de bits extra en bits 23..26.
+pub const INVALID: u32 = 0x8000_0000
+pub const SUBTABLE: u32 = 0x4000_0000
+pub const EOB: u32 = 0x2000_0000
+pub const LENGTH: u32 = 0x1000_0000
+/// Cualquiera de las cuatro marcas: con ninguna, la entrada es un literal de la tabla primaria.
+priv const SPECIAL: u32 = 0xF000_0000
+pub const ENTRY_SHIFT: u32 = 8
+pub const CODE_LEN_MASK: u32 = 0xF
+pub const LENGTH_EXTRA_SHIFT: u32 = 17
+pub const DIST_EXTRA_SHIFT: u32 = 23
+/// Entrada combinada que remite al camino general (códigos largos, distancias cuya longitud no cabe en los 12 bits de
+/// índice o tablas incompletas).
+pub const FALLBACK_ENTRY: u64 = 0x8000_0000_0000_0000
+/// Reserva que ya trae la longitud: solo falta la distancia.
+pub const LENGTH_ONLY_ENTRY: u64 = 0xC000_0000_0000_0000
+/// Desplazamiento de la longitud en la entrada combinada.
+pub const COMBINED_LEN_SHIFT: u64 = 38
+/// Desplazamiento de los literales en la entrada combinada.
+pub const COMBINED_LIT_SHIFT: u64 = 47
+/// Copias de hasta este tamaño sin solape van por la vía corta.
+priv const SHORT_COPY: u64 = 32
+
+/// Límite de la vía corta de una copia de `length` bytes: la vía vale si `dist - 1 >= límite`. Las copias largas llevan
+/// uno que ninguna distancia alcanza, y en los literales `dist - 1` desborda y siempre vale.
+priv fn short_copy_limit(length: u64) -> u64 { if length <= SHORT_COPY { length - 1 } else { 0x8000 } }
+
+// Entrada combinada, con el bit 63 a cero:
+// - bits 0..5: bits totales a consumir (longitud y distancia con sus extras);
+// - bits 6..9: bits hasta el inicio de los extras de distancia;
+// - bits 10..22: máscara de los extras de distancia;
+// - bits 23..37: base de distancia, cero en los literales;
+// - bits 38..46: bytes que escribe: la longitud de la copia, o 1 en un literal;
+// - bits 47..62: el literal; en las copias, `short_copy_limit`, para decidir la vía corta con una sola comparación.
+// Con el bit 63 puesto es reserva; si además lleva `LENGTH_ONLY_ENTRY`, trae la longitud (bits 0..5 los que gasta,
+// 38..46 su valor) y la distancia se lee de la tabla de distancias sin salir del bucle rápido.
+// Un literal es una copia de distancia cero que trae su byte en la entrada: el bucle rápido trata igual literales y
+// copias cortas, sin la rama entre ambos que fallaba en cada cambio de literal a copia. La longitud y la base de
+// distancia salen de la misma consulta a tabla y el índice basta para casi todas las copias de los flujos de imagen.
+// Con 12 bits en vez de 11 caben más copias de texto (códigos de distancia largos).
+
+priv const LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+pub const CODE_LEN_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// `invalid(what)` de Rust.
+@cold
+priv fn invalid(what: str) fails { error.Error } { fail .Invalid(what.clone()) }
+@cold
+priv fn truncated() fails { error.Error } { fail .Invalid("flate: entrada truncada") }
+@cold
+priv fn too_far() fails { error.Error } { fail .Invalid("flate: distancia mayor que lo escrito") }
+
+/// Lector de bits LSB primero con posición lógica en bits.
+@derive(Copy) pub struct BitReader {
+    pub input: [u8]
+    /// Siguiente byte sin cargar en `bitbuf`.
+    pub pos: u64
+    /// Bits pendientes; los válidos son los `bitcount` de menor peso.
+    ///
+    /// Invariante: todo bit por encima de `bitcount` vale cero (`bitbuf >> bitcount == 0`). Así, recargar con `|=` y
+    /// desplazar al consumir nunca mezcla bits viejos con bits nuevos. Todas las funciones que tocan `bitbuf` (incluido
+    /// el camino rápido) lo mantienen.
+    pub bitbuf: u64
+    pub bitcount: u64
+}
+
+pub fn BitReader.new(input: [u8]) -> BitReader from { input } { BitReader { input, pos: 0, bitbuf: 0, bitcount: 0 } }
+
+/// Posición lógica del siguiente bit sin leer, contada desde el inicio.
+/// Da la vuelta como en Rust: tras mover la ventana, `pos` puede ser menor que los bits cargados.
+@overflow(wrap)
+pub fn BitReader.bit_position(b: BitReader) -> u64 { b.pos * 8 - b.bitcount }
+
+/// Carga bytes hasta tener al menos `n` bits. La entrada acaba en error.
+@overflow(wrap)
+pub fn BitReader.ensure_bits(mut b: BitReader, n: u64) fails { error.Error } {
+    while b.bitcount < n {
+        if b.pos >= b.input.len() { truncated()? }
+        b.bitbuf |= b.input[b.pos].to_u64() << b.bitcount
+        b.pos += 1
+        b.bitcount += 8
+    }
+}
+
+/// Lee `n` bits (0..=32) en orden LSB primero.
+@inline @overflow(wrap)
+pub fn BitReader.read_bits(mut b: BitReader, n: u64) -> u64 fails { error.Error } {
+    if n == 0 { return 0 }
+    b.ensure_bits(n)?
+    let v = b.bitbuf & ((1u64 << n) - 1)
+    b.bitbuf >>= n
+    b.bitcount -= n
+    v & 0xFFFF_FFFF
+}
+
+@inline @overflow(wrap)
+pub fn BitReader.consume(mut b: BitReader, n: u64) {
+    b.bitbuf >>= n
+    b.bitcount -= n
+}
+
+/// Descarta los bits que faltan para llegar a un límite de byte.
+@overflow(wrap)
+pub fn BitReader.align_to_byte(mut b: BitReader) {
+    let drop = b.bitcount & 7
+    b.bitbuf >>= drop
+    b.bitcount -= drop
+}
+
+/// Copia bytes ya alineados. Falla si la entrada se acaba antes.
+@overflow(wrap)
+pub fn BitReader.read_aligned_exact(mut b: BitReader, mut out: [u8]) fails { error.Error } {
+    let n: u64 = 0
+    let len = out.len()
+    while b.bitcount >= 8 && n < len {
+        out[n] = b.bitbuf.to_u8()
+        b.bitbuf >>= 8
+        b.bitcount -= 8
+        n += 1
+    }
+    if n < len {
+        let need = len - n
+        if b.input.len() - b.pos < need { truncated()? }
+        let _ = std.slice.copy_from(mut out[n..], b.input[b.pos..b.pos + need])
+        b.pos += need
+    }
+}
+
+@derive(Copy, Eq) pub enum TableKind { LitLen, Dist, CodeLen }
+
+/// Tablas de decodificación de un bloque. Todo en arrays de potencia de dos para que las máscaras quiten las
+/// comprobaciones de límites. Ocupan unos 90 KiB: en la pila de `inflate` o en un `Vec` de una pieza.
+pub struct DecodeTables {
+    pub cl: [u32; 128]
+    pub litlen: [u32; 2048]
+    pub litlen_sub: [u32; 8192]
+    pub dist: [u32; 256]
+    pub dist_sub: [u32; 4096]
+    pub combined: [u64; 4096]
+    /// Si la tabla combinada está construida y conviene usarla en este bloque.
+    pub use_combined: bool
+}
+
+/// A ceros, no a `INVALID`/`FALLBACK_ENTRY` como en Rust: cada tabla se escribe entera (o la parte que se llega a leer)
+/// antes de consultarla, y poner a cero 90 KiB cuesta mucho menos que rellenarlos con un patrón. Rust reutiliza las
+/// tablas del hilo; aquí no hay estado por hilo y se estrenan en cada flujo.
+pub fn DecodeTables.new() -> DecodeTables {
+    DecodeTables {
+        cl: [0u32; 128], litlen: [0u32; 2048], litlen_sub: [0u32; 8192], dist: [0u32; 256], dist_sub: [0u32; 4096],
+        combined: [0u64; 4096], use_combined: false,
+    }
+}
+
+@inline @overflow(wrap)
+priv fn reverse_code(code: u32, len: u32) -> u32 { if len == 0 { 0 } else { code.reverse_bits() >> (32 - len) } }
+
+@overflow(wrap)
+priv fn make_entry(kind: TableKind, sym: u64, len: u32) -> u32 {
+    match kind {
+        .LitLen => {
+            if sym < 256 { return (sym.to_u32() << 8) | len }
+            if sym == 256 { return EOB | len }
+            if sym > 285 { return INVALID }
+            let i = sym - 257
+            let extra = LEN_EXTRA[i].to_u32()
+            LENGTH | (LEN_BASE[i].to_u32() << 8) | (extra << 17) | (len + extra)
+        }
+        .Dist => {
+            if sym >= 30 { return INVALID }
+            let extra = DIST_EXTRA[sym].to_u32()
+            (DIST_BASE[sym].to_u32() << 8) | (extra << 23) | (len + extra)
+        }
+        .CodeLen => if sym < 19 { (sym.to_u32() << 4) | len } else { 0 }
+    }
+}
+
+/// Códigos canónicos invertidos (LSB primero) de cada símbolo con longitud > 0.
+@overflow(wrap)
+priv fn canonical_reversed(lengths: [u8], mut out: [u32]) {
+    let count = [0u32; 16]
+    let max_len: u64 = 0
+    for len in lengths {
+        if len > 0 && len <= 15 {
+            count[len.to_u64()] += 1
+            if len.to_u64() > max_len { max_len = len.to_u64() }
+        }
+    }
+    let next_code = [0u32; 16]
+    let code: u32 = 0
+    for bits in 1..max_len + 1 {
+        code = (code + count[bits - 1]) << 1
+        next_code[bits] = code
+    }
+    for sym in 0..std.num.min<u64>(lengths.len(), out.len()) {
+        let len = lengths[sym]
+        if len > 0 && len <= 15 {
+            let c = next_code[len.to_u64()]
+            next_code[len.to_u64()] += 1
+            out[sym] = reverse_code(c, len.to_u32())
+        }
+    }
+}
+
+/// Construye una tabla de Huffman con tabla primaria de `primary_bits` y subtablas para los códigos más largos.
+/// `table` mide `1 << primary_bits`; `sub`, cero o una potencia de dos.
+@overflow(wrap)
+pub fn build_table(mut table: [u32], mut sub: [u32], kind: TableKind, lengths: [u8], max_bits: u64, primary_bits: u64) fails { error.Error } {
+    let sub_bits = max_bits - primary_bits
+    let sub_entries = 1u64 << sub_bits
+    let empty: u32 = if kind is .CodeLen { 0 } else { INVALID }
+    let count = [0u32; 16]
+    for len in lengths {
+        if len.to_u64() > max_bits { invalid("flate: longitud de código fuera de rango")? }
+        if len > 0 { count[len.to_u64()] += 1 }
+    }
+    let max_len = max_bits
+    while max_len > 0 && count[max_len] == 0 { max_len -= 1 }
+    if max_len == 0 {
+        std.slice.fill(mut table, empty)
+        if !(kind is .Dist) { invalid("flate: tabla Huffman vacía")? }
+        return
+    }
+    let left: i32 = 1
+    for bits in 1..max_len + 1 {
+        left = (left << 1) - count[bits].to_i32()
+        if left < 0 { invalid("flate: códigos Huffman sobrescritos")? }
+    }
+    if left > 0 && !(!(kind is .CodeLen) && max_len == 1) { invalid("flate: códigos Huffman incompletos")? }
+    let next_code = [0u32; 16]
+    let code: u32 = 0
+    for bits in 1..max_len + 1 {
+        code = (code + count[bits - 1]) << 1
+        next_code[bits] = code
+    }
+    // Con un código completo cada entrada primaria se escribe (con un código corto o con el puntero a su subtabla),
+    // así que no hace falta vaciarla antes; un mapa de bits local dice qué prefijos ya tienen subtabla.
+    if left > 0 { std.slice.fill(mut table, empty) }
+    let has_sub = [0u64; 32]
+    let sub_next: u64 = 0
+    let tlen = table.len()
+    for sym in 0..lengths.len() {
+        let len = lengths[sym].to_u64()
+        if len == 0 { continue }
+        let c = next_code[len]
+        next_code[len] += 1
+        let rev = reverse_code(c, len.to_u32()).to_u64()
+        let entry = make_entry(kind, sym, len.to_u32())
+        if len <= primary_bits {
+            let step = 1u64 << len
+            let idx = rev
+            while idx < tlen {
+                table[idx] = entry
+                idx += step
+            }
+            continue
+        }
+        if sub.len() == 0 { invalid("flate: tabla Huffman demasiado larga")? }
+        let prefix = rev & ((1u64 << primary_bits) - 1)
+        let bit = 1u64 << (prefix & 63)
+        let offset: u64 = 0
+        if has_sub[prefix >> 6] & bit != 0 {
+            offset = (table[prefix] >> 8).to_u64() & (sub.len() - 1)
+        } else {
+            if sub_next + sub_entries > sub.len() { invalid("flate: demasiadas subtablas Huffman")? }
+            offset = sub_next
+            std.slice.fill(mut sub[offset..offset + sub_entries], empty)
+            let idx = prefix
+            while idx < tlen {
+                table[idx] = SUBTABLE | (offset.to_u32() << 8)
+                idx += 1u64 << primary_bits
+            }
+            has_sub[prefix >> 6] |= bit
+            sub_next += sub_entries
+        }
+        let r = len - primary_bits
+        let suffix = (rev >> primary_bits) & ((1u64 << r) - 1)
+        for j in 0..1u64 << (sub_bits - r) { sub[offset + (suffix | (j << r))] = entry }
+    }
+}
+
+pub fn DecodeTables.build_fixed(mut t: DecodeTables) {
+    let litlens = [8u8; 288]
+    for i in 144..256u64 { litlens[i] = 9 }
+    for i in 256..280u64 { litlens[i] = 7 }
+    build_table(mut t.litlen, mut t.litlen_sub, .LitLen, litlens, 15, LITLEN_PRIMARY_BITS) ?? ()
+    build_table(mut t.dist, mut t.dist_sub, .Dist, [5u8; 32], 15, DIST_PRIMARY_BITS) ?? ()
+    t.use_combined = false
+}
+
+/// Distancia cuyo código cabe junto a uno de longitud en el índice de la tabla combinada.
+@derive(Copy) priv struct ShortDist { sym: u8, len: u8, rev: u32 }
+
+/// Construye la tabla combinada de 12 bits que decodifica literal o pareja longitud+distancia en una sola consulta.
+@overflow(wrap)
+priv fn build_combined(mut combined: [u64; 4096], litlens: [u8], dist_lens: [u8]) {
+    std.slice.fill(mut combined, FALLBACK_ENTRY)
+    let ll_rev = [0u32; 288]
+    let dl_rev = [0u32; 32]
+    canonical_reversed(litlens, mut ll_rev)
+    canonical_reversed(dist_lens, mut dl_rev)
+    // Las distancias cortas, ordenadas por longitud de código; `ends[n]`: cuántas tienen `n` bits o menos.
+    let items = [ShortDist { sym: 0, len: 0, rev: 0 }; 30]
+    let ends = [0u64; 12]
+    let n: u64 = 0
+    for len in 1..COMBINED_BITS {
+        for d in 0..std.num.min<u64>(dist_lens.len(), 30) {
+            if dist_lens[d].to_u64() == len {
+                items[n] = ShortDist { sym: d.to_u8(), len: len.to_u8(), rev: dl_rev[d] }
+                n += 1
+            }
+        }
+        ends[len] = n
+    }
+    for sym in 0..std.num.min<u64>(litlens.len(), 288) {
+        let clen = litlens[sym].to_u64()
+        if clen == 0 || clen > COMBINED_BITS || sym == 256 || sym > 285 { continue }
+        let rev = ll_rev[sym].to_u64()
+        if sym < 256 {
+            let entry = clen | (1u64 << COMBINED_LEN_SHIFT) | (sym << COMBINED_LIT_SHIFT)
+            let idx = rev
+            while idx < 4096 {
+                combined[idx] = entry
+                idx += 1u64 << clen
+            }
+            continue
+        }
+        let extra_l = LEN_EXTRA[sym - 257].to_u64()
+        let total_l = clen + extra_l
+        if total_l > COMBINED_BITS { continue }
+        let base_l = LEN_BASE[sym - 257].to_u64()
+        // Las distancias van por longitud de código creciente: al pasarse de los 12 bits de índice, las siguientes
+        // tampoco caben.
+        let fitting = ends[COMBINED_BITS - total_l]
+        for v in 0..1u64 << extra_l {
+            let length = base_l + v
+            let lit_bits = rev | (v << clen)
+            // Primero la longitud sola en todos sus huecos; las distancias que caben la pisan después con la entrada
+            // completa.
+            let only = LENGTH_ONLY_ENTRY | total_l | (length << COMBINED_LEN_SHIFT)
+            let idx = lit_bits
+            while idx < 4096 {
+                combined[idx] = only
+                idx += 1u64 << total_l
+            }
+            let limit = short_copy_limit(length)
+            for k in 0..fitting {
+                let d = items[k]
+                let extra_d = DIST_EXTRA[d.sym.to_u64()].to_u64()
+                let prefix = total_l + d.len.to_u64()
+                let entry = (prefix + extra_d) | (prefix << 6) | (((1u64 << extra_d) - 1) << 10)
+                    | (DIST_BASE[d.sym.to_u64()].to_u64() << 23) | (length << COMBINED_LEN_SHIFT) | (limit << COMBINED_LIT_SHIFT)
+                let idx2 = lit_bits | (d.rev.to_u64() << total_l)
+                while idx2 < 4096 {
+                    combined[idx2] = entry
+                    idx2 += 1u64 << prefix
+                }
+            }
+        }
+    }
+}
+
+/// Suma de `2^(15 - len)` de los códigos presentes: la parte del espacio de códigos que ocupan.
+@overflow(wrap)
+priv fn weight(lens: [u8]) -> u64 {
+    let w: u64 = 0
+    for len in lens { if len > 0 { w += 1u64 << (15 - len.to_u64()) } }
+    w
+}
+
+/// Lee la cabecera de un bloque dinámico y construye sus tablas.
+@overflow(wrap)
+pub fn DecodeTables.build_dynamic(mut t: DecodeTables, mut bits: BitReader) fails { error.Error } {
+    let hlit = bits.read_bits(5)? + 257
+    let hdist = bits.read_bits(5)? + 1
+    let hclen = bits.read_bits(4)? + 4
+    let cl_lens = [0u8; 19]
+    for i in 0..hclen { cl_lens[CODE_LEN_ORDER[i]] = bits.read_bits(3)?.to_u8() }
+    let no_sub: [u32; 0] = []
+    build_table(mut t.cl, mut no_sub, .CodeLen, cl_lens, CODE_LEN_BITS, CODE_LEN_BITS)?
+    let total = hlit + hdist
+    let lens = [0u8; 320]
+    let i: u64 = 0
+    while i < total {
+        bits.ensure_bits(CODE_LEN_BITS)?
+        let entry = t.cl[bits.bitbuf & 127].to_u64()
+        if entry & 15 == 0 { invalid("flate: código de longitud no válido")? }
+        bits.consume(entry & 15)
+        let sym = entry >> 4
+        if sym < 16 {
+            lens[i] = sym.to_u8()
+            i += 1
+            continue
+        }
+        let fill: u8 = 0
+        let repeat: u64 = 0
+        if sym == 16 {
+            if i == 0 { invalid("flate: repetición sin longitud previa")? }
+            repeat = bits.read_bits(2)? + 3
+            if i + repeat <= total { fill = lens[i - 1] }
+        } else if sym == 17 {
+            repeat = bits.read_bits(3)? + 3
+        } else if sym == 18 {
+            repeat = bits.read_bits(7)? + 11
+        } else { invalid("flate: símbolo de longitud no válido")? }
+        if i + repeat > total { invalid("flate: longitudes de código sobrantes")? }
+        for k in i..i + repeat { lens[k] = fill }
+        i += repeat
+    }
+    build_table(mut t.litlen, mut t.litlen_sub, .LitLen, lens[..hlit], 15, LITLEN_PRIMARY_BITS)?
+    build_table(mut t.dist, mut t.dist_sub, .Dist, lens[hlit..total], 15, DIST_PRIMARY_BITS)?
+    let literal_weight = weight(lens[..std.num.min<u64>(hlit, 256)])
+    // La tabla combinada solo acelera copias cortas; en bloques de literales o de copias largas se queda el camino
+    // general, que ya iba más rápido que pasar cada símbolo por la reserva.
+    let copy_end = std.num.min<u64>(hlit, 286)
+    let short_end = std.num.min<u64>(hlit, 268)
+    let short_weight = weight(lens[std.num.min<u64>(257, short_end)..short_end])
+    let long_weight = weight(lens[std.num.min<u64>(short_end, copy_end)..copy_end])
+    t.use_combined = short_weight + long_weight > literal_weight && short_weight > long_weight
+    if t.use_combined { build_combined(mut t.combined, lens[..hlit], lens[hlit..total]) }
+}

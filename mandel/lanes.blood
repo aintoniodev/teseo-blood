@@ -1,0 +1,388 @@
+/// Carriles anchos de la iteración de Mandelbrot con refresco de carriles (`mandelbrot/lanes.rs`).
+///
+/// Cada carril itera un punto hasta que escapa, llega al umbral o su órbita repite exactamente un valor anterior (Brent
+/// con instantáneas en potencias de dos). Cuando un carril termina, se carga el siguiente punto de la cola, así que los
+/// carriles vivos no esperan a los lentos.
+namespace mandel
+
+/// Carriles por trabajador: cuatro registros NEON de dos `f64`.
+pub const LANES: u64 = 8
+/// Pasos seguidos entre dos revisiones de los carriles terminados.
+priv const STEPS: u64 = 4
+
+/// Punto pendiente: etiqueta, `c` y estado de la órbita tras `n` pasos.
+@derive(Copy) pub struct Point {
+    pub tag: u32
+    pub cx: f64
+    pub cy: f64
+    pub zr: f64
+    pub zi: f64
+    pub n: f64
+}
+
+/// Punto sin iterar: `z = 0`.
+@inline
+pub fn Point.new(tag: u32, cx: f64, cy: f64) -> Point { Point { tag, cx, cy, zr: 0.0, zi: 0.0, n: 0.0 } }
+
+/// Resultado de un punto: escapó tras `n` iteraciones o no escapa nunca.
+@derive(Copy, Eq, Show) pub enum Outcome {
+    Escaped(u32)
+    Black
+}
+
+/// Distancia a la instantánea por debajo de la cual se busca un ciclo atractor.
+priv const TOLERANCE: f64 = 1e-2
+/// Factor con que baja la tolerancia de un carril tras un candidato fallido.
+priv const TOLERANCE_DROP: f64 = 1e-3
+/// Por debajo de esta tolerancia, el carril pasa a igualdad exacta.
+priv const TOLERANCE_FLOOR: f64 = 1e-13
+/// Cota del módulo al cuadrado del multiplicador de un ciclo aceptado.
+priv const MULTIPLIER_LIMIT: f64 = 0.999
+/// Residuo máximo al cuadrado de `f^p(z) - z` en un ciclo aceptado.
+priv const CYCLE_RESIDUAL: f64 = 1e-24
+/// Pasos de Newton para afinar el punto del ciclo.
+priv const NEWTON_STEPS: u64 = 8
+
+priv struct Orbit { zr: f64, zi: f64, dr: f64, di: f64 }
+
+/// Aplica `p` veces `z² + c` desde `z` y devuelve el punto final y la derivada acumulada (el producto de los `2 z`), o
+/// `.None` si escapa.
+priv fn orbit(cx: f64, cy: f64, z_r: f64, z_i: f64, p: u32) -> Option<Orbit> {
+    let zr = z_r
+    let zi = z_i
+    let dr: f64 = 1.0
+    let di: f64 = 0.0
+    for _ in 0..p {
+        let next_dr = 2.0 * (dr * zr - di * zi)
+        di = 2.0 * (dr * zi + di * zr)
+        dr = next_dr
+        let next_zr = (zr * zr - zi * zi) + cx
+        zi = (zr * zi) * 2.0 + cy
+        zr = next_zr
+        if zr * zr + zi * zi >= 4.0 || (dr * dr + di * di).is_nan() || dr * dr + di * di > 1e200 { return .None }
+    }
+    .Some(Orbit { zr, zi, dr, di })
+}
+
+/// Primer número de pasos tras el que la órbita de `z` vuelve a menos de `tolerance` de `z`, hasta `limit`.
+priv fn return_period(cx: f64, cy: f64, z_r: f64, z_i: f64, tolerance: f64, limit: u32) -> Option<u32> {
+    let zr = z_r
+    let zi = z_i
+    for k in 0..limit {
+        let next_zr = (zr * zr - zi * zi) + cx
+        zi = (zr * zi) * 2.0 + cy
+        zr = next_zr
+        if zr * zr + zi * zi >= 4.0 { return .None }
+        if (zr - z_r).abs() <= tolerance && (zi - z_i).abs() <= tolerance { return .Some(k + 1) }
+    }
+    .None
+}
+
+/// Comprueba que la órbita que pasa cerca de `z` cae en un ciclo atractor.
+///
+/// Busca el periodo, afina el punto del ciclo con Newton sobre `f^p(z) - z = 0` y mide su multiplicador (la derivada de
+/// `f^p`). Si su módulo es menor que uno, el ciclo es atractor: atrae el único punto crítico, `c` está en el interior del
+/// conjunto y la órbita no escapa nunca; en `f64` el redondeo se contrae alrededor del ciclo. Para `c` exterior todos los
+/// ciclos son repulsores, así que un punto que escapa tarde nunca pasa esta prueba.
+priv fn attracting_cycle(cx: f64, cy: f64, z_r: f64, z_i: f64, tolerance: f64, n: f64) -> bool {
+    let limit = geom.min(n, 65536.0).to_u32()
+    let .Some(period) = return_period(cx, cy, z_r, z_i, tolerance, limit) else { return false }
+    let zr = z_r
+    let zi = z_i
+    for _ in 0..NEWTON_STEPS {
+        let .Some(o) = orbit(cx, cy, zr, zi, period) else { return false }
+        let gr = o.zr - zr
+        let gi = o.zi - zi
+        if gr * gr + gi * gi <= CYCLE_RESIDUAL { return o.dr * o.dr + o.di * o.di < MULTIPLIER_LIMIT }
+        let er = o.dr - 1.0
+        let ei = o.di
+        let den = er * er + ei * ei
+        if den.is_nan() || den <= 1e-30 { return false }
+        zr -= (gr * er + gi * ei) / den
+        zi -= (gi * er - gr * ei) / den
+    }
+    false
+}
+
+/// Bits bajos de la mantisa de un `f64`. Un entero positivo con estos bits a cero tiene como mucho tres cifras binarias
+/// significativas. Como el contador de un carril vivo es múltiplo de `STEPS` al final de cada bloque, las instantáneas
+/// caen en 4, 8, 12, 16, 20, 24, 28, 32, 40, 48…: ventanas de un cuarto a un octavo del contador, que acotan lo que se
+/// itera de más tras converger.
+priv const LOW_MANTISSA: u64 = 0x0003_FFFF_FFFF_FFFF
+/// De dónde salen los puntos de un trabajador: su cola y, cuando se vacía, el siguiente trabajo de la etapa.
+pub struct Feed {
+    pub queue: Vec<Point>
+    pub head: u64
+    pub level: u64
+    pub items: u64
+}
+
+pub fn Feed.new(level: u64, items: u64) -> Feed { Feed { queue: Vec.new(), head: 0, level, items } }
+
+priv fn Feed.next(mut f: Feed, g: Grid) -> Option<Point> {
+    loop {
+        if f.head < f.queue.len() {
+            let point = f.queue[f.head]
+            f.head += 1
+            return .Some(point)
+        }
+        if f.items == 0 { return .None }
+        // Relaxed: solo se reparten números distintos; lo que escribe cada trabajo lo publica el fin de la región.
+        let item = g.cursor[0].fetch_add(1, .Relaxed)
+        if item >= f.items { return .None }
+        f.queue.clear()
+        f.head = 0
+        g.generate(f.level, item, mut f.queue)
+    }
+}
+
+/// Estado de los carriles de un trabajador. Entre dos cosechas vive en registros NEON (`spin`); aquí queda lo que hay
+/// que mirar carril a carril.
+pub struct Lanes {
+    priv cx: [f64; 8]
+    priv cy: [f64; 8]
+    priv zr: [f64; 8]
+    priv zi: [f64; 8]
+    priv snap_r: [f64; 8]
+    priv snap_i: [f64; 8]
+    priv n: [f64; 8]
+    /// El carril tiene un punto.
+    priv busy: [bool; 8]
+    /// El carril itera: ocupado y sin ciclo candidato.
+    priv live: [bool; 8]
+    /// El carril siguió vivo durante todo el último bloque.
+    priv moving: [bool; 8]
+    /// Tolerancia de la detección de ciclos del carril; cero, igualdad exacta.
+    priv tolerance: [f64; 8]
+    priv tag: [u32; 8]
+    priv threshold: f64
+}
+
+pub fn Lanes.new(threshold: u32) -> Lanes {
+    Lanes {
+        cx: [0.0; 8], cy: [0.0; 8], zr: [0.0; 8], zi: [0.0; 8], snap_r: [0.0; 8], snap_i: [0.0; 8], n: [0.0; 8]
+        busy: [false; 8], live: [false; 8], moving: [false; 8], tolerance: [0.0; 8], tag: [0u32; 8]
+        threshold: threshold.to_f64()
+    }
+}
+
+priv fn Lanes.load(mut s: Lanes, lane: u64, point: Point) {
+    s.cx[lane] = point.cx
+    s.cy[lane] = point.cy
+    s.zr[lane] = point.zr
+    s.zi[lane] = point.zi
+    s.snap_r[lane] = point.zr
+    s.snap_i[lane] = point.zi
+    s.n[lane] = point.n
+    s.busy[lane] = true
+    s.live[lane] = true
+    s.tolerance[lane] = TOLERANCE
+    s.tag[lane] = point.tag
+}
+
+/// Itera todos los puntos que da `feed` y apunta cada resultado en la rejilla, en la celda de su etiqueta. El resultado
+/// de cada punto no depende de los demás ni del orden.
+pub fn Lanes.run(mut s: Lanes, mut feed: Feed, g: Grid) {
+    let source_open = true
+    loop {
+        if source_open {
+            for lane in 0..LANES {
+                if s.busy[lane] { continue }
+                let .Some(point) = feed.next(g) else {
+                    source_open = false
+                    break
+                }
+                s.load(lane, point)
+            }
+        }
+        let any = false
+        for lane in 0..LANES { any = any || s.busy[lane] }
+        if !any { return }
+        s.spin()
+        s.harvest(g)
+    }
+}
+
+priv fn Lanes.harvest(mut s: Lanes, g: Grid) {
+    for lane in 0..LANES {
+        if !s.busy[lane] || s.moving[lane] { continue }
+        let n = s.n[lane]
+        let outcome: Outcome = .Black
+        if n >= s.threshold {
+            outcome = .Black
+        } else if !s.live[lane] {
+            let tolerance = s.tolerance[lane]
+            if tolerance > 0.0 && !attracting_cycle(s.cx[lane], s.cy[lane], s.zr[lane], s.zi[lane], tolerance, n) {
+                // Candidato no confirmado: sigue con menos tolerancia.
+                let lower = tolerance * TOLERANCE_DROP
+                s.tolerance[lane] = if lower < TOLERANCE_FLOOR { 0.0 } else { lower }
+                s.live[lane] = true
+                continue
+            }
+            outcome = .Black
+        } else {
+            outcome = .Escaped(n.to_u32())
+        }
+        g.store(s.tag[lane], outcome)
+        s.busy[lane] = false
+        s.live[lane] = false
+    }
+}
+
+/// Los dos carriles del registro `k`.
+@inline(always) @overflow(wrap)
+priv fn pair(a: [f64; 8], k: u64) -> simd<f64, 2> { std.simd.f64x2.from_array([a[2 * k], a[2 * k + 1]]) }
+
+@inline(always) @overflow(wrap)
+priv fn flags(a: [bool; 8], k: u64) -> simd<bool, 2> { std.simd.boolx2.from_array([a[2 * k], a[2 * k + 1]]) }
+
+@inline(always) @overflow(wrap)
+priv fn unpair(v: simd<f64, 2>, mut a: [f64; 8], k: u64) {
+    a[2 * k] = v.lane(0)
+    a[2 * k + 1] = v.lane(1)
+}
+
+/// Dónde toca instantánea de Brent: el contador tiene pocas cifras binarias.
+@inline(always)
+priv fn few_digits(n: simd<f64, 2>) -> simd<bool, 2> {
+    std.simd.boolx2.from_array([n.lane(0).to_bits() & LOW_MANTISSA == 0, n.lane(1).to_bits() & LOW_MANTISSA == 0])
+}
+
+/// Bloques de `STEPS` pasos de todos los carriles, cada uno con su comprobación de ciclo y sin ramas por carril, hasta
+/// que algún carril ocupado se para. Un carril que escapa, llega al umbral o tiene un ciclo candidato queda congelado.
+@overflow(wrap)
+priv fn Lanes.spin(mut s: Lanes) {
+    let threshold = std.simd.f64x2.splat(s.threshold)
+    let four = std.simd.f64x2.splat(4.0)
+    let one = std.simd.f64x2.splat(1.0)
+    let zero = std.simd.f64x2.splat(0.0)
+    let zr: [simd<f64, 2>; 4] = [pair(s.zr, 0), pair(s.zr, 1), pair(s.zr, 2), pair(s.zr, 3)]
+    let zi: [simd<f64, 2>; 4] = [pair(s.zi, 0), pair(s.zi, 1), pair(s.zi, 2), pair(s.zi, 3)]
+    let n: [simd<f64, 2>; 4] = [pair(s.n, 0), pair(s.n, 1), pair(s.n, 2), pair(s.n, 3)]
+    let cx: [simd<f64, 2>; 4] = [pair(s.cx, 0), pair(s.cx, 1), pair(s.cx, 2), pair(s.cx, 3)]
+    let cy: [simd<f64, 2>; 4] = [pair(s.cy, 0), pair(s.cy, 1), pair(s.cy, 2), pair(s.cy, 3)]
+    let tol: [simd<f64, 2>; 4] = [pair(s.tolerance, 0), pair(s.tolerance, 1), pair(s.tolerance, 2), pair(s.tolerance, 3)]
+    let snap_r: [simd<f64, 2>; 4] = [pair(s.snap_r, 0), pair(s.snap_r, 1), pair(s.snap_r, 2), pair(s.snap_r, 3)]
+    let snap_i: [simd<f64, 2>; 4] = [pair(s.snap_i, 0), pair(s.snap_i, 1), pair(s.snap_i, 2), pair(s.snap_i, 3)]
+    let busy: [simd<bool, 2>; 4] = [flags(s.busy, 0), flags(s.busy, 1), flags(s.busy, 2), flags(s.busy, 3)]
+    let live: [simd<bool, 2>; 4] = [flags(s.live, 0), flags(s.live, 1), flags(s.live, 2), flags(s.live, 3)]
+    let moving: [simd<bool, 2>; 4] = [flags(s.moving, 0), flags(s.moving, 1), flags(s.moving, 2), flags(s.moving, 3)]
+    loop {
+        for _ in 0..STEPS {
+            for k in 0..4u64 {
+                let r = zr[k]
+                let i = zi[k]
+                let r2 = r * r
+                let i2 = i * i
+                let go = ((i2 + r2) < four) & (n[k] < threshold) & live[k]
+                zr[k] = std.simd.f64x2.select(go, (r2 - i2) + cx[k], r)
+                zi[k] = std.simd.f64x2.select(go, (r * i) * std.simd.f64x2.splat(2.0) + cy[k], i)
+                n[k] = n[k] + std.simd.f64x2.select(go, one, zero)
+            }
+        }
+        let stopped: u32 = 0
+        for k in 0..4u64 {
+            let r = zr[k]
+            let i = zi[k]
+            let go = ((i * i + r * r) < four) & (n[k] < threshold) & live[k]
+            let snap = go & few_digits(n[k])
+            let held_r = std.simd.f64x2.select(snap, r, snap_r[k])
+            let held_i = std.simd.f64x2.select(snap, i, snap_i[k])
+            let close = (std.simd.f64x2.abs(r - held_r) <= tol[k]) & (std.simd.f64x2.abs(i - held_i) <= tol[k])
+            // `go & !snap & close`
+            let repeat = (go ^ snap) & close
+            snap_r[k] = held_r
+            snap_i[k] = held_i
+            live[k] = live[k] ^ (live[k] & repeat)
+            moving[k] = go ^ repeat
+            stopped |= (busy[k] ^ (busy[k] & moving[k])).bitmask()
+        }
+        if stopped != 0 { break }
+    }
+    for k in 0..4u64 {
+        unpair(zr[k], mut s.zr, k)
+        unpair(zi[k], mut s.zi, k)
+        unpair(n[k], mut s.n, k)
+        unpair(snap_r[k], mut s.snap_r, k)
+        unpair(snap_i[k], mut s.snap_i, k)
+        for j in 0..2u64 {
+            s.live[2 * k + j] = live[k].lane(j)
+            s.moving[2 * k + j] = moving[k].lane(j)
+        }
+    }
+}
+
+/// Primera pasada en bloques fijos de carriles, sin refresco: la mayoría de los puntos exteriores escapan en pocas
+/// iteraciones y aquí salen sin el coste de entrar y salir de `Lanes`. Los que siguen vivos tras `PREPASS_STEPS` pasos van
+/// a la cola y siguen en `Lanes`.
+pub struct Prepass {
+    priv cx: [f64; 8]
+    priv cy: [f64; 8]
+    priv tag: [u32; 8]
+    priv len: u64
+    priv threshold: f64
+}
+
+/// Pasos de la primera pasada.
+priv const PREPASS_STEPS: u64 = 8
+
+pub fn Prepass.new(threshold: u32) -> Prepass {
+    Prepass { cx: [0.0; 8], cy: [0.0; 8], tag: [0u32; 8], len: 0, threshold: threshold.to_f64() }
+}
+
+/// Añade un punto; al llenar el bloque, lo itera.
+@inline
+pub fn Prepass.push(mut p: Prepass, point: Point, mut survivors: Vec<Point>, g: Grid) {
+    let lane = p.len
+    p.tag[lane] = point.tag
+    p.cx[lane] = point.cx
+    p.cy[lane] = point.cy
+    p.len += 1
+    if p.len == LANES { p.flush(mut survivors, g) }
+}
+
+/// Itera el bloque pendiente, aunque no esté lleno.
+@overflow(wrap)
+pub fn Prepass.flush(mut p: Prepass, mut survivors: Vec<Point>, g: Grid) {
+    if p.len == 0 { return }
+    let threshold = std.simd.f64x2.splat(p.threshold)
+    let four = std.simd.f64x2.splat(4.0)
+    let one = std.simd.f64x2.splat(1.0)
+    let zero = std.simd.f64x2.splat(0.0)
+    let zr: [simd<f64, 2>; 4] = [zero, zero, zero, zero]
+    let zi: [simd<f64, 2>; 4] = [zero, zero, zero, zero]
+    let n: [simd<f64, 2>; 4] = [zero, zero, zero, zero]
+    let cx: [simd<f64, 2>; 4] = [pair(p.cx, 0), pair(p.cx, 1), pair(p.cx, 2), pair(p.cx, 3)]
+    let cy: [simd<f64, 2>; 4] = [pair(p.cy, 0), pair(p.cy, 1), pair(p.cy, 2), pair(p.cy, 3)]
+    for _ in 0..PREPASS_STEPS {
+        let any: u32 = 0
+        for k in 0..4u64 {
+            let r = zr[k]
+            let i = zi[k]
+            let r2 = r * r
+            let i2 = i * i
+            let go = ((i2 + r2) < four) & (n[k] < threshold)
+            zr[k] = std.simd.f64x2.select(go, (r2 - i2) + cx[k], r)
+            zi[k] = std.simd.f64x2.select(go, (r * i) * std.simd.f64x2.splat(2.0) + cy[k], i)
+            n[k] = n[k] + std.simd.f64x2.select(go, one, zero)
+            any |= go.bitmask()
+        }
+        // Lejos del conjunto, todo el bloque escapa en pocos pasos.
+        if any == 0 { break }
+    }
+    for lane in 0..p.len {
+        let k = lane / 2
+        let r = zr[k].lane(lane % 2)
+        let i = zi[k].lane(lane % 2)
+        let count = n[k].lane(lane % 2)
+        if count >= p.threshold {
+            g.store(p.tag[lane], .Black)
+        } else if i * i + r * r >= 4.0 {
+            g.store(p.tag[lane], .Escaped(count.to_u32()))
+        } else {
+            // Sigue en `Lanes` desde donde se quedó.
+            survivors.push(Point { tag: p.tag[lane], cx: p.cx[lane], cy: p.cy[lane], zr: r, zi: i, n: count })
+        }
+    }
+    p.len = 0
+}

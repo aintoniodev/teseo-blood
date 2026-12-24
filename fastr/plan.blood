@@ -1,0 +1,324 @@
+/// Reparto: expande la escena en pasos, calcula sus cajas y reparte las operaciones en bandas horizontales.
+namespace fastr
+
+/// Presupuesto de operaciones al expandir hijos y mosaicos.
+pub const OP_BUDGET: u64 = 50000000
+/// Celdas de mosaico admitidas en la página.
+pub const MAX_CELLS: u64 = 100000
+/// Tamaño de banda elegido midiendo los monstruos.
+pub const BAND_HEIGHT: u64 = 16
+/// Alto de banda con sombreados costosos: hay núcleos lentos y con bandas altas el último tarda demasiado en acabar la
+/// suya.
+priv const COSTLY_BAND_HEIGHT: u64 = 4
+
+pub const BUDGET_MESSAGE: str = "la escena expandida supera 50 millones de operaciones"
+pub const MOSAIC_MESSAGE: str = "mosaico con celdas menores que el píxel"
+
+/// Producto que se queda en el tope en vez de desbordar.
+pub fn product(a: u64, b: u64) -> u64 { a.saturating_mul(b) }
+
+/// El mosaico que pinta un relleno o un trazo.
+pub fn op_tiling(s: scene.Scene, op: scene.Op) -> Option<scene.TilingId> {
+    let paint = match op {
+        .Fill { paint, .. } => paint
+        .Stroke { paint, .. } => paint
+        _ => return .None
+    }
+    match s.paints[paint.index()] {
+        .Tiling(t) => .Some(t)
+        .Rgb(_) | .Mark => .None
+    }
+}
+
+/// Dependencias de una operación: hasta dos nodos que se dibujan dentro de ella.
+@derive(Copy) priv struct Deps { a: Option<scene.NodeId>, b: Option<scene.NodeId> }
+
+priv fn deps_of(s: scene.Scene, nest: nido.Model, op: scene.Op) -> Deps {
+    let inner: Option<scene.NodeId> = .None
+    if op is .Child { node, .. } {
+        inner = .Some(node)
+    } else if op_tiling(s, op) is .Some(t) {
+        if nest.root(t) is .None { inner = .Some(s.tilings[t.index()].cell) }
+    }
+    let mask: Option<scene.NodeId> = .None
+    let state = op_state(op)
+    if state.index() < s.states.len() {
+        if s.states[state.index()].soft_mask is .Some(m) { mask = .Some(m.node) }
+    }
+    Deps { a: inner, b: mask }
+}
+
+/// Peso de cada nodo al expandir hijos y mosaicos, sin expandirlos.
+pub fn node_weights(s: scene.Scene, nest: nido.Model) -> Vec<u64> fails { error.Error } {
+    let n = s.nodes.len()
+    let waiting: Vec<u64> = std.Vec.filled(n, 0u64)
+    // Los padres de cada nodo, seguidos: `parents[ends[i]..ends[i + 1]]`.
+    let ends: Vec<u64> = std.Vec.filled(n + 1, 0u64)
+    for i in 0..n {
+        for op in s.nodes[i].ops {
+            let d = deps_of(s, nest, op)
+            if d.a is .Some(x) {
+                waiting[i] += 1
+                ends[x.index() + 1] += 1
+            }
+            if d.b is .Some(x) {
+                waiting[i] += 1
+                ends[x.index() + 1] += 1
+            }
+        }
+    }
+    for i in 0..n { ends[i + 1] += ends[i] }
+    let place = ends.clone()
+    let parents: Vec<u64> = std.Vec.filled(ends[n], 0u64)
+    for i in 0..n {
+        for op in s.nodes[i].ops {
+            let d = deps_of(s, nest, op)
+            if d.a is .Some(x) {
+                parents[place[x.index()]] = i
+                place[x.index()] += 1
+            }
+            if d.b is .Some(x) {
+                parents[place[x.index()]] = i
+                place[x.index()] += 1
+            }
+        }
+    }
+    let queue: Vec<u64> = Vec.new()
+    for i in 0..n { if waiting[i] == 0 { queue.push(i) } }
+    let weight: Vec<u64> = std.Vec.filled(n, 0u64)
+    let cap = OP_BUDGET + 1
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        let w = std.num.min(weight[u].saturating_add(s.nodes[u].ops.len()), cap)
+        weight[u] = w
+        for k in ends[u]..ends[u + 1] {
+            let p = parents[k]
+            weight[p] = std.num.min(weight[p].saturating_add(w), cap)
+            waiting[p] -= 1
+            if waiting[p] == 0 { queue.push(p) }
+        }
+    }
+    if head != n { fail .Invalid("ciclo en el grafo de nodos") }
+    weight
+}
+
+/// Celdas de un eje, los dos extremos incluidos.
+@derive(Copy) pub struct CellSpan { pub low: i64, pub high: i64 }
+
+pub fn CellSpan.count(c: CellSpan) -> u64 { if c.low > c.high { 0 } else { (c.high - c.low + 1).to_u64() } }
+
+pub fn cells_over_interval(p_min: f64, p_max: f64, b0: f64, b1: f64, step: f64) -> CellSpan fails { error.Error } {
+    let max_index = 9007199254740992.0
+    let a = (p_min - b1) / step
+    let b = (p_max - b0) / step
+    if !a.is_finite() || !b.is_finite() { fail .Unsupported("índice de celda de patrón no finito") }
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    if lo.abs() > max_index || hi.abs() > max_index { fail .Unsupported("índice de celda de patrón mayor que 2^53") }
+    let eps = 1e-12 * (1.0 + geom.max(lo.abs(), hi.abs()))
+    let i_min = geom.max(lo - eps, -max_index).ceil()
+    let i_max = geom.min(hi + eps, max_index).floor()
+    if !i_min.is_finite() || !i_max.is_finite() || i_min > max_index || i_max < -max_index { fail .Unsupported("índice de celda de patrón fuera de rango") }
+    CellSpan { low: i_min.to_i64(), high: i_max.to_i64() }
+}
+
+priv fn tiling_cell_count(s: scene.Scene, node_to_device: geom.Matrix, id: scene.TilingId, box: raster.Region) -> u64 fails { error.Error } {
+    if box.is_empty() { return 0 }
+    let t = s.tilings[id.index()]
+    if t.to_node.invert() is .None { return 0 }
+    let .Some(inverse) = t.to_node.then(node_to_device).invert() else { return 0 }
+    let pat = geom.Rect.new(box.x0.to_f64(), box.y0.to_f64(), box.x1.to_f64(), box.y1.to_f64()).transform_bbox(inverse)
+    let xs = cells_over_interval(pat.x0(), pat.x1(), t.bbox.x0(), t.bbox.x1(), t.x_step)?
+    let ys = cells_over_interval(pat.y0(), pat.y1(), t.bbox.y0(), t.bbox.y1(), t.y_step)?
+    product(xs.count(), ys.count())
+}
+
+priv fn check_tilings(p: Plan, s: scene.Scene, tiling_steps: [u32], weights: [u64], drawn: u64) fails { error.Error } {
+    let cells: u64 = 0
+    let expanded = drawn
+    for step in tiling_steps {
+        let .Draw { op, ctx, .. } = p.steps[step.to_u64()] else { continue }
+        let .Some(id) = op_tiling(s, op) else { continue }
+        if !(p.nest.root(id) is .None) { continue }
+        let here = tiling_cell_count(s, p.contexts[ctx.to_u64()].node_to_device, id, p.boxes[step.to_u64()])?
+        cells = cells.saturating_add(here)
+        if cells > MAX_CELLS { fail .Unsupported(MOSAIC_MESSAGE.clone()) }
+        expanded = expanded.saturating_add(product(here, weights[s.tilings[id.index()].cell.index()]))
+        if expanded > OP_BUDGET { fail .Unsupported(BUDGET_MESSAGE.clone()) }
+    }
+}
+
+/// Cambia el alto de banda de un plan ya preparado y reparte los pasos de nuevo.
+pub fn Plan.relayout(p: Plan, a: mem.Arena, band_height: u64) -> Plan from { p } needs { mem.Mem } {
+    let count = count_bands(p.height, band_height)
+    let bands = layout_bands(a, p, count, band_height)
+    Plan { band_at: bands.at, band_steps: bands.steps, band_count: count, band_height, ..p }
+}
+
+priv fn count_bands(height: u32, band_height: u64) -> u64 { (height.to_u64() + band_height - 1) / band_height }
+
+/// Primera y última banda de una caja que no está vacía.
+@inline
+priv fn first_band(r: raster.Region, height: u64) -> u64 { imax(r.y0, 0).to_u64() / height }
+@inline
+priv fn last_band(r: raster.Region, height: u64, count: u64) -> u64 { std.num.min((imax(r.y1, 1).to_u64() - 1) / height, count - 1) }
+
+/// Los pasos de las bandas, seguidos, y dónde empieza cada una.
+@derive(Copy) priv struct Bands { at: [u64], steps: [u32] }
+
+/// Reparte los pasos: primero cuenta los de cada banda y luego los coloca, siempre por orden de paso.
+priv fn layout_bands(a: mem.Arena, p: Plan, count: u64, bh: u64) -> Bands from {} needs { mem.Mem } {
+    let words = count / 64 + 1
+    // Un bit por banda de cada grupo: las que tienen algo dibujado dentro.
+    let used: Vec<u64> = std.Vec.filled(p.groups.len() * words, 0u64)
+    if p.groups.len() != 0 {
+        let open: Vec<u32> = Vec.new()
+        for i in 0..p.steps.len() {
+            match p.steps[i] {
+                .Draw { .. } => {
+                    let r = p.boxes[i]
+                    if open.len() == 0 || r.is_empty() { continue }
+                    for band in first_band(r, bh)..last_band(r, bh, count) + 1 {
+                        for id in open.view_of() { used[id.to_u64() * words + band / 64] |= 1u64 << (band % 64) }
+                    }
+                }
+                .GroupStart(id) => open.push(id)
+                .GroupEnd(_) => { let _ = open.try_pop() }
+            }
+        }
+    }
+    let ends: Vec<u64> = std.Vec.filled(count + 1, 0u64)
+    for i in 0..p.steps.len() {
+        match p.steps[i] {
+            .Draw { .. } => {
+                let r = p.boxes[i]
+                if r.is_empty() { continue }
+                for band in first_band(r, bh)..last_band(r, bh, count) + 1 { ends[band + 1] += 1 }
+            }
+            .GroupStart(id) => for band in 0..count { ends[band + 1] += used[id.to_u64() * words + band / 64] >> (band % 64) & 1 }
+            .GroupEnd(id) => for band in 0..count { ends[band + 1] += used[id.to_u64() * words + band / 64] >> (band % 64) & 1 }
+        }
+    }
+    for band in 0..count { ends[band + 1] += ends[band] }
+    let band_at = a.keep(ends.clone())
+    let placed: Vec<u32> = std.Vec.filled(ends[count], 0u32)
+    for i in 0..p.steps.len() {
+        let group: u64 = 0
+        match p.steps[i] {
+            .Draw { .. } => {
+                let r = p.boxes[i]
+                if r.is_empty() { continue }
+                for band in first_band(r, bh)..last_band(r, bh, count) + 1 {
+                    placed[ends[band]] = i.to_u32()
+                    ends[band] += 1
+                }
+                continue
+            }
+            .GroupStart(id) => { group = id.to_u64() }
+            .GroupEnd(id) => { group = id.to_u64() }
+        }
+        for band in 0..count {
+            if used[group * words + band / 64] >> (band % 64) & 1 == 0 { continue }
+            placed[ends[band]] = i.to_u32()
+            ends[band] += 1
+        }
+    }
+    Bands { at: band_at, steps: a.keep(move placed) }
+}
+
+/// Con sombreados costosos hay núcleos lentos: bandas bajas reparten mejor. Pero la rejilla de los demás sombreados de
+/// tipo 1 se sondea por banda y su dibujo cambiaría con el alto: si hay alguno, las bandas se quedan.
+priv fn band_for(s: scene.Scene, batches: [ShadeFn], band_height: u64) -> u64 {
+    let costly = false
+    for i in 0..batches.len() {
+        if batches[i].costly {
+            costly = true
+        } else if s.shadings[i].kind is .FunctionBased { .. } {
+            return band_height
+        }
+    }
+    if costly { std.num.min(band_height, COSTLY_BAND_HEIGHT) } else { band_height }
+}
+
+/// Prepara el plan de la escena. Todo lo que devuelve vive en `a`.
+pub fn prepare(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View, wanted: u64) -> Plan from { s, t }
+    needs { Render } fails { error.Error }
+{
+    prepare_with(t, a, s, view, wanted, nido.Model.build(a, s))?
+}
+
+/// Como `prepare`, con los mosaicos anidados ya compilados.
+pub fn prepare_with(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View, wanted: u64, nest: nido.Model) -> Plan from { s, t }
+    needs { Render } fails { error.Error }
+{
+    validate_meshes(s)?
+    let weights = node_weights(s, nest)?
+    if weights[s.root.index()] > OP_BUDGET { fail .Unsupported(BUDGET_MESSAGE.clone()) }
+    if s.nodes[s.root.index()].group is .Some(g) {
+        if g.knockout { fail .Unsupported("grupo knockout") }
+    }
+    let want_areas = false
+    for run in s.runs {
+        let r = run.to_node.then(view.page_to_pixel)
+        let scale = geom.max(geom.max(geom.max(r.a.abs(), r.b.abs()), r.c.abs()), r.d.abs())
+        if scale > 0.0 && scale < TINY_GLYPH_MAX { want_areas = true }
+    }
+    let glyphs = GlyphTables.from_scene(a, s, t.builtin, want_areas)?
+    let functions: Vec<ShadeFn> = Vec.with_capacity(s.shadings.len())
+    for i in 0..s.shadings.len() { functions.push(ShadeFn.new(a, s.shadings[i])) }
+    let batches = a.keep(move functions)
+    // Las tablas de los sombreados de tipo 1, antes de repartir las bandas.
+    for i in 0..batches.len() {
+        if s.shadings[i].kind is .FunctionBased { .. } { batches[i].precompute(t, view.width.to_u64() * view.height.to_u64()) }
+    }
+    let band_height = band_for(s, batches, wanted)
+    let e = Expander.new()
+    e.expand_node(s, s.root, view.page_to_pixel, CLIP_NONE, false, 0, true, .None)?
+    let drawn = e.drawn
+    let Expander { steps, contexts, groups, links, tiling_steps, stroke_steps, .. } = move e
+    // En la arena: lo que sale de una función queda prestado de los locales que recibe.
+    let base = a.one(Plan {
+        steps: a.keep(move steps)
+        contexts: a.keep(move contexts)
+        groups: a.keep(move groups)
+        clip_links: a.keep(move links)
+        boxes: []
+        band_at: []
+        band_steps: []
+        band_count: count_bands(view.height, band_height)
+        band_height
+        small: false
+        width: view.width
+        height: view.height
+        glyphs
+        batches
+        meshes: MeshCache.new(a)
+        stroke_fast: []
+        nest
+    })
+    let boxed = a.one(Plan { boxes: compute_boxes(t.pool, a, base[0], s), ..base[0] })
+    check_tilings(boxed[0], s, tiling_steps.view_of(), weights.view_of(), drawn)?
+    let bands = a.one(layout_bands(a, boxed[0], boxed[0].band_count, band_height))
+    let strokes = a.keep(move stroke_steps)
+    finish(a, boxed[0], bands[0], s, strokes).get()[0]
+}
+
+priv fn finish(a: mem.Arena, p: Plan, bands: Bands, s: scene.Scene, stroke_steps: [u32]) -> mem.Held<Plan> needs { mem.Mem } {
+    a.hold(a.one(Plan { band_at: bands.at, band_steps: bands.steps, stroke_fast: prepare_stroke_fast(a, p, s, stroke_steps), ..p }))
+}
+
+/// Prepara los trazos que son rejillas de rectángulos alineados con los ejes.
+priv fn prepare_stroke_fast(a: mem.Arena, p: Plan, s: scene.Scene, stroke_steps: [u32]) -> [RectStroke] from {} needs { mem.Mem } {
+    let out: Vec<RectStroke> = Vec.new()
+    let at = Layout { count: p.band_count, height: p.band_height, view_width: p.width, view_height: p.height }
+    for step in stroke_steps {
+        let .Draw { op, ctx, clip } = p.steps[step.to_u64()] else { continue }
+        if clip != CLIP_NONE { continue }
+        let context = p.contexts[ctx.to_u64()]
+        if context.in_cell || context.bounds is .Some(_) { continue }
+        if build_rect_stroke(a, s, op, context.node_to_device, at) is .Some(fast) { out.push(RectStroke { step, ..fast }) }
+    }
+    a.keep(move out)
+}

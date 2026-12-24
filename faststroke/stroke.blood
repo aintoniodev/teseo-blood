@@ -1,0 +1,499 @@
+/// Trazo del camino rápido: contornos de ida y vuelta, uniones, extremos y guiones.
+///
+/// El contorno se construye en el espacio del trazado y después se transforma con `to_device`, de modo que las uniones
+/// y los extremos redondos se deforman igual que el resto de la figura.
+///
+/// Rust reserva vectores nuevos en cada llamada. Aquí los guarda un `Stroker` del llamador (uno por trabajador): los
+/// tramos de todos los subtrazados van seguidos en un solo vector y cada subtrazado dice cuáles son los suyos.
+namespace faststroke
+
+/// Tolerancia radial de los arcos redondos, en píxeles de dispositivo.
+const ARC_TOLERANCE: f64 = 0.004
+/// Error máximo de aplanado de una cúbica de trazo, en píxeles de dispositivo (`FLATTEN_TOLERANCE * 0.25`).
+const STROKE_TOLERANCE: f64 = 0.02
+/// Giro máximo absoluto entre tramos seguidos de una curva, en radianes.
+priv const MAX_CURVE_TURN: f64 = 0.02
+priv const MAX_CURVE_SEGMENTS: u64 = 1000000
+priv const TAU: f64 = 6.283185307179586
+
+/// Factor de opacidad con el que hay que pintar el contorno que devuelve `stroke`.
+@derive(Copy, Eq, Show) pub struct Tone { pub alpha: f32 }
+
+@derive(Copy) struct Piece {
+    a: geom.Point
+    b: geom.Point
+    /// Dirección de la cuerda; sirve para interpolar y para los tramos rectos.
+    dir: geom.Point
+    /// Tangente verdadera de la curva en `a`.
+    start_dir: geom.Point
+    /// Tangente verdadera de la curva en `b`.
+    end_dir: geom.Point
+    len: f64
+    /// La unión con el tramo siguiente pertenece a la misma curva aplanada.
+    curve_next: bool
+}
+
+/// Un subtrazado: sus tramos son `pieces[from..to]`.
+@derive(Copy) struct Subpath { start: geom.Point, from: u64, to: u64, closed: bool, drawn: bool }
+
+/// Un trozo de cúbica pendiente de partir.
+@derive(Copy) priv struct Curve { depth: u32, p0: geom.Point, p1: geom.Point, p2: geom.Point, p3: geom.Point }
+
+/// El aplanado de una cúbica: puntos, tangentes y longitudes, uno de cada por tramo.
+struct Flat {
+    points: Vec<geom.Point>
+    tangents: Vec<geom.Point>
+    lengths: Vec<f64>
+    priv stack: Vec<Curve>
+}
+
+fn Flat.new() -> Flat { Flat { points: Vec.new(), tangents: Vec.new(), lengths: Vec.new(), stack: Vec.new() } }
+
+fn Flat.clear(mut f: Flat) {
+    f.points.truncate(0)
+    f.tangents.truncate(0)
+    f.lengths.truncate(0)
+}
+
+/// Los subtrazados de un trazado.
+struct Build {
+    pieces: Vec<Piece>
+    subpaths: Vec<Subpath>
+    priv line_buf: Vec<geom.Point>
+    priv flat: Flat
+}
+
+fn Build.new() -> Build { Build { pieces: Vec.new(), subpaths: Vec.new(), line_buf: Vec.new(), flat: Flat.new() } }
+
+/// El subtrazado que se está leyendo: sus tramos empiezan en `from`.
+priv struct Active { open: bool, start: geom.Point, current: geom.Point, from: u64, line_mode: bool, drawn: bool }
+
+/// Lo que se necesita para trazar, con su memoria reutilizable: uno por trabajador.
+pub struct Stroker {
+    priv build: Build
+    /// Los subtrazados ya en el dispositivo, para los trazos de ancho cero.
+    priv device: Build
+    priv shapes: Shapes
+    priv dash: DashScratch
+    priv pattern: Pattern
+}
+
+pub fn Stroker.new() -> Stroker {
+    Stroker { build: Build.new(), device: Build.new(), shapes: Shapes.new(), dash: DashScratch.new(), pattern: Pattern.new() }
+}
+
+/// Traza `path` con `style` y añade a `out` (que antes se vacía) los tramos del contorno del trazo, ya transformados y
+/// recortados a la región. Devuelve el factor de opacidad con el que hay que pintarlo: 1, salvo en los guiones de
+/// periodo de 1/16 de píxel o menos, que se dibujan como un trazo continuo con la proporción de guion como tono.
+/// Se rellena con la regla nonzero.
+pub fn stroke(path: scene.PathRef, style: scene.StrokeStyle, to_device: geom.Matrix, clip: raster.Region, mut out: Vec<raster.Line>) -> Tone needs { libm.Libm } fails { error.Error } {
+    let s = Stroker.new()
+    s.stroke(path, style, to_device, clip, mut out)?
+}
+
+/// Como `stroke`, con la memoria de `s`.
+pub fn Stroker.stroke(mut s: Stroker, path: scene.PathRef, style: scene.StrokeStyle, to_device: geom.Matrix, clip: raster.Region, mut out: Vec<raster.Line>) -> Tone needs { libm.Libm } fails { error.Error } {
+    out.truncate(0)
+    let dashed = s.pattern.build(style)?
+    if clip.is_empty() { return Tone { alpha: 1.0f32 } }
+    let max_scale = matrix_max_scale(to_device)
+    if style.width == 0.0 {
+        return s.hairline(path, style, dashed, to_device, clip, mut out)?
+    }
+    let r = style.width * 0.5
+    let local_margin = r * geom.max(style.miter_limit.abs(), 2.0) + STROKE_TOLERANCE / geom.max(max_scale, std.f64.MIN_POSITIVE) + 1e-9
+    // Con guiones cuenta el largo exacto de cada curva: no se abrevia ninguna.
+    s.build.run(path, r, max_scale, to_device, clip, local_margin, !dashed)
+    let frame = Frame { style, to_device, clip, r, max_scale, dash_scale: max_scale }
+    let subpaths = s.build.subpaths.view_of()
+    let pieces = s.build.pieces.view_of()
+    draw_subpaths(frame, subpaths, pieces, dashed, s.pattern, mut s.shapes, mut s.dash, mut out)?
+}
+
+fn matrix_max_scale(m: geom.Matrix) -> f64 {
+    let col1 = m.a * m.a + m.b * m.b
+    let col2 = m.c * m.c + m.d * m.d
+    let cross = m.a * m.c + m.b * m.d
+    let tr = col1 + col2
+    let disc = ((col1 - col2) * (col1 - col2) + 4.0 * cross * cross).sqrt()
+    let value = ((tr + disc) * 0.5).sqrt()
+    if value.is_finite() && value > 0.0 { value } else { 1.0 }
+}
+
+/// Lleva un tramo al dispositivo conservando su longitud de espacio de usuario, que es la que mide los guiones.
+priv fn piece_to_device(piece: Piece, m: geom.Matrix) -> Option<Piece> needs { libm.Libm } {
+    let a = m.apply(piece.a)
+    let b = m.apply(piece.b)
+    if same(a, b) { return .None }
+    let .Some(dir) = unit_vector(m.apply_vector(piece.dir)) else { return .None }
+    let .Some(start_dir) = unit_vector(m.apply_vector(piece.start_dir)) else { return .None }
+    let .Some(end_dir) = unit_vector(m.apply_vector(piece.end_dir)) else { return .None }
+    .Some(Piece { a, b, dir, start_dir, end_dir, len: piece.len, curve_next: piece.curve_next })
+}
+
+/// Trazo de ancho cero: un píxel de dispositivo en cualquier dirección (ISO 32000-1, 8.4.3.2). El contorno se
+/// construye ya en el dispositivo, con radio medio píxel, y los guiones siguen medidos en el espacio de usuario.
+priv fn Stroker.hairline(mut s: Stroker, path: scene.PathRef, style: scene.StrokeStyle, dashed: bool, to_device: geom.Matrix, clip: raster.Region, mut out: Vec<raster.Line>) -> Tone needs { libm.Libm } fails { error.Error } {
+    let max_scale = matrix_max_scale(to_device)
+    if !max_scale.is_finite() || max_scale <= 0.0 { return Tone { alpha: 1.0f32 } }
+    let miter = if style.miter_limit.is_finite() {
+        let m = style.miter_limit.abs()
+        if m < 2.0 { 2.0 } else if m > 1e4 { 1e4 } else { m }
+    } else {
+        1e4
+    }
+    let pad = (0.5 * miter).ceil().to_i32().wrapping_add(2i32)
+    let wide = raster.Region {
+        x0: std.i32.saturating_sub(clip.x0, pad)
+        y0: std.i32.saturating_sub(clip.y0, pad)
+        x1: std.i32.saturating_add(clip.x1, pad)
+        y1: std.i32.saturating_add(clip.y1, pad)
+    }
+    let margin = STROKE_TOLERANCE / max_scale + 1e-9
+    let half = 0.5 / max_scale
+    s.build.run(path, half, max_scale, to_device, wide, margin, false)
+    s.device.subpaths.truncate(0)
+    s.device.pieces.truncate(0)
+    let subpaths = s.build.subpaths.view_of()
+    let pieces = s.build.pieces.view_of()
+    for sub in subpaths {
+        let from = s.device.pieces.len()
+        for i in sub.from..sub.to {
+            if piece_to_device(pieces[i], to_device) is .Some(p) { s.device.pieces.push(p) }
+        }
+        s.device.subpaths.push(Subpath { start: to_device.apply(sub.start), from, to: s.device.pieces.len(), closed: sub.closed, drawn: sub.drawn })
+    }
+    let frame = Frame { style, to_device: geom.Matrix.identity(), clip, r: 0.5, max_scale: 1.0, dash_scale: max_scale }
+    let device_subpaths = s.device.subpaths.view_of()
+    let device_pieces = s.device.pieces.view_of()
+    draw_subpaths(frame, device_subpaths, device_pieces, dashed, s.pattern, mut s.shapes, mut s.dash, mut out)?
+}
+
+/// `a == b` de dos puntos en Rust.
+@inline(always)
+fn same(a: geom.Point, b: geom.Point) -> bool { a.x == b.x && a.y == b.y }
+
+/// Dirección unitaria del vector `to - from`, o `.None` si es nulo o no finito.
+fn unit_from(from: geom.Point, to: geom.Point) -> Option<geom.Point> needs { libm.Libm } {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let len = libm.Libm.hypot(dx, dy)
+    if len > 0.0 && len.is_finite() { .Some(geom.Point { x: dx / len, y: dy / len }) } else { .None }
+}
+
+/// Dirección unitaria de un vector, o `.None` si es nulo o no finito.
+fn unit_vector(v: geom.Point) -> Option<geom.Point> needs { libm.Libm } { unit_from(geom.Point { x: 0.0, y: 0.0 }, v) }
+
+/// Tangente de una cúbica en `t = 0`, saltando puntos de control repetidos.
+fn cubic_start_dir(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point) -> Option<geom.Point> needs { libm.Libm } {
+    if unit_from(p0, c1) is .Some(d) { return .Some(d) }
+    if unit_from(p0, c2) is .Some(d) { return .Some(d) }
+    unit_from(p0, p3)
+}
+
+/// Tangente de una cúbica en `t = 1`, saltando puntos de control repetidos.
+fn cubic_end_dir(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point) -> Option<geom.Point> needs { libm.Libm } {
+    if unit_from(c2, p3) is .Some(d) { return .Some(d) }
+    if unit_from(c1, p3) is .Some(d) { return .Some(d) }
+    unit_from(p0, p3)
+}
+
+/// Longitud de arco aproximada de una cúbica pequeña por Gauss-Legendre de 3 puntos.
+fn cubic_leaf_length(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point) -> f64 needs { libm.Libm } {
+    let e0 = geom.Point { x: c1.x - p0.x, y: c1.y - p0.y }
+    let e1 = geom.Point { x: c2.x - c1.x, y: c2.y - c1.y }
+    let e2 = geom.Point { x: p3.x - c2.x, y: p3.y - c2.y }
+    let sqrt_3_5 = (3.0f64 / 5.0).sqrt()
+    let ts: [f64; 3] = [0.5 - 0.5 * sqrt_3_5, 0.5, 0.5 + 0.5 * sqrt_3_5]
+    let weights: [f64; 3] = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0]
+    let length: f64 = 0.0
+    for i in 0..3u64 {
+        let t = ts[i]
+        let u = 1.0 - t
+        let x = 3.0 * (u * u * e0.x + 2.0 * u * t * e1.x + t * t * e2.x)
+        let y = 3.0 * (u * u * e0.y + 2.0 * u * t * e1.y + t * t * e2.y)
+        length += weights[i] * libm.Libm.hypot(x, y)
+    }
+    length
+}
+
+@inline
+priv fn point_segment_distance_sq(p: geom.Point, a: geom.Point, b: geom.Point) -> f64 {
+    let ex = b.x - a.x
+    let ey = b.y - a.y
+    let len_sq = ex * ex + ey * ey
+    if len_sq == 0.0 {
+        let dx = p.x - a.x
+        let dy = p.y - a.y
+        return dx * dx + dy * dy
+    }
+    let raw = ((p.x - a.x) * ex + (p.y - a.y) * ey) / len_sq
+    let t = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    let qx = a.x + ex * t
+    let qy = a.y + ey * t
+    let dx = p.x - qx
+    let dy = p.y - qy
+    dx * dx + dy * dy
+}
+
+/// Apertura angular de las direcciones de los tres lados del polígono de control: el menor arco que las contiene a
+/// todas.
+priv fn direction_spread(e0: geom.Point, e1: geom.Point, e2: geom.Point) -> f64 needs { libm.Libm } {
+    let angles: [f64; 3] = [0.0; 3]
+    let count: u64 = 0
+    let edges: [geom.Point; 3] = [e0, e1, e2]
+    for i in 0..3u64 {
+        let e = edges[i]
+        if e.x != 0.0 || e.y != 0.0 {
+            angles[count] = libm.Libm.atan2(e.y, e.x)
+            count += 1
+        }
+    }
+    if count < 2 { return 0.0 }
+    for i in 1..count {
+        let v = angles[i]
+        let j = i
+        while j > 0 && angles[j - 1] > v {
+            angles[j] = angles[j - 1]
+            j -= 1
+        }
+        angles[j] = v
+    }
+    let max_gap = TAU - (angles[count - 1] - angles[0])
+    for i in 1..count { max_gap = geom.max(max_gap, angles[i] - angles[i - 1]) }
+    TAU - max_gap
+}
+
+@inline(always)
+priv fn midpoint(a: geom.Point, b: geom.Point) -> geom.Point { geom.Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 } }
+
+/// Aplana una cúbica de un trazo de forma adaptativa y con la tangente verdadera en los dos extremos.
+///
+/// El tramo se parte mientras sus puntos de control se alejen de la cuerda más que la tolerancia, o mientras la
+/// dirección de la tangente pueda girar más de lo que admite el grosor: en el borde desplazado el error angular se ve
+/// multiplicado por el radio.
+@overflow(wrap)
+fn stroke_cubic_points(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point, half_width: f64, max_scale: f64, mut f: Flat) needs { libm.Libm } {
+    f.clear()
+    let tol_path = STROKE_TOLERANCE / geom.max(max_scale, std.f64.MIN_POSITIVE)
+    let tol_sq = tol_path * tol_path
+    let radius = half_width * max_scale
+    let max_turn = if radius > 0.0 && radius.is_finite() { geom.min(2.0 * STROKE_TOLERANCE / radius, 0.5) } else { MAX_CURVE_TURN }
+    f.stack.truncate(0)
+    f.stack.push(Curve { depth: 0u32, p0, p1: c1, p2: c2, p3 })
+    let last = p0
+    let leaves: u64 = 0
+    while f.stack.len() != 0 {
+        let top = f.stack.len() - 1
+        let c = f.stack[top]
+        f.stack.truncate(top)
+        let a0 = c.p0
+        let a1 = c.p1
+        let a2 = c.p2
+        let a3 = c.p3
+        let flat = point_segment_distance_sq(a1, a0, a3) <= tol_sq && point_segment_distance_sq(a2, a0, a3) <= tol_sq
+        // La apertura (tres `atan2`) solo decide cuando el tramo ya es plano.
+        let small_turn = flat && direction_spread(geom.Point { x: a1.x - a0.x, y: a1.y - a0.y }, geom.Point { x: a2.x - a1.x, y: a2.y - a1.y }, geom.Point { x: a3.x - a2.x, y: a3.y - a2.y }) <= max_turn
+        let can_split = c.depth < 48 && leaves + top < MAX_CURVE_SEGMENTS
+        if small_turn || !can_split {
+            leaves += 1
+            if !same(a3, last) {
+                f.points.push(a3)
+                let chord = match unit_from(a0, a3) { .Some(d) => d, .None => geom.Point { x: 1.0, y: 0.0 } }
+                let tangent = match cubic_end_dir(a0, a1, a2, a3) { .Some(d) => d, .None => chord }
+                f.tangents.push(tangent)
+                f.lengths.push(cubic_leaf_length(a0, a1, a2, a3))
+                last = a3
+            }
+            continue
+        }
+        let p01 = midpoint(a0, a1)
+        let p12 = midpoint(a1, a2)
+        let p23 = midpoint(a2, a3)
+        let p012 = midpoint(p01, p12)
+        let p123 = midpoint(p12, p23)
+        let mid = midpoint(p012, p123)
+        let next = c.depth + 1
+        f.stack.push(Curve { depth: next, p0: mid, p1: p123, p2: p23, p3: a3 })
+        f.stack.push(Curve { depth: next, p0: a0, p1: p01, p2: p012, p3: mid })
+    }
+}
+
+/// El tramo recto de `a` a `b`, si tiene longitud.
+@inline
+priv fn new_piece(a: geom.Point, b: geom.Point, curve_next: bool) -> Option<Piece> needs { libm.Libm } {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = libm.Libm.hypot(dx, dy)
+    if len <= 0.0 || !len.is_finite() { return .None }
+    let dir = geom.Point { x: dx / len, y: dy / len }
+    .Some(Piece { a, b, dir, start_dir: dir, end_dir: dir, len, curve_next })
+}
+
+priv fn Build.materialize_lines(mut b: Build, mut act: Active) needs { libm.Libm } {
+    if !act.line_mode { return }
+    let n = b.line_buf.len()
+    for i in 1..n {
+        let p = b.line_buf[i - 1]
+        let q = b.line_buf[i]
+        if !same(p, q) {
+            if new_piece(p, q, false) is .Some(piece) { b.pieces.push(piece) }
+        }
+    }
+    b.line_buf.truncate(0)
+    act.line_mode = false
+}
+
+/// Cierra el subtrazado activo: se guarda si su caja ensanchada puede llegar a la región.
+priv fn Build.push_subpath(mut b: Build, mut act: Active, closed: bool, to_device: geom.Matrix, clip: raster.Region, margin: f64) needs { libm.Libm } {
+    act.open = false
+    let min_x = geom.min(act.start.x, act.current.x)
+    let max_x = geom.max(act.start.x, act.current.x)
+    let min_y = geom.min(act.start.y, act.current.y)
+    let max_y = geom.max(act.start.y, act.current.y)
+    if act.line_mode {
+        for i in 0..b.line_buf.len() {
+            let p = b.line_buf[i]
+            min_x = geom.min(min_x, p.x)
+            max_x = geom.max(max_x, p.x)
+            min_y = geom.min(min_y, p.y)
+            max_y = geom.max(max_y, p.y)
+        }
+    }
+    for i in act.from..b.pieces.len() {
+        let piece = b.pieces[i]
+        let ends: [geom.Point; 2] = [piece.a, piece.b]
+        for k in 0..2u64 {
+            min_x = geom.min(min_x, ends[k].x)
+            max_x = geom.max(max_x, ends[k].x)
+            min_y = geom.min(min_y, ends[k].y)
+            max_y = geom.max(max_y, ends[k].y)
+        }
+    }
+    let rect = geom.Rect.new(min_x - margin, min_y - margin, max_x + margin, max_y + margin)
+    let dev = rect.transform_bbox(to_device)
+    let finite = dev.x0().is_finite() && dev.y0().is_finite() && dev.x1().is_finite() && dev.y1().is_finite()
+    let intersects = !(dev.x1() < clip.x0.to_f64() || dev.x0() > clip.x1.to_f64() || dev.y1() < clip.y0.to_f64() || dev.y0() > clip.y1.to_f64())
+    if !finite || intersects {
+        b.materialize_lines(mut act)
+        b.subpaths.push(Subpath { start: act.start, from: act.from, to: b.pieces.len(), closed, drawn: act.drawn })
+    } else {
+        b.pieces.truncate(act.from)
+    }
+}
+
+priv fn Build.open(mut b: Build, mut act: Active, start: geom.Point) {
+    b.line_buf.truncate(0)
+    b.line_buf.push(start)
+    act.open = true
+    act.start = start
+    act.current = start
+    act.from = b.pieces.len()
+    act.line_mode = true
+    act.drawn = false
+}
+
+/// Reduce `path` a subtrazados de tramos rectos.
+fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64, to_device: geom.Matrix, clip: raster.Region, margin: f64, cull: bool) needs { libm.Libm } {
+    b.pieces.truncate(0)
+    b.subpaths.truncate(0)
+    b.line_buf.truncate(0)
+    let origin = geom.Point { x: 0.0, y: 0.0 }
+    let act = Active { open: false, start: origin, current: origin, from: 0, line_mode: false, drawn: false }
+    let has_pending = false
+    let pending = origin
+    let segments = path.segments()
+    while segments.next() is .Some(segment) {
+        match segment {
+            .Move(p) => {
+                if act.open { b.push_subpath(mut act, false, to_device, clip, margin) }
+                has_pending = false
+                b.open(mut act, p)
+            }
+            .Line(p) => {
+                if !act.open {
+                    let start = if has_pending { pending } else { p }
+                    has_pending = false
+                    b.open(mut act, start)
+                }
+                act.drawn = true
+                if !same(p, act.current) {
+                    if act.line_mode {
+                        b.line_buf.push(p)
+                        act.current = p
+                    } else if new_piece(act.current, p, false) is .Some(piece) {
+                        b.pieces.push(piece)
+                        act.current = p
+                    }
+                }
+            }
+            .Cubic(c1, c2, p) => {
+                if !act.open {
+                    let start = if has_pending { pending } else { p }
+                    has_pending = false
+                    b.open(mut act, start)
+                }
+                act.drawn = true
+                b.materialize_lines(mut act)
+                let from = act.current
+                cubic_points(from, c1, c2, p, cull, Rows { to_device, clip, margin }, half_width, max_scale, mut b.flat)
+                let first = b.pieces.len()
+                let has_previous = false
+                let previous = origin
+                if cubic_start_dir(from, c1, c2, p) is .Some(d) {
+                    has_previous = true
+                    previous = d
+                }
+                let last_point = from
+                for i in 0..b.flat.points.len() {
+                    let q = b.flat.points[i]
+                    let tangent = b.flat.tangents[i]
+                    let length = b.flat.lengths[i]
+                    last_point = q
+                    if !same(q, act.current) {
+                        if new_piece(act.current, q, true) is .Some(made) {
+                            let piece = made
+                            if has_previous { piece.start_dir = previous }
+                            piece.end_dir = tangent
+                            if length.is_finite() && length >= piece.len { piece.len = length }
+                            b.pieces.push(piece)
+                            act.current = q
+                        }
+                    }
+                    has_previous = true
+                    previous = tangent
+                }
+                act.current = last_point
+                let count = b.pieces.len()
+                if count > first {
+                    let tail = b.pieces[count - 1]
+                    tail.curve_next = false
+                    b.pieces[count - 1] = tail
+                }
+            }
+            .Close => {
+                if act.open {
+                    if act.line_mode {
+                        let n = b.line_buf.len()
+                        if n == 0 || !same(b.line_buf[n - 1], act.start) { b.line_buf.push(act.start) }
+                        act.current = act.start
+                        act.drawn = true
+                    } else {
+                        if !same(act.current, act.start) {
+                            if new_piece(act.current, act.start, false) is .Some(piece) {
+                                b.pieces.push(piece)
+                                act.current = act.start
+                            }
+                        }
+                        act.drawn = true
+                    }
+                    let start = act.start
+                    b.push_subpath(mut act, true, to_device, clip, margin)
+                    has_pending = true
+                    pending = start
+                }
+            }
+        }
+    }
+    if act.open { b.push_subpath(mut act, false, to_device, clip, margin) }
+}

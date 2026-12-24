@@ -1,0 +1,722 @@
+/// Pruebas portadas de `dots/tests.rs`, `dots/paint.rs`, `dots/parse.rs` y `dots/quick.rs`. Las que en Rust lanzan otro
+/// proceso por cada número de hilos abren aquí un pool de cada tamaño.
+namespace dots
+
+// ---- Utilidades ----
+
+priv fn put(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() { out.push(text.byte(i)) }
+}
+
+priv fn text_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    put(mut out, text)
+    out
+}
+
+priv fn repeat(mut out: Vec<u8>, text: str, times: u64) {
+    for _ in 0..times { put(mut out, text) }
+}
+
+priv fn put_int(mut out: Vec<u8>, v: u64) {
+    if v >= 10 { put_int(mut out, v / 10) }
+    out.push('0' + (v % 10).to_u8())
+}
+
+/// `v`, no negativo, con `places` decimales.
+priv fn fixed(mut out: Vec<u8>, v: f64, places: u64) {
+    let unit: u64 = 1
+    for _ in 0..places { unit *= 10 }
+    let scaled = (v * unit.to_f64()).round().to_u64()
+    put_int(mut out, scaled / unit)
+    out.push('.')
+    let rest = scaled % unit
+    let d = unit / 10
+    while d > 0 {
+        out.push('0' + (rest / d % 10).to_u8())
+        d /= 10
+    }
+}
+
+/// Flujo zlib sin comprimir, en bloques almacenados.
+priv fn zlib_stored(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 16)
+    out.push(0x78)
+    out.push(0x01)
+    let at: u64 = 0
+    loop {
+        let len = std.num.min(data.len() - at, 0xFFFF)
+        let last = at + len == data.len()
+        out.push(if last { 1u8 } else { 0u8 })
+        out.push((len & 0xFF).to_u8())
+        out.push((len >> 8).to_u8())
+        out.push(((0xFFFF - len) & 0xFF).to_u8())
+        out.push(((0xFFFF - len) >> 8).to_u8())
+        for i in 0..len { out.push(data[at + i]) }
+        at += len
+        if last { break }
+    }
+    let a: u32 = 1
+    let b: u32 = 0
+    for i in 0..data.len() {
+        a = (a + data[i].to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    let sum = (b << 16) | a
+    out.push((sum >> 24).to_u8())
+    out.push(((sum >> 16) & 0xFF).to_u8())
+    out.push(((sum >> 8) & 0xFF).to_u8())
+    out.push((sum & 0xFF).to_u8())
+    out
+}
+
+/// Imagen de 40×40 con un punto de usuario por píxel.
+priv fn view() -> surface.View {
+    surface.View { width: 40, height: 40, page_to_pixel: geom.Matrix.new(1.0, 0.0, 0.0, -1.0, 0.0, 40.0) }
+}
+
+/// Puntos en rejilla de medio punto, de `side` por lado.
+priv fn grid(mut out: Vec<u8>, x0: f64, y0: f64, side: u64) {
+    for j in 0..side {
+        for i in 0..side {
+            let x = x0 + i.to_f64() * 0.5
+            let y = y0 + j.to_f64() * 0.5
+            // Varias formas del mismo número y separadores distintos.
+            let sep = if (i + j) % 3 == 0 { "\n" } else { " " }
+            fixed(mut out, x, 1)
+            put(mut out, " +")
+            fixed(mut out, y, 1)
+            // `+{y}` en Rust escribe 0.5 como "+0.5" y 1.0 como "+1".
+            if out[out.len() - 1] == '0' && out[out.len() - 2] == '.' {
+                out.truncate(out.len() - 2)
+            }
+            put(mut out, " m")
+            put(mut out, sep)
+            fixed(mut out, x, 2)
+            put(mut out, " ")
+            fixed(mut out, y, 3)
+            put(mut out, " l")
+            put(mut out, sep)
+            put(mut out, "S\n")
+        }
+    }
+}
+
+/// Página con dos colores, recorte, trampa de extremo cuadrado y una cápsula.
+priv fn content() -> Vec<u8> {
+    let text = text_of("1 0 0 1 0 0 cm\nq 2 2 m 30 2 l 30 30 l 2 30 l h W n 1 0 0 RG 1 w 1 J\n")
+    grid(mut text, 0.0, 0.0, 40)
+    put(mut text, "Q\n/DeviceRGB CS 0 0 1 SC 1 w 1 J\n")
+    grid(mut text, 12.0, 12.0, 16)
+    put(mut text, "0 G 8 w 2 J 35 35 m 35 35 l S\n0 J 35 5 m 35 5 l S\n")
+    put(mut text, "0 1 0 RG 2 w 1 J 4 35 m 20 35 l S\n")
+    text
+}
+
+priv fn pixel(image: [u8], x: u64, y: u64) -> [u8; 3] {
+    let at = (y * 40 + x) * 3
+    [image[at], image[at + 1], image[at + 2]]
+}
+
+priv fn is(got: [u8; 3], r: u8, g: u8, b: u8) -> bool { got[0] == r && got[1] == g && got[2] == b }
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Lo dibujado o, si renuncia, nada (una imagen de 40×40 nunca está vacía).
+priv fn rgb_of(move drawn: Option<surface.Image>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if drawn is .Some(image) {
+        for i in 0..image.rgb.len() { out.push(image.rgb[i]) }
+    }
+    out
+}
+
+priv fn draw(pool: par.Pool, fl: inflate.Flate, a: mem.Arena, raw: [u8]) -> Vec<u8> needs { Render, std.Unsafe } {
+    let raws: Vec<[u8]> = Vec.new()
+    raws.push(raw.clone())
+    rgb_of(render(pool, fl, a, raws.view_of(), view()))
+}
+
+priv fn draw_two(pool: par.Pool, fl: inflate.Flate, a: mem.Arena, one: [u8], two: [u8]) -> Vec<u8> needs { Render, std.Unsafe } {
+    let raws: Vec<[u8]> = Vec.new()
+    raws.push(one.clone())
+    raws.push(two.clone())
+    rgb_of(render(pool, fl, a, raws.view_of(), view()))
+}
+
+/// Lo dibuja entregando los trozos de `size` bytes en el orden dado; vacío si renuncia.
+priv fn draw_chunked(pool: par.Pool, a: mem.Arena, text: [u8], size: u64, reverse: bool) -> Vec<u8> needs { Render, std.Unsafe } {
+    let canvas = Canvas.new(40, 40)
+    defer canvas.close()
+    let cell = open_ordered(canvas, view().page_to_pixel)
+    let run = Run { canvas, ordered: cell.view_of(), base: 0 }
+    let count = par.parts(text.len(), size)
+    for k in 0..count {
+        let i = if reverse { count - 1 - k } else { k }
+        run.chunk(i * size, text[i * size..std.num.min((i + 1) * size, text.len())])
+    }
+    let out: Vec<u8> = Vec.new()
+    if run.finish(pool, a) is .Some(rgb) {
+        for i in 0..rgb.len() { out.push(rgb[i]) }
+    }
+    close_ordered(move cell, canvas)
+    out
+}
+
+// ---- tests.rs ----
+
+test "dots paint in order, with clip, caps and capsules" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let pool = par.Pool.open()
+        defer pool.close()
+        let engine = inflate.Engine.open(pool)
+        defer engine.close()
+        let a = mem.Arena.open()
+        defer a.close()
+        let text = content()
+        let raw = zlib_stored(text.view_of())
+        let rgb = draw(pool, engine.flate(), a, raw.view_of())
+        assert rgb.len() == 40 * 40 * 3
+        assert is(pixel(rgb.view_of(), 8, 40 - 9), 255, 0, 0)
+        // Lo posterior tapa.
+        assert is(pixel(rgb.view_of(), 15, 40 - 15), 0, 0, 255)
+        // Recortado.
+        assert is(pixel(rgb.view_of(), 32, 40 - 10), 255, 255, 255)
+        // Extremo cuadrado y extremo plano sin largo.
+        assert is(pixel(rgb.view_of(), 35, 40 - 35), 255, 255, 255)
+        assert is(pixel(rgb.view_of(), 35, 40 - 5), 255, 255, 255)
+        // Cápsula.
+        assert is(pixel(rgb.view_of(), 10, 40 - 35), 0, 255, 0)
+    } }
+}
+
+test "chunk size and order do not change the image" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let pool = par.Pool.open()
+        defer pool.close()
+        let a = mem.Arena.open()
+        defer a.close()
+        let text = content()
+        let whole = draw_chunked(pool, a, text.view_of(), text.len(), false)
+        assert whole.len() == 40 * 40 * 3
+        let sizes: [u64; 4] = [7, 61, 1000, 4097]
+        for k in 0..4u64 {
+            for r in 0..2u64 {
+                let cut = draw_chunked(pool, a, text.view_of(), sizes[k], r == 1)
+                assert same(cut.view_of(), whole.view_of())
+            }
+        }
+    } }
+}
+
+test "split streams join with a blank" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let pool = par.Pool.open()
+        defer pool.close()
+        let engine = inflate.Engine.open(pool)
+        defer engine.close()
+        let a = mem.Arena.open()
+        defer a.close()
+        let text = content()
+        // El primer " m ", 400 bytes más allá, y de ahí el siguiente blanco.
+        let cut: u64 = 0
+        while !(text[cut] == ' ' && text[cut + 1] == 'm' && text[cut + 2] == ' ') { cut += 1 }
+        cut += 400
+        while text[cut] != ' ' { cut += 1 }
+        let whole = zlib_stored(text.view_of())
+        let first = zlib_stored(text.view_of()[0..cut])
+        let second = zlib_stored(text.view_of()[cut + 1..text.len()])
+        let one = draw(pool, engine.flate(), a, whole.view_of())
+        let two = draw_two(pool, engine.flate(), a, first.view_of(), second.view_of())
+        assert one.len() == 40 * 40 * 3 && same(one.view_of(), two.view_of())
+    } }
+}
+
+priv fn odd_case(k: u64) -> str {
+    match k {
+        0 => "[2 1] 0 d 1 1 m 9 9 l S"
+        1 => "/GS0 gs"
+        2 => "1 1 4 4 re f"
+        3 => "0 J 1 1 m 9 9 l S"
+        4 => "2 0 0 1 0 0 cm 1 1 m 1 1 l S"
+        5 => "1 J 0 w 1 1 m 1 1 l S"
+        6 => "1 J 0.15 w 1 1 m 9 9 l S"
+        7 => "1 J 1 1 m 5 5 l 9 1 l S"
+        8 => "0 0 m 9 0 l 5 9 l h W n"
+        _ => "Q"
+    }
+}
+
+test "anything it cannot draw falls back" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let pool = par.Pool.open()
+        defer pool.close()
+        let engine = inflate.Engine.open(pool)
+        defer engine.close()
+        let a = mem.Arena.open()
+        defer a.close()
+        // Sin la frase rara sí se dibuja.
+        let plain = text_of("1 J\n")
+        grid(mut plain, 1.0, 1.0, 20)
+        let raw = zlib_stored(plain.view_of())
+        assert draw(pool, engine.flate(), a, raw.view_of()).len() != 0
+        for k in 0..10u64 {
+            let text = text_of("1 J\n")
+            grid(mut text, 1.0, 1.0, 20)
+            put(mut text, "\n")
+            put(mut text, odd_case(k))
+            put(mut text, "\n")
+            let odd = zlib_stored(text.view_of())
+            assert draw(pool, engine.flate(), a, odd.view_of()).len() == 0
+        }
+    } }
+}
+
+test "a colour space starts black" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let pool = par.Pool.open()
+        defer pool.close()
+        let engine = inflate.Engine.open(pool)
+        defer engine.close()
+        let a = mem.Arena.open()
+        defer a.close()
+        for k in 0..3u64 {
+            let text = text_of(match k {
+                0 => "/DeviceGray CS 1 J 4 w\n"
+                1 => "/DeviceRGB CS 1 J 4 w\n"
+                _ => "/DeviceCMYK CS 1 J 4 w\n"
+            })
+            repeat(mut text, "10 10 m 10 10 l S\n", 220)
+            let raw = zlib_stored(text.view_of())
+            let rgb = draw(pool, engine.flate(), a, raw.view_of())
+            assert rgb.len() != 0 && is(pixel(rgb.view_of(), 10, 40 - 10), 0, 0, 0)
+        }
+    } }
+}
+
+test "a chunk that never arrives gives the page up" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let pool = par.Pool.open()
+        defer pool.close()
+        let a = mem.Arena.open()
+        defer a.close()
+        let text = content()
+        let canvas = Canvas.new(40, 40)
+        defer canvas.close()
+        let cell = open_ordered(canvas, view().page_to_pixel)
+        let run = Run { canvas, ordered: cell.view_of(), base: 0 }
+        run.chunk(100_000, text.view_of())
+        let lost = run.finish(pool, a) is .None
+        close_ordered(move cell, canvas)
+        assert lost
+    } }
+}
+
+/// Entrega con `ahead` de margen por delante del turno; vacío si renuncia.
+priv fn draw_read(pool: par.Pool, fl: inflate.Flate, a: mem.Arena, raw: [u8], ahead: u64) -> Vec<u8>
+    needs { Render, std.Unsafe }
+{
+    let raws: Vec<[u8]> = Vec.new()
+    raws.push(raw.clone())
+    let canvas = Canvas.new(40, 40)
+    defer canvas.close()
+    let cell = open_ordered(canvas, view().page_to_pixel)
+    let run = Run { canvas, ordered: cell.view_of(), base: 0 }
+    let out: Vec<u8> = Vec.new()
+    if read_all(run, fl, raws.view_of(), ahead) {
+        if run.finish(pool, a) is .Some(rgb) {
+            for i in 0..rgb.len() { out.push(rgb[i]) }
+        }
+    }
+    close_ordered(move cell, canvas)
+    out
+}
+
+/// Sin margen por delante del turno solo se entrega el trozo más viejo: con las entregas partidas en varios trozos y
+/// varios hilos, ninguno puede quedarse esperando a otro que no llega.
+test "with no room ahead the reading still ends" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let text = content()
+        let more: Vec<u8> = Vec.new()
+        grid(mut more, 0.0, 0.0, 40)
+        for _ in 0..300u64 { append(mut text, more.view_of()) }
+        let raw = zlib_stored(text.view_of())
+        let counts: [u64; 3] = [2, 4, 10]
+        for k in 0..3u64 {
+            let pool = par.Pool.with_threads(counts[k])
+            defer pool.close()
+            let engine = inflate.Engine.open(pool)
+            defer engine.close()
+            let a = mem.Arena.open()
+            defer a.close()
+            let tight = draw_read(pool, engine.flate(), a, raw.view_of(), 0)
+            let whole = draw(pool, engine.flate(), a, raw.view_of())
+            assert tight.len() != 0 && same(tight.view_of(), whole.view_of())
+        }
+    } }
+}
+
+/// Contenidos que antes se dibujaban o no según por dónde cayeran los cortes: muchos operadores por trozo, y tramos de
+/// más de un megabyte sin ningún `S`.
+priv fn dense_content(n: u64) -> Vec<u8> {
+    let text = text_of("1 J 4 w ")
+    repeat(mut text, "10 10 m 10 10 l S\n", 220)
+    match n {
+        0 => repeat(mut text, "0 0 0 RG 10 10 m 10 10 l S\n", 320_000)
+        1 => {
+            repeat(mut text, "q Q ", 1_500_000)
+            put(mut text, "20 20 m 20 20 l S\n")
+        }
+        2 => {
+            repeat(mut text, "1 0 0 RG q 5 w Q\n", 200_000)
+            put(mut text, "20 20 m 20 20 l S\n")
+        }
+        _ => {
+            put(mut text, "20")
+            repeat(mut text, " ", 3 << 20)
+            put(mut text, "20 m 20 20 l S\n")
+        }
+    }
+    text
+}
+
+test "dense content does not depend on the thread count" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let counts: [u64; 6] = [1, 2, 3, 4, 10, 24]
+        for n in 0..4u64 {
+            let text = dense_content(n)
+            let raw = zlib_stored(text.view_of())
+            for k in 0..6u64 {
+                let pool = par.Pool.with_threads(counts[k])
+                defer pool.close()
+                let engine = inflate.Engine.open(pool)
+                defer engine.close()
+                let a = mem.Arena.open()
+                defer a.close()
+                let rgb = draw(pool, engine.flate(), a, raw.view_of())
+                assert rgb.len() != 0 && is(pixel(rgb.view_of(), 10, 40 - 10), 0, 0, 0)
+                // En el primero no hay segundo punto; en el tercero el color es rojo.
+                let second = pixel(rgb.view_of(), 20, 40 - 20)
+                assert match n {
+                    0 => is(second, 255, 255, 255)
+                    2 => is(second, 255, 0, 0)
+                    _ => is(second, 0, 0, 0)
+                }
+                // Entero de una vez, o en trozos de un tamaño cualquiera.
+                let cut = draw_chunked(pool, a, text.view_of(), 300_007 + n, false)
+                assert same(cut.view_of(), rgb.view_of())
+            }
+        }
+    } }
+}
+
+test "dots finer than a sample still show" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let pool = par.Pool.open()
+        defer pool.close()
+        let engine = inflate.Engine.open(pool)
+        defer engine.close()
+        let a = mem.Arena.open()
+        defer a.close()
+        // Rejilla de puntos de 0,08 px: entre varios no cubren ningún centro de muestra en una fila, y uno suelto casi
+        // nunca.
+        let text = text_of("1 J 0.01 w\n")
+        repeat(mut text, "10 10 m 10 10 l S\n", 220)
+        put(mut text, "30.001 30.001 m 30.001 30.001 l S\n")
+        let raw = zlib_stored(text.view_of())
+        let rgb = draw(pool, engine.flate(), a, raw.view_of())
+        assert rgb.len() != 0
+        // Una muestra de 64.
+        assert is(pixel(rgb.view_of(), 10, 30), 251, 251, 251)
+        assert is(pixel(rgb.view_of(), 30, 9), 251, 251, 251)
+        assert is(pixel(rgb.view_of(), 20, 20), 255, 255, 255)
+    } }
+}
+
+test "a dense field of tiny dots is solid" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, Heap } {
+        let pool = par.Pool.open()
+        defer pool.close()
+        let engine = inflate.Engine.open(pool)
+        defer engine.close()
+        let a = mem.Arena.open()
+        defer a.close()
+        let text = text_of("1 J 0.15 w\n")
+        for j in 0..200u64 {
+            for i in 0..200u64 {
+                let x = 10.0 + i.to_f64() * 0.05
+                let y = 10.0 + j.to_f64() * 0.05
+                for end in 0..2u64 {
+                    fixed(mut text, x, 2)
+                    put(mut text, " ")
+                    fixed(mut text, y, 2)
+                    put(mut text, if end == 0 { " m " } else { " l S\n" })
+                }
+            }
+        }
+        let raw = zlib_stored(text.view_of())
+        let rgb = draw(pool, engine.flate(), a, raw.view_of())
+        assert rgb.len() != 0
+        assert is(pixel(rgb.view_of(), 15, 40 - 15), 0, 0, 0)
+        assert is(pixel(rgb.view_of(), 25, 40 - 15), 255, 255, 255)
+    } }
+}
+
+// ---- paint.rs ----
+
+priv fn covered(layer: Layer, canvas: Canvas, i: u64, j: u64) -> bool needs { std.Unsafe } {
+    (layer.coverage(canvas, i / 8, j / 8) >> ((j % 8) * 8 + i % 8)) & 1 == 1
+}
+
+/// Las teselas gastadas no pueden depender de qué se pintó antes.
+test "tiles spent do not depend on the painting order" {
+    provide { std.Unsafe } { provide { Heap } {
+        // Uno macizo y uno que cae entre cuatro centros sin cubrir ninguno.
+        for first in 0..2u64 {
+            let canvas = Canvas.new(8, 8)
+            defer canvas.close()
+            let layer = canvas.layer([0.0f32; 3])
+            defer layer.close(canvas)
+            for k in 0..2u64 {
+                disc(canvas, layer, canvas.bounds(), 16.0, 16.0, if k == first { 12.0 } else { 0.6 })
+            }
+            assert canvas.used() == 1
+        }
+    } }
+}
+
+test "disc and capsule cover exactly the samples inside" {
+    provide { std.Unsafe } { provide { libm.Libm, Heap } {
+        let canvas = Canvas.new(16, 16)
+        defer canvas.close()
+        let clip = SampleRect { x0: 3, y0: 0, x1: 100, y1: 128 }
+        let layer = canvas.layer([0.0f32; 3])
+        defer layer.close(canvas)
+        disc(canvas, layer, clip, 40.3, 50.7, 13.1)
+        for j in 0..128u64 {
+            for i in 0..128u64 {
+                let x = i.to_f64() + 0.5
+                let y = j.to_f64() + 0.5
+                let want = (x - 40.3) * (x - 40.3) + (y - 50.7) * (y - 50.7) <= 13.1 * 13.1 && x >= 3.0 && x < 100.0
+                assert covered(layer, canvas, i, j) == want
+            }
+        }
+        let ends: [[f64; 4]; 3] = [[10.2, 20.1, 90.7, 77.3], [60.0, 9.0, 60.0, 80.0], [5.0, 40.2, 120.0, 40.2]]
+        for k in 0..3u64 {
+            let e = ends[k]
+            let one = canvas.layer([0.0f32; 3])
+            defer one.close(canvas)
+            capsule(canvas, one, clip, [e[0], e[1]], [e[2], e[3]], 6.3)
+            let dx = e[2] - e[0]
+            let dy = e[3] - e[1]
+            for j in 0..128u64 {
+                for i in 0..128u64 {
+                    let x = i.to_f64() + 0.5
+                    let y = j.to_f64() + 0.5
+                    let t = geom.min(geom.max(((x - e[0]) * dx + (y - e[1]) * dy) / (dx * dx + dy * dy), 0.0), 1.0)
+                    let want = libm.Libm.hypot(x - e[0] - t * dx, y - e[1] - t * dy) <= 6.3 && x >= 3.0 && x < 100.0
+                    assert covered(one, canvas, i, j) == want
+                }
+            }
+        }
+    } }
+}
+
+test "a box is held only when every sample is there" {
+    provide { std.Unsafe } { provide { Heap } {
+        let area = SampleRect { x0: 10, y0: 17, x1: 14, y1: 23 }
+        for missing in 0..25u64 {
+            let canvas = Canvas.new(16, 16)
+            defer canvas.close()
+            let layer = canvas.layer([0.0f32; 3])
+            defer layer.close(canvas)
+            for k in 0..24u64 {
+                if k == missing { continue }
+                let i = area.x0 + (k % 4).to_i64()
+                let j = area.y0 + (k / 4).to_i64()
+                let bit = 1u64 << (j % SAMPLES * SAMPLES + i % SAMPLES).to_u64()
+                layer.or(canvas, (i / SAMPLES).to_u64(), (j / SAMPLES).to_u64(), bit)
+            }
+            assert layer.holds(canvas, area) == (missing == 24)
+        }
+    } }
+}
+
+priv fn fmod(a: f64, b: f64) -> f64 { a - (a / b).floor() * b }
+
+test "piled discs cover the same as their union" {
+    provide { std.Unsafe } { provide { Heap } {
+        let canvas = Canvas.new(16, 16)
+        defer canvas.close()
+        let layer = canvas.layer([0.0f32; 3])
+        defer layer.close(canvas)
+        // Paso menor que el radio: casi todos caen sobre muestras ya puestas.
+        let discs: Vec<[f64; 3]> = Vec.new()
+        for k in 0..900u64 {
+            let k = k.to_f64()
+            discs.push([30.0 + fmod(k * 7.31, 41.7), 30.0 + fmod(k * 3.77, 37.9), 1.5 + fmod(k * 0.37, 4.0)])
+        }
+        for n in 0..discs.len() {
+            disc(canvas, layer, canvas.bounds(), discs[n][0], discs[n][1], discs[n][2])
+        }
+        for j in 0..128u64 {
+            for i in 0..128u64 {
+                let x = i.to_f64() + 0.5
+                let y = j.to_f64() + 0.5
+                let want = false
+                for n in 0..discs.len() {
+                    let d = discs[n]
+                    if (x - d[0]) * (x - d[0]) + (y - d[1]) * (y - d[1]) <= d[2] * d[2] { want = true }
+                }
+                assert covered(layer, canvas, i, j) == want
+            }
+        }
+    } }
+}
+
+// ---- parse.rs ----
+
+priv fn is_segment(s: [f64; 4], x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    s[0] == x0 && s[1] == y0 && s[2] == x1 && s[3] == y1
+}
+
+test "segments read every spelling of a number" {
+    let text = text_of("1 2 m 1 2 l S\n+1. -2.50 m\n.5 7.0 l\nS 3 4 m 5 6 l S")
+    let .Some(parsed) = parse(text.view_of()) else { assert false; return }
+    assert parsed.segments.len() == 3
+    assert is_segment(parsed.segments[0], 1.0, 2.0, 1.0, 2.0)
+    assert is_segment(parsed.segments[1], 1.0, -2.5, 0.5, 7.0)
+    assert is_segment(parsed.segments[2], 3.0, 4.0, 5.0, 6.0)
+    assert parsed.items.len() == 1
+    assert match parsed.items[0] {
+        .Segments(first, end) => first == 0 && end == 3
+        _ => false
+    }
+}
+
+test "reading by parts loses nothing" {
+    let text: Vec<u8> = Vec.new()
+    repeat(mut text, "q Q 1 2 m 1 2 l S 3 w ", 50)
+    let .Some(whole) = parse(text.view_of()) else { assert false; return }
+    let limits: [u64; 4] = [1, 2, 7, 1000]
+    for k in 0..4u64 {
+        let max = limits[k]
+        let at: u64 = 0
+        let segments: u64 = 0
+        let items: u64 = 0
+        while at < text.len() {
+            let .Some((part, used)) = parse_up_to(text.view_of()[at..text.len()], max) else { assert false; return }
+            // Los trazos sueltos cierran cada parte con un elemento más.
+            assert part.items.len() <= max + 1 && used > 0
+            at += used
+            segments += part.segments.len()
+            items += part.items.len()
+        }
+        assert segments == whole.segments.len()
+        assert items >= whole.items.len()
+    }
+    let long = text_of("/")
+    repeat(mut long, "a", MAX_NAME + 1)
+    put(mut long, " CS")
+    assert parse(long.view_of()) is .None
+}
+
+priv fn rejected(text: str) -> bool { parse(text_of(text).view_of()) is .None }
+
+test "anything else is rejected" {
+    assert rejected("1 0 0 rg 0 0 1 1 re f")
+    assert rejected("(a) Tj")
+    assert rejected("% c\n1 2 m 1 2 l S")
+    assert rejected("[3 1] 0 d")
+    assert rejected("/GS0 gs")
+    assert rejected("1e3 2 m 1 2 l S 4")
+}
+
+test "split points skip names and colour operators" {
+    let text = text_of("2 l S 1 CS /S x S 3")
+    let .Some((first, last)) = split_points(text.view_of()) else { assert false; return }
+    assert first == 5 && last == 17
+    assert split_points(text_of("1 CS /S ").view_of()) is .None
+}
+
+// ---- quick.rs ----
+
+priv fn spelling(k: u64) -> str {
+    match k {
+        0 => "0"
+        1 => "7"
+        2 => "-7"
+        3 => "+7"
+        4 => "5."
+        5 => "5.0"
+        6 => "5.5"
+        7 => "5.000"
+        8 => "5.05"
+        9 => ".5"
+        10 => "-.5"
+        11 => "0."
+        12 => "-0"
+        13 => "102096"
+        14 => "102096."
+        15 => "102096.0"
+        16 => "1234567"
+        17 => "12345678"
+        18 => "1234567.1234567"
+        19 => "1.12345678"
+        20 => "55"
+        21 => "50"
+        22 => "."
+        23 => "-"
+        24 => "1e3"
+        _ => "1..2"
+    }
+}
+
+priv fn separator(k: u64) -> str {
+    match k {
+        0 => " "
+        1 => "\n"
+        _ => "  "
+    }
+}
+
+/// Cuando la vía corta lee una frase, da lo mismo que el lector general.
+test "the short way agrees with the general reader" {
+    let read: u64 = 0
+    for i in 0..26u64 {
+        for j in 0..26u64 {
+            for s in 0..3u64 {
+                let text = text_of(spelling(i))
+                put(mut text, " ")
+                put(mut text, spelling(j))
+                put(mut text, " m")
+                put(mut text, separator(s))
+                put(mut text, spelling(j))
+                put(mut text, " ")
+                put(mut text, spelling(i))
+                put(mut text, " l\nS\n")
+                repeat(mut text, " ", 20)
+                let general = segment(text.view_of(), 0)
+                let .Some((points, end)) = quick_segment(text.view_of(), 0) else { continue }
+                let .Some((want, want_end)) = general else { assert false; return }
+                for k in 0..4u64 { assert points[k].to_bits() == want[k].to_bits() }
+                assert end == want_end || end == want_end + 1
+                read += 1
+            }
+        }
+    }
+    assert read > 500
+    // El segundo par no se toma por el primero si solo empieza igual.
+    let one = text_of("5 6 m 55 6.5 l S          ")
+    let .Some((a, _)) = quick_segment(one.view_of(), 0) else { assert false; return }
+    assert is_segment(a, 5.0, 6.0, 55.0, 6.5)
+    let two = text_of("5. 6.0 m 5.5 60 l S       ")
+    let .Some((b, _)) = quick_segment(two.view_of(), 0) else { assert false; return }
+    assert is_segment(b, 5.0, 6.0, 5.5, 60.0)
+}

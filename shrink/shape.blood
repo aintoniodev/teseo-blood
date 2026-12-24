@@ -1,0 +1,321 @@
+/// Figuras en píxeles y sus intervalos en cada subfila (`src/render/fast/shrink/shape.rs`).
+namespace shrink
+
+/// Subfilas de muestreo por píxel; a lo ancho la cobertura es exacta.
+pub const SUBROWS: u64 = 4
+/// Distancia máxima, en píxeles, entre un trazado y el círculo que lo sustituye.
+priv const CIRCLE_TOLERANCE: f64 = 0.02
+/// Muestras por cada curva al comprobar si es un círculo.
+priv const ARC_SAMPLES: u64 = 8
+/// Curvas como mucho de un trazado candidato a círculo.
+priv const MAX_ARCS: u64 = 16
+
+/// Un intervalo horizontal.
+@derive(Copy) pub struct Span { pub a: f32, pub b: f32 }
+
+@derive(Copy) pub enum Shape {
+    Empty
+    /// Rectángulo alineado con los ejes.
+    Rect { x0: f32, y0: f32, x1: f32, y1: f32 }
+    Circle { cx: f64, cy: f64, r: f64 }
+    Polygon(Polygon)
+    /// Trazado cuyos lados no caben en el programa: se aplana en cada banda.
+    Path { path: scene.PathId, to_device: geom.Matrix, rule: scene.FillRule }
+}
+
+/// Donde se preparan las figuras: la página y los lados de los polígonos. Lo demás son memorias de trabajo.
+pub struct Outlines {
+    pub page: raster.Region
+    pub lines: Vec<raster.Line>
+    pub edges: Vec<Edge>
+    pub straight: scene.PathBuilder
+    pub samples: Vec<geom.Point>
+}
+
+priv fn side(v: u32) -> i32 { if v > std.i32.MAX.to_u32() { std.i32.MAX } else { v.to_i32() } }
+
+pub fn Outlines.new(width: u32, height: u32) -> Outlines {
+    Outlines {
+        page: raster.Region { x0: 0, y0: 0, x1: side(width), y1: side(height) }
+        lines: [], edges: [], straight: scene.PathBuilder.new(), samples: []
+    }
+}
+
+/// La figura de un trazado. `used` cuenta los lados de toda la página, entre quienes la preparan.
+pub fn shape_of(data: scene.PathRef, path: scene.PathId, to_device: geom.Matrix, rule: scene.FillRule, mut outlines: Outlines, used: [std.sync.Atomic<u64>]) -> Shape
+    needs { libm.Libm }
+{
+    if to_device.invert() is .None { return .Empty }
+    if circle_of(data, to_device, mut outlines.samples) is .Some(shape) { return shape }
+    if rect_of(data, to_device) is .Some(shape) { return shape }
+    if build(data, to_device, rule, mut outlines, used) is .Some(polygon) { return .Polygon(polygon) }
+    .Path { path, to_device, rule }
+}
+
+/// Como `shape_of`, con el trazado de `paths`; vacía si no está.
+pub fn shape_in(paths: scene.PathStore, path: scene.PathId, to_device: geom.Matrix, rule: scene.FillRule, mut outlines: Outlines, used: [std.sync.Atomic<u64>]) -> Shape
+    needs { libm.Libm }
+{
+    let .Some(data) = paths.get(path) else { return .Empty }
+    shape_of(data, path, to_device, rule, mut outlines, used)
+}
+
+@inline priv fn same_point(a: geom.Point, b: geom.Point) -> bool { a.x == b.x && a.y == b.y }
+
+/// Un solo subtrazado de cuatro lados que alternan horizontal y vertical.
+priv fn rect_of(data: scene.PathRef, m: geom.Matrix) -> Option<Shape> {
+    let zero = geom.Point.new(0.0, 0.0)
+    let points: [geom.Point; 5] = [zero; 5]
+    let count: u64 = 0
+    let index: u64 = 0
+    let segments = data.segments()
+    while segments.next() is .Some(segment) {
+        match segment {
+            .Move(p) => {
+                if index != 0 { return .None }
+                points[count] = m.apply(p)
+                count += 1
+            }
+            .Line(p) => {
+                if count >= 5 { return .None }
+                points[count] = m.apply(p)
+                count += 1
+            }
+            .Close => {}
+            _ => return .None
+        }
+        index += 1
+    }
+    if count == 5 && same_point(points[4], points[0]) { count = 4 }
+    if count != 4 { return .None }
+    let first = true
+    let second = true
+    for i in 0..4u64 {
+        let p = points[i]
+        let q = points[(i + 1) % 4]
+        let horizontal = p.y == q.y
+        let vertical = p.x == q.x
+        if i % 2 == 0 {
+            first = first && horizontal
+            second = second && vertical
+        } else {
+            first = first && vertical
+            second = second && horizontal
+        }
+    }
+    if !first && !second { return .None }
+    let a = points[0]
+    let b = points[2]
+    .Some(.Rect {
+        x0: geom.min(a.x, b.x).to_f32()
+        y0: geom.min(a.y, b.y).to_f32()
+        x1: geom.max(a.x, b.x).to_f32()
+        y1: geom.max(a.y, b.y).to_f32()
+    })
+}
+
+/// Muestras de un único subtrazado cerrado hecho solo de curvas; falso si no lo es.
+priv fn arc_samples(data: scene.PathRef, m: geom.Matrix, mut out: Vec<geom.Point>) -> bool {
+    out.truncate(0)
+    let current = geom.Point.new(0.0, 0.0)
+    let has_current = false
+    let arcs: u64 = 0
+    let segments = data.segments()
+    while segments.next() is .Some(segment) {
+        match segment {
+            .Move(p) => {
+                if has_current { return false }
+                current = m.apply(p)
+                has_current = true
+            }
+            .Cubic(a, b, c) => {
+                if arcs >= MAX_ARCS || !has_current { return false }
+                let p0 = current
+                let c1 = m.apply(a)
+                let c2 = m.apply(b)
+                let p = m.apply(c)
+                for k in 0..ARC_SAMPLES {
+                    let t = k.to_f64() / ARC_SAMPLES.to_f64()
+                    let u = 1.0 - t
+                    out.push(p0.mul(u * u * u).add(c1.mul(3.0 * u * u * t)).add(c2.mul(3.0 * u * t * t)).add(p.mul(t * t * t)))
+                }
+                current = p
+                arcs += 1
+            }
+            .Close => {}
+            _ => return false
+        }
+    }
+    if !has_current || out.len() == 0 { return false }
+    let gap = current.sub(out[0])
+    gap.x.abs() <= CIRCLE_TOLERANCE && gap.y.abs() <= CIRCLE_TOLERANCE
+}
+
+/// Centro de la circunferencia que pasa por tres puntos.
+priv fn circumcenter(a: geom.Point, second: geom.Point, third: geom.Point) -> Option<geom.Point> {
+    let b = second.sub(a)
+    let c = third.sub(a)
+    let d = 2.0 * (b.x * c.y - b.y * c.x)
+    let bb = b.x * b.x + b.y * b.y
+    let cc = c.x * c.x + c.y * c.y
+    let center = geom.Point.new((c.y * bb - b.y * cc) / d, (b.x * cc - c.x * bb) / d)
+    if center.x.is_finite() && center.y.is_finite() { .Some(a.add(center)) } else { .None }
+}
+
+/// El trazado, si no se aparta de un círculo y le da una sola vuelta.
+priv fn circle_of(data: scene.PathRef, m: geom.Matrix, mut samples: Vec<geom.Point>) -> Option<Shape> needs { libm.Libm } {
+    if !arc_samples(data, m, mut samples) { return .None }
+    let n = samples.len()
+    let .Some(center) = circumcenter(samples[0], samples[n / 3], samples[2 * n / 3]) else { return .None }
+    let first = samples[0].sub(center)
+    let r = libm.Libm.hypot(first.x, first.y)
+    if !r.is_finite() || r <= 0.0 || r > 1000000.0 { return .None }
+    let r2 = r * r
+    let turn = 0.0
+    for i in 0..n {
+        let a = samples[i].sub(center)
+        let b = samples[(i + 1) % n].sub(center)
+        if ((a.x * a.x + a.y * a.y).sqrt() - r).abs() > CIRCLE_TOLERANCE { return .None }
+        // Seno del paso: basta para contar vueltas si los pasos son cortos. Un paso largo dejaría curva sin comprobar
+        // entre dos muestras.
+        let step = (a.x * b.y - a.y * b.x) / r2
+        if step.abs() > 0.3 || a.x * b.x + a.y * b.y <= 0.0 { return .None }
+        turn += step
+    }
+    if (turn.abs() - std.f64.PI * 2.0).abs() < 0.1 { .Some(.Circle { cx: center.x, cy: center.y, r }) } else { .None }
+}
+
+/// Intervalos de una figura en las subfilas de una banda, los de todas seguidos. Con una lista por subfila, vaciarlas
+/// costaba tanto como rellenarlas.
+pub struct Spans {
+    priv pieces: Vec<Span>
+    /// Dónde acaban los de cada subfila.
+    priv ends: Vec<u32>
+    priv crossings: Vec<Vec<u64>>
+    priv lines: Vec<raster.Line>
+}
+
+pub fn Spans.new() -> Spans { Spans { pieces: [], ends: [], crossings: [], lines: [] } }
+
+/// Subfilas calculadas.
+@inline
+pub fn Spans.len(s: Spans) -> u64 { s.ends.len() }
+
+/// Los intervalos de una subfila.
+@inline
+pub fn Spans.row(s: Spans, i: u64) -> [Span] {
+    let from = if i == 0 { 0 } else { s.ends[i - 1].to_u64() }
+    s.pieces.view_of()[from..s.ends[i].to_u64()]
+}
+
+@inline priv fn Spans.end_row(mut s: Spans) { s.ends.push(s.pieces.len().to_u32()) }
+
+/// Altura en píxeles del centro de una subfila.
+@inline
+pub fn sample_y(top: u64, row: u64) -> f64 { top.to_f64() + (row.to_f64() + 0.5) / SUBROWS.to_f64() }
+
+priv fn Spans.start(mut s: Spans, count: u64) {
+    s.crossings.truncate(count)
+    while s.crossings.len() < count { s.crossings.push([]) }
+    for row in mut s.crossings { row.truncate(0) }
+}
+
+/// Apunta los cortes de un lado que baja de `(x0, y0)` hasta `y1` con las subfilas de la banda.
+priv fn Spans.cross(mut s: Spans, count: u64, x0: f32, y0: f32, y1: f32, slope: f32, dir: i32) {
+    let scale: f32 = 4.0
+    let first = (y0 * scale - 0.5).ceil().to_u64()
+    let last = std.num.min((y1 * scale - 0.5).ceil().to_u64(), count)
+    let i = first
+    while i < last {
+        let y = (i.to_f32() + 0.5) / scale
+        s.crossings[i].push(crossing(x0 + (y - y0) * slope, dir))
+        i += 1
+    }
+}
+
+/// Aplica la regla de relleno. Un tramo que sigue abierto al final llega hasta el borde: los lados de más a la derecha
+/// no se guardan.
+priv fn Spans.close(mut s: Spans, width: f32, rule: scene.FillRule) {
+    for i in 0..s.crossings.len() {
+        let n = s.crossings[i].len()
+        sort_crossings(mut s.crossings[i].slice_mut(0, n))
+        let winding: i32 = 0
+        let start: f32 = 0.0
+        for j in 0..n {
+            let word = s.crossings[i][j]
+            let x = key_value(word)
+            let before = inside(winding, rule)
+            winding += crossing_dir(word)
+            let after = inside(winding, rule)
+            if !before && after { start = x }
+            else if before && !after && x > start { s.pieces.push(Span { a: start, b: x }) }
+        }
+        if inside(winding, rule) && width > start { s.pieces.push(Span { a: start, b: width }) }
+        s.end_row()
+    }
+}
+
+/// Calcula los intervalos de `shape` dentro de `[0, width]`.
+pub fn Spans.compute(mut s: Spans, paths: scene.PathStore, edges: [Edge], shape: Shape, area: raster.Region) needs { libm.Libm } {
+    let top = area.y0.to_u64()
+    let count = area.height().to_u64() * SUBROWS
+    let width = area.x1.to_f32()
+    s.pieces.truncate(0)
+    s.ends.truncate(0)
+    match shape {
+        .Empty => {}
+        .Rect { x0, y0, x1, y1 } => {
+            let a = max32(x0, 0.0)
+            let b = min32(x1, width)
+            for i in 0..count {
+                let y = sample_y(top, i).to_f32()
+                if y >= y0 && y < y1 && a < b { s.pieces.push(Span { a, b }) }
+                s.end_row()
+            }
+        }
+        .Circle { cx, cy, r } => {
+            for i in 0..count {
+                let dy = sample_y(top, i) - cy
+                let half = (r * r - dy * dy).sqrt()
+                let a = max32((cx - half).to_f32(), 0.0)
+                let b = min32((cx + half).to_f32(), width)
+                if half > 0.0 && a < b { s.pieces.push(Span { a, b }) }
+                s.end_row()
+            }
+        }
+        .Polygon(polygon) => {
+            s.start(count)
+            let first = polygon.start.to_u64()
+            for edge in edges[first..first + polygon.len.to_u64()] {
+                let y0 = edge.y0 - top.to_f32()
+                let y1 = edge.y1 - top.to_f32()
+                s.cross(count, edge.x0, y0, y1, edge.slope, edge.dir)
+            }
+            s.close(width, polygon.rule)
+        }
+        .Path { path, to_device, rule } => {
+            if paths.get(path) is .Some(data) {
+                raster.flatten(data, to_device, area, mut s.lines)
+                s.start(count)
+                for i in 0..s.lines.len() {
+                    let line = s.lines[i]
+                    if line.y0 == line.y1 { continue }
+                    let slope = (line.x1 - line.x0) / (line.y1 - line.y0)
+                    if line.y1 > line.y0 { s.cross(count, line.x0, line.y0, line.y1, slope, 1) }
+                    else { s.cross(count, line.x1, line.y1, line.y0, slope, -1) }
+                }
+                s.close(width, rule)
+            }
+        }
+    }
+    // Las que ninguna rama ha cerrado quedan vacías.
+    while s.ends.len() < count { s.end_row() }
+}
+
+@inline
+pub fn inside(winding: i32, rule: scene.FillRule) -> bool {
+    match rule {
+        .NonZero => winding != 0
+        .EvenOdd => winding & 1 != 0
+    }
+}

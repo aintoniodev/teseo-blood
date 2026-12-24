@@ -1,0 +1,317 @@
+/// `stream_image::materialize`: las imágenes Flate que se dibujan, descomprimidas o reducidas para el camino rápido.
+/// Portado de `src/render/fast/stream_image.rs`, `stream_image/over_budget.rs` y `stream_image/placed.rs`.
+namespace fastr
+
+/// Límite del decodificador en memoria del camino rápido para casos no separables.
+pub const FAST_MEMORY_LIMIT: u64 = 536870912
+/// Bytes que suman como mucho las imágenes Flate de una página decodificadas a la vez; la primera sola puede llegar a
+/// `FAST_MEMORY_LIMIT`.
+pub const FAST_TOTAL_LIMIT: u64 = 268435456
+/// Tope de píxeles del resultado de una reducción de emergencia para el camino rápido: 3 x 8 bytes por píxel, unos
+/// 100 MB de acumuladores.
+priv const FALLBACK_PIXELS: u64 = 4194304
+
+/// Los planos van a la arena desde el último hilo hacia atrás, sin pasar de esto en cada uno: cada parte mide 1 GiB.
+priv const PLANES_PER_SHARD: u64 = 536870912
+
+/// Dónde caben los píxeles que se van guardando.
+@derive(Copy) priv struct Planes { a: mem.Arena, shard: u64, filled: u64 }
+
+priv fn Planes.room(mut p: Planes, bytes: u64) -> mem.Arena {
+    if p.filled != 0 && p.filled + bytes > PLANES_PER_SHARD && p.shard > 16 {
+        p.shard -= 1
+        p.filled = 0
+    }
+    p.filled += bytes
+    p.a.on(p.shard)
+}
+
+/// El predictor entrega cada byte una sola vez, en cualquier orden.
+@derive(Copy) priv struct Plane { to: u64, room: u64 }
+
+@c_fn("fastr_plane") pub fn fastr_plane(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { inflate.Sys } {
+        let s = inflate.Slice.of(arg)
+        let p = s.context<Plane>()
+        assert s.pos + s.bytes.len() <= p.room
+        let _ = inflate.Sys.copy(p.to + s.pos, s.bytes)
+    } }
+    1
+}
+
+priv fn is_flate(image: scene.ImageSource) -> bool { image.data is .Flate { .. } }
+
+/// La escena con las imágenes Flate que se dibujan ya decodificadas o reducidas. Lo nuevo vive en `a`.
+pub fn materialize_images(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View) -> scene.Scene from { s } needs { Render } fails { error.Error } {
+    materialize_within(t, a, s, view, FAST_MEMORY_LIMIT, FAST_TOTAL_LIMIT)?
+}
+
+/// Como `materialize_images`, con `limit` como tope de una imagen descomprimida y `total` para todas juntas.
+pub fn materialize_within(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View, limit: u64, total: u64) -> scene.Scene from { s } needs { Render } fails { error.Error } {
+    let any = false
+    for image in s.images { if is_flate(image) { any = true } }
+    if !any { return s }
+    let used: Vec<bool> = std.Vec.filled(s.images.len(), false)
+    for node in s.nodes { for op in node.ops { if op is .Image { image, .. } { used[image.index()] = true } } }
+    let crowded = crowded_plan(s, view, total)?
+    // Lo que el inflado de antes dejó guardado se sumaría a lo que viene.
+    if crowded is .Some(_) { t.fl.clear_pools() }
+    let images: Vec<scene.ImageSource> = Vec.with_capacity(s.images.len())
+    for image in s.images { images.push(image.clone()) }
+    let matrices: Vec<geom.Matrix> = []
+    // Las operaciones de la raíz que cambian de matriz: (posición, matriz).
+    let moved: Vec<(u64, scene.MatrixId)> = []
+    let planes = Planes { a, shard: 31, filled: 0 }
+    for index in 0..s.images.len() {
+        if !used[index] { continue }
+        let lazy = is_flate(s.images[index])
+        let expected = expected_bytes(s.images[index].width, s.images[index].height)?
+        if crowded is .Some(plan) && is_plain(s.images[index]) && expected <= limit {
+            let loaded = load(mut planes, s.images[index], plan.shrink(index))?
+            images[index] = scene.ImageSource { width: loaded.width, height: loaded.height, data: loaded.data, ..s.images[index] }
+            continue
+        }
+        if lazy && expected > limit {
+            if place(t.fl, mut planes, s, index, view)? is .Some(found) {
+                let (op_index, placed, matrix) = found
+                if matrices.len() == 0 { for m in s.matrices { matrices.push(m.clone()) } }
+                let id = scene.MatrixId.of(matrices.len().to_u32())
+                matrices.push(matrix)
+                images[index] = placed
+                moved.push((op_index, id))
+                continue
+            }
+        }
+        if replacement_for_fast(t.fl, mut planes, s.images[index], view, limit)? is .Some(r) {
+            images[index] = scene.ImageSource { width: r.width, height: r.height, data: r.data, ..s.images[index] }
+        }
+    }
+    if moved.len() == 0 { return scene.Scene { images: a.keep(move images), ..s } }
+    // Las matrices nuevas van en las operaciones de la raíz que se han movido.
+    let root = s.root.index()
+    let ops: Vec<scene.Op> = Vec.with_capacity(s.nodes[root].ops.len())
+    for op in s.nodes[root].ops { ops.push(op.clone()) }
+    for (at, id) in moved.view_of() {
+        if ops[at] is .Image { image, state, .. } { ops[at] = .Image { image, to_node: id, state } }
+    }
+    let nodes: Vec<scene.Node> = Vec.with_capacity(s.nodes.len())
+    for node in s.nodes { nodes.push(node.clone()) }
+    nodes[root] = scene.Node { ops: a.keep(move ops), ..nodes[root] }
+    scene.Scene { images: a.keep(move images), matrices: a.keep(move matrices), nodes: a.keep(move nodes), ..s }
+}
+
+/// Los píxeles de una imagen ya decodificada.
+@derive(Copy) priv struct Loaded { width: u32, height: u32, data: scene.ImageData }
+
+priv fn replacement_for_fast(fl: inflate.Flate, mut planes: Planes, image: scene.ImageSource, view: surface.View, limit: u64) -> Option<Loaded> needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
+    if image.width == 0 || image.height == 0 { return .None }
+    let .Flate { source: from_file, from, to, predictor, .. } = image.data else { return .None }
+    let expected = expected_bytes(image.width, image.height)?
+    if expected <= limit {
+        if from > to || to > from_file.bytes.len() { fail .Invalid("rango de imagen no válido") }
+        let rgb = decode_in_memory(fl, planes.room(expected), from_file.bytes[from..to], predictor, expected)?
+        return .Some(Loaded { width: image.width, height: image.height, data: .Rgb(rgb) })
+    }
+    .Some(reduce_fallback(fl, mut planes, image, from_file, from, to, predictor, view, expected)?)
+}
+
+priv fn short_stream() fails { error.Error } { fail .Invalid("imagen RGB truncada: el flujo Flate termina antes que la imagen") }
+
+priv fn decode_in_memory(fl: inflate.Flate, a: mem.Arena, input: [u8], predictor: Option<filters.Predictor>, expected: u64) -> [u8] from {} needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
+    if predictor is .Some(p) {
+        let out = a.zeroed<u8>(expected)
+        if !filters.inflate_predicted(fl, input, p, expected, Jobs.plane(), Plane { to: mem.address(a, out), room: expected })? { short_stream()? }
+        return out
+    }
+    let data = fl.inflate_limited(input, .Some(expected), expected)?
+    if data.len() < expected { short_stream()? }
+    data.truncate(expected)
+    a.keep(move data)
+}
+
+priv fn reduce_fallback(fl: inflate.Flate, mut planes: Planes, image: scene.ImageSource, from_file: source.Source, from: u64, to: u64, predictor: Option<filters.Predictor>, view: surface.View, expected: u64) -> Loaded needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
+    let src_w = image.width.to_u64()
+    let src_h = image.height.to_u64()
+    let src_side = std.num.max(src_w, src_h).to_f64()
+    let desired = std.num.max(view.width, view.height).to_f64()
+    let src_pixels = std.num.max(std.u64.saturating_mul(src_w, src_h), 1)
+    let budget = (FALLBACK_PIXELS.to_f64() / src_pixels.to_f64()).sqrt()
+    let scale = geom.min(geom.min(desired / src_side, 1.0), budget)
+    let target_w = std.num.clamp((src_w.to_f64() * scale).floor().to_u64(), 1, src_w)
+    let target_h = std.num.clamp((src_h.to_f64() * scale).floor().to_u64(), 1, src_h)
+    while std.u64.saturating_mul(target_w, target_h) > FALLBACK_PIXELS {
+        if target_w >= target_h && target_w > 1 { target_w -= 1 }
+        else if target_h > 1 { target_h -= 1 }
+        else { break }
+    }
+    let ax = 1.0 / target_w.to_f64()
+    let ay = 1.0 / target_h.to_f64()
+    let job = StreamJob {
+        source: from_file, from, to, predictor, src_w, src_h, out_w: target_w, out_h: target_h, transposed: false
+        ax, cx: 0.0, ay, cy: 0.0, pixel_area: ax * ay, expected
+    }
+    let reduced = run_reduction(fl, job)?
+    let room = planes.room(target_w * target_h * 3)
+    let rgb = room.keep(reduced.raw_image())
+    Loaded { width: target_w.to_u32(), height: target_h.to_u32(), data: .Rgb(rgb) }
+}
+
+// Varias imágenes que juntas no caben (`over_budget.rs`): se leen en serie, porque el inflado repartido guarda cientos de
+// MB en vuelo, y se promedian por áreas mientras se descomprimen, sin bajar del doble de lo dibujado.
+
+/// A qué se dibuja cada imagen y cuánto reducir.
+priv struct Crowd { drawn: Vec<(f64, f64)>, factor: f64 }
+
+priv fn Crowd.shrink(c: Crowd, index: u64) -> image.Shrink {
+    let drawn: (f64, f64) = if index < c.drawn.len() { c.drawn[index] } else { (0.0, 0.0) }
+    image.Shrink.new(drawn, c.factor)
+}
+
+/// Una imagen Flate sin predictor. Las que lo llevan son las que no caben enteras, y se deshacen repartidas al dibujar.
+fn is_plain(image: scene.ImageSource) -> bool { image.data is .Flate { predictor: .None, .. } }
+
+/// El plan si hay más de una imagen Flate y decodificadas pasan de `limit` bytes.
+priv fn crowded_plan(s: scene.Scene, view: surface.View, limit: u64) -> Option<Crowd> needs { libm.Libm, mem.Mem } fails { error.Error } {
+    let total: u64 = 0
+    let count: u64 = 0
+    for image in s.images {
+        if is_plain(image) {
+            total = std.u64.saturating_add(total, expected_bytes(image.width, image.height)?)
+            count += 1
+        }
+    }
+    if count < 2 || total <= limit { return .None }
+    let drawn = drawn_sizes(s, view)
+    let least: u64 = 0
+    for i in 0..s.images.len() {
+        let picture = s.images[i]
+        if !is_plain(picture) { continue }
+        let (w, h) = image.Shrink.new(drawn[i], 1.0).least((picture.width, picture.height))
+        least = std.u64.saturating_add(least, std.u64.saturating_mul(std.u64.saturating_mul(w.to_u64(), h.to_u64()), 3))
+    }
+    .Some(Crowd { drawn: move drawn, factor: image.factor(least) })
+}
+
+/// La imagen Flate decodificada, entera o reducida según `shrink`.
+priv fn load(mut planes: Planes, picture: scene.ImageSource, shrink: image.Shrink) -> Loaded needs { mem.Mem } fails { error.Error } {
+    let .Flate { source: from_file, from, to, .. } = picture.data else {
+        return Loaded { width: picture.width, height: picture.height, data: picture.data }
+    }
+    let size = (picture.width, picture.height)
+    let target = shrink.target(size)
+    if from > to || to > from_file.bytes.len() { fail .Invalid("rango de imagen no válido") }
+    let row_bytes = picture.width.to_u64() * 3
+    let height = picture.height.to_u64()
+    let (width, rows) = target ?? size
+    let rgb = read_rows(from_file.bytes[from..to], row_bytes, height, size, target)?
+    let room = planes.room(rgb.len())
+    Loaded { width, height: rows, data: .Rgb(room.keep(move rgb)) }
+}
+
+/// Las filas del flujo, enteras o promediadas a `target`.
+priv fn read_rows(raw: [u8], row_bytes: u64, height: u64, size: (u32, u32), target: Option<(u32, u32)>) -> Vec<u8> needs { mem.Mem } fails { error.Error } {
+    let parms: [syntax.Entry] = []
+    let flate = [filters.Filter { name: b"FlateDecode", parms: syntax.Dict { entries: parms } }]
+    let reducer = if target is .Some(t) { image.AreaReducer.new(size, t, 3) } else { image.AreaReducer.none() }
+    let reduce = target is .Some(_)
+    let whole: Vec<u8> = []
+    let _ = filters.for_each_row(flate[0..1], raw, row_bytes, height, { row =>
+        if reduce {
+            reducer.push(row)
+        } else {
+            if whole.len() == 0 { whole.reserve(row_bytes * height) }
+            whole.push_bytes(row)
+        }
+    })?
+    if reduce { reducer.take() } else { move whole }
+}
+
+// Una imagen demasiado grande para decodificarla entera y alineada con los ejes (`placed.rs`) se promedia una sola vez: el
+// resultado es una imagen que casa píxel a píxel con su recuadro en la página, con la cobertura de los bordes como máscara.
+// El camino general la compone en su sitio, con el orden de pintado, el recorte y la mezcla de la operación.
+
+/// La operación de la raíz que dibuja la imagen y su matriz, si es la única de toda la escena: en un formulario la matriz
+/// hasta la página no se sabe aquí.
+priv fn single_root_use(s: scene.Scene, index: u64) -> Option<(u64, scene.MatrixId)> {
+    let found: Option<(u64, scene.MatrixId)> = .None
+    for node_index in 0..s.nodes.len() {
+        for op_index in 0..s.nodes[node_index].ops.len() {
+            let .Image { image, to_node, .. } = s.nodes[node_index].ops[op_index] else { continue }
+            if image.index() != index { continue }
+            if found is .Some(_) || node_index != s.root.index() { return .None }
+            found = .Some((op_index, to_node))
+        }
+    }
+    found
+}
+
+/// Píxeles enteros de la página que toca la imagen.
+@derive(Copy) priv struct PageArea { x0: u64, y0: u64, width: u64, height: u64 }
+
+/// `[inicio, largo)` de los píxeles enteros que tocan las cuatro coordenadas, dentro de `0..limit`.
+priv fn span(values: [f64; 4], limit: u32) -> (u64, u64) {
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for i in 0..4u64 {
+        low = geom.min(low, values[i])
+        high = geom.max(high, values[i])
+    }
+    let most = limit.to_f64()
+    let start = within(low.floor(), most).to_u64()
+    let end = within(high.ceil(), most).to_u64()
+    (start, end.saturating_sub(start))
+}
+
+@inline priv fn within(v: f64, most: f64) -> f64 { if v < 0.0 { 0.0 } else if v > most { most } else { v } }
+
+priv fn device_area(m: geom.Matrix, view: surface.View) -> Option<PageArea> {
+    let a = m.apply(geom.Point { x: 0.0, y: 0.0 })
+    let b = m.apply(geom.Point { x: 1.0, y: 0.0 })
+    let c = m.apply(geom.Point { x: 0.0, y: 1.0 })
+    let d = m.apply(geom.Point { x: 1.0, y: 1.0 })
+    let (x0, width) = span([a.x, b.x, c.x, d.x], view.width)
+    let (y0, height) = span([a.y, b.y, c.y, d.y], view.height)
+    let pixels = std.u64.saturating_mul(width, height)
+    if pixels > 0 && pixels <= FALLBACK_PIXELS { .Some(PageArea { x0, y0, width, height }) } else { .None }
+}
+
+/// La imagen `index` promediada a su recuadro y la matriz que la pone ahí, si su único uso está en la raíz, alineado con
+/// los ejes, y el recuadro cabe en el presupuesto.
+priv fn place(fl: inflate.Flate, mut planes: Planes, s: scene.Scene, index: u64, view: surface.View) -> Option<(u64, scene.ImageSource, geom.Matrix)> needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
+    let .Some(used_at) = single_root_use(s, index) else { return .None }
+    let (op_index, to_node) = used_at
+    let op_to_device = s.matrices[to_node.index()].then(view.page_to_pixel)
+    let .Some(area) = device_area(op_to_device, view) else { return .None }
+    let .Some(map) = AxisMap.new(op_to_device, area.x0, area.y0) else { return .None }
+    let .Some(to_page) = view.page_to_pixel.invert() else { return .None }
+    let picture = s.images[index]
+    let .Flate { source: from_file, from, to, predictor, .. } = picture.data else { return .None }
+    let job = StreamJob {
+        source: from_file, from, to, predictor, src_w: picture.width.to_u64(), src_h: picture.height.to_u64()
+        out_w: area.width, out_h: area.height, transposed: map.transposed, ax: map.ax, cx: map.cx, ay: map.ay, cy: map.cy
+        pixel_area: map.pixel_area, expected: expected_bytes(picture.width, picture.height)?
+    }
+    let replacement = placed_image(fl, mut planes, job, area)?
+    let unit_to_device = geom.Matrix.new(area.width.to_f64(), 0.0, 0.0, -area.height.to_f64(), area.x0.to_f64(), (area.y0 + area.height).to_f64())
+    .Some((op_index, replacement, unit_to_device.then(to_page)))
+}
+
+priv fn all_opaque(alpha: [u8]) -> bool {
+    for v in alpha { if v != 255 { return false } }
+    true
+}
+
+priv fn placed_image(fl: inflate.Flate, mut planes: Planes, job: StreamJob, area: PageArea) -> scene.ImageSource from {} needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
+    let reduced = run_reduction(fl, job)?
+    let width = area.width.to_u32()
+    let height = area.height.to_u32()
+    let room = planes.room(area.width * area.height * 4)
+    let rgb = room.keep(reduced.raw_image())
+    let alpha = reduced.coverage()
+    let data: scene.ImageData = if all_opaque(alpha.view_of()) {
+        .Rgb(rgb)
+    } else {
+        .Masked { rgb, alpha: scene.ImageAlpha { width, height, interpolate: false, replaces_soft_mask: false, data: room.keep(move alpha), levels: scene.AlphaLevels.none() } }
+    }
+    scene.ImageSource { width, height, interpolate: false, data }
+}

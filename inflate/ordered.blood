@@ -1,0 +1,357 @@
+/// Lectura en orden y en flujo del inflado en paralelo. Portado de `src/flate/parallel/chain/ordered.rs`.
+///
+/// La cadena es la de `chunks`; cambia la entrega. Quien resuelve un trozo lo deja en `State.ready` y el consumidor los
+/// toma por turno en su hilo. Un trozo resuelto sigue contando en los bytes en vuelo hasta que se consume, así que un
+/// consumidor lento frena a los hilos. Ante cualquier fallo se sigue en serie, saltando lo ya entregado: la salida y el
+/// error son los de `flate.Decoder`.
+///
+/// Con un hilo o un flujo pequeño se lee en serie desde el principio. Rust entrega entonces, antes del error, los trozos
+/// enteros que su único hilo encadenó, que pueden llegar más lejos que el lector en serie; aquí, si el flujo falla, se
+/// repite la cadena en este hilo para dar esos mismos bytes antes del error.
+///
+/// ```
+/// let r = fl.ordered(datos)
+/// loop {
+///     let part = r.next_slice(65536)?   // vacío al acabar; `r` es lineal: hay que cerrarlo en todas las salidas
+///     ..
+/// }
+/// r.close()
+/// ```
+namespace inflate
+
+/// Trozo comprimido de cada plan: con la expansión habitual, poco más de 1 MiB de salida.
+priv const ORDERED_CHUNK: u64 = 393216
+/// Tope de salida por plan.
+priv const ORDERED_OUTPUT: u64 = 1048576
+/// Tope de bytes inflados sin consumir, contando las decodificaciones en curso.
+priv const AHEAD: u64 = 8388608
+/// Reserva por decodificación en curso.
+priv const ORDERED_RESERVE: u64 = 1572864
+/// Hilos que inflan mientras el consumidor interpreta.
+priv const WORKERS: u64 = 3
+/// Por debajo de esto se lee en serie: despertar a los hilos cuesta más que inflarlo.
+priv const ORDERED_MIN: u64 = 131072
+
+@derive(Copy, Eq) priv enum Phase {
+    /// Trozos de la cadena, que hacen los hilos o, sin ellos, este.
+    Chain
+    /// `flate.Decoder`.
+    Serial
+    /// Lo que queda en `buf` y después el error guardado.
+    Last
+    /// Acabó bien.
+    End
+}
+
+/// La cadena de una lectura y quien la mueve.
+priv linear struct Link {
+    cell: Vec<std.sync.Mutex<Vec<State>>>
+    flags: Vec<std.sync.Atomic<u64>>
+    /// El bloque con el `Job`.
+    job: u64
+    regions: Vec<par.Region<u64>>
+    /// Con lo que decodifica este hilo si no hay otros.
+    hands: Vec<Hand>
+}
+
+/// Salida inflada en orden. `next_slice` presta los bytes sin copiarlos. Hay que acabarla con `close`, que para a los
+/// hilos: valen lo mismo haberla leído entera, a medias o tras un error.
+pub linear struct OrderedReader {
+    priv input: [u8]
+    priv fl: Flate
+    priv phase: Phase
+    /// Una mientras haya cadena.
+    priv links: Vec<Link>
+    /// El bloque con su `Job`, o 0.
+    priv job: u64
+    priv cfg: Config
+    priv ahead: u64
+    /// Orden del trozo siguiente y suma de los tomados.
+    priv next: u64
+    priv adler: u32
+    priv piece: Piece
+    /// Posición en el trozo actual, contando `head` y `tail` seguidos.
+    priv at: u64
+    priv delivered: u64
+    /// Bytes que faltan por saltar, ya entregados por el camino anterior.
+    priv skip: u64
+    priv decoder: Vec<flate.Decoder>
+    priv buf: Vec<u8>
+    priv start: u64
+    priv end: u64
+    /// El error que da el flujo, si ya se sabe.
+    priv failure: Option<error.Error>
+    priv stats: Stats
+}
+
+/// Infla `input` en paralelo mientras quien llama lo lee en orden.
+pub fn Flate.ordered(fl: Flate, input: [u8]) -> OrderedReader from { input } needs { Io } { fl.ordered_ahead(input, AHEAD) }
+
+/// Igual que `ordered`, con un tope propio de bytes por delante.
+pub fn Flate.ordered_ahead(fl: Flate, input: [u8], ahead: u64) -> OrderedReader from { input } needs { Io } {
+    let threads = if input.len() < ORDERED_MIN { 1 } else { std.num.min<u64>(fl.threads(), WORKERS) }
+    let cfg = Config { expansion_percent: 400, ..Config.of(ORDERED_CHUNK, threads, ORDERED_OUTPUT) }
+    fl.ordered_with(input, cfg, ahead)
+}
+
+/// `ordered_ahead` con una configuración dada. Para pruebas.
+pub fn Flate.ordered_with(fl: Flate, input: [u8], cfg: Config, ahead: u64) -> OrderedReader from { input } needs { Io } {
+    // El lector en serie se prepara siempre: aunque trabajen los hilos, es quien sigue si algo falla. Sin cabecera válida
+    // da su error a la primera lectura.
+    let decoder: Vec<flate.Decoder> = []
+    let failure: Option<error.Error> = .None
+    let made = try flate.Decoder.with_tables(input, fl.take_tables())
+    match move made {
+        .Ok(d) => { decoder = [move d] }
+        .Err(e) => { failure = .Some(.Io(e.text())) }
+    }
+    let valid = decoder.len() != 0
+    let r = OrderedReader {
+        input, fl, phase: if valid { .Serial } else { .Last }, links: Vec.new_linear(), job: 0, cfg, ahead, next: 0,
+        adler: 1, piece: Piece.empty(), at: 0, delivered: 0, skip: 0, decoder: move decoder, buf: [], start: 0, end: 0,
+        failure: move failure, stats: Stats.zero(),
+    }
+    if valid && fl.head != 0 && cfg.threads > 1 { r.open_chain(cfg.threads) }
+    r
+}
+
+/// Lo que sigue a la cabecera. Los hilos lo miran: dura más que el lector.
+priv fn payload_of(input: [u8]) -> Option<[u8]> from {} needs { Sys, std.Unsafe } {
+    let parsed = try flate.parse_zlib_header(input)
+    match parsed {
+        .Ok(p) => .Some(detach(p))
+        .Err(_) => .None
+    }
+}
+
+/// Abre la cadena con `workers` hilos, o con ninguno si la va a hacer este.
+priv fn OrderedReader.open_chain(mut r: OrderedReader, workers: u64) needs { Io } {
+    let payload: [u8] = []
+    if payload_of(r.input) is .Some(p) { payload = p } else { return }
+    let pool: par.Pool = match r.fl.pool { .Some(p) => p, .None => { return } }
+    let state = State.new(r.fl, payload.len(), r.cfg, std.u64.MAX, .None)
+    state.ordered = true
+    state.in_flight_limit = r.ahead
+    state.decode_reserve = ORDERED_RESERVE
+    let cell = new_cell(move state)
+    let flags = std.Vec.zeroed_atomic_u64(3)
+    // Los hilos miran lo que guarda el propio lector, que está en el montón y dura hasta `close`.
+    let j = Job {
+        fl: r.fl, payload, file: r.fl.file_of(payload), cfg: r.cfg, cell: detach(cell.view_of()),
+        flags: detach(flags.view_of()), sig: pool.signal(), out: .Ordered,
+    }
+    j.flags[RUNNING].store(workers, .Relaxed)
+    let job = context_at(j)
+    let regions: Vec<par.Region<u64>> = Vec.new_linear()
+    let hands: Vec<Hand> = []
+    if workers == 0 {
+        hands.push(Hand.new(j, 0))
+    } else {
+        r.fl.enlist(Open { thread: Sys.thread_self(), job })
+        regions.push_linear(pool.start(workers, .Run, Sys.worker(), job))
+    }
+    r.links.push_linear(Link { cell: move cell, flags: move flags, job, regions: move regions, hands: move hands })
+    r.job = job
+    r.phase = .Chain
+}
+
+/// Para a los hilos, los espera y suelta la cadena. Devuelve sus cuentas.
+priv fn Link.close(move k: Link) -> Stats needs { Io } {
+    let Link { cell, flags, job, regions, hands } = move k
+    let j = job_at(job)
+    j.flags[STOP].store(1, .Release)
+    j.sig.notify()
+    let shared = regions.len() != 0
+    for g in move regions { g.join() }
+    if shared { j.fl.dismiss(job) }
+    for h in move hands { h.close() }
+    let state = close_cell(move cell)
+    j.sig.close()
+    Sys.free(job)
+    let _ = move flags
+    state[0].stats
+}
+
+priv fn OrderedReader.close_chain(mut r: OrderedReader) needs { Io } {
+    let links = std.mem.replace(mut r.links, Vec.new_linear())
+    for k in move links { r.stats = k.close() }
+    r.job = 0
+}
+
+/// Acaba la lectura.
+pub fn OrderedReader.close(move r: OrderedReader) needs { Io } {
+    let OrderedReader { fl, links, piece, decoder, .. } = move r
+    for d in move decoder { fl.give_tables(d.into_tables()) }
+    for k in move links { let _ = k.close() }
+    let Piece { head, tail, .. } = move piece
+    fl.give_bytes(move head)
+    fl.give_bytes(move tail)
+}
+
+/// Lo que pasó hasta ahora, para las pruebas.
+pub fn OrderedReader.stats(r: OrderedReader) -> Stats needs { std.Unsafe } {
+    if r.job == 0 { return r.stats }
+    read_stats(job_at(r.job).cell[0])
+}
+priv fn read_stats(cell: std.sync.Mutex<Vec<State>>) -> Stats { cell.with { mut s => s[0].stats } }
+
+@derive(Copy, Eq) priv enum Step { Piece, End, Failed, Wait }
+
+/// El trozo `next` si está resuelto, o por qué no.
+priv fn take_piece(mut s: State, next: u64, mut adler: u32, mut slot: Vec<Piece>) -> Step {
+    if next < s.ready.len() {
+        let taken = std.mem.replace(mut s.ready[next], .None)
+        if move taken is .Some(p) {
+            s.ready_count -= 1
+            adler = adler32_combine(adler, s.delivery_adlers[next] ?? 0, s.order_lens[next])
+            slot.push(move p)
+            return .Piece
+        }
+    }
+    if s.abort { return .Failed }
+    if s.failing { return if s.deliveries_pending == 0 { .Failed } else { .Wait } }
+    if s.stream_finished && next == s.next_order {
+        if s.expected_adler is .Some(e) { if e == adler { return .End } }
+        return .Failed
+    }
+    .Wait
+}
+priv fn take_from(cell: std.sync.Mutex<Vec<State>>, next: u64, mut adler: u32, mut slot: Vec<Piece>) -> Step {
+    cell.with { mut s => take_piece(mut s[0], next, mut adler, mut slot) }
+}
+priv fn release_in(cell: std.sync.Mutex<Vec<State>>, bytes: u64) { cell.with { mut s => s[0].drop_in_flight(bytes) } }
+
+/// Suelta el trozo consumido y toma el siguiente, esperándolo si hace falta. Al acabar la cadena cambia de fase.
+priv fn OrderedReader.advance(mut r: OrderedReader) needs { Io } {
+    let j = job_at(r.job)
+    let used = std.mem.replace(mut r.piece, Piece.empty())
+    r.at = 0
+    // Se avisa aunque esté vacío: al haberlo tomado, puede que un hilo ya no tenga que esperar a este.
+    release_in(j.cell[0], used.size())
+    let Piece { head, tail, .. } = move used
+    r.fl.give_bytes(move head)
+    r.fl.give_bytes(move tail)
+    j.sig.notify()
+    let slot: Vec<Piece> = Vec.with_capacity(1)
+    let step = Step.Wait
+    loop {
+        let seen = j.sig.epoch()
+        step = take_from(j.cell[0], r.next, mut r.adler, mut slot)
+        if step != .Wait { break }
+        // Un hilo que acabó en un trap no deja nada que esperar.
+        if j.flags[STOP].load(.Acquire) != 0 { step = .Failed; break }
+        if r.links[0].hands.len() == 0 {
+            j.sig.park(seen)
+            continue
+        }
+        let more = false
+        let work = pick(j.cell[0], .None, mut more)
+        let _ = j.perform(mut r.links[0].hands[0], move work)
+    }
+    if step == .Piece {
+        r.next += 1
+        if slot.try_pop() is .Some(p) { r.piece = move p }
+        return
+    }
+    r.close_chain()
+    if r.failure is .Some(_) {
+        r.phase = .Last
+        r.start = 0
+        r.end = 0
+    } else {
+        // Al acabar bien no queda nada que saltar ni que leer; si no, el resto en serie.
+        r.phase = if step == .End { .End } else { .Serial }
+        r.skip = r.delivered
+    }
+}
+
+/// Siguientes bytes, como mucho `max`; vacío al acabar el flujo.
+pub fn OrderedReader.next_slice(mut r: OrderedReader, max: u64) -> [u8] from { r } needs { Io } fails { error.Error } {
+    loop {
+        if r.phase == .End { return [] }
+        if r.phase == .Chain {
+            let size = r.piece.size()
+            if r.at == size {
+                r.advance()
+                continue
+            }
+            // Lo que ya entregó el camino en serie.
+            let pass = std.num.min<u64>(r.skip, size - r.at)
+            if pass != 0 {
+                r.skip -= pass
+                r.at += pass
+                continue
+            }
+            let head = r.piece.head.len()
+            let from = r.at
+            let n = std.num.min<u64>(if from < head { head - from } else { size - from }, max)
+            r.at += n
+            r.delivered += n
+            if from < head { return r.piece.head[from..from + n] }
+            let base = from - head + r.piece.skip
+            return r.piece.tail[base..base + n]
+        }
+        if r.start < r.end {
+            let from = r.start
+            let n = std.num.min<u64>(r.end - from, max)
+            r.start += n
+            r.delivered += n
+            return r.buf[from..from + n]
+        }
+        if r.phase == .Last {
+            let e = std.mem.replace(mut r.failure, .Some(.Io("flate: error previo")))
+            if move e is .Some(x) {
+                // El de la cabecera se repite.
+                if r.decoder.len() == 0 { r.failure = .Some(x.clone()) }
+                fail x
+            }
+        }
+        r.fill()?
+    }
+}
+
+/// Más bytes del lector en serie, en `buf[start..end]`.
+priv fn OrderedReader.fill(mut r: OrderedReader) needs { Io } fails { error.Error } {
+    if r.buf.len() == 0 { r.buf = Vec.filled(65536, 0u8) }
+    let buf = std.mem.replace(mut r.buf, [])
+    let got = try r.decoder[0].read(mut buf.slice_mut(0, 65536))
+    r.buf = move buf
+    match move got {
+        .Ok(n) => {
+            if n == 0 {
+                r.phase = .End
+                return
+            }
+            let pass = std.num.min<u64>(r.skip, n)
+            r.skip -= pass
+            r.start = pass
+            r.end = n
+        }
+        .Err(e) => {
+            // Con la cadena ya hecha no hay más que dar.
+            if r.fl.threads_of(r.cfg) > 1 { fail e }
+            r.failure = .Some(move e)
+            r.phase = .Last
+            let tail = r.decoder[0].unverified()
+            if tail.len() != 0 {
+                r.start = 0
+                r.end = tail.len()
+                r.buf = move tail
+                return
+            }
+            r.skip = r.delivered
+            r.open_chain(0)
+        }
+    }
+}
+priv fn Flate.threads_of(fl: Flate, cfg: Config) -> u64 { if fl.head == 0 { 1 } else { cfg.threads } }
+
+/// Como `Read::read`: copia hasta llenar `out` o acabar el tramo que haya. 0 al acabar el flujo.
+pub fn OrderedReader.read(mut r: OrderedReader, mut out: [u8]) -> u64 needs { Io } fails { error.Error } {
+    if out.len() == 0 { return 0 }
+    let max = out.len()
+    let part = r.next_slice(max)?
+    let n = part.len()
+    let _ = std.slice.copy_from(mut out[0..n], part)
+    n
+}

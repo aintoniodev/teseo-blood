@@ -1,0 +1,491 @@
+/// Los caminos rápidos del índice de cadena y el analizador general de nodos al que ceden. Portado de la segunda mitad
+/// de `src/pages/index.rs`.
+namespace pages
+
+/// Lo que se sabe de un nodo de la cadena.
+@derive(Copy) struct NodeAcc {
+    has_kids: bool
+    kid0: syntax.ObjRef
+    kid1: syntax.ObjRef
+    kids_len: u8
+    count: Option<u32>
+    media: Option<geom.Rect>
+    crop: Option<geom.Rect>
+    rotate: Option<Rotate>
+    resources: Option<syntax.Obj>
+    /// Las seis claves que ya han salido, un bit cada una.
+    seen: u8
+    bad: bool
+}
+
+const KIND_KIDS: u8 = 0
+const KIND_COUNT: u8 = 1
+const KIND_MEDIA: u8 = 2
+const KIND_ROTATE: u8 = 3
+const KIND_RESOURCES: u8 = 4
+const KIND_CROP: u8 = 5
+
+priv fn zero_ref() -> syntax.ObjRef { syntax.ObjRef { num: 0, gen: 0 } }
+
+fn NodeAcc.new() -> NodeAcc {
+    NodeAcc {
+        has_kids: false, kid0: zero_ref(), kid1: zero_ref(), kids_len: 0, count: .None,
+        media: .None, crop: .None, rotate: .None, resources: .None, seen: 0, bad: false,
+    }
+}
+
+priv const CLASS_WHITE: u8 = 1
+priv const CLASS_DELIMITER: u8 = 2
+
+/// Clase de cada byte para el camino rápido: una consulta en vez de una cadena de comparaciones por byte. Coincide con
+/// `index_white` e `index_delimiter`.
+priv const BYTE_CLASS: [u8; 256] = [
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Lo que el camino rápido saca de un nodo: sin atributos heredables, que van siempre por el analizador general.
+@derive(Copy) struct FastAcc {
+    has_kids: bool
+    kid0: syntax.ObjRef
+    kid1: syntax.ObjRef
+    kids_len: u8
+    count: Option<u32>
+}
+
+fn FastAcc.widen(f: FastAcc) -> NodeAcc {
+    let acc = NodeAcc.new()
+    acc.has_kids = f.has_kids
+    acc.kid0 = f.kid0
+    acc.kid1 = f.kid1
+    acc.kids_len = f.kids_len
+    acc.count = f.count
+    acc
+}
+
+/// Fin de un nombre o número: blanco, delimitador o fin de los datos.
+@inline
+priv fn is_boundary_at(data: [u8], pos: u64) -> bool { pos >= data.len() || BYTE_CLASS[data[pos]] != 0 }
+
+@inline
+priv fn skip_ws(data: [u8], mut pos: u64) -> u64 {
+    let start = pos
+    let p = start
+    while p < data.len() && BYTE_CLASS[data[p]] == CLASS_WHITE { p += 1 }
+    pos = p
+    p - start
+}
+
+/// Entero sin signo seguido de blanco o delimitador, como `read_digits`.
+@inline
+priv fn bounded_digits(data: [u8], mut pos: u64, max: u64) -> Option<u64> {
+    let start = pos
+    let value: u64 = 0
+    let eight = false
+    if start + 8 <= data.len() {
+        if digits.swar_digits(std.bytes.load_u64_le(data, start)) is .Some((v, len)) {
+            pos += len
+            value = v
+            eight = true
+        }
+    }
+    if !eight {
+        while pos < data.len() && data[pos] >= '0' && data[pos] <= '9' {
+            value = value * 10 + (data[pos] - '0').to_u64()
+            if value > max { return .None }
+            pos += 1
+        }
+    }
+    if pos > start && value <= max && is_boundary_at(data, pos) { .Some(value) } else { .None }
+}
+
+/// `num gen R` separados por blancos, como `parse_reference_fast` sin comentarios.
+@inline
+priv fn plain_reference(data: [u8], mut pos: u64) -> Option<syntax.ObjRef> {
+    let .Some(num) = bounded_digits(data, mut pos, 4294967295) else { return .None }
+    if skip_ws(data, mut pos) == 0 { return .None }
+    let .Some(generation) = bounded_digits(data, mut pos, 65535) else { return .None }
+    if skip_ws(data, mut pos) == 0 || pos >= data.len() || data[pos] != 'R' { return .None }
+    pos += 1
+    if !is_boundary_at(data, pos) { return .None }
+    .Some(syntax.ObjRef { num: num.to_u32(), gen: generation.to_u16() })
+}
+
+/// `[` con una o dos referencias y `]`, como `parse_kids_fixed`.
+priv fn plain_kids(data: [u8], mut pos: u64, mut acc: FastAcc) -> bool {
+    let _ = skip_ws(data, mut pos)
+    if pos >= data.len() || data[pos] != '[' { return false }
+    pos += 1
+    loop {
+        let _ = skip_ws(data, mut pos)
+        if pos >= data.len() { return false }
+        if data[pos] == ']' { break }
+        let .Some(r) = plain_reference(data, mut pos) else { return false }
+        if acc.kids_len == 0 { acc.kid0 = r } else if acc.kids_len == 1 { acc.kid1 = r } else { return false }
+        acc.kids_len += 1
+    }
+    acc.has_kids = acc.kids_len > 0
+    acc.has_kids
+}
+
+priv fn plain_count(data: [u8], mut pos: u64, mut acc: FastAcc) -> bool {
+    let _ = skip_ws(data, mut pos)
+    let .Some(n) = bounded_digits(data, mut pos, 4294967295) else { return false }
+    acc.count = .Some(n.to_u32())
+    true
+}
+
+/// Ocho bytes desde `pos`, con ceros más allá del final.
+@inline
+priv fn load_word(data: [u8], pos: u64) -> u64 {
+    if pos + 8 <= data.len() { return std.bytes.load_u64_le(data, pos) }
+    let word: u64 = 0
+    if pos < data.len() {
+        let n = std.num.min(data.len() - pos, 8)
+        for i in 0..n { word |= data[pos + i].to_u64() << (8 * i) }
+    }
+    word
+}
+
+/// Bits altos en los bytes de `word` que pueden ser `/`. Puede marcar de más algún byte tras un `/` verdadero, nunca de
+/// menos: hay que comprobarlos.
+@inline
+priv fn slash_candidates(word: u64) -> u64 {
+    let x = word ^ 0x2f2f_2f2f_2f2f_2f2f
+    x.wrapping_sub(0x0101_0101_0101_0101) & ~x & 0x8080_8080_8080_8080
+}
+
+// Cada nombre, rellenado con ceros hasta ocho bytes.
+priv const W_KIDS: u64 = 0x000000007364694b
+priv const W_CROPBOX: u64 = 0x00786f42706f7243
+priv const W_COUNT: u64 = 0x000000746e756f43
+priv const W_MEDIABOX: u64 = 0x786f42616964654d
+priv const W_ROTATE: u64 = 0x0000657461746f52
+priv const W_RESOURCE: u64 = 0x656372756f736552
+
+/// Qué hace el camino rápido con el nombre que empieza tras un `/`.
+@derive(Copy) priv enum FastName {
+    Kids
+    Count
+    /// Nombre que `parse_node_object` también ignora.
+    Other
+    /// Atributo heredable: lo analiza el analizador general.
+    Inherited
+}
+
+/// Compara el nombre con las claves que mira `parse_node_object` sin recorrerlo byte a byte: ocho bytes de golpe y el
+/// byte que debe cerrarlo.
+@inline
+priv fn classify_name(data: [u8], start: u64) -> FastName {
+    let word = load_word(data, start)
+    // La primera letra descarta de un golpe casi todos los nombres (`/Type`, `/Pages`, `/Parent`...), cuyo orden cambia
+    // de un objeto a otro.
+    let first = word & 255
+    if first == 'K' {
+        if word & 0xffff_ffff == W_KIDS && is_boundary_at(data, start + 4) { return .Kids }
+    } else if first == 'C' {
+        if word & 0xff_ffff_ffff_ffff == W_CROPBOX {
+            return if is_boundary_at(data, start + 7) { .Inherited } else { .Other }
+        }
+        if word & 0xff_ffff_ffff == W_COUNT && is_boundary_at(data, start + 5) { return .Count }
+    } else if first == 'M' {
+        if word == W_MEDIABOX && is_boundary_at(data, start + 8) { return .Inherited }
+    } else if first == 'R' {
+        if word & 0xffff_ffff_ffff == W_ROTATE && is_boundary_at(data, start + 6) { return .Inherited }
+        if word == W_RESOURCE && start + 8 < data.len() && data[start + 8] == 's' && is_boundary_at(data, start + 9) {
+            return .Inherited
+        }
+    }
+    .Other
+}
+
+/// Mismo resultado que `parse_node_object`, que mira cada `/` del objeto como comienzo de nombre e interpreta el valor de
+/// las claves que conoce, pero sin recorrer el objeto byte a byte: los `/` se buscan de ocho en ocho y solo se leen los
+/// valores de `/Kids` y `/Count`. Devuelve `.None` (y el llamador usa el analizador general) ante atributos heredables,
+/// claves repetidas o valores con otra forma.
+fn parse_node_fast(slice: [u8]) -> Option<FastAcc> {
+    let acc = FastAcc { has_kids: false, kid0: zero_ref(), kid1: zero_ref(), kids_len: 0, count: .None }
+    let seen_kids = false
+    let seen_count = false
+    let base: u64 = 0
+    while base < slice.len() {
+        let mask = slash_candidates(load_word(slice, base))
+        while mask != 0 {
+            let at = base + mask.trailing_zeros() / 8
+            mask &= mask.wrapping_sub(1)
+            if at >= slice.len() || slice[at] != '/' { continue }
+            let name_start = at + 1
+            match classify_name(slice, name_start) {
+                .Other => {}
+                .Inherited => return .None
+                .Kids => {
+                    if seen_kids { return .None }
+                    seen_kids = true
+                    let pos = name_start + 4
+                    if !plain_kids(slice, mut pos, mut acc) { return .None }
+                }
+                .Count => {
+                    if seen_count { return .None }
+                    seen_count = true
+                    let pos = name_start + 5
+                    if !plain_count(slice, mut pos, mut acc) { return .None }
+                }
+            }
+        }
+        base += 8
+    }
+    .Some(acc)
+}
+
+/// `a` recibe lo que lea de un `/Resources` directo.
+fn parse_node_object(a: mem.Arena, slice: [u8]) -> NodeAcc from {} needs { mem.Mem } {
+    let acc = NodeAcc.new()
+    let pos: u64 = 0
+    while pos < slice.len() {
+        let at = pos
+        while at < slice.len() && slice[at] != '/' { at += 1 }
+        if at >= slice.len() { break }
+        let name_start = at + 1
+        let end = name_start
+        while end < slice.len() && !index_white(slice[end]) && !index_delimiter(slice[end]) { end += 1 }
+        let name = slice[name_start..end]
+        let kind: Option<u8> = if name == b"Kids" { .Some(KIND_KIDS) }
+            else if name == b"Count" { .Some(KIND_COUNT) }
+            else if name == b"MediaBox" { .Some(KIND_MEDIA) }
+            else if name == b"CropBox" { .Some(KIND_CROP) }
+            else if name == b"Rotate" { .Some(KIND_ROTATE) }
+            else if name == b"Resources" { .Some(KIND_RESOURCES) }
+            else { .None }
+        if kind is .Some(k) { apply_event(a, mut acc, k, slice[end..]) }
+        pos = std.num.max(end, at + 1)
+    }
+    acc
+}
+
+priv fn apply_event(a: mem.Arena, mut acc: NodeAcc, kind: u8, value: [u8]) needs { mem.Mem } {
+    let bit: u8 = 1 << kind
+    if acc.seen & bit != 0 {
+        acc.bad = true
+        return
+    }
+    acc.seen |= bit
+    let pos: u64 = 0
+    skip_white(value, mut pos)
+    if kind == KIND_KIDS {
+        if consume_null(value, mut pos) {
+            acc.has_kids = false
+            acc.kids_len = 0
+        } else if pos < value.len() && value[pos] == '[' {
+            acc.kids_len = 0
+            if !parse_kids_fixed(value, mut pos, mut acc) { acc.bad = true } else { acc.has_kids = true }
+        } else {
+            acc.bad = true
+        }
+    } else if kind == KIND_COUNT {
+        if consume_null(value, mut pos) {
+            acc.bad = true
+        } else if parse_u32_token(value, mut pos) is .Some(n) {
+            acc.count = .Some(n)
+        } else {
+            acc.bad = true
+        }
+    } else if kind == KIND_MEDIA {
+        if !consume_null(value, mut pos) {
+            if parse_rect_array(value, mut pos) is .Some(r) { acc.media = .Some(r) } else { acc.bad = true }
+        }
+    } else if kind == KIND_CROP {
+        if !consume_null(value, mut pos) {
+            if parse_rect_array(value, mut pos) is .Some(r) { acc.crop = .Some(r) } else { acc.bad = true }
+        }
+    } else if kind == KIND_ROTATE {
+        if !consume_null(value, mut pos) {
+            let turn: Option<Rotate> = match parse_int_exact(value, mut pos) { .Some(n) => rotate_from_i64(n), .None => .None }
+            if turn is .Some(t) { acc.rotate = .Some(t) } else { acc.bad = true }
+        }
+    } else if kind == KIND_RESOURCES {
+        if !consume_null(value, mut pos) {
+            if parse_resource_value(a, value, mut pos) is .Some(v) { acc.resources = .Some(v) } else { acc.bad = true }
+        }
+    } else {
+        acc.bad = true
+    }
+}
+
+priv fn parse_u32_token(data: [u8], mut pos: u64) -> Option<u32> {
+    skip_white(data, mut pos)
+    let start = pos
+    if pos < data.len() && data[pos] >= '0' && data[pos] <= '9' {
+        let value: u64 = 0
+        while pos < data.len() && data[pos] >= '0' && data[pos] <= '9' {
+            value = value * 10 + (data[pos] - '0').to_u64()
+            if value > 4294967295 { return .None }
+            pos += 1
+        }
+        if pos >= data.len() || index_white(data[pos]) || index_delimiter(data[pos]) { return .Some(value.to_u32()) }
+        pos = start
+        return .None
+    }
+    match parse_int_exact(data, mut pos) {
+        .Some(n) => if n >= 0 && n <= 4294967295 { .Some(n.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn parse_kids_fixed(data: [u8], mut pos: u64, mut acc: NodeAcc) -> bool {
+    if pos >= data.len() || data[pos] != '[' { return false }
+    pos += 1
+    loop {
+        skip_white(data, mut pos)
+        if pos >= data.len() { return false }
+        if data[pos] == ']' { pos += 1; return true }
+        let .Some(r) = parse_reference_fast(data, mut pos) else { return false }
+        if acc.kids_len == 0 { acc.kid0 = r } else if acc.kids_len == 1 { acc.kid1 = r }
+        if acc.kids_len < 255 { acc.kids_len += 1 }
+    }
+}
+
+priv fn read_digits(data: [u8], mut pos: u64) -> Option<u64> {
+    let start = pos
+    let value: u64 = 0
+    while pos < data.len() && data[pos] >= '0' && data[pos] <= '9' {
+        // Rust compila sin comprobar desbordamientos: un número enorme da la vuelta, y así se queda.
+        value = value.wrapping_mul(10).wrapping_add((data[pos] - '0').to_u64())
+        pos += 1
+    }
+    if pos == start { return .None }
+    if pos >= data.len() || index_white(data[pos]) || index_delimiter(data[pos]) { return .Some(value) }
+    pos = start
+    .None
+}
+
+priv fn parse_reference_fast(data: [u8], mut pos: u64) -> Option<syntax.ObjRef> {
+    skip_white(data, mut pos)
+    let saved = pos
+    let .Some(num) = read_digits(data, mut pos) else { return .None }
+    if num > 4294967295 { pos = saved; return .None }
+    skip_white(data, mut pos)
+    let .Some(generation) = read_digits(data, mut pos) else { return .None }
+    if generation > 65535 { pos = saved; return .None }
+    skip_white(data, mut pos)
+    if read_word(data, mut pos) != b"R" { pos = saved; return .None }
+    .Some(syntax.ObjRef { num: num.to_u32(), gen: generation.to_u16() })
+}
+
+/// Una referencia o un diccionario directo; lo que devuelve apunta a `data` y a `a`.
+priv fn parse_resource_value(a: mem.Arena, data: [u8], mut pos: u64) -> Option<syntax.Obj> from {} needs { mem.Mem } {
+    if pos >= data.len() { return .None }
+    let b = data[pos]
+    if (b >= '0' && b <= '9') || b == '+' || b == '-' {
+        let saved = pos
+        if parse_reference_fast(data, mut pos) is .Some(r) { return .Some(.Ref(r)) }
+        pos = saved
+        return .None
+    }
+    if b == '<' && pos + 1 < data.len() && data[pos + 1] == '<' {
+        let start = pos
+        if !skip_value(data, mut pos, 0) { return .None }
+        let lex = syntax.Lexer.new(a, data[start..pos], 0)
+        let .Ok(obj) = try lex.parse_object() else { return .None }
+        let .Dict(dict) = obj else { return .None }
+        return .Some(.Dict(syntax.Dict { entries: a.hold(dict.entries).get() }))
+    }
+    .None
+}
+
+// El índice de pares de un object stream.
+
+priv fn skip_ws_comment(data: [u8], mut pos: u64) {
+    let p = pos
+    loop {
+        while p < data.len() && index_white(data[p]) { p += 1 }
+        if p >= data.len() || data[p] != '%' { break }
+        while p < data.len() && data[p] != '\r' && data[p] != '\n' { p += 1 }
+    }
+    pos = p
+}
+
+/// Entero sin signo en `pos`, sin saltar nada antes.
+@inline
+priv fn read_u32_digits(data: [u8], mut pos: u64) -> Option<u32> {
+    let start = pos
+    if start + 8 <= data.len() {
+        if digits.swar_digits(std.bytes.load_u64_le(data, start)) is .Some((v, len)) {
+            pos += len
+            return if len > 0 { .Some(v.to_u32()) } else { .None }
+        }
+    }
+    let value: u64 = 0
+    while pos < data.len() && data[pos] >= '0' && data[pos] <= '9' {
+        value = value * 10 + (data[pos] - '0').to_u64()
+        if value > 4294967295 { return .None }
+        pos += 1
+    }
+    if pos == start { return .None }
+    .Some(value.to_u32())
+}
+
+/// Salta blancos y comentarios tras un número. Lo habitual es un solo espacio, que se salta sin entrar en el bucle
+/// general.
+@inline
+priv fn skip_separator(data: [u8], mut pos: u64) {
+    if pos < data.len() && data[pos] == ' ' { pos += 1 }
+    if pos < data.len() && (index_white(data[pos]) || data[pos] == '%') { skip_ws_comment(data, mut pos) }
+}
+
+@derive(Copy) struct Pair32 { num: u32, offset: u32 }
+
+fn parse_pairs_fast(data: [u8], count: u64, first: u64, total_len: u64, mut pairs: Vec<Pair32>) -> bool {
+    pairs.clear()
+    if count > data.len() / 2 + 1 { return false }
+    pairs.reserve(count)
+    let pos: u64 = 0
+    let previous: u32 = 0
+    skip_ws_comment(data, mut pos)
+    for _i in 0..count {
+        let .Some(num) = read_u32_digits(data, mut pos) else { return false }
+        skip_separator(data, mut pos)
+        let .Some(offset) = read_u32_digits(data, mut pos) else { return false }
+        skip_separator(data, mut pos)
+        if offset < previous || first > total_len || offset.to_u64() > total_len - first { return false }
+        previous = offset
+        pairs.push(Pair32 { num, offset })
+    }
+    pos == data.len()
+}
+
+// La búsqueda de `/Kids`.
+
+/// Bytes por bloque al buscar `K`.
+priv const KIDS_BLOCK: u64 = 32
+
+priv fn is_kids_start(data: [u8], end: u64, at: u64) -> bool {
+    if at == 0 || data[at - 1] != '/' { return false }
+    let after = at + 4
+    if after > end || after > data.len() || data[at + 1] != 'i' || data[at + 2] != 'd' || data[at + 3] != 's' { return false }
+    after == data.len() || (after < data.len() && (index_white(data[after]) || index_delimiter(data[after])))
+}
+
+/// La posición del `/` del siguiente `/Kids` cuya `K` cae en `pos..end`.
+fn next_kids(data: [u8], pos: u64, end: u64) -> Option<u64> {
+    let p = pos
+    while p + KIDS_BLOCK <= end {
+        let mask: u32 = (std.simd.u8x32.load(data, p) == std.simd.u8x32.splat('K')).bitmask()
+        while mask != 0 {
+            let at = p + mask.trailing_zeros().to_u64()
+            mask &= mask.wrapping_sub(1)
+            if is_kids_start(data, end, at) { return .Some(at - 1) }
+        }
+        p += KIDS_BLOCK
+    }
+    while p + 4 <= end {
+        if data[p] == 'K' && is_kids_start(data, end, p) { return .Some(p - 1) }
+        p += 1
+    }
+    .None
+}

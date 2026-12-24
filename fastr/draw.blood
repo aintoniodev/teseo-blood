@@ -1,0 +1,315 @@
+/// Ejecución de las operaciones de dibujo de una banda.
+namespace fastr
+
+@derive(Copy) pub enum ClipInput { Plan(u32), Direct([ResolvedClip]) }
+
+@derive(Copy) pub struct DrawCtx {
+    pub state: scene.StateId
+    pub node_to_device: geom.Matrix
+    pub clips: ClipInput
+    pub in_cell: bool
+    pub depth: u64
+    pub hint: Option<raster.Region>
+    pub stroke_fast: Option<RectStroke>
+}
+
+priv fn clip_is_full(c: ClipInput) -> bool {
+    match c {
+        .Plan(id) => id == CLIP_NONE
+        .Direct(clips) => clips.len() == 0
+    }
+}
+
+pub fn Band.clip_mask_for(b: Band, mut st: BandState, c: ClipInput) -> ClipMask needs { libm.Libm } fails { error.Error } {
+    match c {
+        .Plan(id) => b.clip_mask_plan(mut st, id)?
+        .Direct(clips) => b.clip_mask_direct(mut st, clips)?
+    }
+}
+
+pub fn Band.visible(b: Band, st: BandState, ctx: DrawCtx, clip: ClipMask) -> Option<raster.Region> {
+    let area = intersect(b.area, b.top_rect(st))
+    if ctx.hint is .Some(hint) { area = intersect(area, hint) }
+    let .Some(bounds) = clip.bounds(b.area) else { return .None }
+    area = intersect(area, bounds)
+    if area.is_empty() { .None } else { .Some(area) }
+}
+
+/// La máscara de suavizado del estado en `needed`. Quien la recibe suelta su búfer.
+pub fn Band.mask_mul(b: Band, mut st: BandState, state: scene.State, ctx: DrawCtx, needed: raster.Region) -> MaskMul needs { Draw } fails { error.Error } {
+    let .Some(m) = state.soft_mask else { return .None }
+    if m.is_blank() { return .Zero }
+    .Values(b.mask_values(mut st, ctx.state, ctx.node_to_device, ctx.in_cell, ctx.depth, needed)?)
+}
+
+/// Lo que hace falta para pintar una operación: su región visible, su recorte y su máscara.
+@derive(Copy) pub struct Setup { pub area: raster.Region, pub clip: ClipMask, pub mask: MaskMul }
+
+/// Resuelve recorte, región y máscara. `.None` si no se ve nada. Lo que se recibe se devuelve con `drop_setup`.
+pub fn Band.setup(b: Band, mut st: BandState, state: scene.State, ctx: DrawCtx, drawable: bool) -> Option<Setup> needs { Draw } fails { error.Error } {
+    let clip = b.clip_mask_for(mut st, ctx.clips)?
+    let hidden = clip.is_empty()
+    if !hidden && b.visible(st, ctx, clip) is .Some(area) {
+        if drawable {
+            let mask = b.mask_mul(mut st, state, ctx, area)?
+            if !(mask is .Zero) { return .Some(Setup { area, clip, mask }) }
+        }
+    }
+    st.drop_clip(clip)
+    .None
+}
+
+pub fn BandState.drop_setup(mut st: BandState, s: Setup) {
+    st.drop_clip(s.clip)
+    st.bufs.release(s.mask.buf())
+}
+
+pub fn Band.draw_op(b: Band, mut st: BandState, op: scene.Op, ctx: DrawCtx) needs { Draw } fails { error.Error } {
+    match op {
+        .Fill { path, to_node, rule, paint, state } => b.draw_fill(mut st, path, to_node, rule, paint, state, ctx)?
+        .Stroke { path, to_node, style, paint, state } => b.draw_stroke(mut st, path, to_node, style, paint, state, ctx)?
+        .Shade { shading, to_node, state } => {
+            b.flush_batch(mut st)
+            b.draw_shade(mut st, shading, to_node, state, ctx)?
+        }
+        .Image { image, to_node, state } => {
+            b.flush_batch(mut st)
+            b.draw_image(mut st, image, to_node, state, ctx)?
+        }
+        .Glyphs { run, state } => b.draw_glyphs(mut st, run, state, ctx)?
+        .Child { .. } => {}
+    }
+}
+
+/// El estado de una operación, que en una celda de patrón no puede mezclar.
+priv fn Band.op_state_of(b: Band, id: scene.StateId, ctx: DrawCtx) -> scene.State fails { error.Error } {
+    let state = b.state(id)?
+    if ctx.in_cell && state.blend != .Normal { fail .Unsupported("mezcla dentro de celda de patrón") }
+    state
+}
+
+/// Falso si la pintura es un mosaico cuya matriz no se puede invertir: no pinta nada.
+pub fn Band.paint_shows(b: Band, paint: scene.Paint) -> bool {
+    match paint {
+        .Rgb(_) | .Mark => true
+        .Tiling(id) => !(b.scene.tilings[id.index()].to_node.invert() is .None)
+    }
+}
+
+/// Pinta `st.coverage` en `s.area` con un color o un mosaico.
+pub fn Band.paint_coverage(b: Band, mut st: BandState, paint: scene.Paint, s: Setup, alpha: f32, mode: scene.Blend, ctx: DrawCtx) needs { Draw } fails { error.Error } {
+    let cov = st.take_coverage()
+    let ink = Ink { alpha, blend: mode, clip: s.clip, mask: s.mask }
+    match paint {
+        .Rgb(color) => b.composite_coverage(mut st, cov, s.area, color, ink)
+        .Tiling(id) => b.paint_tiling_coverage(mut st, id, cov, s.area, ink, ctx.node_to_device, ctx.depth)?
+        .Mark => { fail .Invalid("marca sin resolver") }
+    }
+    st.give_coverage(move cov)
+}
+
+priv fn Band.draw_fill(
+    b: Band, mut st: BandState, path: scene.PathId, to_node: scene.MatrixId, rule: scene.FillRule, paint_id: scene.PaintId
+    state_id: scene.StateId, ctx: DrawCtx,
+) needs { Draw } fails { error.Error } {
+    let state = b.op_state_of(state_id, ctx)?
+    if state.fill_alpha <= 0.0f32 { return }
+    let paint = b.scene.paints[paint_id.index()]
+    let to_mat = b.scene.matrices[to_node.index()]
+    if state.soft_mask is .None && state.blend == .Normal && st.stack.len() == 1 && clip_is_full(ctx.clips) {
+        if ctx.hint is .Some(hint) {
+            if paint is .Rgb(color) {
+                let area = intersect(intersect(b.area, b.top_rect(st)), hint)
+                if !area.is_empty() && area.width() <= 4 && area.height() <= 4 && b.scene.paths.get(path) is .Some(data) {
+                    if b.draw_tiny_fill(mut st, data, to_mat.then(ctx.node_to_device), rule, unit_rgb(color), state.fill_alpha, area) { return }
+                }
+            }
+        }
+    }
+    b.flush_batch(mut st)
+    let shows = !(to_mat.invert() is .None) && b.paint_shows(paint)
+    let .Some(s) = b.setup(mut st, state, ctx, shows)? else { return }
+    let .Some(data) = b.scene.paths.get(path) else { fail .Invalid("trazado inexistente") }
+    st.fill_coverage(data, to_mat.then(ctx.node_to_device), rule, s.area)
+    if !st.coverage.is_empty() { b.paint_coverage(mut st, paint, s, state.fill_alpha, state.blend, ctx)? }
+    st.drop_setup(s)
+}
+
+/// Un relleno de hasta 4×4 píxeles, cubierto píxel a píxel. Falso si hay que ir por el camino general.
+priv fn Band.draw_tiny_fill(
+    b: Band, mut st: BandState, data: scene.PathRef, m: geom.Matrix, rule: scene.FillRule, cs: [f32; 3], alpha: f32, area: raster.Region,
+) -> bool {
+    let w = area.width().to_u64()
+    let h = area.height().to_u64()
+    if alpha == 1.0f32 && w <= 2 && h <= 2 && !st.multi_broken {
+        let twice = raster.Region { x0: area.x0 * 2, y0: area.y0 * 2, x1: area.x1 * 2, y1: area.y1 * 2 }
+        if polygon_coverage(data, m.then(geom.Matrix.scale(2.0, 2.0)), rule, twice) is .Some(cells) {
+            if data.bbox() is .Some(box) {
+                if b.batch_prepare_multi(mut st) {
+                    if b.multi_claim_bbox(mut st, box.transform_bbox(m)) {
+                        for row in 0..h * 2 {
+                            let y = area.y0 + (row >> 1).to_i32()
+                            for col in 0..w * 2 {
+                                let sub = cells[row * 4 + col]
+                                if sub > 0.0f32 {
+                                    b.batch_add_multi_sub(mut st, area.x0 + (col >> 1).to_i32(), y, (row & 1) * 2 + (col & 1), sub, cs)
+                                }
+                            }
+                        }
+                        return true
+                    }
+                    b.flush_batch(mut st)
+                    st.multi_broken = true
+                }
+            }
+        }
+    }
+    let .Some(cells) = polygon_coverage(data, m, rule, area) else { return false }
+    b.flush_batch(mut st)
+    st.ensure_base(b.width * b.plan.band_height)
+    for row in 0..h {
+        let line = ((area.y0 - b.top).to_u64() + row) * b.width + area.x0.to_u64()
+        for col in 0..w {
+            let cov = cells[row * 4 + col]
+            if cov > 0.0f32 {
+                b.note_base(mut st, line + col)
+                composite_normal(mut st.stack[0].rgba, line + col, cs, cov * alpha)
+            }
+        }
+    }
+    true
+}
+
+priv fn Band.draw_stroke(
+    b: Band, mut st: BandState, path: scene.PathId, to_node: scene.MatrixId, style_id: scene.StrokeId, paint_id: scene.PaintId
+    state_id: scene.StateId, ctx: DrawCtx,
+) needs { Draw } fails { error.Error } {
+    let state = b.op_state_of(state_id, ctx)?
+    if state.stroke_alpha <= 0.0f32 { return }
+    let paint = b.scene.paints[paint_id.index()]
+    if ctx.stroke_fast is .Some(fast) {
+        if state.soft_mask is .None && st.stack.len() == 1 && clip_is_full(ctx.clips) && paint is .Rgb(color) && ctx.hint is .Some(hint) {
+            let area = intersect(intersect(b.area, b.top_rect(st)), hint)
+            if !area.is_empty() && b.batch_prepare(mut st, color, state.stroke_alpha, state.blend, true) {
+                b.draw_rect_stroke(mut st, fast, area)
+                return
+            }
+        }
+    }
+    b.flush_batch(mut st)
+    let to_mat = b.scene.matrices[to_node.index()]
+    let shows = !(to_mat.invert() is .None) && b.paint_shows(paint)
+    let .Some(s) = b.setup(mut st, state, ctx, shows)? else { return }
+    let .Some(data) = b.scene.paths.get(path) else { fail .Invalid("trazado inexistente") }
+    if style_id.index() >= b.scene.strokes.len() { fail .Invalid("estilo de trazo inexistente") }
+    let tone = st.stroker.stroke(data, b.scene.strokes[style_id.index()], to_mat.then(ctx.node_to_device), s.area, mut st.lines)?
+    st.rasterize(false, s.area)
+    if !st.coverage.is_empty() { b.paint_coverage(mut st, paint, s, state.stroke_alpha * tone.alpha, state.blend, ctx)? }
+    st.drop_setup(s)
+}
+
+/// Compone una cobertura de un color con su recorte y su máscara.
+pub fn Band.composite_coverage(b: Band, mut st: BandState, cov: raster.Coverage, area: raster.Region, color: [f32; 3], ink: Ink) {
+    if cov.is_empty() || ink.alpha <= 0.0f32 { return }
+    let layer = st.pop_layer()
+    if ink.blend == .Normal && ink.mask is .None && !layer.track_own && !(ink.clip is .Mask { .. }) {
+        normal_spans(mut layer.rgba, layer.rect, cov, area, unit_rgb(color), ink.alpha, ink.clip)
+    } else {
+        composite_spans(b, mut layer, cov, area, color, ink, st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf()))
+    }
+    st.stack.push(move layer)
+}
+
+priv fn composite_spans(b: Band, mut layer: Layer, cov: raster.Coverage, area: raster.Region, color: [f32; 3], ink: Ink, clip: [f32], mask: [f32]) {
+    let alphas = cov.alphas()
+    for span in cov.spans() {
+        let row = area.y0 + span.y.to_i32()
+        let first = area.x0 + span.x.to_i32()
+        for i in 0..span.len {
+            let col = first + i.to_i32()
+            let clip_a = ink.clip.alpha_at(clip, col, row, b.top, b.width)
+            if clip_a <= 0.0f32 { continue }
+            let raw: u16 = if span.is_full() { 65535 } else { alphas[(span.alpha + i).to_u64()] }
+            let alpha = raw.to_f32() / 65535.0f32 * ink.alpha * clip_a * ink.mask.at(mask, col, row)
+            if alpha > 0.0f32 { layer.composite(col, row, color, alpha, ink.blend) }
+        }
+    }
+}
+
+/// Mezcla en modo normal los tramos de una cobertura, sin máscara de recorte por píxel ni de suavizado. Igual que
+/// `Layer.composite` con recorte entero (un tramo lleno y opaco se escribe de una vez); con recorte `Frac` la cobertura
+/// se multiplica por la del borde en otro orden y puede diferir en el último bit del `f32`.
+priv fn normal_spans(mut rgba: [f32], rect: raster.Region, cov: raster.Coverage, area: raster.Region, cs: [f32; 3], alpha: f32, clip: ClipMask) {
+    let limits: Option<raster.Region> = match clip {
+        .Rect(r) => .Some(r)
+        .Frac { bounds, .. } => .Some(bounds)
+        _ => .None
+    }
+    let width = rect.width().to_u64()
+    let alphas = cov.alphas()
+    for span in cov.spans() {
+        let row = area.y0 + span.y.to_i32()
+        let origin = area.x0 + span.x.to_i32()
+        let x0 = origin
+        let x1 = x0 + span.len.to_i32()
+        if limits is .Some(r) {
+            if row < r.y0 || row >= r.y1 { continue }
+            x0 = imax(x0, r.x0)
+            x1 = imin(x1, r.x1)
+        }
+        if x1 <= x0 { continue }
+        let line = (row - rect.y0).to_u64() * width
+        let at = Run { origin, left: rect.x0, full: span.is_full(), alpha: span.alpha.to_u64() }
+        let .Some(f) = clip.frac_row(row) else {
+            paint_run(mut rgba, line, at, alphas, x0, x1, cs, alpha * 1.0f32)
+            continue
+        }
+        let a = imin(imax(f.x0, x0), x1)
+        let z = imin(imax(f.x1, x0), x1)
+        if a >= z {
+            for x in x0..x1 { paint_run(mut rgba, line, at, alphas, x, x + 1, cs, alpha * clip.alpha_at([], x, row, 0, 0)) }
+            continue
+        }
+        for x in x0..a { paint_run(mut rgba, line, at, alphas, x, x + 1, cs, alpha * clip.alpha_at([], x, row, 0, 0)) }
+        paint_run(mut rgba, line, at, alphas, a, z, cs, alpha * f.cover)
+        for x in z..x1 { paint_run(mut rgba, line, at, alphas, x, x + 1, cs, alpha * clip.alpha_at([], x, row, 0, 0)) }
+    }
+}
+
+@overflow(wrap)
+priv fn fill_solid(mut rgba: [f32], color: [f32; 4]) {
+    let lanes = std.simd.f32x4.from_array(color)
+    let at: u64 = 0
+    while at + 16 <= rgba.len() {
+        for k in 0..4u64 { std.simd.f32x4.store_slice(lanes, mut rgba, at + k * 4) }
+        at += 16
+    }
+    while at + 4 <= rgba.len() {
+        std.simd.f32x4.store_slice(lanes, mut rgba, at)
+        at += 4
+    }
+}
+
+/// De dónde sale la cobertura de un tramo: empieza en la columna `origin`; la capa, en `left`.
+@derive(Copy) priv struct Run { origin: i32, left: i32, full: bool, alpha: u64 }
+
+/// Pinta las columnas `x0..x1` de un tramo en la fila que empieza en el píxel `line`.
+@inline
+priv fn paint_run(mut rgba: [f32], line: u64, at: Run, alphas: [u16], x0: i32, x1: i32, cs: [f32; 3], alpha: f32) {
+    let first = line + (x0 - at.left).to_u64()
+    let count = (x1 - x0).to_u64()
+    if at.full {
+        if alpha >= 1.0f32 {
+            fill_solid(mut rgba[first * 4..(first + count) * 4], [cs[0], cs[1], cs[2], 1.0f32])
+        } else if alpha > 0.0f32 {
+            for i in first..first + count { composite_normal(mut rgba, i, cs, alpha) }
+        }
+        return
+    }
+    let from = at.alpha + (x0 - at.origin).to_u64()
+    let cover = alphas[from..from + count]
+    for i in 0..count {
+        let value = cover[i].to_f32() / 65535.0f32 * alpha
+        if value > 0.0f32 { composite_normal(mut rgba, first + i, cs, value) }
+    }
+}

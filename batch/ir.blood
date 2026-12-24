@@ -1,0 +1,260 @@
+/// El grafo de valores al que se compila un programa de tipo 4 (`src/function/batch/compile.rs`).
+///
+/// Primero se analiza la pila de forma simbólica: `copy`, `index`, `roll`, `exch`, `dup` y `pop` desaparecen y cada
+/// operador queda como un nodo único de un grafo (`template.blood`), que se lleva a una forma canónica (`canon.blood`).
+/// Después se buscan pasos repetidos consecutivos y se enrollan en un bucle con contador (`compile.blood`). Las ramas se
+/// ejecutan de forma especulativa con una guarda por nodo: los errores de una rama no tomada no cuentan.
+namespace batch
+
+/// Tipo estático de un valor de carril.
+@derive(Copy, Eq) pub enum Ty {
+    Int
+    Real
+    Bool
+    /// Número cuyo tipo (entero o real) depende del carril; se guarda como f64.
+    Num
+}
+
+/// El número de orden del tipo, el de `ty as u8` en Rust.
+pub fn Ty.tag(t: Ty) -> u64 { match t { .Int => 0, .Real => 1, .Bool => 2, .Num => 3 } }
+
+/// Si el valor se guarda como f64.
+@inline pub fn Ty.is_f64(t: Ty) -> bool { t is .Real | .Num }
+
+/// Referencia a un operando dentro de un nodo o una plantilla.
+@derive(Copy, Eq) pub enum Operand { Slot(u32), Node(u32) }
+
+/// Operación de un nodo.
+@derive(Copy) pub enum IrOp {
+    ConstInt(i32)
+    ConstReal(f64)
+    ConstBool(bool)
+    Unary(function.Op, Operand)
+    Binary(function.Op, Operand, Operand)
+    /// Dos operadores binarios f64 fundidos: el interior se calcula en registros y alimenta al exterior. Conserva el
+    /// orden exacto.
+    Fused { outer: function.Op, inner: function.Op, a: Operand, b: Operand, other: Operand, inner_left: bool }
+    /// Tres operadores binarios f64 en cadena, en registros y en el mismo orden exacto que el programa.
+    Fused3 { outer: function.Op, mid: function.Op, inner: function.Op, x: Operand, y: Operand, z: Operand, w: Operand }
+    Select { cond: Operand, then_v: Operand, else_v: Operand }
+}
+
+/// Los operandos de una operación, en orden: los `n` primeros de `at`.
+@derive(Copy) pub struct Args { pub at: [Operand; 4], pub n: u64 }
+
+pub fn IrOp.args(op: IrOp) -> Args {
+    let no: Operand = .Slot(0)
+    match op {
+        .ConstInt(_) | .ConstReal(_) | .ConstBool(_) => Args { at: [no, no, no, no], n: 0 }
+        .Unary(_, a) => Args { at: [a, no, no, no], n: 1 }
+        .Binary(_, a, b) => Args { at: [a, b, no, no], n: 2 }
+        .Fused { a, b, other, .. } => Args { at: [a, b, other, no], n: 3 }
+        .Fused3 { x, y, z, w, .. } => Args { at: [x, y, z, w], n: 4 }
+        .Select { cond, then_v, else_v } => Args { at: [cond, then_v, else_v, no], n: 3 }
+    }
+}
+
+/// La misma operación con otros operandos.
+pub fn IrOp.with(op: IrOp, at: [Operand; 4]) -> IrOp {
+    match op {
+        .Unary(o, _) => .Unary(o, at[0])
+        .Binary(o, _, _) => .Binary(o, at[0], at[1])
+        .Fused { outer, inner, inner_left, .. } => .Fused { outer, inner, a: at[0], b: at[1], other: at[2], inner_left }
+        .Fused3 { outer, mid, inner, .. } => .Fused3 { outer, mid, inner, x: at[0], y: at[1], z: at[2], w: at[3] }
+        .Select { .. } => .Select { cond: at[0], then_v: at[1], else_v: at[2] }
+        constant => constant
+    }
+}
+
+@inline pub fn IrOp.is_const(op: IrOp) -> bool { op is .ConstInt(_) | .ConstReal(_) | .ConstBool(_) }
+
+/// Igualdad con los reales bit a bit.
+pub fn IrOp.same(p: IrOp, q: IrOp) -> bool {
+    let tags = match p {
+        .ConstInt(x) => { if q is .ConstInt(y) { x == y } else { false } }
+        .ConstReal(x) => { if q is .ConstReal(y) { x.to_bits() == y.to_bits() } else { false } }
+        .ConstBool(x) => { if q is .ConstBool(y) { x == y } else { false } }
+        .Unary(o, _) => { if q is .Unary(r, _) { o == r } else { false } }
+        .Binary(o, _, _) => { if q is .Binary(r, _, _) { o == r } else { false } }
+        .Fused { outer, inner, inner_left, .. } => {
+            let .Fused { outer: o, inner: i, inner_left: l, .. } = q else { return false }
+            outer == o && inner == i && inner_left == l
+        }
+        .Fused3 { outer, mid, inner, .. } => {
+            let .Fused3 { outer: o, mid: m, inner: i, .. } = q else { return false }
+            outer == o && mid == m && inner == i
+        }
+        .Select { .. } => q is .Select { .. }
+    }
+    if !tags { return false }
+    let a = p.args()
+    let b = q.args()
+    for i in 0..a.n { if a.at[i] != b.at[i] { return false } }
+    true
+}
+
+pub fn op_can_error(op: IrOp) -> bool {
+    match op {
+        .ConstInt(_) | .ConstReal(_) | .ConstBool(_) | .Select { .. } => false
+        .Unary(o, _) => !(o is .Cvr | .Not)
+        .Binary(o, _, _) => o is .Add | .Sub | .Mul | .Div | .Idiv | .Mod | .Atan | .Exp
+        .Fused { .. } | .Fused3 { .. } => true
+    }
+}
+
+/// Nodo del grafo de valores.
+@derive(Copy) pub struct IrNode { pub op: IrOp, pub ty: Ty, pub guard: Option<Operand>, pub can_error: bool }
+
+/// Metadatos de un paso condicional con punto fijo.
+pub struct FixedMeta { pub cond: Operand, pub continue_outs: Vec<Operand> }
+
+/// Plantilla de código recto: nodos sin pila y salidas.
+pub struct Template {
+    pub input_types: Vec<Ty>
+    pub output_types: Vec<Ty>
+    pub outputs: Vec<Operand>
+    pub nodes: Vec<IrNode>
+    pub fixed: Option<FixedMeta>
+}
+
+fn same_guard(a: Option<Operand>, b: Option<Operand>) -> bool {
+    match a {
+        .None => b is .None
+        .Some(x) => { if b is .Some(y) { x == y } else { false } }
+    }
+}
+
+fn same_operands(a: [Operand], b: [Operand]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn same_types(a: [Ty], b: [Ty]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Lo que en Rust es la igualdad de las firmas de dos plantillas.
+fn Template.same(p: Template, q: Template) -> bool {
+    if !same_types(p.input_types[..], q.input_types[..]) || !same_types(p.output_types[..], q.output_types[..]) { return false }
+    if !same_operands(p.outputs[..], q.outputs[..]) || p.nodes.len() != q.nodes.len() { return false }
+    for i in 0..p.nodes.len() {
+        let m = p.nodes[i]
+        let n = q.nodes[i]
+        if !m.op.same(n.op) || m.ty != n.ty || !same_guard(m.guard, n.guard) || m.can_error != n.can_error { return false }
+    }
+    if p.fixed is .Some(f) {
+        if q.fixed is .Some(g) { return f.cond == g.cond && same_operands(f.continue_outs[..], g.continue_outs[..]) }
+        return false
+    }
+    q.fixed is .None
+}
+
+/// Contador que avanza una cantidad constante por paso.
+@derive(Copy) pub struct Counter { pub slot: u32, pub delta: i32 }
+
+/// Datos para saltar órbitas periódicas exactas.
+@derive(Copy) pub struct CycleInfo {
+    /// Ranuras del estado que se comparan bit a bit con la referencia.
+    pub q_slots: [u32]
+    pub counters: [Counter]
+}
+
+/// Cuerpo de un bucle enrollado.
+@derive(Copy) pub struct LoopBody {
+    pub count: u32
+    pub input_types: [Ty]
+    pub outputs: [Operand]
+    pub nodes: [IrNode]
+    pub fixed_cond: Option<Operand>
+    /// Nodos que se ejecutan en cada vuelta (se omiten los `Select` de fusión que sólo sirven para las salidas con
+    /// condición falsa).
+    pub exec_nodes: [u32]
+    /// Salidas del camino verdadero por ranura, cuando hay punto fijo.
+    pub continue_outputs: [Operand]
+    pub cycle: Option<CycleInfo>
+    /// El cuerpo es exactamente el paso de Mandelbrot `z' = z^2 + c` con escape `|z|^2 < 4` estricto y contador entero
+    /// (comprobado sobre la expresión simbólica, no sobre el texto).
+    pub mandelbrot: bool
+    /// El cuerpo es ese mismo paso precedido de una trampa (ver `trap.blood`).
+    pub trap: Option<Trap>
+    /// El paso listo para el núcleo general de iteración (ver `iterate.blood`): un trozo de uno.
+    pub kernel: Option<[Kernel]>
+}
+
+/// Parámetros semánticos de una función completa reconocida como el Mandelbrot del oráculo: iteraciones totales, color
+/// y dominio.
+@derive(Copy) pub struct MandelbrotPlan {
+    pub threshold: u32
+    pub scale: f64
+    pub offsets: [f64; 3]
+    pub domain: [[f64; 2]]
+    pub range: [[f64; 2]]
+}
+
+/// Instrucción del programa exterior. `body` y `plan` son trozos de uno.
+@derive(Copy) pub enum OuterOp {
+    Node { dest: u32, op: IrOp, guard: Option<Operand> }
+    Loop { dest: u32, input_vars: [u32], body: [LoopBody] }
+    /// Tramo puro y tramo con trampa en un solo bucle.
+    Trapped { dest: u32, input_vars: [u32], plan: [TrapPlan] }
+}
+
+/// Programa compilado listo para evaluar en lotes. Es `Copy` y vive en la arena: lo leen todos los hilos.
+@derive(Copy) pub struct Compiled {
+    pub inputs: u64
+    pub outputs: u64
+    pub domain: [[f64; 2]]
+    pub range: [[f64; 2]]
+    pub vars: [Ty]
+    pub ops: [OuterOp]
+    pub output_vars: [u32]
+    pub mandelbrot: Option<MandelbrotPlan>
+}
+
+/// Vueltas desde las que un bucle de escape se muestrea una vez por píxel: con menos es barato y sus bordes duros
+/// saldrían con dientes.
+priv const ESCAPE_LAPS: u32 = 64
+
+/// El bucle es una iteración de escape (Mandelbrot, con o sin trampas): miles de pasos por muestra y un dibujo sin
+/// escala mínima, donde sobremuestrear una franja cuesta cien veces más sin converger.
+pub fn Compiled.is_escape_iteration(c: Compiled) -> bool {
+    for op in c.ops {
+        match op {
+            .Trapped { plan, .. } => { if plan[0].laps() >= ESCAPE_LAPS { return true } }
+            .Loop { body, .. } => {
+                if body[0].count >= ESCAPE_LAPS && (body[0].mandelbrot || body[0].iterates_a_condition()) { return true }
+            }
+            .Node { .. } => {}
+        }
+    }
+    false
+}
+
+/// Itera un paso cualquiera muchas veces: cada punto cuesta miles de operaciones.
+pub fn Compiled.is_costly(c: Compiled) -> bool {
+    for op in c.ops {
+        if op is .Loop { body, .. } {
+            if body[0].count >= ESCAPE_LAPS && !body[0].mandelbrot && body[0].iterates_a_condition() { return true }
+        }
+    }
+    false
+}
+
+fn LoopBody.iterates_a_condition(b: LoopBody) -> bool {
+    if b.kernel is .Some(k) { k[0].has_condition() } else { false }
+}
+
+/// El programa usa algo que el compilador por lotes no admite: se evalúa con `Function.eval` punto a punto.
+@derive(Copy) pub enum Refused { Unsupported }
+
+/// Opciones de optimización (las pruebas las apagan por separado).
+@derive(Copy) pub struct Options {
+    pub symbolic: bool = true
+    pub rolling: bool = true
+    pub fixed_point: bool = true
+    pub cycles: bool = true
+    pub fuse: bool = true
+}

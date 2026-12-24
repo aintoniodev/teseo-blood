@@ -1,0 +1,229 @@
+/// Mallas de sombreado tipo 5: reparto de triángulos por banda y rasterizado con 8×8 submuestras por píxel.
+namespace fastr
+
+/// Submuestras por lado de cada píxel de la malla.
+priv const MESH_SS: i64 = 8
+priv const MESH_SAMPLES: u64 = 64
+/// Particiones que se guardan como mucho.
+priv const MAX_PARTITIONS: u64 = 4096
+
+/// Los triángulos de cada banda, en orden creciente, y los vértices ya llevados al dispositivo.
+@derive(Copy) priv struct Partition { shading: u32, matrix: [u64; 6], band_at: [u64], triangles: [u32], device: [[f32; 2]] }
+
+/// Particiones ya hechas, por sombreado y matriz. Se añaden con el cerrojo cogido y se leen sin él.
+@derive(Copy) pub struct MeshCache { priv lock: mem.Lock, priv items: mem.Cache<Partition> }
+
+pub fn MeshCache.new(a: mem.Arena) -> MeshCache from {} needs { mem.Mem } { MeshCache { lock: a.lock(), items: a.cache(MAX_PARTITIONS) } }
+
+/// Comprueba las mallas de la escena como hace el modo exacto al preparar.
+pub fn validate_meshes(s: scene.Scene) fails { error.Error } {
+    for shade in s.shadings {
+        let .LatticeMesh { columns, rows, vertices } = shade.kind else { continue }
+        if columns < 2 || rows < 2 { fail .Invalid("la malla necesita al menos dos filas y dos columnas") }
+        if vertices.len() != columns.to_u64() * rows.to_u64() { fail .Invalid("el número de vértices no coincide con columns × rows") }
+    }
+}
+
+/// Los tres vértices del triángulo `t` en una malla de `cols` columnas.
+@inline @overflow(wrap)
+priv fn corners(t: u64, cols: u64) -> [u64; 3] {
+    let cell = t / 2
+    let i00 = cell / (cols - 1) * cols + cell % (cols - 1)
+    let i01 = i00 + cols
+    if t & 1 != 0 { [i01, i00 + 1, i01 + 1] } else { [i00, i01, i00 + 1] }
+}
+
+/// Bandas que toca un triángulo.
+@derive(Copy) priv struct Touch { first: u64, end: u64 }
+
+priv fn touched_bands(device: [[f32; 2]], v: [u64; 3], width: f64, height: f64, band_height: u64, count: u64) -> Touch {
+    let p = device[v[0]]
+    let q = device[v[1]]
+    let r = device[v[2]]
+    let none = Touch { first: 0, end: 0 }
+    if !(p[0].is_finite() && p[1].is_finite() && q[0].is_finite() && q[1].is_finite() && r[0].is_finite() && r[1].is_finite()) { return none }
+    let min_x = std.f32.min(std.f32.min(p[0], q[0]), r[0]).to_f64()
+    let max_x = std.f32.max(std.f32.max(p[0], q[0]), r[0]).to_f64()
+    let min_y = std.f32.min(std.f32.min(p[1], q[1]), r[1]).to_f64()
+    let max_y = std.f32.max(std.f32.max(p[1], q[1]), r[1]).to_f64()
+    if max_x < 0.0 || min_x >= width || max_y < 0.0 || min_y >= height { return none }
+    let y0 = clamp64(min_y.floor(), 0.0, height - 1.0).to_u64()
+    let y1 = clamp64(max_y.floor(), 0.0, height - 1.0).to_u64()
+    Touch { first: std.num.min(y0 / band_height, count - 1), end: std.num.min(y1 / band_height, count - 1) + 1 }
+}
+
+priv fn Band.build_partition(b: Band, id: scene.ShadingId, vertices: shading.MeshVertices, cols: u64, rows: u64, m: geom.Matrix) -> Partition from {} needs { mem.Mem } fails { error.Error } {
+    let nv = vertices.len()
+    let points: Vec<[f32; 2]> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        let v = vertices.get(i)
+        let x = v.x.to_f64()
+        let y = v.y.to_f64()
+        points.push([(m.a * x + m.c * y + m.e).to_f32(), (m.b * x + m.d * y + m.f).to_f32()])
+    }
+    let triangles = (cols - 1) * (rows - 1) * 2
+    if triangles > std.u32.MAX.to_u64() { fail .Invalid("demasiados triángulos en la malla") }
+    let device = b.a.keep(move points)
+    let count = b.plan.band_count
+    let w = b.width.to_f64()
+    let h = b.height.to_f64()
+    let ends: Vec<u64> = std.Vec.filled(count + 1, 0u64)
+    for t in 0..triangles {
+        let touch = touched_bands(device, corners(t, cols), w, h, b.plan.band_height, count)
+        for k in touch.first..touch.end { ends[k + 1] += 1 }
+    }
+    for k in 0..count { ends[k + 1] += ends[k] }
+    let band_at = b.a.keep(ends.clone())
+    let placed: Vec<u32> = std.Vec.filled(ends[count], 0u32)
+    for t in 0..triangles {
+        let touch = touched_bands(device, corners(t, cols), w, h, b.plan.band_height, count)
+        for k in touch.first..touch.end {
+            placed[ends[k]] = t.to_u32()
+            ends[k] += 1
+        }
+    }
+    Partition { shading: id.id, matrix: matrix_bits(m), band_at, triangles: b.a.keep(move placed), device }
+}
+
+/// La partición de una malla con una matriz, hecha ya o ahora.
+priv fn Band.mesh_partition(b: Band, id: scene.ShadingId, vertices: shading.MeshVertices, cols: u64, rows: u64, m: geom.Matrix) -> Partition from { b } needs { mem.Mem } fails { error.Error } {
+    let cache = b.plan.meshes
+    cache.lock.acquire()
+    defer cache.lock.release()
+    let bits = matrix_bits(m)
+    let slot: u64 = 0
+    while cache.items.get(slot) is .Some(p) {
+        if p.shading == id.id && p.matrix == bits { return p }
+        slot += 1
+    }
+    cache.items.put(b.a, slot, b.build_partition(id, vertices, cols, rows, m)?)
+}
+
+pub fn Band.draw_mesh(b: Band, mut st: BandState, id: scene.ShadingId, m: geom.Matrix, ink: Ink, hint: Option<raster.Region>) needs { Draw } fails { error.Error } {
+    let shade = b.scene.shadings[id.index()]
+    let .LatticeMesh { columns, rows, vertices } = shade.kind else { return }
+    let part = b.mesh_partition(id, vertices, columns.to_u64(), rows.to_u64(), m)?
+    let samples = b.width * b.rows * MESH_SAMPLES
+    if st.shade.mesh_colors.len() < samples { st.shade.mesh_colors = std.Vec.filled(samples, [0.0f32; 3]) }
+    if st.shade.mesh_cover.len() < samples {
+        st.shade.mesh_cover = std.Vec.filled(samples, 0u8)
+    } else {
+        std.slice.fill(mut st.shade.mesh_cover[0..samples], 0u8)
+    }
+    let colors = std.mem.replace(mut st.shade.mesh_colors, Vec.new())
+    let cover = std.mem.replace(mut st.shade.mesh_cover, Vec.new())
+    let list = part.triangles[part.band_at[b.index]..part.band_at[b.index + 1]]
+    for t in list {
+        let v = corners(t.to_u64(), columns.to_u64())
+        let tri = Triangle {
+            p: [part.device[v[0]], part.device[v[1]], part.device[v[2]]], v: [vertices.get(v[0]), vertices.get(v[1]), vertices.get(v[2])]
+        }
+        fill_triangle(b, tri, shade.bbox, mut colors, mut cover)
+    }
+    st.shade.mesh_colors = colors
+    st.shade.mesh_cover = cover
+    let area = intersect(b.area, b.top_rect(st))
+    if hint is .Some(h) { area = intersect(area, h) }
+    let .Some(bounds) = ink.clip.bounds(b.area) else { return }
+    area = intersect(area, bounds)
+    if area.is_empty() { return }
+    let layer = st.pop_layer()
+    composite_mesh(
+        b, mut layer, area, st.shade.mesh_colors.view_of(), st.shade.mesh_cover.view_of(), ink, st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf())
+    )
+    st.stack.push(move layer)
+}
+
+priv fn composite_mesh(b: Band, mut layer: Layer, area: raster.Region, colors: [[f32; 3]], cover: [u8], ink: Ink, clip: [f32], mask: [f32]) {
+    for row in area.y0..area.y1 {
+        for col in area.x0..area.x1 {
+            let base = b.at(col, row) * MESH_SAMPLES
+            let sum: [f32; 3] = [0.0f32; 3]
+            let count: u32 = 0
+            for s in base..base + MESH_SAMPLES {
+                if cover[s] == 0 { continue }
+                for ch in 0..3u64 { sum[ch] += colors[s][ch] }
+                count += 1
+            }
+            if count == 0 { continue }
+            let clip_a = ink.clip.alpha_at(clip, col, row, b.top, b.width)
+            if clip_a <= 0.0f32 { continue }
+            let inv = 1.0f32 / count.to_f32()
+            let alpha = count.to_f32() / 64.0f32 * ink.alpha * clip_a * ink.mask.at(mask, col, row)
+            if alpha > 0.0f32 { layer.composite(col, row, [sum[0] * inv, sum[1] * inv, sum[2] * inv], alpha, ink.blend) }
+        }
+    }
+}
+
+/// Un triángulo: sus vértices en el dispositivo y en el sombreado.
+@derive(Copy) priv struct Triangle { p: [[f32; 2]; 3], v: [shading.MeshVertex; 3] }
+
+/// Pinta el color interpolado en las submuestras de la banda que caen dentro.
+priv fn fill_triangle(b: Band, t: Triangle, limits: Option<geom.Rect>, mut colors: [[f32; 3]], mut cover: [u8]) {
+    let ax = t.p[0][0].to_f64()
+    let ay = t.p[0][1].to_f64()
+    let bx = t.p[1][0].to_f64()
+    let by = t.p[1][1].to_f64()
+    let cx = t.p[2][0].to_f64()
+    let cy = t.p[2][1].to_f64()
+    let d = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if d == 0.0 { return }
+    let inv_d = 1.0 / d
+    let ss = MESH_SS.to_f64()
+    let inv_ss = 1.0 / ss
+    let top = b.top.to_i64()
+    let qx0 = std.num.max((geom.min(geom.min(ax, bx), cx) * ss - 0.5 - 1e-9).ceil().to_i64(), 0)
+    let qx1 = std.num.min((geom.max(geom.max(ax, bx), cx) * ss - 0.5 + 1e-9).floor().to_i64(), MESH_SS * b.width.to_i64() - 1)
+    let qy0 = std.num.max((geom.min(geom.min(ay, by), cy) * ss - 0.5 - 1e-9).ceil().to_i64(), MESH_SS * top)
+    let qy1 = std.num.min((geom.max(geom.max(ay, by), cy) * ss - 0.5 + 1e-9).floor().to_i64(), MESH_SS * (top + b.rows.to_i64()) - 1)
+    if qx0 > qx1 || qy0 > qy1 { return }
+    let inv255 = 1.0 / 255.0
+    let c: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for k in 0..3u64 { for ch in 0..3u64 { c[k][ch] = t.v[k].color[ch].to_f64() * inv255 } }
+    let k0 = bx * cy - by * cx
+    let ax0 = by - cy
+    let ay0 = cx - bx
+    let k1 = cx * ay - cy * ax
+    let ax1 = cy - ay
+    let ay1 = ax - cx
+    let k2 = ax * by - ay * bx
+    let ax2 = ay - by
+    let ay2 = bx - ax
+    let dx0 = ax0 * inv_ss
+    let dx1 = ax1 * inv_ss
+    let dx2 = ax2 * inv_ss
+    for qy in qy0..qy1 + 1 {
+        let y = (qy.to_f64() + 0.5) * inv_ss
+        let x = (qx0.to_f64() + 0.5) * inv_ss
+        let l0 = k0 + y * ay0 + x * ax0
+        let l1 = k1 + y * ay1 + x * ax1
+        let l2 = k2 + y * ay2 + x * ax2
+        let row = (qy / MESH_SS - top).to_u64()
+        let line = row * b.width * MESH_SAMPLES + (qy % MESH_SS).to_u64() * 8
+        for qx in qx0.to_u64()..qx1.to_u64() + 1 {
+            let inside = if d > 0.0 { l0 >= 0.0 && l1 >= 0.0 && l2 >= 0.0 } else { l0 <= 0.0 && l1 <= 0.0 && l2 <= 0.0 }
+            if inside && shows(t, limits, l0 * inv_d, l1 * inv_d, l2 * inv_d) {
+                let at = line + (qx >> 3) * MESH_SAMPLES + (qx & 7)
+                cover[at] = 1
+                colors[at] = [
+                    unit(((l0 * c[0][0] + l1 * c[1][0] + l2 * c[2][0]) * inv_d).to_f32()),
+                    unit(((l0 * c[0][1] + l1 * c[1][1] + l2 * c[2][1]) * inv_d).to_f32()),
+                    unit(((l0 * c[0][2] + l1 * c[1][2] + l2 * c[2][2]) * inv_d).to_f32()),
+                ]
+            }
+            l0 += dx0
+            l1 += dx1
+            l2 += dx2
+        }
+    }
+}
+
+/// Si el punto de pesos `w0`, `w1` y `w2` cae en la caja del sombreado.
+@inline
+priv fn shows(t: Triangle, limits: Option<geom.Rect>, w0: f64, w1: f64, w2: f64) -> bool {
+    let .Some(box) = limits else { return true }
+    box.contains(geom.Point {
+        x: w0 * t.v[0].x.to_f64() + w1 * t.v[1].x.to_f64() + w2 * t.v[2].x.to_f64()
+        y: w0 * t.v[0].y.to_f64() + w1 * t.v[1].y.to_f64() + w2 * t.v[2].y.to_f64()
+    })
+}

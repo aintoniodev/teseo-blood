@@ -1,0 +1,260 @@
+/// Lienzo RGBA en `f32` con alfa premultiplicado para el camino rápido.
+///
+/// Cada capa guarda su rectángulo visible en píxeles de la imagen. El color se mezcla con la fórmula de ISO 32000
+/// 11.3.5 y el alfa agregado de los grupos no aislados se lleva aparte en `own_alpha`.
+namespace fastr
+
+/// `f32::clamp(0.0, 1.0)` de Rust: un NaN sigue siendo NaN y -0.0 no cambia.
+@inline(always) pub fn unit(x: f32) -> f32 { if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x } }
+/// `f64::clamp(0.0, 1.0)`.
+@inline(always) pub fn unit64(x: f64) -> f64 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+/// `x.clamp(low, high)`.
+@inline(always) pub fn clamp64(x: f64, low: f64, high: f64) -> f64 { if x < low { low } else if x > high { high } else { x } }
+@inline(always) fn upto(x: f32, top: f32) -> f32 { if x < 0.0f32 { 0.0f32 } else if x > top { top } else { x } }
+
+@inline(always) pub fn unit_rgb(c: [f32; 3]) -> [f32; 3] { [unit(c[0]), unit(c[1]), unit(c[2])] }
+
+@inline pub fn imin(a: i32, b: i32) -> i32 { if b < a { b } else { a } }
+@inline pub fn imax(a: i32, b: i32) -> i32 { if b > a { b } else { a } }
+
+/// Intersección de dos regiones de píxeles.
+@inline
+pub fn intersect(a: raster.Region, b: raster.Region) -> raster.Region {
+    raster.Region { x0: imax(a.x0, b.x0), y0: imax(a.y0, b.y0), x1: imin(a.x1, b.x1), y1: imin(a.y1, b.y1) }
+}
+
+/// Caja de píxeles que toca un rectángulo en coordenadas de dispositivo.
+pub fn pixel_box(r: geom.Rect, width: u32, height: u32) -> raster.Region {
+    if !r.x0().is_finite() || !r.y0().is_finite() || !r.x1().is_finite() || !r.y1().is_finite() {
+        return raster.Region { x0: 0, y0: 0, x1: width.to_i32(), y1: height.to_i32() }
+    }
+    let w = width.to_f64()
+    let h = height.to_f64()
+    raster.Region {
+        x0: clamp64(r.x0().floor(), 0.0, w).to_i32()
+        y0: clamp64(r.y0().floor(), 0.0, h).to_i32()
+        x1: clamp64(r.x1().ceil(), 0.0, w).to_i32()
+        y1: clamp64(r.y1().ceil(), 0.0, h).to_i32()
+    }
+}
+
+/// Capa de píxeles premultiplicados.
+pub struct Layer { pub rect: raster.Region, pub rgba: Vec<f32>, pub own_alpha: Vec<f32>, pub track_own: bool }
+
+pub fn Layer.new() -> Layer {
+    Layer { rect: raster.Region { x0: 0, y0: 0, x1: 0, y1: 0 }, rgba: Vec.new(), own_alpha: Vec.new(), track_own: false }
+}
+
+@inline pub fn Layer.width(l: Layer) -> i32 { l.rect.width() }
+@inline pub fn Layer.height(l: Layer) -> i32 { l.rect.height() }
+@inline pub fn Layer.pixels(l: Layer) -> u64 { l.width().to_u64() * l.height().to_u64() }
+
+/// Deja `v` con `n` ceros, reutilizando su memoria.
+pub fn zeros(mut v: Vec<f32>, n: u64) {
+    if v.cap() < n {
+        v = std.Vec.filled(n, 0.0f32)
+        return
+    }
+    v.truncate(n)
+    let had = v.len()
+    std.slice.fill(mut v[0..had], 0.0f32)
+    for _i in had..n { v.push(0.0f32) }
+}
+
+/// Capa aislada transparente sobre `rect`.
+pub fn Layer.init_isolated(mut l: Layer, rect: raster.Region) {
+    l.rect = rect
+    zeros(mut l.rgba, l.pixels() * 4)
+    l.own_alpha.truncate(0)
+    l.track_own = false
+}
+
+/// Capa no aislada que empieza con el fondo de `parent` en `rect`, que debe estar contenido en `parent.rect`.
+pub fn Layer.init_non_isolated(mut l: Layer, rect: raster.Region, parent: Layer) {
+    l.rect = rect
+    let w = rect.width().to_u64()
+    let h = rect.height().to_u64()
+    let n = w * h
+    if l.rgba.len() < n * 4 { zeros(mut l.rgba, n * 4) }
+    l.rgba.truncate(n * 4)
+    if n != 0 {
+        let pw = parent.width().to_u64()
+        let from = parent.rgba.view_of()
+        for y in 0..h {
+            let src = (((rect.y0 - parent.rect.y0).to_u64() + y) * pw + (rect.x0 - parent.rect.x0).to_u64()) * 4
+            let _ = std.slice.copy_from(mut l.rgba[y * w * 4..(y + 1) * w * 4], from[src..src + w * 4])
+        }
+    }
+    zeros(mut l.own_alpha, n)
+    l.track_own = true
+}
+
+@inline(always) @overflow(wrap)
+pub fn Layer.index_of(l: Layer, x: i32, y: i32) -> u64 {
+    (y - l.rect.y0).to_u64() * l.width().to_u64() + (x - l.rect.x0).to_u64()
+}
+
+@inline(always)
+pub fn Layer.contains(l: Layer, x: i32, y: i32) -> bool { x >= l.rect.x0 && x < l.rect.x1 && y >= l.rect.y0 && y < l.rect.y1 }
+
+/// Mezcla `color` (sin premultiplicar) con alfa `alpha` en el píxel.
+@inline(always)
+pub fn Layer.composite(mut l: Layer, x: i32, y: i32, color: [f32; 3], alpha: f32, mode: scene.Blend) {
+    if !l.contains(x, y) { return }
+    let index = l.index_of(x, y)
+    l.composite_index(index, color, alpha, mode)
+}
+
+/// Mezcla en el píxel de índice local `index`.
+@inline(always)
+pub fn Layer.composite_index(mut l: Layer, index: u64, color: [f32; 3], alpha: f32, mode: scene.Blend) {
+    if mode == .Normal {
+        composite_normal(mut l.rgba, index, unit_rgb(color), alpha)
+    } else {
+        composite_blend(mut l.rgba, index, unit_rgb(color), alpha, mode)
+    }
+    if l.track_own {
+        let a = unit(alpha)
+        if a <= 0.0f32 { return }
+        let old = l.own_alpha[index]
+        l.own_alpha[index] = old + a - old * a
+    }
+}
+
+/// Compone `cs` con alfa `alpha` en `rgba[index]` (premultiplicado), en modo normal. Con alfa positivo el resultado
+/// nunca queda en cero o menos, así que no hace falta el caso de `Layer.composite_index` que borra el píxel.
+@inline(always)
+pub fn composite_normal(mut rgba: [f32], index: u64, cs: [f32; 3], alpha: f32) {
+    let a = unit(alpha)
+    if a <= 0.0f32 { return }
+    let base = index * 4
+    let last = base + 3
+    let ab = rgba[last]
+    let ar = ab + a - ab * a
+    let inv = 1.0f32 - a
+    let r = rgba[base] * inv + a * cs[0]
+    let g = rgba[base + 1] * inv + a * cs[1]
+    let b = rgba[base + 2] * inv + a * cs[2]
+    rgba[base] = upto(r, ar)
+    rgba[base + 1] = upto(g, ar)
+    rgba[base + 2] = upto(b, ar)
+    rgba[last] = unit(ar)
+}
+
+priv fn composite_blend(mut rgba: [f32], index: u64, cs: [f32; 3], alpha: f32, mode: scene.Blend) {
+    let a = unit(alpha)
+    if a <= 0.0f32 { return }
+    let base = index * 4
+    let old: [f32; 3] = [rgba[base], rgba[base + 1], rgba[base + 2]]
+    let ab = rgba[base + 3]
+    let ar = ab + a - ab * a
+    if ar <= 0.0f32 {
+        for i in 0..4u64 { rgba[base + i] = 0.0f32 }
+        return
+    }
+    let cb: [f32; 3] = if ab > 0.0f32 { [old[0] / ab, old[1] / ab, old[2] / ab] } else { [0.0f32; 3] }
+    let bl = blend.blend(mode, cb, cs)
+    let inv = 1.0f32 - a
+    for ch in 0..3u64 {
+        let value = inv * old[ch] + a * (1.0f32 - ab) * cs[ch] + a * ab * bl[ch]
+        rgba[base + ch] = upto(value, ar)
+    }
+    rgba[base + 3] = unit(ar)
+}
+
+/// Un canal sobre blanco, en bytes. El redondeo se hace a mano porque el de la biblioteca es una llamada: quitar la parte
+/// entera es exacto y las mitades suben, como en `round`. Un NaN da 0. Sin saltos ni comprobaciones, que es lo que deja
+/// vectorizar `sixteen_to_rgb`.
+@inline(always) @overflow(wrap)
+priv fn to_byte(v: f32) -> u8 {
+    let x = unit(v) * 255.0f32
+    let whole = x.to_u32()
+    let up: u32 = if x - whole.to_f32() >= 0.5f32 { 1 } else { 0 }
+    (whole + up).to_u8()
+}
+
+/// Compone la capa raíz sobre blanco y deja en `out` los bytes RGB de la banda.
+@overflow(wrap)
+pub fn band_to_rgb(layer: Layer, top: i32, width: u64, rows: u64, mut out: [u8]) {
+    if width == 0 { return }
+    let lw = layer.width().to_u64()
+    let rgba = layer.rgba.view_of()
+    for row in 0..rows {
+        let first = ((top - layer.rect.y0).to_u64() + row) * lw + (0 - layer.rect.x0).to_u64()
+        let src = rgba[first * 4..(first + width) * 4]
+        row_to_rgb(src, mut out[row * width * 3..(row + 1) * width * 3])
+    }
+}
+
+/// Una fila, de dieciséis en dieciséis píxeles. Las tandas sin nada, que son casi todas en una página de texto, se
+/// quedan en blanco sin echar la cuenta: los canales no son negativos, así que su suma solo es cero si lo son todos.
+@overflow(wrap)
+priv fn row_to_rgb(src: [f32], mut dst: [u8]) {
+    std.slice.fill(mut dst, 255u8)
+    let width = dst.len() / 3
+    let x: u64 = 0
+    while x + 16 <= width {
+        let block = src[x * 4..x * 4 + 64]
+        if !no_ink(block) {
+            let at = x * 3
+            // Un color liso: los mismos 48 bytes de antes. Con textura, el primer valor ya suele ser otro.
+            if x != 0 && block[0] == src[x * 4 - 64] && same_block(block, src[x * 4 - 64..x * 4]) {
+                let again: [u8; 48] = [0u8; 48]
+                let _ = std.slice.copy_from(mut again, dst[at - 48..at])
+                let _ = std.slice.copy_from(mut dst[at..at + 48], again[..])
+            } else {
+                sixteen_to_rgb(block, mut dst[at..at + 48])
+            }
+        }
+        x += 16
+    }
+    while x < width {
+        pixel_to_rgb(src[x * 4..x * 4 + 4], mut dst[x * 3..x * 3 + 3])
+        x += 1
+    }
+}
+
+/// Si los 64 valores de `block` suman cero.
+@inline(always) @overflow(wrap)
+priv fn no_ink(block: [f32]) -> bool {
+    let sum = std.simd.f32x4.load_slice(block, 0)
+    for k in 1..16u64 { sum = std.simd.f32x4.add(sum, std.simd.f32x4.load_slice(block, k * 4)) }
+    std.simd.f32x4.reduce_add(sum) == 0.0f32
+}
+
+/// Si los 64 valores son iguales: la suma de lo que se separan solo es cero entonces, y con un NaN no lo es.
+@inline(always) @overflow(wrap)
+priv fn same_block(a: [f32], b: [f32]) -> bool {
+    let sum = apart(a, b, 0)
+    for k in 1..16u64 { sum = std.simd.f32x4.add(sum, apart(a, b, k * 4)) }
+    std.simd.f32x4.reduce_add(sum) == 0.0f32
+}
+
+@inline(always)
+priv fn apart(a: [f32], b: [f32], at: u64) -> simd<f32, 4> {
+    std.simd.f32x4.abs(std.simd.f32x4.sub(std.simd.f32x4.load_slice(a, at), std.simd.f32x4.load_slice(b, at)))
+}
+
+/// `pixel_to_rgb` de dieciséis píxeles. Sobre arreglos fijos, el bucle sale en instrucciones de vector; sobre los trozos,
+/// canal a canal y con el triple de instrucciones.
+@inline(always) @overflow(wrap)
+priv fn sixteen_to_rgb(src: [f32], mut dst: [u8]) {
+    let from: [f32; 64] = [0.0f32; 64]
+    let _ = std.slice.copy_from(mut from, src)
+    let to: [u8; 48] = [0u8; 48]
+    for i in 0..16u64 {
+        let white = 1.0f32 - unit(from[i * 4 + 3])
+        to[i * 3] = to_byte(from[i * 4] + white)
+        to[i * 3 + 1] = to_byte(from[i * 4 + 1] + white)
+        to[i * 3 + 2] = to_byte(from[i * 4 + 2] + white)
+    }
+    let _ = std.slice.copy_from(mut dst, to[..])
+}
+
+@inline(always) @overflow(wrap)
+priv fn pixel_to_rgb(p: [f32], mut out: [u8]) {
+    let white = 1.0f32 - unit(p[3])
+    out[0] = to_byte(p[0] + white)
+    out[1] = to_byte(p[1] + white)
+    out[2] = to_byte(p[2] + white)
+}

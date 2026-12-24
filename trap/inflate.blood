@@ -1,0 +1,124 @@
+/// El inflado en paralelo cuando algo acaba en un trap, como `trap.blood`: se compila como biblioteca y se llama desde C.
+/// Cada vuelta hace siete «páginas»; en cuatro falla un hilo del inflado, quien recibe los trozos, quien lee en orden o
+/// quien recibe las filas. Ninguna puede dejar a otro hilo esperando ni estropear la siguiente.
+namespace trap
+
+pub shareable extern service InflateTraps {
+    @c_symbol("trap_inflate_page") fn page() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("trap_inflate_sink") fn sink() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+pub bundle InflateIo = { inflate.Io, InflateTraps, filters.PredictorJobs }
+
+@derive(Copy) pub struct Case { kind: u64, fl: inflate.Flate, stream: [u8], text: [u8], good: [Atomic<u64>] }
+/// Quien recibe falla en los tramos que pasan de `from`.
+@derive(Copy) pub struct Faulty { from: u64, text: [u8] }
+
+@c_fn("trap_inflate_sink") pub fn trap_inflate_sink(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let s = inflate.Slice.of(arg)
+        let c = s.context<Faulty>()
+        if s.pos >= c.from { let _ = c.text[c.text.len() + s.pos] }
+    }
+    1
+}
+
+@c_fn("trap_inflate_page") pub fn trap_inflate_page(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { inflate.Sys, par.Threads, par.Indirect, source.Sys, filters.PredictorJobs, InflateTraps } {
+        let c = par.Task.of(arg).context<Case>()
+        if inflate_one(c) { let _ = c.good[0].fetch_add(1, .Relaxed) }
+    } }
+    1
+}
+
+priv fn small(threads: u64) -> inflate.Config { inflate.Config.of(4096, threads, 65536) }
+
+priv fn inflate_one(c: Case) -> bool needs { InflateIo } {
+    let fl = c.fl
+    let cfg = small(fl.threads())
+    if c.kind == 1 || c.kind == 3 { cfg.trap_at = .Some(5) }
+    if c.kind < 2 || c.kind == 6 {
+        let done = try fl.inflate_with(c.stream, .None, std.u64.MAX, cfg)
+        return match move done { .Ok(r) => { let (v, _) = move r; v.view_of() == c.text }, .Err(_) => false }
+    }
+    if c.kind == 2 {
+        let done = try fl.chunks_with(c.stream, cfg, std.u64.MAX, InflateTraps.sink(), Faulty { from: c.text.len() / 2, text: c.text })
+        return done.is_ok()
+    }
+    if c.kind == 5 {
+        let p = filters.Predictor.gray(1000)
+        let done = try filters.inflate_predicted(fl, c.stream, p, c.text.len() / 1001 * 1000, InflateTraps.sink(), Faulty { from: 100000, text: c.text })
+        return done.is_ok()
+    }
+    // En orden: con un hilo que falla, el lector sigue en serie y da lo mismo; en la 4 falla quien lee, a medias.
+    let r = fl.ordered_with(c.stream, cfg, 262144)
+    let at: u64 = 0
+    let same = true
+    loop {
+        let part = try r.next_slice(30000)
+        let n: u64 = 0
+        if part is .Ok(p) { n = p.len(); same = same && p == c.text[at..at + n] } else { same = false }
+        if n == 0 { break }
+        at += n
+        if c.kind == 4 && at > 200000 { let _ = c.text[c.text.len() + at] }
+    }
+    r.close()
+    same && at == c.text.len()
+}
+
+/// Ruido suave con el filtro de cada fila válido, para que valga también como imagen.
+@overflow(wrap)
+priv fn sample_text(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let s: u64 = 88172645463325252
+    for i in 0..n {
+        s ^= s << 13
+        s ^= s >> 7
+        s ^= s << 17
+        out.push(if i % 1001 == 0 { (s % 5).to_u8() } else { (s & 255).to_u8() })
+    }
+    out
+}
+priv fn stored(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x78, 0x01]
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min<u64>(at + 3000, text.len())
+        let n = end - at
+        out.push(if end == text.len() { 1 } else { 0 })
+        for v in [n, 65535 - n] { out.push((v & 255).to_u8()); out.push((v >> 8).to_u8()) }
+        out.push_bytes(text[at..end])
+        at = end
+    }
+    let a = flate.adler32_update(1, text)
+    for k in 0..4u32 { out.push(((a >> (24 - 8 * k)) & 255).to_u8()) }
+    out
+}
+
+priv fn inflate_rounds(width: u64, rounds: u64) -> u64 needs { InflateIo } {
+    let pool = par.Pool.with_threads(width)
+    let e = inflate.Engine.open(pool)
+    let text = sample_text(1500000)
+    let stream = stored(text)
+    let failed: u64 = 0
+    for _ in 0..rounds {
+        for kind in 0..7u64 {
+            let good = std.Vec.zeroed_atomic_u64(1)
+            let done = pool.guard(InflateTraps.page(), Case { kind, fl: e.flate(), stream, text, good })
+            // Quien contiene un trap para a los hilos de las lecturas que dejó abiertas, antes de soltar la entrada.
+            if !done { e.flate().stop_abandoned() }
+            if total(good) == 0 { failed |= 1 << kind; failed += 256 }
+            if done != (total(good) == 1) { failed |= 128 }
+        }
+    }
+    e.close()
+    pool.close()
+    failed
+}
+
+/// En el byte bajo, qué páginas fallaron (el bit 7: alguna acabó y dio mal); en el resto, cuántas veces.
+@export("trap_inflate_run") pub fn trap_inflate_run(width: u64, rounds: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { inflate.Sys, par.Threads, par.Indirect, source.Sys, filters.PredictorJobs, InflateTraps } { inflate_rounds(width, rounds) }
+    }
+}

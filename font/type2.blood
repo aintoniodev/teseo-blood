@@ -1,0 +1,431 @@
+/// Intérprete de charstrings Type 2 (Adobe TN 5177). Los hints se cuentan para saltar las máscaras y se ignoran.
+/// Portado de `src/fonts/type2.rs`.
+///
+/// La pila es un array fijo y el lápiz va aparte de la máquina, para poder leer los operandos mientras se dibuja.
+namespace font
+
+priv const T2_MAX_STACK: u64 = 513
+priv const T2_MAX_SUBR_DEPTH: u64 = 10
+/// Operadores y operandos máximos por glifo: corta las bombas de subrutinas.
+priv const T2_MAX_STEPS: u64 = 524288
+
+priv struct T2 {
+    stack: [f64; 513]
+    len: u64
+    stems: u64
+    width: Option<f64>
+    seen_width: bool
+    steps: u64
+    transient: [f64; 32]
+    random: u32
+    locals: Option<CffIndex>
+}
+
+/// Resultado de un glifo: contorno en espacio de texto y anchura explícita en unidades de glifo, relativa a
+/// `nominalWidthX`.
+pub struct Type2Glyph {
+    pub path: scene.PathData
+    pub width: Option<f64>
+}
+
+/// Fin de un charstring: seguir en la llamante o terminar el glifo, quizá con los cuatro argumentos de `seac`.
+@derive(Copy) priv enum T2Flow {
+    Return
+    End
+    Accent([f64; 4])
+}
+
+pub fn run_type2(font: CffFont, gid: u64, matrix: geom.Matrix) -> Type2Glyph fails { error.Error } {
+    type2_at(font, gid, matrix, geom.Point.new(0.0, 0.0), 0)?
+}
+
+priv fn type2_at(font: CffFont, gid: u64, matrix: geom.Matrix, origin: geom.Point, nesting: u64) -> Type2Glyph fails { error.Error } {
+    let code = font.charstring(gid)?
+    let m = T2 {
+        stack: [0.0; 513]
+        len: 0
+        stems: 0
+        width: .None
+        seen_width: false
+        steps: 0
+        transient: [0.0; 32]
+        random: 1
+        locals: font.local_subrs(gid)
+    }
+    let pen = Pen.new(matrix)
+    pen.move_to(origin.x, origin.y)
+    let flow = t2_interpret(mut m, mut pen, font, code, 0)?
+    if flow is .Accent(seac) {
+        if nesting > 0 { fail invalid("seac anidado") }
+        t2_compose(mut pen, font, seac, matrix, origin)?
+    }
+    Type2Glyph { path: pen.finish(), width: m.width }
+}
+
+/// `endchar` con cuatro argumentos: letra base más acento (como `seac`).
+priv fn t2_compose(mut pen: Pen, font: CffFont, seac: [f64; 4], matrix: geom.Matrix, origin: geom.Point) fails { error.Error } {
+    let adx = seac[0]
+    let ady = seac[1]
+    for k in 0..2 {
+        let code = if k == 0 { seac[2] } else { seac[3] }
+        let dx = if k == 0 { 0.0 } else { adx }
+        let dy = if k == 0 { 0.0 } else { ady }
+        let .Some(gid) = font.gid_for_standard_code(code) else { fail invalid("seac sin su glifo") }
+        let at = geom.Point.new(origin.x + dx, origin.y + dy)
+        let part = type2_at(font, gid, matrix, at, 1)?
+        pen.append(part.path)
+    }
+}
+
+priv fn t2_interpret(mut m: T2, mut pen: Pen, font: CffFont, code: [u8], depth: u64) -> T2Flow fails { error.Error } {
+    let pos: u64 = 0
+    while pos < code.len() {
+        m.steps += 1
+        if m.steps > T2_MAX_STEPS { fail invalid("charstring Type 2 demasiado largo") }
+        let op = code[pos]
+        pos += 1
+        if op >= 32 || op == 28 {
+            pos = t2_push_number(mut m, code, pos - 1)?
+            continue
+        }
+        match op {
+            10 | 29 => {
+                let flow = t2_call(mut m, mut pen, font, op == 29, depth)?
+                if !(flow is .Return) { return flow }
+            }
+            11 => { return .Return }
+            14 => { return m.end_char() }
+            1 | 3 | 18 | 23 => m.stem_hints()
+            19 | 20 => {
+                m.stem_hints()
+                pos += (m.stems + 7) / 8
+            }
+            12 => {
+                let second = u8_at(code, pos)?
+                pos += 1
+                t2_escaped(mut m, mut pen, second)?
+            }
+            _ => t2_draw(mut m, mut pen, op)?
+        }
+    }
+    .Return
+}
+
+@inline
+priv fn T2.push(mut m: T2, value: f64) fails { error.Error } {
+    let n = m.len
+    if n >= T2_MAX_STACK { fail invalid("pila Type 2 desbordada") }
+    m.stack[n] = value
+    m.len = n + 1
+}
+
+@inline
+priv fn T2.pop(mut m: T2) -> f64 fails { error.Error } {
+    let n = m.len
+    if n == 0 { fail invalid("pila Type 2 vacía") }
+    m.len = n - 1
+    m.stack[n - 1]
+}
+
+@inline
+priv fn t2_push_number(mut m: T2, code: [u8], pos: u64) -> u64 fails { error.Error } {
+    let b0 = u8_at(code, pos)?
+    let value: f64 = 0.0
+    let next = pos + 1
+    if b0 == 28 {
+        value = be(code, pos + 1, 2)?.to_u16().to_i16().to_f64()
+        next = pos + 3
+    } else if b0 >= 32 && b0 <= 246 {
+        value = b0.to_f64() - 139.0
+    } else if b0 >= 247 && b0 <= 250 {
+        let b1 = u8_at(code, pos + 1)?
+        value = ((b0.to_i32() - 247) * 256 + b1.to_i32() + 108).to_f64()
+        next = pos + 2
+    } else if b0 >= 251 && b0 <= 254 {
+        let b1 = u8_at(code, pos + 1)?
+        value = (-(b0.to_i32() - 251) * 256 - b1.to_i32() - 108).to_f64()
+        next = pos + 2
+    } else {
+        let fixed = be(code, pos + 1, 4)?.to_u32().to_i32()
+        value = fixed.to_f64() / 65536.0
+        next = pos + 5
+    }
+    m.push(value)?
+    next
+}
+
+priv fn t2_call(mut m: T2, mut pen: Pen, font: CffFont, global: bool, depth: u64) -> T2Flow fails { error.Error } {
+    if depth >= T2_MAX_SUBR_DEPTH { fail invalid("subrutinas Type 2 demasiado anidadas") }
+    let subrs: Option<CffIndex> = if global { .Some(font.global_subrs()) } else { m.locals }
+    let .Some(index_of) = subrs else { fail invalid("no hay subrutinas locales") }
+    let count = index_of.len()
+    let bias: i64 = if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
+    let number = m.pop()?
+    let index = number.to_i64().saturating_add(bias)
+    if index < 0 { fail invalid("subrutina Type 2 inexistente") }
+    let code = font.subr(index_of, index.to_u64())?
+    t2_interpret(mut m, mut pen, font, code, depth + 1)?
+}
+
+/// El primer operador que vacía la pila puede llevar la anchura delante. Devuelve dónde empiezan los operandos.
+priv fn T2.take_width(mut m: T2, has_width: bool) -> u64 {
+    let start: u64 = 0
+    if !m.seen_width && has_width && m.len != 0 {
+        m.width = .Some(m.stack[0])
+        start = 1
+    }
+    m.seen_width = true
+    start
+}
+
+priv fn T2.stem_hints(mut m: T2) {
+    let start = m.take_width(m.len % 2 == 1)
+    m.stems += (m.len - start) / 2
+    m.len = 0
+}
+
+priv fn T2.end_char(mut m: T2) -> T2Flow {
+    let n = m.len
+    let start = m.take_width(n == 1 || n == 5)
+    if n - start < 4 { return .End }
+    .Accent([m.stack[n - 4], m.stack[n - 3], m.stack[n - 2], m.stack[n - 1]])
+}
+
+priv fn t2_missing() -> error.Error { invalid("faltan operandos Type 2") }
+
+priv fn t2_draw(mut m: T2, mut pen: Pen, op: u8) fails { error.Error } {
+    let n = m.len
+    let start: u64 = 0
+    if op == 21 { start = m.take_width(n > 2) }
+    else if op == 4 || op == 22 { start = m.take_width(n > 1) }
+    m.len = 0
+    // Los operandos quedan en la pila, que no se toca hasta acabar de dibujar.
+    let args = m.stack[start..n]
+    let count = args.len()
+    match op {
+        21 => {
+            if count < 2 { fail t2_missing() }
+            pen.move_by(args[count - 2], args[count - 1])
+        }
+        22 => {
+            if count < 1 { fail t2_missing() }
+            pen.move_by(args[count - 1], 0.0)
+        }
+        4 => {
+            if count < 1 { fail t2_missing() }
+            pen.move_by(0.0, args[count - 1])
+        }
+        5 => t2_lines(mut pen, args)?
+        6 | 7 => t2_alternating_lines(mut pen, args, op == 6)?
+        8 => t2_curves(mut pen, args)?
+        24 => {
+            let split = if count >= 2 { count - 2 } else { 0 }
+            t2_curves(mut pen, args[0..split])?
+            t2_lines(mut pen, args[split..count])?
+        }
+        25 => {
+            let split = if count >= 6 { count - 6 } else { 0 }
+            t2_lines(mut pen, args[0..split])?
+            t2_curves(mut pen, args[split..count])?
+        }
+        26 | 27 => t2_straight_curves(mut pen, args, op == 27)?
+        30 | 31 => t2_bent_curves(mut pen, args, op == 31)?
+        _ => {}
+    }
+}
+
+priv fn t2_lines(mut pen: Pen, args: [f64]) fails { error.Error } {
+    let i: u64 = 0
+    while i + 2 <= args.len() {
+        pen.line_by(args[i], args[i + 1])?
+        i += 2
+    }
+}
+
+priv fn t2_alternating_lines(mut pen: Pen, args: [f64], first: bool) fails { error.Error } {
+    let horizontal = first
+    for d in args {
+        pen.line_by(if horizontal { d } else { 0.0 }, if horizontal { 0.0 } else { d })?
+        horizontal = !horizontal
+    }
+}
+
+priv fn t2_curves(mut pen: Pen, args: [f64]) fails { error.Error } {
+    let i: u64 = 0
+    while i + 6 <= args.len() {
+        pen.curve_by([args[i], args[i + 1], args[i + 2], args[i + 3], args[i + 4], args[i + 5]])?
+        i += 6
+    }
+}
+
+/// `vvcurveto` y `hhcurveto`.
+priv fn t2_straight_curves(mut pen: Pen, args: [f64], horizontal: bool) fails { error.Error } {
+    let odd = args.len() % 4
+    let extra: f64 = if odd == 1 { args[0] } else { 0.0 }
+    let i = odd
+    while i + 4 <= args.len() {
+        let p0 = args[i]
+        let p1 = args[i + 1]
+        let p2 = args[i + 2]
+        let p3 = args[i + 3]
+        let d: [f64; 6] = if horizontal { [p0, extra, p1, p2, p3, 0.0] } else { [extra, p0, p1, p2, 0.0, p3] }
+        pen.curve_by(d)?
+        extra = 0.0
+        i += 4
+    }
+}
+
+/// `vhcurveto` y `hvcurveto`: la tangente alterna entre ejes.
+priv fn t2_bent_curves(mut pen: Pen, args: [f64], first: bool) fails { error.Error } {
+    let horizontal = first
+    let i: u64 = 0
+    while i + 4 <= args.len() {
+        let tail: f64 = if args.len() - i == 5 { args[i + 4] } else { 0.0 }
+        let p0 = args[i]
+        let p1 = args[i + 1]
+        let p2 = args[i + 2]
+        let p3 = args[i + 3]
+        let d: [f64; 6] = if horizontal { [p0, 0.0, p1, p2, tail, p3] } else { [0.0, p0, p1, p2, p3, tail] }
+        pen.curve_by(d)?
+        horizontal = !horizontal
+        i += 4
+    }
+}
+
+priv fn flag(x: bool) -> f64 { if x { 1.0 } else { 0.0 } }
+
+priv fn t2_escaped(mut m: T2, mut pen: Pen, op: u8) fails { error.Error } {
+    match op {
+        34 | 35 | 36 | 37 => {
+            let n = m.len
+            m.len = 0
+            t2_flex(mut pen, op, m.stack[0..n])?
+        }
+        5 | 9 | 14 | 26 => {
+            let a = m.pop()?
+            let v = if op == 5 { flag(a == 0.0) } else if op == 9 { a.abs() } else if op == 14 { -a } else { geom.max(a, 0.0).sqrt() }
+            m.push(v)?
+        }
+        3 | 4 | 10 | 11 | 12 | 15 | 24 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            let v = match op {
+                3 => flag(a != 0.0 && b != 0.0)
+                4 => flag(a != 0.0 || b != 0.0)
+                10 => a + b
+                11 => a - b
+                12 => a / b
+                15 => flag(a == b)
+                _ => a * b
+            }
+            m.push(v)?
+        }
+        _ => t2_stack_operator(mut m, op)?
+    }
+}
+
+priv fn t2_stack_operator(mut m: T2, op: u8) fails { error.Error } {
+    match op {
+        18 => { let _dropped = m.pop()? }
+        20 => {
+            let i = m.pop()?.to_u64()
+            let v = m.pop()?
+            if i >= 32 { fail invalid("put fuera de rango") }
+            m.transient[i] = v
+        }
+        21 => {
+            let i = m.pop()?.to_u64()
+            if i >= 32 { fail invalid("get fuera de rango") }
+            let v = m.transient[i]
+            m.push(v)?
+        }
+        22 => {
+            let v2 = m.pop()?
+            let v1 = m.pop()?
+            let s2 = m.pop()?
+            let s1 = m.pop()?
+            m.push(if v1 <= v2 { s1 } else { s2 })?
+        }
+        23 => {
+            m.random = m.random.wrapping_mul(1664525).wrapping_add(1)
+            m.push(((m.random >> 16).to_f64() + 1.0) / 65536.0)?
+        }
+        27 => {
+            let a = m.pop()?
+            m.push(a)?
+            m.push(a)?
+        }
+        28 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            m.push(b)?
+            m.push(a)?
+        }
+        29 => {
+            let i = geom.max(m.pop()?, 0.0).to_u64()
+            let len = m.len
+            if i >= len { fail invalid("index fuera de rango") }
+            let v = m.stack[len - i - 1]
+            m.push(v)?
+        }
+        30 => t2_roll(mut m)?
+        _ => { m.len = 0 }
+    }
+}
+
+priv fn t2_reverse(mut m: T2, from: u64, to: u64) {
+    let i = from
+    let j = to
+    while i + 1 < j {
+        j -= 1
+        let x = m.stack[i]
+        m.stack[i] = m.stack[j]
+        m.stack[j] = x
+        i += 1
+    }
+}
+
+priv fn t2_roll(mut m: T2) fails { error.Error } {
+    let j = m.pop()?.to_i64()
+    let n = geom.max(m.pop()?, 0.0).to_u64()
+    let len = m.len
+    if n > len { fail invalid("roll fuera de rango") }
+    if n > 0 {
+        let r = j % n.to_i64()
+        let shift = if r < 0 { (r + n.to_i64()).to_u64() } else { r.to_u64() }
+        // Rotación a la derecha de los `n` de arriba.
+        let start = len - n
+        t2_reverse(mut m, start, len)
+        t2_reverse(mut m, start, start + shift)
+        t2_reverse(mut m, start + shift, len)
+    }
+}
+
+/// Los cuatro flex son siempre dos cúbicas.
+priv fn t2_flex(mut pen: Pen, op: u8, a: [f64]) fails { error.Error } {
+    let first: [f64; 6] = [0.0; 6]
+    let second: [f64; 6] = [0.0; 6]
+    if op == 35 {
+        if a.len() < 12 { fail t2_missing() }
+        first = [a[0], a[1], a[2], a[3], a[4], a[5]]
+        second = [a[6], a[7], a[8], a[9], a[10], a[11]]
+    } else if op == 34 {
+        if a.len() < 7 { fail t2_missing() }
+        first = [a[0], 0.0, a[1], a[2], a[3], 0.0]
+        second = [a[4], 0.0, a[5], -a[2], a[6], 0.0]
+    } else if op == 36 {
+        if a.len() < 9 { fail t2_missing() }
+        first = [a[0], a[1], a[2], a[3], a[4], 0.0]
+        second = [a[5], 0.0, a[6], a[7], a[8], -(a[1] + a[3] + a[7])]
+    } else {
+        if a.len() < 11 { fail t2_missing() }
+        let dx = a[0] + a[2] + a[4] + a[6] + a[8]
+        let dy = a[1] + a[3] + a[5] + a[7] + a[9]
+        let x6 = if dx.abs() > dy.abs() { a[10] } else { -dx }
+        let y6 = if dx.abs() > dy.abs() { -dy } else { a[10] }
+        first = [a[0], a[1], a[2], a[3], a[4], a[5]]
+        second = [a[6], a[7], a[8], a[9], x6, y6]
+    }
+    pen.curve_by(first)?
+    pen.curve_by(second)?
+}

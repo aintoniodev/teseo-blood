@@ -1,0 +1,221 @@
+/// Rondas enteras (`src/function/rounds.rs`): `(x, y) → (y, resto(mezcla(x, a·y² + c·y + k)))`, con `add`, `xor` u `or`
+/// de mezcla y `mod` o `and` de resto, cada ronda con los suyos.
+///
+/// Se reconocen ejecutando el programa en simbólico, así que no importa cómo estén escritas (`exch add` o `add`,
+/// `k sub` o `-k add`, `0 index` o `dup`): solo cuenta el valor que queda en la pila. Las entradas tienen que pasar por
+/// `cvi` y todos los valores intermedios quedan por debajo de 2^24, así que la aritmética entera de los núcleos
+/// vectoriales es la del programa. Lo que sigue a la última ronda se ejecuta con el intérprete, punto a punto.
+/// Cómo se hacen las rondas está en `rounds_stages.blood` y la tabla calculada de antemano, en `rounds_table.blood`.
+namespace batch
+
+/// Cota de todo valor entero intermedio.
+const ROUND_LIMIT: i64 = 16777216
+/// Con menos rondas el camino general ya es rápido.
+const MIN_ROUNDS: u64 = 64
+/// Carriles que se preparan de una vez: `4 * kernels.ROUND_LANES`.
+const ROUND_POINTS: u64 = 192
+/// Celdas recientes en las que se busca la de un punto.
+priv const LOOKBACK: u64 = 8
+/// Celda de un punto sin color.
+priv const NOWHERE: u64 = std.u64.MAX
+
+/// Función reconocida como rondas enteras seguidas de un resto corto. Es `Copy` y vive en la arena: la leen todos los
+/// hilos.
+@derive(Copy) pub struct Rounds {
+    /// Las rondas, en tramos de un mismo núcleo.
+    pub stages: [Stage]
+    /// Número de rondas.
+    pub count: u64
+    /// Entradas que alimentan la primera ronda.
+    pub start: [u64; 2]
+    pub domain: [[f64; 2]; 2]
+    pub exit: [Exit]
+    pub tail: [function.Instr]
+    pub range: [[f64; 2]]
+    /// Estado final de todas las celdas de entrada, si se calculó de antemano. Es el `OnceLock` de Rust: `gate` hace
+    /// que solo uno la calcule y quien llega mientras tanto la espera.
+    pub states: mem.Cache<States>
+    pub gate: mem.Lock
+    pub arena: mem.Arena
+    /// Fallos que las pruebas provocan.
+    pub fault: Fault
+}
+
+/// Reconoce la función, o `.None` si debe seguir el camino general.
+pub fn Rounds.recognize(a: mem.Arena, f: function.Function) -> Option<Rounds> from { f } needs { mem.Mem } {
+    let .Type4 { program, inputs, outputs, domain, range } = f.kind else { return .None }
+    if inputs != 2 || outputs != 3 { return .None }
+    let bounds = [[domain[0][0], domain[0][1]], [domain[1][0], domain[1][1]]]
+    for i in 0..2u64 {
+        if bounds[i][0] < 0.0 || bounds[i][1] >= ROUND_LIMIT.to_f64() { return .None }
+    }
+    let m = Machine.new([bounds[0][1].to_i64(), bounds[1][1].to_i64()])
+    // Último punto donde se puede cortar: (segmento, índice), pila y rondas.
+    let cut_seg: u64 = 0
+    let cut_pc: u64 = 0
+    let exit: Vec<Exit> = []
+    let count: u64 = 0
+    let found = false
+    let segments = program.segment_count()
+    let seg_idx: u64 = 0
+    let stopped = false
+    while seg_idx < segments && !stopped {
+        let seg = program.segment(seg_idx)
+        let pc: u64 = 0
+        while pc < seg.len() {
+            let before = m.rounds.len()
+            try { m.step(seg[pc])? } catch { _ => stopped = true }
+            if stopped { break }
+            if m.rounds.len() > before {
+                let now = m.exit()
+                if move now is .Some(e) {
+                    exit = move e
+                    cut_seg = seg_idx
+                    cut_pc = pc + 1
+                    count = m.rounds.len()
+                    found = true
+                }
+            }
+            pc += 1
+        }
+        seg_idx += 1
+    }
+    if !found || count < MIN_ROUNDS { return .None }
+    let tail: Vec<function.Instr> = []
+    for index in cut_seg..segments {
+        let seg = program.segment(index)
+        let from = if index == cut_seg { cut_pc } else { 0 }
+        for i in from..seg.len() {
+            match seg[i] {
+                .Jump(_) | .JumpIfFalse(_) => return .None
+                other => tail.push(other)
+            }
+        }
+    }
+    let first = m.rounds[0]
+    let .Some(start_a) = input_of(m.inputs, first.x) else { return .None }
+    let .Some(start_b) = input_of(m.inputs, first.y) else { return .None }
+    let top = geom.max(bounds[0][1], bounds[1][1]).to_i64()
+    let all = a.dup(m.rounds[0..count])
+    .Some(Rounds {
+        stages: build_stages(a, all, top),
+        count,
+        start: [start_a, start_b],
+        domain: bounds,
+        exit: a.keep(move exit),
+        tail: a.keep(move tail),
+        range,
+        states: a.cache(1),
+        gate: a.lock(),
+        arena: a,
+        fault: .None,
+    })
+}
+
+priv fn input_of(inputs: [Option<u32>; 2], atom: u32) -> Option<u64> {
+    for i in 0..2u64 { if inputs[i] is .Some(found) && found == atom { return .Some(i) } }
+    .None
+}
+
+/// Color de cada punto de `flat` (dos coordenadas por punto).
+pub fn Rounds.eval_flat(r: Rounds, flat: [f64], mut out: [Option<[f32; 3]>]) needs { libm.Libm } {
+    let at: u64 = 0
+    while at < out.len() && 2 * at < flat.len() {
+        let n = std.num.min<u64>(ROUND_POINTS, out.len() - at)
+        let coords = std.num.min<u64>(2 * ROUND_POINTS, flat.len() - 2 * at)
+        r.eval_block(flat[2 * at..2 * at + coords], mut out[at..at + n])
+        at += ROUND_POINTS
+    }
+}
+
+priv fn Rounds.eval_block(r: Rounds, points: [f64], mut out: [Option<[f32; 3]>]) needs { libm.Libm } {
+    let a: [i32; 192] = [0i32; 192]
+    let b: [i32; 192] = [0i32; 192]
+    // Celda entera de cada punto, o `NOWHERE`.
+    let cell_of: [u64; 192] = [NOWHERE; 192]
+    let cells: u64 = 0
+    let pairs = std.num.min<u64>(points.len() / 2, ROUND_POINTS)
+    for slot in 0..pairs {
+        let p0 = points[2 * slot]
+        let p1 = points[2 * slot + 1]
+        if p0.is_nan() || p1.is_nan() { continue }
+        let point: [f64; 2] = [p0, p1]
+        let x = r.cell(point, r.start[0])
+        let y = r.cell(point, r.start[1])
+        // Las muestras de un píxel suelen caer en las mismas celdas.
+        let seen = NOWHERE
+        let c = cells
+        let lowest = if cells > LOOKBACK { cells - LOOKBACK } else { 0 }
+        while c > lowest {
+            c -= 1
+            if a[c] == x && b[c] == y {
+                seen = c
+                break
+            }
+        }
+        if seen == NOWHERE {
+            a[cells] = x
+            b[cells] = y
+            seen = cells
+            cells += 1
+        }
+        cell_of[slot] = seen
+    }
+    if r.states.get(0) is .Some(states) {
+        for i in 0..cells {
+            let (x, y) = states.get(a[i], b[i])
+            a[i] = x
+            b[i] = y
+        }
+    } else {
+        let used = (cells + kernels.ROUND_LANES - 1) / kernels.ROUND_LANES * kernels.ROUND_LANES
+        r.apply(mut a[0..used], mut b[0..used])
+    }
+    let stack = [function.Value.Int(0); 256]
+    let colors: [Option<[f32; 3]>; 192] = [.None; 192]
+    for i in 0..cells {
+        let (x, y) = r.residues(a[i], b[i])
+        colors[i] = r.finish(x, y, mut stack)
+    }
+    for slot in 0..out.len() {
+        let c = if slot < ROUND_POINTS { cell_of[slot] } else { NOWHERE }
+        out[slot] = if c < ROUND_POINTS { colors[c] } else { .None }
+    }
+}
+
+priv fn Rounds.cell(r: Rounds, point: [f64; 2], input: u64) -> i32 {
+    let lo = r.domain[input][0]
+    let hi = r.domain[input][1]
+    let v = point[input]
+    (if v < lo { lo } else if v > hi { hi } else { v }).to_i32()
+}
+
+/// Hace todas las rondas sobre cada par `(a[i], b[i])`. El último tramo queda como lo deja su núcleo: ver `residues`.
+pub fn Rounds.apply(r: Rounds, mut a: [i32], mut b: [i32]) {
+    for i in 0..r.stages.len() {
+        let stage = r.stages[i]
+        stage.run(mut a, mut b)
+        if i + 1 < r.stages.len() { stage.settle_all(mut a, mut b) }
+    }
+}
+
+/// Los dos valores de la última ronda a partir de lo que dejan los núcleos.
+pub fn Rounds.residues(r: Rounds, a: i32, b: i32) -> (i32, i32) {
+    let n = r.stages.len()
+    if n == 0 { return (a, b) }
+    r.stages[n - 1].settle(a, b)
+}
+
+/// Ejecuta el resto del programa sobre los dos valores finales.
+priv fn Rounds.finish(r: Rounds, x: i32, y: i32, mut stack: [function.Value]) -> Option<[f32; 3]> needs { libm.Libm } {
+    for i in 0..r.exit.len() {
+        stack[i] = .Int(match r.exit[i] { .First => x, .Second => y, .Constant(c) => c })
+    }
+    let sp = r.exit.len()
+    let output = [0.0f64; 3]
+    try {
+        let top = function.run_code(r.tail, mut stack, sp)?
+        function.finish_type4(stack, top, 3, r.range, mut output)?
+    } catch { _ => return .None }
+    .Some([output[0].to_f32(), output[1].to_f32(), output[2].to_f32()])
+}

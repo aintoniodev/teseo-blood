@@ -1,0 +1,149 @@
+namespace directo
+
+priv bundle Tested = { Io, pages.Open }
+
+/// Un PDF de una página, con su tabla.
+priv fn dt_pdf(resources: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"%PDF-1.7\n")
+    let page: Vec<u8> = []
+    page.push_bytes(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources ")
+    page.push_bytes(resources)
+    page.push_bytes(b" >>")
+    let offsets: Vec<u64> = []
+    for i in 0..3u64 {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_bytes(b" 0 obj\n")
+        if i == 0 { out.push_bytes(b"<< /Type /Catalog /Pages 2 0 R >>") }
+        else if i == 1 { out.push_bytes(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>") }
+        else { out.push_bytes(page.view_of()) }
+        out.push_bytes(b"\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_bytes(b"xref\n0 4\n0000000000 65535 f \n")
+    for at in offsets {
+        let digits: [u8] = "${10000000000 + at}"
+        out.push_bytes(digits[1..])
+        out.push_bytes(b" 00000 n \n")
+    }
+    out.push_bytes(b"trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_bytes(b"\n%%EOF\n")
+    out
+}
+
+/// Un flujo zlib sin comprimir.
+priv fn dt_raw(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x78u8, 0x01u8]
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(data.len() - at, 65535)
+        let last = at + n == data.len()
+        out.push(if last { 1u8 } else { 0u8 })
+        for v in [n & 255, n >> 8, ~n & 255, (~n >> 8) & 255] { out.push(v.to_u8()) }
+        out.push_bytes(data[at..at + n])
+        at += n
+        if last { break }
+    }
+    let a: u64 = 1
+    let b: u64 = 0
+    for x in data { a = (a + x.to_u64()) % 65521; b = (b + a) % 65521 }
+    for v in [b >> 8, b & 255, a >> 8, a & 255] { out.push(v.to_u8()) }
+    out
+}
+
+/// Lo que se mira de una lectura: una línea por bloque y otra del desenlace.
+priv fn dt_read(c: builder.Context, page: pages.PageInfo, raws: [[u8]], block: u64, tail_after: u64, threads: u64, stop: u64) -> Vec<u8> needs { Tested } {
+    let source = DirectSource { c, page, raws, fonts: fastr.FontStore.new(c.a, c.a.keep(Vec.new())), block, tail_after, delays: builder.Delays.none() }
+    let depot = Depot.new()
+    let shelf = depot.shelf()
+    let r = if threads == 0 { stream_direct_serial(source, shelf) } else { stream_direct(source, threads, shelf) }
+    let open = builder.OpenPath.new()
+    let out: Vec<u8> = []
+    let count: u64 = 0
+    let going = true
+    while going {
+        let slot: Vec<Chunk> = []
+        going = r.next(mut slot, mut open)
+        if slot.try_pop() is .Some(found) {
+            let k = found
+            let x = k.scene(c.a)
+            for v in [x.nodes[0].ops.len(), x.paths.spans.len(), x.paths.points.len(), x.paints.len(), x.strokes.len(), x.glyphs.len(), k.joined.len(), open.builder.points.len()] {
+                out.push_u64(v)
+                out.push(' ')
+            }
+            out.push('|')
+            k.release(shelf)
+            count += 1
+            if count == stop { going = false }
+        }
+    }
+    let done = r.close()
+    out.push_str("${done.end}")
+    if done.tail.len() != 0 { out.push(' '); out.push_bytes(done.tail[0].bytes.view_of()) }
+    depot.close()
+    out
+}
+
+/// La lectura de `data`, que tiene que salir igual en serie y con uno, dos y ocho intérpretes.
+priv fn dt_run(data: [u8], block: u64, tail_after: u64, stop: u64) -> Vec<u8> needs { Tested } fails { error.Error } {
+    let pool = par.Pool.with_threads(4)
+    let a = mem.Arena.open()
+    let store = image.Store.open()
+    let d = document.Document.from_bytes(a, dt_pdf(b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"))?
+    let fonts = builder.Fonts.with(a, pdffonts.Shared.without_system(a))
+    let c = builder.Context { d, a, store, pool, fonts }
+    let out = dt_modes(c, a.keep(dt_raw(data)), block, tail_after, stop)?
+    store.close()
+    a.close()
+    pool.close()
+    out
+}
+
+priv fn dt_modes(c: builder.Context, raw: [u8], block: u64, tail_after: u64, stop: u64) -> Vec<u8> needs { Tested } fails { error.Error } {
+    let tree = c.a.hold(c.a.one(pages.PageTree.open(c.d, c.a, c.pool)?))
+    let page = c.a.hold(c.a.one(tree.get()[0].page(c.d, c.a, 1)?))
+    let raws = c.a.hold(c.a.one(raw))
+    let serial = dt_read(c, page.get()[0], raws.get(), block, tail_after, 0, stop)
+    for threads in [1u64, 2, 8] {
+        let other = dt_read(c, page.get()[0], raws.get(), block, tail_after, threads, stop)
+        if other != serial { fail .Invalid("los hilos cambian el resultado") }
+    }
+    serial
+}
+
+/// Lo que da la lectura, en texto.
+priv fn dt_shows(data: [u8], block: u64, tail_after: u64, stop: u64) -> str needs { Tested } {
+    let got = dt_run(data, block, tail_after, stop) catch { e => return e.text() }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "un bloque con rellenos, trazos y texto" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, builder.Jobs, Jobs } {
+        assert dt_shows(b"1 0 0 rg 0 0 5 5 re f 2 w 1 1 m 2 2 l S BT /F1 9 Tf (AB) Tj ET", 1000, 0, 0) == "3 2 6 2 1 2 0 0 |DirectEnd.Completed"
+    } }
+}
+
+test "el trazado abierto pasa de un bloque a otro y se une al pintarlo" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, builder.Jobs, Jobs } {
+        // Bloques de unos 12 bytes: el trazado se empieza en uno y se pinta en otro.
+        assert dt_shows(b"0 0 m 1 1 l 2 2 l 3 3 l 4 4 l 5 5 l f 1 1 2 2 re f", 12, 0, 0)
+            == "0 0 0 0 0 0 0 3 |0 0 0 0 0 0 0 6 |2 2 4 1 0 0 1 0 |DirectEnd.Completed"
+    } }
+}
+
+test "lo que no se admite deja un final desde el último corte, si ya se entregó bastante" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, builder.Jobs, Jobs } {
+        let text = b"0 0 5 5 re f q 1 1 2 2 re f /X Do Q 9 9 1 1 re f"
+        assert dt_shows(text, 1000, 0, 0) == "1 1 4 1 0 0 0 0 |DirectEnd.Completed q 1 1 2 2 re f /X Do Q 9 9 1 1 re f\n"
+        assert dt_shows(text, 1000, 1000, 0) == "DirectEnd.Unsupported"
+        assert dt_shows(b"0 0 5 5 re f /X Do", 1000, 0, 0) == "DirectEnd.Unsupported"
+    } }
+}
+
+test "quien pide los bloques puede parar" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, pages.Jobs, builder.Jobs, Jobs } {
+        assert dt_shows(b"0 0 5 5 re f 1 1 2 2 re f 2 2 3 3 re f 1 1 2 2 re f", 12, 0, 1) == "1 1 4 1 0 0 0 4 |DirectEnd.Stopped"
+    } }
+}

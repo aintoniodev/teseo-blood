@@ -1,0 +1,257 @@
+/// Búsqueda de comienzos de bloque creíbles en el flujo comprimido. Portado de `src/flate/parallel/search.rs`.
+///
+/// Cada trozo especulativo empieza en el primer bloque que pasa un filtro barato de cabecera (tipo, sumas de Kraft y
+/// longitudes). Un candidato falso no rompe el resultado: si no decodifica, se prueba el siguiente. Cuál se elige no
+/// cambia la salida, pero sí los trozos que se aprovechan, así que da los mismos que Rust.
+namespace inflate
+
+/// Comprueba la suma de Kraft y el resto de condiciones baratas de una tabla Huffman, igual que `flate.build_table`.
+@overflow(wrap)
+priv fn table_kraft_ok(lengths: [u8], allow_empty: bool) -> bool {
+    let count = [0u32; 16]
+    for len in lengths {
+        if len > 15 { return false }
+        if len > 0 { count[len.to_u64()] += 1 }
+    }
+    let max_len: u64 = 15
+    while max_len > 0 && count[max_len] == 0 { max_len -= 1 }
+    if max_len == 0 { return allow_empty }
+    let left: i32 = 1
+    for bits in 1..max_len + 1 {
+        left = (left << 1) - count[bits].to_i32()
+        if left < 0 { return false }
+    }
+    !(left > 0 && max_len != 1)
+}
+
+/// Construye la tabla de códigos de longitud del bloque; `cl_lens` ya pasó la suma de Kraft en `find_candidate`, así que
+/// la tabla queda completa.
+@overflow(wrap)
+priv fn build_cl_table(cl_lens: [u8; 19]) -> [u32; 128] {
+    let count = [0u32; 8]
+    for len in cl_lens { if len > 0 { count[len.to_u64() & 7] += 1 } }
+    let next = [0u32; 8]
+    let code: u32 = 0
+    for bits in 1..8u64 {
+        code = (code + count[bits - 1]) << 1
+        next[bits] = code
+    }
+    let table = [0u32; 128]
+    for sym in 0..19u64 {
+        let len = cl_lens[sym].to_u64()
+        if len == 0 { continue }
+        let c = next[len & 7]
+        next[len & 7] += 1
+        let entry = (sym.to_u32() << 4) | len.to_u32()
+        let idx = ((c & 127).reverse_bits() >> (32 - len.to_u32())).to_u64()
+        while idx < 128 {
+            table[idx] = entry
+            idx += 1u64 << len
+        }
+    }
+    table
+}
+
+/// Valida el resto de un bloque dinámico cuya tabla de longitudes ya está construida y cuyo código empieza en
+/// `code_start`.
+@overflow(wrap)
+priv fn dynamic_lengths_valid(payload: [u8], cl_lens: [u8; 19], code_start: u64, hlit: u64, hdist: u64) -> bool {
+    lengths_valid(payload, cl_lens, code_start, hlit, hdist) catch { _ => false }
+}
+
+@overflow(wrap)
+priv fn lengths_valid(payload: [u8], cl_lens: [u8; 19], code_start: u64, hlit: u64, hdist: u64) -> bool fails { error.Error } {
+    let byte = code_start >> 3
+    if byte >= payload.len() { return false }
+    let bits = flate.BitReader.new(payload[byte..])
+    let _ = bits.read_bits(code_start & 7)?
+    let table = build_cl_table(cl_lens)
+    let total = hlit + hdist
+    let lens = [0u8; 320]
+    let i: u64 = 0
+    while i < total {
+        bits.ensure_bits(flate.CODE_LEN_BITS)?
+        let entry = table[bits.bitbuf & 127].to_u64()
+        if entry & 15 == 0 { return false }
+        bits.consume(entry & 15)
+        let sym = entry >> 4
+        if sym < 16 {
+            lens[i] = sym.to_u8()
+            i += 1
+            continue
+        }
+        let fill: u8 = 0
+        let repeat: u64 = 0
+        if sym == 16 {
+            if i == 0 { return false }
+            repeat = bits.read_bits(2)? + 3
+            fill = lens[i - 1]
+        } else if sym == 17 {
+            repeat = bits.read_bits(3)? + 3
+        } else {
+            repeat = bits.read_bits(7)? + 11
+        }
+        if i + repeat > total { return false }
+        for k in i..i + repeat { lens[k] = fill }
+        i += repeat
+    }
+    if lens[256] == 0 { return false }
+    table_kraft_ok(lens[..hlit], false) && table_kraft_ok(lens[hlit..total], true)
+}
+
+/// Comprueba un candidato a bloque dinámico en la posición de bit `p`.
+@overflow(wrap)
+priv fn dynamic_valid(payload: [u8], p: u64) -> bool fails { error.Error } {
+    let byte = p >> 3
+    if byte >= payload.len() { return false }
+    let bits = flate.BitReader.new(payload[byte..])
+    let _ = bits.read_bits(p & 7)?
+    let _ = bits.read_bits(1)?
+    if bits.read_bits(2)? != 2 { return false }
+    let hlit = bits.read_bits(5)?
+    let hdist = bits.read_bits(5)?
+    let hclen = bits.read_bits(4)? + 4
+    if hlit > 29 || hdist > 29 { return false }
+    let cl_lens = [0u8; 19]
+    let sum: u64 = 0
+    for i in 0..hclen {
+        let len = bits.read_bits(3)?
+        cl_lens[flate.CODE_LEN_ORDER[i]] = len.to_u8()
+        if len > 0 { sum += 1u64 << (7 - len) }
+    }
+    if sum != 128 { return false }
+    dynamic_lengths_valid(payload, cl_lens, p + 17 + hclen * 3, hlit + 257, hdist + 1)
+}
+
+/// `count` bits desde `start`, si están.
+@overflow(wrap)
+pub fn payload_bits(payload: [u8], start: u64, count: u64) -> Option<u64> {
+    if start + count > payload.len() * 8 { return .None }
+    let v: u64 = 0
+    for i in 0..count {
+        let bit = start + i
+        v |= ((payload[bit >> 3].to_u64() >> (bit & 7)) & 1) << i
+    }
+    .Some(v)
+}
+
+/// Cerca del final de la entrada, donde no caben 16 bytes.
+@overflow(wrap)
+priv fn slow_candidate_valid(payload: [u8], p: u64) -> bool {
+    let .Some(header) = payload_bits(payload, p, 3) else { return false }
+    let btype = header >> 1
+    if btype == 0 {
+        let at = (p + 10) >> 3
+        if at + 4 > payload.len() { return false }
+        let len = std.bytes.load_u16_le(payload, at).to_u64()
+        let nlen = std.bytes.load_u16_le(payload, at + 2).to_u64()
+        return len ^ nlen == 0xFFFF && at + 4 + len <= payload.len()
+    }
+    if btype == 2 { return dynamic_valid(payload, p) catch { _ => false } }
+    false
+}
+
+/// `(hi:lo) >> k` en 64 bits, con `k` menor que 128.
+@inline(always) @overflow(wrap)
+priv fn shifted(lo: u64, hi: u64, k: u64) -> u64 {
+    if k >= 64 { hi >> (k & 63) } else if k == 0 { lo } else { (lo >> k) | (hi << (64 - k)) }
+}
+
+/// Para cada desplazamiento de byte hay varios bits que comparten los mismos LEN y NLEN: se comprueba la
+/// complementariedad una vez por grupo en vez de una vez por candidato.
+priv const STORED_GROUPS: [u64; 5] = [0x0000_003F, 0x0000_3FC0, 0x003F_C000, 0x3FC0_0000, 0xC000_0000]
+
+/// Comprueba un candidato a bloque guardado dentro de la ventana de 32 bits que empieza en `base`. Devuelve el
+/// desplazamiento de bits dentro de ella.
+@inline(always) @overflow(wrap)
+priv fn stored_candidate_at(lo: u64, hi: u64, stored: u64, base: u64, len: u64) -> Option<u64> {
+    for g in 0..5u64 {
+        let group = stored & STORED_GROUPS[g]
+        if group == 0 { continue }
+        let off = g + 1
+        let word = shifted(lo, hi, off * 8)
+        let stored_len = word & 0xFFFF
+        if stored_len ^ ((word >> 16) & 0xFFFF) == 0xFFFF && base + off + 4 + stored_len <= len {
+            return .Some(group.trailing_zeros())
+        }
+    }
+    .None
+}
+
+/// Peso de Kraft de cuatro longitudes de 3 bits a la vez, sin la tabla de 4096 de Rust: cada longitud `n` pesa
+/// `128 >> n`, y cero la que falta.
+@inline(always) @overflow(wrap)
+priv fn cl_sum(w: u64, hclen: u64) -> u64 {
+    let sum: u64 = 0
+    let rest = w
+    for _ in 0..hclen {
+        sum += CL_WEIGHT[rest & 7]
+        rest >>= 3
+    }
+    sum
+}
+priv const CL_WEIGHT: [u64; 8] = [0, 64, 32, 16, 8, 4, 2, 1]
+
+/// Comprueba un candidato a bloque dinámico en el bit `k` de la ventana.
+@inline(always) @overflow(wrap)
+priv fn dynamic_candidate_at(payload: [u8], lo: u64, hi: u64, k: u64, base: u64) -> bool {
+    let header = shifted(lo, hi, k)
+    let hlit = (header >> 3) & 31
+    let hdist = (header >> 8) & 31
+    if hlit > 29 || hdist > 29 { return false }
+    let hclen = ((header >> 13) & 15) + 4
+    let lens = shifted(lo, hi, k + 17)
+    if cl_sum(lens, hclen) != 128 { return false }
+    dynamic_lengths_valid(payload, cl_lengths(lens, hclen), base * 8 + k + 17 + hclen * 3, hlit + 257, hdist + 1)
+}
+
+@overflow(wrap)
+priv fn cl_lengths(lens: u64, hclen: u64) -> [u8; 19] {
+    let out = [0u8; 19]
+    for i in 0..hclen { out[flate.CODE_LEN_ORDER[i]] = ((lens >> (i * 3)) & 7).to_u8() }
+    out
+}
+
+/// Busca el primer comienzo de bloque creíble en `[from_bit, to_bit)`.
+@inline(never) @overflow(wrap)
+pub fn find_candidate(payload: [u8], from_bit: u64, to_bit: u64) -> Option<u64> {
+    let len = payload.len()
+    if from_bit >= to_bit || from_bit >> 3 >= len { return .None }
+    let last_bit = std.num.min<u64>(len * 8, to_bit)
+    let start_byte = from_bit >> 3
+    let end_byte = (last_bit + 7) >> 3
+    let base = start_byte
+    while base < end_byte {
+        let k_start = if base == start_byte { from_bit & 7 } else { 0 }
+        if base + 16 <= len && base + 4 <= end_byte {
+            let lo = std.bytes.load_u64_le(payload, base)
+            let remaining = if last_bit > base * 8 { last_bit - base * 8 } else { 0 }
+            let valid = std.num.min<u64>(32, remaining)
+            if valid == 0 {
+                base += 4
+                continue
+            }
+            let mask = ((1u64 << valid) - 1) & ~((1u64 << k_start) - 1)
+            let low = ~(lo >> 1)
+            let high = lo >> 2
+            let stored = low & ~high & mask
+            let dynamic = low & high & mask
+            let hi = std.bytes.load_u64_le(payload, base + 8)
+            if stored_candidate_at(lo, hi, stored, base, len) is .Some(k) { return .Some(base * 8 + k) }
+            while dynamic != 0 {
+                let k = dynamic.trailing_zeros()
+                dynamic &= dynamic - 1
+                if dynamic_candidate_at(payload, lo, hi, k, base) { return .Some(base * 8 + k) }
+            }
+            base += 4
+        } else {
+            for k in k_start..8 {
+                let p = base * 8 + k
+                if p >= last_bit { return .None }
+                if slow_candidate_valid(payload, p) { return .Some(p) }
+            }
+            base += 1
+        }
+    }
+    .None
+}

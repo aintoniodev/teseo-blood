@@ -1,0 +1,269 @@
+/// Estado gráfico de la ruta de trazos sueltos (`dots/state.rs`): se aplica en el orden del contenido y convierte cada
+/// racha de trazos en un encargo de pintado.
+namespace dots
+
+/// Medio grosor máximo, en muestras (8 píxeles).
+priv const MAX_RADIUS: f64 = 64.0
+/// Largo máximo de un trazo, en muestras (32 píxeles).
+priv const MAX_LENGTH: f64 = 256.0
+/// Cambios de color que se guardan.
+priv const MAX_LAYERS: u64 = 64
+/// Anidamiento de `q`.
+priv const MAX_SAVED: u64 = 256
+/// Puntos de un trazado abierto.
+priv const MAX_PATH: u64 = 4096
+
+@derive(Copy) priv struct Graphics {
+    ctm: geom.Matrix
+    width: f64
+    cap: u8
+    space: gstate.DeviceSpace
+    color: [f32; 3]
+    clip: SampleRect
+}
+
+/// Cómo pintar una racha de trazos.
+@derive(Copy) pub struct Spec {
+    /// De usuario a muestras.
+    pub to_sample: geom.Matrix
+    pub radius: f64
+    pub round: bool
+    pub clip: SampleRect
+    pub layer: Layer
+}
+
+@derive(Copy) priv struct Subpath { from: u64, to: u64, closed: bool }
+
+pub struct State {
+    priv page_to_pixel: geom.Matrix
+    priv now: Graphics
+    priv saved: Vec<Graphics>
+    /// Los puntos de cada subtrazado, seguidos.
+    priv points: Vec<[f64; 2]>
+    priv subpaths: Vec<Subpath>
+    priv clip_pending: bool
+    pub layers: Vec<Layer>
+}
+
+/// Encargo de pintar los trazos `from..to` de un trozo leído.
+@derive(Copy) pub struct Stretch { pub spec: Spec, pub from: u64, pub to: u64 }
+
+/// Pinta los trazos; `false` si alguno no se sabe dibujar.
+@overflow(wrap)
+pub fn Spec.paint(s: Spec, canvas: Canvas, segments: [[f64; 4]]) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    let m = s.to_sample
+    for k in 0..segments.len() {
+        let x0 = segments[k][0]
+        let y0 = segments[k][1]
+        let x1 = segments[k][2]
+        let y1 = segments[k][3]
+        let px = m.a * x0 + m.c * y0 + m.e
+        let py = m.b * x0 + m.d * y0 + m.f
+        if x0 == x1 && y0 == y1 {
+            // Sin largo, solo el extremo redondo pinta (ISO 32000, 8.5.3.2).
+            if s.round { disc(canvas, s.layer, s.clip, px, py, s.radius) }
+            continue
+        }
+        let qx = m.a * x1 + m.c * y1 + m.e
+        let qy = m.b * x1 + m.d * y1 + m.f
+        // Una línea más fina que la rejilla saldría a trozos.
+        if !s.round || s.radius < MIN_RADIUS || libm.Libm.hypot(qx - px, qy - py) > MAX_LENGTH { return false }
+        capsule(canvas, s.layer, s.clip, [px, py], [qx, qy], s.radius)
+    }
+    !canvas.failed()
+}
+
+pub fn State.new(canvas: Canvas, page_to_pixel: geom.Matrix) -> State {
+    State {
+        page_to_pixel
+        now: Graphics {
+            ctm: geom.Matrix.identity(), width: 1.0, cap: 0, space: .Gray, color: [0.0f32; 3], clip: canvas.bounds()
+        }
+        saved: Vec.new(), points: Vec.new(), subpaths: Vec.new(), clip_pending: false, layers: Vec.new()
+    }
+}
+
+priv fn State.to_sample(s: State) -> geom.Matrix {
+    let m = s.now.ctm.then(s.page_to_pixel)
+    m.then(geom.Matrix.new(8.0, 0.0, 0.0, 8.0, 0.0, 0.0))
+}
+
+priv fn same_bits(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits() && a[2].to_bits() == b[2].to_bits()
+}
+
+/// El encargo para trazar con el estado vigente. `.None` si no se sabe pintar.
+priv fn State.spec(mut s: State, canvas: Canvas) -> Option<Spec> needs { Heap, std.Unsafe } {
+    let m = s.to_sample()
+    let u = m.a * m.a + m.b * m.b
+    let v = m.c * m.c + m.d * m.d
+    // Solo semejanzas: con otra matriz el extremo redondo es una elipse.
+    if u.is_nan() || u <= 0.0 || (u - v).abs() > u * 1e-9 || (m.a * m.c + m.b * m.d).abs() > u * 1e-9 { return .None }
+    let radius = s.now.width * 0.5 * u.sqrt()
+    // El grosor cero es la línea más fina del aparato: otro dibujo.
+    if !(radius > 0.0 && radius <= MAX_RADIUS) { return .None }
+    let color = s.now.color
+    if s.layers.is_empty() || !same_bits(s.layers[s.layers.len() - 1].color, color) {
+        if s.layers.len() >= MAX_LAYERS { return .None }
+        s.layers.push(canvas.layer(color))
+    }
+    .Some(Spec { to_sample: m, radius, round: s.now.cap == 1, clip: s.now.clip, layer: s.layers[s.layers.len() - 1] })
+}
+
+/// Recorre un trozo leído y deja en `jobs` las rachas con su encargo. `false` si no se sabe dibujar.
+pub fn State.run(mut s: State, canvas: Canvas, parsed: Parsed, mut jobs: Vec<Stretch>) -> bool
+    needs { Heap, libm.Libm, std.Unsafe }
+{
+    for k in 0..parsed.items.len() {
+        match parsed.items[k] {
+            .Segments(first, end) => {
+                let start = first
+                // El primero puede cerrar un trazado empezado con otros operadores.
+                if !s.subpaths.is_empty() {
+                    let seg = parsed.segments[start]
+                    if !s.op(canvas, .Move(seg[0], seg[1])) { return false }
+                    if !s.op(canvas, .Line(seg[2], seg[3])) { return false }
+                    if !s.op(canvas, .Stroke) { return false }
+                    start += 1
+                }
+                if s.clip_pending { return false }
+                if start < end {
+                    let .Some(spec) = s.spec(canvas) else { return false }
+                    jobs.push(Stretch { spec, from: start, to: end })
+                }
+            }
+            .Op(op) => if !s.op(canvas, op) { return false }
+        }
+    }
+    true
+}
+
+priv fn State.op(mut s: State, canvas: Canvas, op: Op) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    match op {
+        .Save => {
+            if s.saved.len() >= MAX_SAVED { return false }
+            s.saved.push(s.now)
+        }
+        .Restore => {
+            let .Some(before) = s.saved.try_pop() else { return false }
+            s.now = before
+        }
+        .Concat(m) => s.now.ctm = geom.Matrix.new(m[0], m[1], m[2], m[3], m[4], m[5]).then(s.now.ctm)
+        .Width(w) => s.now.width = w
+        .Cap(cap) => s.now.cap = cap
+        .StrokeSpace(space) => {
+            s.now.space = space
+            // El color inicial es negro: en CMYK, con el negro a uno (ISO 32000, 8.6.4).
+            let black: [f32; 4] = if space == .Cmyk { [0.0f32, 0.0f32, 0.0f32, 1.0f32] } else { [0.0f32; 4] }
+            s.now.color = space.to_rgb(black[0..space.components()])
+        }
+        .StrokeColor(comps, count) => {
+            if count.to_u64() != s.now.space.components() { return false }
+            s.now.color = s.now.space.to_rgb(comps[0..count.to_u64()])
+        }
+        .StrokeDevice(space, comps) => {
+            s.now.space = space
+            s.now.color = space.to_rgb(comps[0..space.components()])
+        }
+        .Move(x, y) => {
+            let from = s.points.len()
+            s.points.push([x, y])
+            s.subpaths.push(Subpath { from, to: from + 1, closed: false })
+            return s.points.len() <= MAX_PATH
+        }
+        .Line(x, y) => {
+            if s.subpaths.is_empty() || s.subpaths[s.subpaths.len() - 1].closed { return false }
+            s.points.push([x, y])
+            s.subpaths[s.subpaths.len() - 1].to = s.points.len()
+            return s.points.len() <= MAX_PATH
+        }
+        .Close => {
+            if s.subpaths.is_empty() { return false }
+            s.subpaths[s.subpaths.len() - 1].closed = true
+        }
+        .Rect(x, y, w, h) => {
+            let from = s.points.len()
+            s.points.push([x, y])
+            s.points.push([x + w, y])
+            s.points.push([x + w, y + h])
+            s.points.push([x, y + h])
+            s.subpaths.push(Subpath { from, to: from + 4, closed: true })
+            return s.points.len() <= MAX_PATH
+        }
+        .Clip => s.clip_pending = true
+        .EndPath => return s.end_path()
+        .Stroke => return s.stroke(canvas) && s.end_path()
+    }
+    true
+}
+
+priv fn same_point(a: [f64; 2], b: [f64; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+/// Traza el trazado abierto: solo subtrazados sin uniones. Se pinta aquí, en el hilo que lleva el estado, porque son
+/// pocos.
+priv fn State.stroke(mut s: State, canvas: Canvas) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    let segments: Vec<[f64; 4]> = Vec.new()
+    for i in 0..s.subpaths.len() {
+        let sub = s.subpaths[i]
+        let n = sub.to - sub.from
+        let p = s.points[sub.from]
+        if n == 1 {
+            // Un solo punto pinta solo si el subtrazado está cerrado.
+            if sub.closed { segments.push([p[0], p[1], p[0], p[1]]) }
+        } else if n == 2 {
+            let q = s.points[sub.from + 1]
+            if sub.closed && !same_point(p, q) { return false }
+            segments.push([p[0], p[1], q[0], q[1]])
+        } else {
+            return false
+        }
+    }
+    if segments.is_empty() { return true }
+    let .Some(spec) = s.spec(canvas) else { return false }
+    spec.paint(canvas, segments.view_of())
+}
+
+/// Fin del trazado, con el recorte pendiente si lo hay.
+priv fn State.end_path(mut s: State) -> bool {
+    if s.clip_pending {
+        s.clip_pending = false
+        let .Some(rect) = s.path_rect() else { return false }
+        s.now.clip = s.now.clip.intersect(rect)
+    }
+    s.points.truncate(0)
+    s.subpaths.truncate(0)
+    true
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-6 }
+
+priv fn first_center(v: f64) -> i64 { (v - 0.5).ceil().to_i64() }
+
+/// El trazado, si es un rectángulo recto en la imagen, en muestras.
+priv fn State.path_rect(s: State) -> Option<SampleRect> {
+    if s.subpaths.len() != 1 { return .None }
+    let sub = s.subpaths[0]
+    let n = sub.to - sub.from
+    if n == 5 && same_point(s.points[sub.from], s.points[sub.from + 4]) { n = 4 }
+    if n != 4 { return .None }
+    let m = s.to_sample()
+    let at: [geom.Point; 4] = [geom.Point { x: 0.0, y: 0.0 }; 4]
+    for i in 0..4u64 {
+        let p = s.points[sub.from + i]
+        at[i] = m.apply(geom.Point { x: p[0], y: p[1] })
+    }
+    let across_first = near(at[0].y, at[1].y)
+    for i in 0..4u64 {
+        let a = at[i]
+        let b = at[(i + 1) % 4]
+        let aligned = if (i % 2 == 0) == across_first { near(a.y, b.y) } else { near(a.x, b.x) }
+        if !aligned { return .None }
+    }
+    // Dentro, las muestras con el centro en [lo, hi).
+    let a = at[0]
+    let b = at[2]
+    .Some(SampleRect {
+        x0: first_center(geom.min(a.x, b.x)), y0: first_center(geom.min(a.y, b.y))
+        x1: first_center(geom.max(a.x, b.x)), y1: first_center(geom.max(a.y, b.y))
+    })
+}

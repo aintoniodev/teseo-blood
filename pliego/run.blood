@@ -1,0 +1,355 @@
+/// `pliego`: restaura páginas escaneadas y las devuelve en un PDF. Portado de `pliego/src/main.rs`; `host.c` llama a
+/// `pliego_run`.
+///
+/// Dos pasadas para que un libro entero no viva en memoria: la primera mide cada página y la suelta; la segunda la
+/// vuelve a decodificar, la restaura con los márgenes comunes del libro y la escribe.
+namespace pliego
+
+priv const MAX_PT: f64 = 14400.0
+priv const EBADF: i32 = 9
+priv const EINTR: i32 = 4
+
+/// Lo que pide el programa.
+pub bundle Io = { pliegoes.Read, pliegoes.Encode, pliego_motor.Engine, std.sys.Env, Os }
+
+/// Un libro abierto: las entradas, sus nombres y, por cada página, en cuál está y qué número tiene dentro.
+priv struct Book {
+    inputs: Vec<pliegoes.Input>
+    paths: Vec<std.bytes.Bytes>
+    pages: Vec<[u64; 2]>
+}
+
+priv struct Measured {
+    analyses: Vec<pliego_motor.Analysis>
+    sizes: Vec<[u32; 2]>
+}
+
+/// Lo que se escribe: cada lista tiene uno o ninguno.
+priv struct Outputs {
+    pending: Vec<Pending>
+    pdf: Vec<pliegoes.PdfWriter>
+    report: Vec<pliegoes.ReportWriter>
+    review: Vec<u64>
+}
+
+priv fn prefixed(head: [u8], e: pliegoes.Error) -> pliegoes.Error {
+    let out: str = cli.text(head)
+    out.push(": ")
+    out.push(e.message())
+    .Failed(out)
+}
+
+priv fn open_one(r: pliegoes.Reader, mut book: Book, path: [u8], side: Option<u32>) needs { Io } fails { pliegoes.Error } {
+    try {
+        let input = pliegoes.Input.open(r, path)?
+        input.set_side(side)
+        book.inputs.push(input)
+    } catch { e => fail prefixed(path, e) }
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(path)
+    book.paths.push(kept)
+}
+
+priv fn open_book(r: pliegoes.Reader, args: Args) -> Book needs { Io } fails { pliegoes.Error } {
+    let book = Book { inputs: Vec.new(), paths: Vec.new(), pages: Vec.new() }
+    for k in 0..args.inputs.len() { open_one(r, mut book, args.inputs[k].view_of(), args.side)? }
+    // Índice plano de páginas: (entrada, página dentro de ella).
+    for i in 0..book.inputs.len() {
+        for p in 0..book.inputs[i].len() {
+            let at: [u64; 2] = [i, p]
+            book.pages.push(at)
+        }
+    }
+    if book.pages.len() == 0 { fail .Failed("la entrada no tiene páginas") }
+    book
+}
+
+/// La página `n` del libro, decodificada.
+priv fn load(r: pliegoes.Reader, book: Book, n: u64) -> pliegoes.Page needs { Io } fails { pliegoes.Error } {
+    let at = book.pages[n]
+    let i = at[0]
+    let p = at[1]
+    try { return book.inputs[i].page(r, p)? } catch { e => {
+        let head: str = cli.text(book.paths[i].view_of())
+        let number = p + 1
+        head.push(", página $number")
+        let bytes: [u8] = head
+        fail prefixed(bytes, e)
+    } }
+    pliegoes.Page { image: surface.Image { width: 0, height: 0, rgb: Vec.new() }, width_pt: 0.0, height_pt: 0.0 }
+}
+
+priv fn to_raster(move image: surface.Image) -> pliego_motor.Raster {
+    let surface.Image { width, height, rgb } = move image
+    pliego_motor.Raster { width, height, rgb }
+}
+
+priv fn to_image(move raster: pliego_motor.Raster) -> surface.Image {
+    let pliego_motor.Raster { width, height, rgb } = move raster
+    surface.Image { width, height, rgb }
+}
+
+priv fn of_page(n: u64, what: str) -> pliegoes.Error {
+    let number = n + 1
+    .Failed("página $number: $what")
+}
+
+priv fn analyze(n: u64, raster: pliego_motor.Raster, mut m: Measured) needs { pliego_motor.Engine } fails { pliegoes.Error } {
+    try { m.analyses.push(pliego_motor.analyze_page(raster)?) } catch { e => fail of_page(n, e.message()) }
+}
+
+priv fn measure_page(r: pliegoes.Reader, book: Book, n: u64, encodes: bool, mut m: Measured) needs { Io } fails { pliegoes.Error } {
+    let page = load(r, book, n)?
+    let pliegoes.Page { image, .. } = move page
+    let raster = to_raster(move image)
+    // JPEG no pasa de 65535 por lado: mejor decirlo antes de restaurar.
+    if encodes && std.num.max(raster.width, raster.height) > 65535 {
+        let number = n + 1
+        fail .Failed("página $number: ${raster.width}×${raster.height} px no cabe en un JPEG (65535 por lado); usa --lado o --ppm")
+    }
+    let size: [u32; 2] = [raster.width, raster.height]
+    m.sizes.push(size)
+    analyze(n, raster, mut m)?
+}
+
+/// `{prefix}-{:04}.ppm`.
+priv fn ppm_path(prefix: [u8], n: u64) -> Vec<u8> {
+    let path: Vec<u8> = []
+    path.push_bytes(prefix)
+    path.push('-')
+    let digits: str = "$n"
+    let bytes: [u8] = digits
+    let have = bytes.len()
+    while have < 4 {
+        path.push('0')
+        have += 1
+    }
+    path.push_bytes(bytes)
+    path.push_str(".ppm")
+    path
+}
+
+priv fn save_ppm(prefix: [u8], n: u64, image: surface.Image) needs { ppm.Io } fails { pliegoes.Error } {
+    let path = ppm_path(prefix, n)
+    try { ppm.write(path.view_of(), image)? } catch { e => fail prefixed(path.view_of(), pliegoes.failed(e)) }
+}
+
+priv fn jpeg_of(image: surface.Image, options: pliegoes.JpegOptions) -> Vec<u8> needs { pliegoes.Encode } fails { pliegoes.Error } {
+    pliegoes.encode(image, options)?
+}
+
+/// La restauración de una página: se queda con el original, que se suelta al volver.
+priv fn restored(move original: pliego_motor.Raster, n: u64, args: Args, m: Measured, layouts: Vec<pliego_motor.Registration>) -> pliego_motor.Raster needs { pliego_motor.Engine } fails { pliegoes.Error } {
+    let layout: Option<pliego_motor.Registration> = .None
+    if n < layouts.len() { layout = .Some(layouts[n]) }
+    try { return pliego_motor.restore(original, m.analyses[n], args.options, args.manual, layout)? } catch { e => fail of_page(n, e.message()) }
+    pliego_motor.Raster { width: 0, height: 0, rgb: Vec.new() }
+}
+
+priv fn write_page(r: pliegoes.Reader, args: Args, book: Book, m: Measured, layouts: Vec<pliego_motor.Registration>, n: u64, mut out: Outputs) needs { Io } fails { pliegoes.Error } {
+    let jpeg = pliegoes.JpegOptions { quality: args.quality, subsampling: .Full444, threads: 0 }
+    let page = load(r, book, n)?
+    let pliegoes.Page { image, width_pt, height_pt } = move page
+    let before: Vec<u8> = []
+    if out.report.len() > 0 { before = jpeg_of(image, jpeg)? }
+    let original = to_raster(move image)
+    let was_width = original.width
+    let was_height = original.height
+    let after_restore = restored(move original, n, args, m, layouts)?
+    // El tamaño en puntos sigue a los píxeles: si la restauración recorta o amplía el lienzo, la escala física del papel
+    // no cambia.
+    let out_width = width_pt * after_restore.width.to_f64() / was_width.to_f64()
+    let out_height = height_pt * after_restore.height.to_f64() / was_height.to_f64()
+    // El escritor de PDF no admite más de 14400 pt por lado.
+    let fit = geom.min(MAX_PT / geom.max(out_width, out_height), 1.0)
+    let done = to_image(move after_restore)
+    if args.ppm is .Some(prefix) { save_ppm(prefix.view_of(), n + 1, done)? }
+    if out.pdf.len() > 0 || out.report.len() > 0 {
+        let after = jpeg_of(done, jpeg)?
+        if out.pdf.len() > 0 { out.pdf[0].add_jpeg_page(after.view_of(), out_width * fit, out_height * fit)? }
+        if out.report.len() > 0 {
+            let number = n + 1
+            let title: str = "Página $number"
+            out.report[0].add(title, before.view_of(), after.view_of())?
+        }
+    }
+    if m.analyses[n].review { out.review.push(n + 1) }
+}
+
+/// Se escribe en un temporal y se renombra al acabar: la salida puede ser la propia entrada, que Teseo tiene mapeada en
+/// memoria, y un fallo a medias no debe dejar un PDF truncado con el nombre pedido.
+priv fn create_outputs(args: Args, slots: u64, mut out: Outputs) needs { Io } fails { pliegoes.Error } {
+    let pdf_at: u64 = 0
+    let report_at: u64 = 0
+    if args.output is .Some(path) {
+        out.pending.push(Pending.create(path.view_of(), slots)?)
+    }
+    if args.report is .Some(path) {
+        report_at = out.pending.len()
+        out.pending.push(Pending.create(path.view_of(), if slots == 0 { 0 } else { slots + SLOT })?)
+    }
+    if args.output is .Some(_) {
+        let fd = out.pending[pdf_at].writer()?
+        out.pdf.push(pliegoes.PdfWriter.new(pliegoes.Sink.file(fd))?)
+    }
+    if args.report is .Some(_) {
+        let fd = out.pending[report_at].writer()?
+        out.report.push(pliegoes.ReportWriter.new(pliegoes.Sink.file(fd))?)
+    }
+}
+
+priv fn close_sink(move sink: pliegoes.Sink) needs { pliegoes.Write } fails { pliegoes.Error } {
+    let s = sink
+    s.flush()?
+    let _ = source.Sys.close(s.descriptor())
+}
+
+priv fn finish_outputs(mut out: Outputs) needs { Io } fails { pliegoes.Error } {
+    if out.pdf.try_pop() is .Some(pdf) { close_sink(pdf.finish()?)? }
+    if out.report.try_pop() is .Some(report) { close_sink(report.finish()?)? }
+    for i in 0..out.pending.len() { out.pending[i].commit()? }
+}
+
+/// El trabajo entre la creación de los temporales y su cambio de nombre.
+priv fn write_all(r: pliegoes.Reader, args: Args, book: Book, m: Measured, layouts: Vec<pliego_motor.Registration>, slots: u64, mut out: Outputs) needs { Io } fails { pliegoes.Error } {
+    create_outputs(args, slots, mut out)?
+    for n in 0..m.analyses.len() { write_page(r, args, book, m, layouts, n, mut out)? }
+    finish_outputs(mut out)?
+}
+
+/// `{:.0}` de los milisegundos que hay en `ns` nanosegundos.
+priv fn push_ms(mut out: str, ns: u64) {
+    let seconds = (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000_000.0
+    std.text.push_f64_ties_even(mut out, seconds * 1000.0, 0)
+}
+
+/// `eprintln!`. Falla si no se puede escribir, donde Rust entra en pánico; una salida cerrada no cuenta.
+priv fn print_to(fd: i32, text: str) -> bool needs { ppm.Sys } {
+    let data: [u8] = text
+    let at: u64 = 0
+    while at < data.len() {
+        let n: i64 = -1
+        let code: i32 = 0
+        try { n = ppm.Sys.write(fd, data[at..data.len()])? } catch { std.os.Errno { code: c } => { code = c } }
+        if code == EBADF { return true }
+        if code == EINTR { continue }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn run(r: pliegoes.Reader, args: Args, slots: u64) -> u8 needs { Io } fails { pliegoes.Error } {
+    let start = std.perf.now_ns()
+    let book = open_book(r, args)?
+    let encodes = args.output is .Some(_) || args.report is .Some(_)
+    let m = Measured { analyses: Vec.new(), sizes: Vec.new() }
+    for n in 0..book.pages.len() { measure_page(r, book, n, encodes, mut m)? }
+    let layouts = pliego_motor.register(m.analyses, m.sizes.view_of())
+    let measured = std.perf.now_ns().saturating_sub(start)
+
+    let out = Outputs { pending: Vec.new(), pdf: Vec.new(), report: Vec.new(), review: Vec.new() }
+    let failure: Vec<pliegoes.Error> = []
+    try { write_all(r, args, book, m, layouts, slots, mut out)? } catch { e => failure.push(e) }
+    for i in 0..out.pending.len() { out.pending[i].discard() }
+    if failure.try_pop() is .Some(e) { fail e }
+
+    let count = book.pages.len()
+    let line: str = "$count páginas: medir "
+    push_ms(mut line, measured)
+    line.push(" ms, restaurar y escribir ")
+    push_ms(mut line, std.perf.now_ns().saturating_sub(start).saturating_sub(measured))
+    line.push(" ms\n")
+    if !print_to(2, line) { return 101 }
+    if out.review.len() > 0 {
+        let line: str = "conviene revisar a mano (pocas pistas para medir): "
+        for i in 0..out.review.len() {
+            let n = out.review[i]
+            if i > 0 { line.push(", ") }
+            line.push("$n")
+        }
+        line.push("\n")
+        if !print_to(2, line) { return 101 }
+    }
+    0
+}
+
+/// El error de `main`: la línea en la salida de errores y el código 2.
+priv fn complain(message: str) -> u8 needs { ppm.Sys } {
+    let line: str = "pliego: "
+    line.push(message)
+    line.push("\n")
+    if print_to(2, line) { 2 } else { 101 }
+}
+
+/// Lo que dura tanto como el proceso: los hilos, los búferes de inflar y las letras. Nada se cierra uno a uno: el
+/// proceso acaba aquí.
+priv fn with_tools(args: Args, slots: u64) -> u8 needs { Io } {
+    let pool = par.Pool.open()
+    let keep = mem.Arena.open()
+    let builtin: Option<font.Builtin> = .Some(font.Builtin.load(keep) catch { _ => return 101 })
+    let engine = inflate.Engine.open(pool)
+    let reader = pliegoes.Reader { tools: fastr.Tools { pool, fl: engine.flate(), builtin, gpu: !gpu.disabled() }, keep, fonts: builder.Fonts.open(keep) }
+    let code: u8 = 0
+    try { code = run(reader, args, slots)? } catch { e => code = complain(e.message()) }
+    engine.close()
+    pool.close()
+    keep.close()
+    code
+}
+
+priv fn main_of(raw: [std.bytes.Bytes], slots: u64) -> u8 needs { Io } {
+    match parse_args(raw) {
+        .Ok(args) => with_tools(args, slots)
+        .Err(refusal) => match refusal {
+            .NotUtf8 => {
+                let line: str = "pliego: argumento que no es UTF-8\n"
+                let _ = print_to(2, line)
+                101
+            }
+            .Message(message) => {
+                if message.len() == 0 {
+                    if print_to(1, USAGE.clone()) { 0 } else { 101 }
+                } else {
+                    complain(message)
+                }
+            }
+        }
+    }
+}
+
+priv fn c_string(at: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(at)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        let c = p.read_at(i)
+        if c == 0 { break }
+        out.push_byte(c)
+        i += 1
+    }
+    out
+}
+
+priv fn arguments(argc: u64, argv: u64) -> Vec<std.bytes.Bytes> needs { std.Unsafe } {
+    let list = std.ffi.Ptr.from_raw<u64>(argv)
+    let raw: Vec<std.bytes.Bytes> = []
+    for i in 1..argc { raw.push(c_string(list.read_at(i))) }
+    raw
+}
+
+/// Devuelve el código de salida más 256. Si algo acaba en un trap, la biblioteca devuelve 0 y `host.c` borra los
+/// temporales y sale con 101, como el pánico de Rust. `slots` son dos huecos de `SLOT` bytes para sus nombres.
+@export("pliego_run") pub fn pliego_run(argc: u64, argv: u64, slots: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide {
+            mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host,
+            pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs,
+            density.Jobs, shrink.Jobs, hatch.Jobs, diag.Sys, cli.Out, ppm.Sys, Os
+        } {
+            let raw = arguments(argc, argv)
+            return 256 + main_of(raw.view_of(), slots).to_u64()
+        }
+    }
+    0
+}

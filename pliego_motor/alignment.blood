@@ -1,0 +1,770 @@
+/// Medida de la página: ángulo, bloque impreso, marco y desplazamiento.
+namespace pliego_motor
+
+/// Grados a radianes.
+pub fn radians() -> f64 { std.f64.PI / 180.0 }
+
+/// Resultado de medir una página. Los ángulos están en grados, positivos en sentido horario; los desplazamientos, en
+/// porcentaje del ancho de página.
+pub struct Analysis {
+    pub angle: f32
+    pub shift: f32
+    pub unrotated_shift: f32
+    /// La medida es dudosa y conviene que una persona la revise.
+    pub review: bool
+    pub paper: [f64; 3]
+    pub stock: Option<Paper>
+    pub ink: Option<Ink>
+    /// Bloque impreso en fracciones de la página.
+    pub print: Option<Bounds>
+    /// Caja del marco o del texto, en fracciones de la página.
+    pub bbox: Option<Bounds>
+    pub ruled: bool
+    pub capture: Option<Capture>
+    pub corners: Option<[Point; 4]>
+    pub aspect: f64
+}
+
+/// Opciones de la medida. Los valores por defecto (`parabolic: false`) reproducen el original.
+@derive(Copy) pub struct MeasureOptions {
+    /// Afina el ángulo con un ajuste parabólico alrededor del mejor puntaje.
+    pub parabolic: bool
+}
+
+@derive(Copy) priv struct AxisFit {
+    angle: f64
+    confidence: f64
+    gain: f64
+    distinct: f64
+}
+
+/// Proyecta los cruces sobre `projection` con la inclinación dada y puntúa lo concentrados que quedan.
+@overflow(wrap)
+priv fn axis_score(xs: [f32], ys: [f32], skip: f64, mut projection: [f32], degrees: f64) -> f64 needs { libm.Libm } {
+    let len = projection.len().to_i64()
+    for i in 0..projection.len() { projection[i] = 0.0f32 }
+    let slope = libm.Libm.tan(degrees * (std.f64.PI / 180.0))
+    let i: f64 = 0.0
+    let n = xs.len().to_f64()
+    while i < n {
+        let idx = i.to_u64()
+        let row = ys[idx].to_f64() + xs[idx].to_f64() * slope
+        let k = row.to_i64()
+        if k >= 0 && k < len {
+            let at = k.to_u64()
+            projection[at] = (projection[at].to_f64() + (1.0 - (row - k.to_f64()))).to_f32()
+        }
+        let next = k + 1
+        if next >= 0 && next < len {
+            let at = next.to_u64()
+            projection[at] = (projection[at].to_f64() + (row - k.to_f64())).to_f32()
+        }
+        i += skip
+    }
+    let sum: f64 = 0.0
+    for j in 1..projection.len() {
+        let a = projection[j].to_f64()
+        sum += a * (a + projection[j - 1].to_f64())
+    }
+    sum
+}
+
+/// Alinea los cruces de subpíxel al principio y al final de los trazos. Las dos polaridades van separadas para que una
+/// fila de líneas finas puntúe como el texto en negrita. El texto horizontal tiene prioridad.
+priv fn axis(lightness: [u8], w: u64, h: u64, vertical: bool, area: Bounds, checking: Option<f64>, parabolic: bool) -> Option<AxisFit> needs { libm.Libm } {
+    let span = (if vertical { h } else { w }).to_f64()
+    let depth = (if vertical { w } else { h }).to_f64()
+    let step = rmax(js_round(span / 480.0), 1.0).to_u64()
+    let stride: u64 = if vertical { 1 } else { w }
+    let start = rmax(((if vertical { area.left } else { area.top }) * depth).ceil(), 1.0).to_u64()
+    let end = rmax(rmin(((if vertical { area.right } else { area.bottom }) * depth).floor(), depth - 1.0), 0.0).to_u64()
+    let first = rmax(((if vertical { area.top } else { area.left }) * span).ceil(), 0.0).to_u64()
+    let last = rmax(((if vertical { area.bottom } else { area.right }) * span).floor(), 0.0).to_u64()
+    let pad = (span * if vertical { 0.065 } else { 0.17 }).ceil() + 4.0
+    let length = depth + pad * 2.0
+    let along: Vec<f32> = []
+    let across: Vec<f32> = []
+    let total = lightness.len()
+    let turn: f64 = if vertical { -1.0 } else { 1.0 }
+    let j = first
+    while j < last {
+        let p = if vertical { j.wrapping_mul(w).wrapping_add(start) } else { start.wrapping_mul(w).wrapping_add(j) }
+        let k = start
+        while k < end {
+            if p >= stride && p < total {
+                let a = lightness[p - stride].to_f64()
+                let b = lightness[p].to_f64()
+                if !((a < 158.0) == (b < 158.0) || (a - b).abs() < 15.0) {
+                    along.push(((j.to_f64() - span / 2.0) * turn).to_f32())
+                    across.push((k.to_f64() - 1.0 + (158.0 - a) / (b - a) + pad + if b > a { length } else { 0.0 }).to_f32())
+                }
+            }
+            p = p.wrapping_add(stride)
+            k += 1
+        }
+        j += step
+    }
+    let found = along.len()
+    if found < 150 { return .None }
+    let xs: [f32] = along.items.slice(0, found)
+    let ys: [f32] = across.items.slice(0, found)
+    let skip = rmax(found.to_f64() / 21000.0, 1.0)
+    let plen = 2 * length.to_u64()
+    let buffer: Vec<f32> = std.Vec.filled(plen, 0.0f32)
+    let projection: [f32] = buffer.items.slice_mut(0, plen)
+    let scores: [f64; 101] = [0.0; 101]
+    let best: f64 = 0.0
+    let base: f64 = 0.0
+    for i in -50..=50i64 {
+        let value = axis_score(xs, ys, skip, mut projection, i.to_f64() / 10.0)
+        scores[(i + 50).to_u64()] = value
+        if value > best {
+            best = value
+            base = i.to_f64() / 10.0
+        }
+    }
+    let zero = scores[50]
+    let sorted = scores
+    sort_total(mut sorted[0..101])
+    let typical = sorted[50]
+    let wide: Vec<Scored> = []
+    let wide_search = if checking is .Some(c) { c.abs() >= 4.7 } else { true }
+    if !vertical && wide_search && (base.abs() >= 4.7 || best < typical * 1.32) {
+        for k in 26..=90i64 {
+            for side in 0..2u64 {
+                let degrees = if side == 0 { -k.to_f64() / 5.0 } else { k.to_f64() / 5.0 }
+                let value = axis_score(xs, ys, skip, mut projection, degrees)
+                wide.push(Scored { degrees, value })
+                if value > best {
+                    best = value
+                    base = degrees
+                }
+            }
+        }
+    }
+    let angle = base
+    let fine: [f64; 21] = [0.0; 21]
+    for k in -10..=10i64 {
+        let a = base + k.to_f64() / 100.0
+        let value = axis_score(xs, ys, skip, mut projection, a)
+        fine[(k + 10).to_u64()] = value
+        if value > best {
+            best = value
+            angle = a
+        }
+    }
+    if parabolic {
+        // Ajuste parabólico por tres puntos alrededor del mejor puntaje de la rejilla fina, cuando este no está en el
+        // borde de la ventana.
+        let kbest = ((angle - base) * 100.0).round().to_i64()
+        if kbest >= -9 && kbest <= 9 {
+            let i = (kbest + 10).to_u64()
+            let a = fine[i - 1]
+            let b = fine[i]
+            let c = fine[i + 1]
+            let denom = a - 2.0 * b + c
+            if denom < 0.0 {
+                let offset = 0.5 * (a - c) / denom
+                if offset.abs() <= 1.0 { angle += offset / 100.0 }
+            }
+        }
+    }
+    let runner: f64 = std.f64.NEG_INFINITY
+    for i in 0..101u64 {
+        if (i.to_f64() / 10.0 - 5.0 - angle).abs() > 0.45 { runner = jmax(runner, scores[i]) }
+    }
+    for s in wide {
+        if (s.degrees - angle).abs() > 0.45 { runner = rmax(runner, s.value) }
+    }
+    let gain = best / zero
+    let confidence = best / typical
+    let distinct = best / runner
+    if checking.is_none()
+        && angle.abs() >= 4.99
+        && (vertical || angle.abs() >= 17.98 || confidence < 1.58 || gain < 1.4 || distinct < 1.18) {
+        return .None
+    }
+    if confidence < 1.08 || distinct < 1.018 { return .None }
+    .Some(AxisFit { angle, confidence, gain, distinct })
+}
+
+@derive(Copy) priv struct Scored {
+    degrees: f64
+    value: f64
+}
+
+priv fn angle_of(lightness: [u8], w: u64, h: u64, frame: Bounds, parabolic: bool) -> f64 needs { libm.Libm } {
+    let area = Bounds {
+        top: rmax(0.034, frame.top + 0.016)
+        bottom: rmin(0.966, frame.bottom - 0.016)
+        left: rmax(0.065, frame.left + 0.014)
+        right: rmin(0.935, frame.right - 0.014)
+    }
+    let horizontal = axis(lightness, w, h, false, area, .None, parabolic)
+    let vertical = axis(lightness, w, h, true, area, .None, parabolic)
+    if horizontal is .Some(hz) {
+        if vertical is .Some(vt) {
+            if (hz.angle - vt.angle).abs() < 0.24 && vt.confidence > 1.23 && vt.distinct > 1.08 && hz.gain > 1.025 && hz.confidence < 1.2 {
+                return if parabolic { hz.angle } else { fixed2(hz.angle) }
+            }
+        }
+    }
+    let chosen = horizontal
+    let chose_vertical = false
+    if vertical is .Some(vt) {
+        let weaker = if horizontal is .Some(hz) { hz.confidence < 1.25 && vt.confidence > hz.confidence * 1.5 } else { true }
+        if vt.confidence > 1.32 && vt.distinct > 1.09 && weaker {
+            chosen = .Some(vt)
+            chose_vertical = true
+        }
+    }
+    if chosen is .Some(fit) {
+        if fit.gain < 1.009 || (fit.confidence < 1.15 && fit.distinct < 1.055) { return 0.0 }
+        if fit.angle.abs() > 1.2 && fit.confidence < 1.22 && fit.distinct < 1.1 { return 0.0 }
+        if fit.angle.abs() > 2.0 && fit.distinct < 1.42 {
+            let range = area.bottom - area.top
+            let agreement: i32 = 0
+            let conflict: i32 = 0
+            for j in 0..3u64 {
+                let band = area
+                band.top = area.top + (range * j.to_f64()) / 3.0
+                band.bottom = area.top + (range * (j + 1).to_f64()) / 3.0
+                if axis(lightness, w, h, chose_vertical, band, .Some(fit.angle), parabolic) is .Some(part) {
+                    if part.confidence < 1.13 { continue }
+                    if (part.angle - fit.angle).abs() < 0.45 {
+                        agreement += 1
+                    } else if part.confidence > 1.28 && (part.angle - fit.angle).abs() > 1.4 {
+                        conflict += 1
+                    }
+                }
+            }
+            if agreement < 2 || conflict > 0 { return 0.0 }
+        }
+        return if parabolic { fit.angle } else { fixed2(fit.angle) }
+    }
+    0.0
+}
+
+priv struct Inked {
+    ink: Vec<u8>
+    lightness: Vec<u8>
+}
+
+/// Máscara de tinta solo para medir; los componentes pequeños se excluyen de las medidas, nunca se borran del escaneo.
+priv fn find_ink(img: Img, luma: [u8], stock: Paper) -> Inked {
+    let w = img.w
+    let h = img.h
+    let data: [u8] = img.data.view_of()
+    let field: [u8] = stock.field.view_of()
+    let frame = stock.frame
+    let color = stock.color
+    let row: Vec<f32> = std.Vec.filled(w * 3, 0.0f32)
+    let lightness: Vec<u8> = std.Vec.filled(w * h, 255u8)
+    let ink: Vec<u8> = std.Vec.filled(w * h, 0u8)
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let rim = stock.rim ?? Bounds { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 }
+    let first = rmax((wf * rmax(frame.left, rim.left)).ceil(), 1.0).to_u64()
+    let last = rmax(rmin((wf * rmin(frame.right, rim.right)).floor(), wf - 1.0), 0.0).to_u64()
+    let guard = rmin(0.016, (frame.bottom - frame.top) * 0.022)
+    let start = rmax((hf * rmax(0.021, frame.top + guard)).ceil(), 1.0).to_u64()
+    let end = rmax(rmin((hf * rmin(0.979, frame.bottom - guard)).floor(), hf - 1.0), 0.0).to_u64()
+    let white = light(color[0], color[1], color[2])
+    let marks: [u8] = ink.items.slice_mut(0, w * h)
+    let levels: [u8] = lightness.items.slice_mut(0, w * h)
+    let paper: [f32] = row.items.slice_mut(0, w * 3)
+    let has_left = stock.fold_left.is_some()
+    let has_right = stock.fold_right.is_some()
+    let left_map: [u8] = if stock.fold_left is .Some(m) { m.view_of() } else { field[0..0] }
+    let right_map: [u8] = if stock.fold_right is .Some(m) { m.view_of() } else { field[0..0] }
+    for y in start..end {
+        let fy = (y.to_f64() + 0.5) / hf
+        paper_row(field, fy, mut paper, 0.0, wf)
+        for x in first..last {
+            let p = y * w + x
+            let dist = std.num.min(x, w - 1 - x).to_f64() / wf
+            let left_side = x.to_f64() < wf / 2.0
+            let k = x * 3
+            let bg = light(paper[k].to_f64(), paper[k + 1].to_f64(), paper[k + 2].to_f64())
+            if (if left_side { has_left } else { has_right }) && dist < FOLD_WIDTH {
+                bg = rmin(bg, interpolate_fold(if left_side { left_map } else { right_map }, dist, fy))
+            }
+            if bg < rmin(34.0, white * 0.17) { continue }
+            let v = luma[p].to_f64() / bg
+            levels[p] = wrap8(rmin(js_round(255.0 * v), 255.0))
+            let i = p * 4
+            let r = data[i].to_f64()
+            let g = data[i + 1].to_f64()
+            let b = data[i + 2].to_f64()
+            let rr = paper[k].to_f64()
+            let rg = paper[k + 1].to_f64()
+            let rb = paper[k + 2].to_f64()
+            let chroma = rmax((r - g - v * (rr - rg)).abs(), (g - b - v * (rg - rb)).abs())
+            if v < 0.46 + 0.29 * js_clamp((bg / white - 0.4) * 2.5) || (chroma > 45.0 && bg > white * 0.86) { marks[p] = 1 }
+        }
+    }
+    Inked { ink, lightness }
+}
+
+/// Componentes conexos (8 vecinos) sobre índices lineales, como el original: un vecino en el borde de una fila salta a
+/// la fila contigua.
+priv fn components(mut ink: [u8], w: u64, h: u64, stock: Paper) -> f64 {
+    let frame = stock.frame
+    let white = light(stock.color[0], stock.color[1], stock.color[2])
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let pending: Vec<u32> = std.Vec.filled(w * h, 0u32)
+    let queue: [u32] = pending.items.slice_mut(0, w * h)
+    let min_size = rmax(js_round(wf * hf * 0.000006), 5.0)
+    let wi = w.to_i64()
+    let neighbours: [i64; 8] = [-wi - 1, -wi, -wi + 1, -1, 1, wi - 1, wi, wi + 1]
+    let total = ink.len()
+    let len = total.to_i64()
+    let count: f64 = 0.0
+    let has_left = stock.fold_left.is_some()
+    let has_right = stock.fold_right.is_some()
+    let field: [u8] = stock.field.view_of()
+    let left_map: [u8] = if stock.fold_left is .Some(m) { m.view_of() } else { field[0..0] }
+    let right_map: [u8] = if stock.fold_right is .Some(m) { m.view_of() } else { field[0..0] }
+    let i = w
+    while i + w < total {
+        if ink[i] != 1 {
+            i += 1
+            continue
+        }
+        let head: u64 = 0
+        let tail: u64 = 1
+        let x0 = w
+        let x1: u64 = 0
+        let y0 = h
+        let y1: u64 = 0
+        queue[0] = i.to_u32()
+        ink[i] = 2
+        while head < tail {
+            let p = queue[head].to_u64()
+            head += 1
+            let y = p / w
+            let x = p - y * w
+            if x < x0 { x0 = x }
+            if x > x1 { x1 = x }
+            if y < y0 { y0 = y }
+            if y > y1 { y1 = y }
+            for n in 0..8u64 {
+                let q = p.to_i64() + neighbours[n]
+                if q >= 0 && q < len && ink[q.to_u64()] == 1 {
+                    queue[tail] = q.to_u32()
+                    tail += 1
+                    ink[q.to_u64()] = 2
+                }
+            }
+        }
+        let x0f = x0.to_f64()
+        let x1f = x1.to_f64()
+        let y0f = y0.to_f64()
+        let y1f = y1.to_f64()
+        let near = rmin(x0f / wf - frame.left, frame.right - x1f / wf)
+        let edge = near < 0.052
+        let scratch = edge
+            && (y1f - y0f > 0.59 * hf || (near < 0.033 && y1f - y0f > rmax(hf * 0.024, (x1f - x0f) * 6.0)))
+            && x1f - x0f < 0.026 * wf
+        let rim = frame.top > 0.065 && frame.bottom < 0.935 && near < 0.043 && x1f - x0f < 0.022 * wf
+        let cx = (x0f + x1f + 1.0) / (2.0 * wf)
+        let left_side = cx < 0.5
+        let tailf = tail.to_f64()
+        let shadow = (if left_side { has_left } else { has_right })
+            && near < 0.055
+            && tailf < 0.00022 * wf * hf
+            && interpolate_fold(if left_side { left_map } else { right_map }, rmin(cx, 1.0 - cx), (y0f + y1f + 1.0) / (2.0 * hf))
+                < white * if near < 0.025 && x1f - x0f < wf * 0.01 { 0.88 } else { 0.7 }
+        let speck = shadow || (near < 0.009 && tailf < 0.00007 * wf * hf)
+        let sliver = (y1f < hf * 0.034 || y0f > hf * 0.966) && edge
+        if tailf < min_size || scratch || sliver || speck || rim {
+            for q in 0..tail { ink[queue[q].to_u64()] = 0 }
+        } else {
+            count += tailf
+        }
+        i += 1
+    }
+    count
+}
+
+/// La cuenta en `i`, contando desde el final si `reverse`; cero fuera.
+priv fn tally(counts: [u32], reverse: bool, i: i64) -> f64 {
+    let at = if reverse { counts.len().to_i64() - 1 - i } else { i }
+    if at >= 0 && at < counts.len().to_i64() { counts[at.to_u64()].to_f64() } else { 0.0 }
+}
+
+priv fn margin(counts: [u32], reverse: bool, threshold: f64) -> i64 {
+    let length = counts.len().to_i64()
+    let window = rmax((length.to_f64() * 0.012).ceil(), 3.0).to_i64()
+    let sum: f64 = 0.0
+    for i in 0..length {
+        sum += tally(counts, reverse, i)
+        if i >= window { sum -= tally(counts, reverse, i - window) }
+        if sum >= threshold {
+            let k = i - window + 1
+            if k < 0 { k = 0 }
+            while k < i && tally(counts, reverse, k) == 0.0 { k += 1 }
+            return if reverse { length - 1 - k } else { k }
+        }
+    }
+    -1
+}
+
+/// Recorta desde `from` hacia dentro las marcas sueltas separadas del bloque por un hueco.
+priv fn trim_block(counts: [u32], from: i64, step: i64, amount: f64, vertical: bool) -> i64 {
+    let len = counts.len().to_i64()
+    let lenf = len.to_f64()
+    let sum: f64 = 0.0
+    let gap: f64 = 0.0
+    let d: i64 = 0
+    while d.to_f64() < lenf * if vertical { 0.12 } else { 0.17 } {
+        let i = from + d * step
+        if i < 0 || i >= len { break }
+        let c = counts[i.to_u64()].to_f64()
+        sum += c
+        if sum > rmin(lenf * 0.7, amount * if vertical { 0.009 } else { 0.006 }) { break }
+        gap = if c != 0.0 { 0.0 } else { gap + 1.0 }
+        if gap > lenf * if vertical { 0.012 } else { 0.023 } {
+            let j = i + step
+            while j >= 0 && j < len && counts[j.to_u64()] == 0 { j += step }
+            if j >= 0 && j < len && (j - from).abs().to_f64() < lenf * 0.17 { return j }
+            break
+        }
+        d += 1
+    }
+    from
+}
+
+@derive(Copy) priv struct Stretch {
+    from: f64
+    to: f64
+}
+
+/// Ignora un folio suelto o una marca de lápiz en el margen para el diseño común. Sigue en la imagen original y en los
+/// límites de seguridad.
+priv fn block(counts: [u32], threshold: f64, amount: f64, vertical: bool) -> Stretch {
+    let start = margin(counts, false, threshold)
+    let end = margin(counts, true, threshold)
+    let len = counts.len().to_i64()
+    let first = trim_block(counts, start, 1, amount, vertical)
+    let last = trim_block(counts, end, -1, amount, vertical)
+    Stretch { from: first.to_f64() / len.to_f64(), to: (last + 1).to_f64() / len.to_f64() }
+}
+
+priv fn strongest(counts: [u32], extent: f64, from: f64, to: f64) -> Option<f64> {
+    let n = counts.len()
+    let nf = n.to_f64()
+    let peak: f64 = 0.0
+    let position: f64 = 0.0
+    let lo = rmax((nf * from).floor(), 2.0).to_u64()
+    let hi = rmin(nf - 2.0, nf * to)
+    let i = lo
+    while i.to_f64() < hi {
+        let value = (counts[i - 1] + counts[i] + counts[i + 1]).to_f64()
+        if value > peak {
+            peak = value
+            position = (i.to_f64() + 0.5 + (counts[i + 1].to_f64() - counts[i - 1].to_f64()) / value) / nf
+        }
+        i += 1
+    }
+    if peak > extent * 0.56 { .Some(position) } else { .None }
+}
+
+/// Dos filetes enfrentados: el centro ponderado del trazo evita que la página oscile un píxel al cambiar la
+/// inclinación.
+priv fn rule_pair(counts: [u32], extent: f64, first: f64, last: f64) -> Option<Stretch> {
+    let a = strongest(counts, extent, first - 0.004, first + 0.026)?
+    let b = strongest(counts, extent, last - 0.026, last + 0.004)?
+    if b - a > 0.45 { .Some(Stretch { from: a, to: b }) } else { .None }
+}
+
+@derive(Copy) priv struct Limits {
+    print: Bounds
+    bbox: Bounds
+    ruled: bool
+    corners: Option<[Point; 4]>
+    clipped: bool
+    shift: f64
+    unrotated_shift: f64
+}
+
+priv fn centered(l: f64, r: f64) -> f64 { fixed2((1.0 - l - r) * 50.0) }
+
+priv fn limits(ink: [u8], lightness: [u8], w: u64, h: u64, angle: f64, amount: f64) -> Limits needs { libm.Libm } {
+    let turn = libm.Libm.sincos(angle * (std.f64.PI / 180.0))
+    let sin = turn.sin
+    let cos = turn.cos
+    let column_counts: Vec<u32> = std.Vec.filled(w, 0u32)
+    let row_counts: Vec<u32> = std.Vec.filled(h, 0u32)
+    let aligned_counts: Vec<u32> = std.Vec.filled(w, 0u32)
+    let level_counts: Vec<u32> = std.Vec.filled(h, 0u32)
+    let columns: [u32] = column_counts.items.slice_mut(0, w)
+    let rows_c: [u32] = row_counts.items.slice_mut(0, h)
+    let aligned: [u32] = aligned_counts.items.slice_mut(0, w)
+    let levels: [u32] = level_counts.items.slice_mut(0, h)
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let mid_x = (wf - 1.0) / 2.0
+    let mid_y = (hf - 1.0) / 2.0
+    let above = hf
+    let below: f64 = 0.0
+    for y in 0..h {
+        let dy = y.to_f64() - mid_y
+        for x in 0..w {
+            if ink[y * w + x] == 0 { continue }
+            let dx = x.to_f64() - mid_x
+            let col = js_round(dx * cos - dy * sin + mid_x)
+            let row = dx * sin + dy * cos + mid_y
+            columns[x] = columns[x] + 1u32
+            rows_c[y] = rows_c[y] + 1u32
+            if col >= 0.0 && col < wf {
+                let at = col.to_u64()
+                aligned[at] = aligned[at] + 1u32
+            }
+            if row >= 0.0 && row < hf - 1.0 {
+                let at = js_round(row).to_u64()
+                levels[at] = levels[at] + 1u32
+            }
+            above = rmin(above, row)
+            below = rmax(below, row)
+        }
+    }
+    let threshold = rmax(10.0, rmin(hf * 0.052, amount * 0.00055))
+    let plain = block(columns, threshold, amount, false)
+    let across = block(aligned, threshold, amount, false)
+    let down = block(levels, threshold, amount, true)
+    let print = Bounds {
+        left: plain.from
+        right: plain.to
+        top: margin(rows_c, false, threshold).to_f64() / hf
+        bottom: (margin(rows_c, true, threshold) + 1).to_f64() / hf
+    }
+    let x = rule_pair(aligned, hf, across.from, across.to)
+    let y = rule_pair(levels, wf, down.from, down.to)
+    let ruled = x.is_some() && y.is_some()
+    let edges = Bounds { left: across.from, right: across.to, top: down.from, bottom: down.to }
+    if x is .Some(xs) {
+        if y is .Some(ys) { edges = Bounds { left: xs.from, right: xs.to, top: ys.from, bottom: ys.to } }
+    }
+    let bbox = edges
+    let corners: Option<[Point; 4]> = .None
+    if ruled {
+        if measure_rules(lightness, w, h, angle * (std.f64.PI / 180.0), edges) is .Some(frame) {
+            bbox = frame.bounds
+            corners = frame.corners
+        }
+    }
+    let clipped = above < 0.0 || below >= hf
+    Limits {
+        print
+        bbox
+        ruled
+        corners
+        clipped
+        shift: centered(bbox.left, bbox.right)
+        unrotated_shift: centered(plain.from, plain.to)
+    }
+}
+
+/// La altura de la primera marca pequeña y aislada desde un borde.
+priv fn margin_mark(luma: [u8], w: u64, h: u64, white: f64, reverse: bool) -> Option<f64> {
+    let inset = (w.to_f64() * 0.08).ceil().to_u64()
+    let band = (h.to_f64() * 0.034).ceil().to_u64()
+    let wf = w.to_f64()
+    let start: u64 = 0
+    let ink: f64 = 0.0
+    for d in 1..band {
+        let y = if reverse { h - 1 - d } else { d }
+        let dark: f64 = 0.0
+        let paper: f64 = 0.0
+        let from = y * w + inset
+        let to = (y + 1) * w
+        if to >= inset && from < to - inset {
+            for at in from..to - inset {
+                let l = luma[at].to_f64()
+                if l < white * 0.67 { dark += 1.0 } else if l > white * 0.86 { paper += 1.0 }
+            }
+        }
+        if dark == 0.0 || dark > wf * 0.18 || paper < wf * 0.62 {
+            start = 0
+            ink = 0.0
+            continue
+        }
+        if start == 0 { start = d }
+        ink += dark
+        if d - start >= 2 && ink >= rmax(5.0, wf * h.to_f64() * 0.000004) {
+            let top = if start > 2 { start - 2 } else { 0 }
+            return .Some(top.to_f64() / h.to_f64())
+        }
+    }
+    .None
+}
+
+/// El detector de inclinación ignora el borde superior e inferior, pero allí puede haber un número de página. Protege
+/// los trazos pequeños y aislados sin que entren en la alineación del texto.
+priv fn protect_margins(luma: [u8], w: u64, h: u64, mut stock: Paper, mut print: Bounds) {
+    let white = light(stock.color[0], stock.color[1], stock.color[2])
+    if stock.frame.top == 0.0 {
+        if margin_mark(luma, w, h, white, false) is .Some(top) {
+            print.top = rmin(print.top, top)
+            if stock.rim is .Some(rim) {
+                let r = rim
+                r.top = rmin(r.top, top)
+                stock.rim = .Some(r)
+            }
+        }
+    }
+    if stock.frame.bottom == 1.0 {
+        if margin_mark(luma, w, h, white, true) is .Some(bottom) {
+            print.bottom = rmax(print.bottom, 1.0 - bottom)
+            if stock.rim is .Some(rim) {
+                let r = rim
+                r.bottom = rmax(r.bottom, 1.0 - bottom)
+                stock.rim = .Some(r)
+            }
+        }
+    }
+}
+
+priv fn untouched(color: [f64; 3], w: u64, h: u64) -> Analysis {
+    Analysis {
+        angle: 0.0f32
+        shift: 0.0f32
+        unrotated_shift: 0.0f32
+        review: true
+        paper: color
+        stock: .None
+        ink: .None
+        print: .None
+        bbox: .None
+        ruled: false
+        capture: .None
+        corners: .None
+        aspect: w.to_f64() / h.to_f64()
+    }
+}
+
+/// Sin tinta fiable: solo conserva el papel si la foto tiene marco.
+priv fn kept(color: [f64; 3], w: u64, h: u64, move stock: Paper) -> Analysis {
+    let frame = stock.frame
+    let out = untouched(color, w, h)
+    if frame.top != 0.0 || frame.left != 0.0 || frame.right < 1.0 || frame.bottom < 1.0 { out.stock = .Some(move stock) }
+    out
+}
+
+/// Sin papel descrito: como mucho se endereza el texto.
+priv fn level_only(luma: [u8], color: [f64; 3], w: u64, h: u64, parabolic: bool) -> Analysis needs { libm.Libm } {
+    let base = untouched(color, w, h)
+    let spread = rmax(rmax(color[0], color[1]), color[2]) - rmin(rmin(color[0], color[1]), color[2])
+    if light(color[0], color[1], color[2]) < 162.0 || spread > 72.0 { return base }
+    let area = Bounds { left: 0.08, right: 0.92, top: 0.08, bottom: 0.92 }
+    if axis(luma, w, h, false, area, .None, parabolic) is .Some(text) {
+        if text.confidence < 1.75 || text.distinct < 1.3 || text.gain < 1.04 { return base }
+        base.angle = (if parabolic { text.angle } else { fixed2(text.angle) }).to_f32()
+    }
+    base
+}
+
+/// Mide una página que ya tiene el tamaño de medida (hasta 1440 px).
+pub fn measure(img: Img, opts: MeasureOptions) -> Analysis needs { libm.Libm } {
+    let w = img.w
+    let h = img.h
+    let s = sample(img, .None)
+    let luma: [u8] = s.luma.view_of()
+    let color = s.color
+    let grain = s.grain
+    let digital = s.digital
+    if w < 150 || h < 150 { return untouched(color, w, h) }
+    let white = light(color[0], color[1], color[2])
+    if find_sheet(img, luma, white, digital && (white > 240.0 || grain < 0.18)) is .Some(sheet) {
+        let corrected = project(img, Scene {
+            bounds: sheet.bounds
+            angle_deg: sheet.angle
+            corners: sheet.corners
+            paper: color
+            grain: .None
+            capture: true
+        }, Geometry { width: w, height: h, sx: 1.0, sy: 1.0, dx: 0.0, dy: 0.0, angle: sheet.angle * (std.f64.PI / 180.0) }, .None)
+        if photographed_paper(corrected, sheet.bounds) is .Some(stock) {
+            let ink = ink_profile(corrected, stock.color, sheet.bounds)
+            let out = untouched(color, w, h)
+            out.angle = sheet.angle.to_f32()
+            out.review = false
+            out.paper = stock.color
+            out.print = .Some(sheet.bounds)
+            out.bbox = .Some(sheet.bounds)
+            out.capture = .Some(sheet.capture)
+            out.corners = .Some(sheet.corners)
+            out.ink = .Some(ink)
+            out.stock = .Some(move stock)
+            return out
+        }
+    }
+    if digital && w > h { return untouched(color, w, h) }
+    if describe(img, luma, color, grain) is .Some(found) {
+        return measure_stock(img, luma, color, opts.parabolic, move found)
+    }
+    level_only(luma, color, w, h, opts.parabolic)
+}
+
+priv fn measure_stock(img: Img, luma: [u8], color: [f64; 3], parabolic: bool, move stock: Paper) -> Analysis needs { libm.Libm } {
+    let w = img.w
+    let h = img.h
+    let inked = find_ink(img, luma, stock)
+    let ink: [u8] = inked.ink.items.slice_mut(0, w * h)
+    let lightness: [u8] = inked.lightness.view_of()
+    let amount = components(mut ink, w, h, stock)
+    let frame = stock.frame
+    if amount < w.to_f64() * h.to_f64() * 0.00028 { return kept(color, w, h, move stock) }
+    let angle = angle_of(lightness, w, h, frame, parabolic)
+    let lim = limits(ink, lightness, w, h, angle, amount)
+    if lim.corners.is_none() && !lim.clipped {
+        if plate(lightness, w, h, lim.print, stock) is .Some(detected) {
+            angle = detected.angle
+            lim.bbox = detected.bounds
+            lim.corners = .Some(detected.corners)
+            lim.ruled = true
+            lim.shift = fixed2((1.0 - lim.bbox.left - lim.bbox.right) * 50.0)
+        }
+    }
+    let print = lim.print
+    let owned = stock
+    protect_margins(luma, w, h, mut owned, mut print)
+    if lim.corners is .Some(corners) {
+        let turn = libm.Libm.sincos(angle * (std.f64.PI / 180.0))
+        for i in 0..4u64 {
+            let point = corners[i]
+            let x = 0.5 + (point.x - 0.5) * turn.cos + ((point.y - 0.5) * turn.sin * h.to_f64()) / w.to_f64()
+            let y = 0.5 + (point.y - 0.5) * turn.cos - ((point.x - 0.5) * turn.sin * w.to_f64()) / h.to_f64()
+            print.left = rmin(print.left, x)
+            print.right = rmax(print.right, x)
+            print.top = rmin(print.top, y)
+            print.bottom = rmax(print.bottom, y)
+        }
+    }
+    let span = print.right - print.left
+    let origin = (1.0 - frame.left - frame.right) * 50.0
+    if span > 0.983 && frame.top == 0.0 && frame.left == 0.0 && frame.right == 1.0 && frame.bottom == 1.0 {
+        return level_only(luma, color, w, h, parabolic)
+    }
+    if span > 0.983 || span < 0.13 || (lim.shift - origin).abs() > 15.0 || (lim.unrotated_shift - origin).abs() > 15.0 {
+        return kept(color, w, h, move owned)
+    }
+    let clipped = lim.clipped
+    let profile = ink_profile(img, owned.color, frame)
+    let out = untouched(color, w, h)
+    out.angle = (if clipped { 0.0 } else { angle }).to_f32()
+    out.shift = (if clipped { lim.unrotated_shift } else { lim.shift }).to_f32()
+    out.unrotated_shift = lim.unrotated_shift.to_f32()
+    out.review = clipped || (lim.shift - origin).abs() > 12.0 || angle.abs() > 3.0 || print.left < 0.006 || print.right > 0.994
+    out.paper = owned.color
+    out.ink = .Some(profile)
+    out.print = .Some(print)
+    out.bbox = .Some(lim.bbox)
+    out.ruled = lim.ruled
+    out.corners = if clipped { .None } else { lim.corners }
+    out.aspect = w.to_f64() / h.to_f64()
+    out.stock = .Some(move owned)
+    out
+}

@@ -1,0 +1,750 @@
+/// Recorrido del contenido de una página que solo sigue el texto: matrices, estado de texto y fuentes. No dibuja nada ni
+/// decodifica imágenes ni sombreados. Portado de `src/text/walk.rs`.
+///
+/// **Memoria.** Lo que vive lo que la página (fuentes, contenido) va en la arena de la página, `ctx.a`. Rust suelta al
+/// momento los operandos, los diccionarios que resuelve cada `Tf` o `Do` y los formularios; una arena no libera nada, así
+/// que eso va en arenas de paso que se cierran y reabren al pasar de `RECYCLE` bytes: una para `Tf`, otra para los
+/// valores que se miran al cargar una fuente y una por nivel de formulario anidado.
+namespace texto
+
+/// Formularios anidados como mucho.
+priv const MAX_DEPTH: u64 = 8
+/// Bytes de contenido que se recorren como mucho, formularios incluidos.
+priv const MAX_CONTENT: u64 = 268435456
+/// Formularios que se recorren como mucho.
+priv const MAX_FORMS: u64 = 65536
+/// Glifos que se guardan como mucho.
+priv const MAX_GLYPHS: u64 = 4194304
+
+/// Lo que una arena de paso acumula antes de reabrirse. Abrir y cerrar una cuesta unos 90 µs.
+priv const RECYCLE: u64 = 4194304
+priv const SLOT_TF: u64 = 0
+priv const SLOT_VALUES: u64 = 1
+/// El primer nivel de formulario; hay `MAX_DEPTH`.
+priv const SLOT_LEVEL: u64 = 2
+priv const SLOTS: u64 = 10
+
+/// Lo que acompaña a todo el recorrido de una página.
+@derive(Copy) struct Ctx {
+    priv doc: mem.Held<document.Document>
+    /// La arena de la página.
+    pub a: mem.Arena
+    pub loader: pdffonts.Loader
+    priv held: mem.Held<Shared>
+    /// Las arenas de paso, abiertas al pedirlas.
+    priv arenas: mem.List<Option<mem.Arena>>
+}
+
+fn Ctx.d(ctx: Ctx) -> document.Document from {} needs { mem.Mem } { ctx.doc.get()[0] }
+fn Ctx.shared(ctx: Ctx) -> Shared from {} needs { mem.Mem } { ctx.held.get()[0] }
+
+/// La arena de paso `slot`, vacía o casi: lo que se hubiera resuelto en ella deja de valer.
+priv fn Ctx.arena(ctx: Ctx, slot: u64) -> mem.Arena needs { mem.Mem } {
+    if ctx.arenas.get(slot) is .Some(found) {
+        if found.used() <= RECYCLE { return found }
+        found.close()
+    }
+    let fresh = mem.Arena.open()
+    ctx.arenas.set(slot, .Some(fresh))
+    fresh
+}
+
+/// La arena de los valores que solo se miran un momento, sin vaciarla.
+fn Ctx.scratch(ctx: Ctx) -> mem.Arena needs { mem.Mem } {
+    if ctx.arenas.get(SLOT_VALUES) is .Some(found) { return found }
+    ctx.arena(SLOT_VALUES)
+}
+
+/// Vacía la arena de valores si ha crecido. Solo entre dos valores, cuando nada apunta a ella.
+fn Ctx.recycle_scratch(ctx: Ctx) needs { mem.Mem } { let _ = ctx.arena(SLOT_VALUES) }
+
+fn Ctx.open(d: document.Document, a: mem.Arena, shared: Shared) -> Ctx from {} needs { mem.Mem } {
+    let arenas: mem.List<Option<mem.Arena>> = mem.List.new()
+    for _i in 0..SLOTS { arenas.push(a, .None) }
+    Ctx { doc: a.hold(a.one(d.clone())), a, loader: pdffonts.Loader.new(a, d, shared.fonts()), held: a.hold(a.one(shared.clone())), arenas }
+}
+
+fn Ctx.close(ctx: Ctx) needs { mem.Mem } {
+    ctx.loader.release()
+    for i in 0..SLOTS {
+        if ctx.arenas.get(i) is .Some(found) { found.close() }
+    }
+}
+
+/// Un glifo colocado en la página, en puntos con el origen arriba a la izquierda.
+@derive(Copy) struct Placed {
+    /// Sus caracteres: un tramo de `Walker.chars`.
+    pub from: u64
+    pub to: u64
+    pub origin: geom.Point
+    /// Donde acaba su avance.
+    pub end: geom.Point
+    /// Vectores del origen a la base y a la cima de la caja.
+    pub bottom: geom.Point
+    pub top: geom.Point
+    /// Dirección unitaria de la línea base.
+    pub dir: geom.Point
+    /// Tamaño de la fuente en puntos.
+    pub em: f64
+}
+
+@derive(Copy) priv struct GState {
+    ctm: geom.Matrix
+    /// Índice en `Walker.fonts`.
+    font: Option<u64>
+    size: f64
+    char_space: f64
+    word_space: f64
+    scale: f64
+    leading: f64
+    rise: f64
+}
+
+@derive(Copy) priv enum Operand {
+    Num(f64)
+    Name([u8])
+    Str([u8])
+    /// Sus elementos van aparte: solo se leen los del último operando.
+    Array
+    Other
+}
+
+@derive(Copy) priv enum Item {
+    Num(f64)
+    Str([u8])
+}
+
+/// Lo que dio `Tf` la primera vez con un nombre y unos recursos.
+@derive(Copy) priv struct Selected { owner: u64, name: [u8], font: Option<u64> }
+
+/// De quién son los recursos de la página; los de un formulario son de su referencia.
+priv const PAGE_OWNER: u64 = 0
+
+/// Una fuente de diccionario directo ya cargada, por su contenido.
+@derive(Copy) priv struct DirectFont { dict: syntax.Dict, font: u64 }
+
+/// Lo que cambia de un flujo a otro: pila y matrices de texto. Los recursos van aparte.
+priv struct Scope {
+    gs: GState
+    stack: Vec<GState>
+    tm: geom.Matrix
+    tlm: geom.Matrix
+}
+
+struct Walker {
+    priv to_page: geom.Matrix
+    priv page_width: f64
+    priv page_height: f64
+    /// Las fuentes cargadas, y con qué se vuelven a encontrar: el número de objeto o el diccionario.
+    priv fonts: mem.List<TextFont>
+    priv by_ref: std.Map<u64, u64>
+    priv direct: mem.List<DirectFont>
+    priv by_content: std.Map<u64, u64>
+    /// Lo ya elegido por recursos y nombre. Rust guarda las fuentes directas por su dirección; aquí, mirar el diccionario
+    /// en cada `Tf` costaría lo que pesa la fuente.
+    priv chosen: mem.List<Selected>
+    priv by_choice: std.Map<u64, u64>
+    priv bytes_seen: u64
+    /// Formularios que ya se recorrieron sin sacar ningún glifo.
+    priv textless: std.Map<u64, bool>
+    priv forms_run: u64
+    pub glyphs: Vec<Placed>
+    /// Los caracteres de los glifos, seguidos.
+    pub chars: Vec<u32>
+}
+
+priv fn ref_key(r: syntax.ObjRef) -> u64 { r.num.to_u64() << 16 | r.gen.to_u64() }
+
+@overflow(wrap)
+priv fn mix_bytes(h: u64, bytes: [u8]) -> u64 {
+    let x = (h ^ bytes.len()) * 0x100000001b3
+    for b in bytes { x = (x ^ b.to_u64()) * 0x100000001b3 }
+    x
+}
+
+@overflow(wrap)
+priv fn mix_word(h: u64, v: u64) -> u64 { (h ^ v) * 0x100000001b3 }
+
+priv fn mix_obj(h: u64, o: syntax.Obj) -> u64 {
+    match o {
+        .Null => mix_word(h, 1)
+        .Bool(b) => mix_word(mix_word(h, 2), if b { 1u64 } else { 0u64 })
+        .Int(i) => mix_word(mix_word(h, 3), i.to_u64())
+        .Real(r) => mix_word(mix_word(h, 4), r.to_bits())
+        .Str(s) => mix_bytes(mix_word(h, 5), s)
+        .Name(s) => mix_bytes(mix_word(h, 6), s)
+        .Array(xs) => {
+            let x = mix_word(mix_word(h, 7), xs.len())
+            for e in xs { x = mix_obj(x, e.clone()) }
+            x
+        }
+        .Dict(d) => mix_dict(mix_word(h, 8), d)
+        .Stream(_) => mix_word(h, 9)
+        .Ref(r) => mix_word(mix_word(h, 10), ref_key(r))
+    }
+}
+
+priv fn mix_dict(h: u64, d: syntax.Dict) -> u64 {
+    let x = mix_word(h, d.entries.len())
+    for e in d.entries { x = mix_obj(mix_bytes(x, e.key), e.value) }
+    x
+}
+
+/// Iguales bit a bit: dos diccionarios así dan la misma fuente.
+priv fn same_bits(x: syntax.Obj, y: syntax.Obj) -> bool {
+    match x {
+        .Null => y is .Null
+        .Bool(b) => if y is .Bool(c) { b == c } else { false }
+        .Int(i) => if y is .Int(j) { i == j } else { false }
+        .Real(r) => if y is .Real(s) { r.to_bits() == s.to_bits() } else { false }
+        .Str(s) => if y is .Str(t) { s == t } else { false }
+        .Name(s) => if y is .Name(t) { s == t } else { false }
+        .Array(xs) => {
+            let .Array(ys) = y else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !same_bits(xs[i].clone(), ys[i].clone()) { return false } }
+            true
+        }
+        .Dict(d) => if y is .Dict(e) { same_dict(d, e) } else { false }
+        .Stream(_) => false
+        .Ref(r) => if y is .Ref(s) { r == s } else { false }
+    }
+}
+
+priv fn same_dict(d: syntax.Dict, e: syntax.Dict) -> bool {
+    if d.entries.len() != e.entries.len() { return false }
+    for i in 0..d.entries.len() {
+        if d.entries[i].key != e.entries[i].key || !same_bits(d.entries[i].value, e.entries[i].value) { return false }
+    }
+    true
+}
+
+priv fn copy_obj(a: mem.Arena, o: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } {
+    match o {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(i) => .Int(i)
+        .Real(r) => .Real(r)
+        .Str(s) => .Str(a.dup(s))
+        .Name(s) => .Name(a.dup(s))
+        .Array(xs) => {
+            let out: mem.List<syntax.Obj> = mem.List.new()
+            for e in xs { out.push(a, copy_obj(a, e.clone())) }
+            .Array(out.drain(a, 0))
+        }
+        .Dict(d) => .Dict(copy_dict(a, d))
+        // Un diccionario directo no contiene flujos.
+        .Stream(_) => .Null
+        .Ref(r) => .Ref(r)
+    }
+}
+
+priv fn copy_dict(a: mem.Arena, d: syntax.Dict) -> syntax.Dict from {} needs { mem.Mem } {
+    let out: mem.List<syntax.Entry> = mem.List.new()
+    for e in d.entries { out.push(a, syntax.Entry { key: a.dup(e.key), value: copy_obj(a, e.value) }) }
+    syntax.Dict { entries: out.drain(a, 0) }
+}
+
+fn Walker.new(to_page: geom.Matrix, page_width: f64, page_height: f64) -> Walker {
+    Walker {
+        to_page, page_width, page_height, fonts: mem.List.new(), by_ref: std.Map.new(), direct: mem.List.new(),
+        by_content: std.Map.new(), chosen: mem.List.new(), by_choice: std.Map.new(), bytes_seen: 0, textless: std.Map.new(), forms_run: 0, glyphs: Vec.new(),
+        chars: Vec.new(),
+    }
+}
+
+/// El contenido de la página, sus flujos seguidos.
+priv fn page_content(ctx: Ctx, page: pages.PageInfo, mut data: Vec<u8>) needs { pdffonts.Io } fails { error.Error } {
+    for reference in page.contents {
+        let resolved = ctx.d().resolve(ctx.a, reference)?
+        let .Stream(stream) = resolved else { fail .Invalid("Contents no es un flujo") }
+        let part = ctx.d().stream_data(ctx.a, stream[0])?
+        data.push_bytes(part.view_of())
+        data.push('\n')
+    }
+}
+
+fn Walker.run_page(mut w: Walker, ctx: Ctx, page: pages.PageInfo) needs { pdffonts.Io } fails { error.Error } {
+    let data: Vec<u8> = Vec.new()
+    page_content(ctx, page, mut data)?
+    let scope = Scope {
+        gs: GState {
+            ctm: geom.Matrix.identity(), font: .None, size: 0.0, char_space: 0.0, word_space: 0.0, scale: 1.0,
+            leading: 0.0, rise: 0.0,
+        },
+        stack: Vec.new(), tm: geom.Matrix.identity(), tlm: geom.Matrix.identity(),
+    }
+    w.run(ctx, ctx.a, data.view_of(), mut scope, page.resources, PAGE_OWNER, 0)?
+}
+
+/// Recorre un flujo. Un contenido roto corta el recorrido sin perder lo ya leído. `a` guarda lo que descodifique el
+/// léxico.
+priv fn Walker.run(mut w: Walker, ctx: Ctx, a: mem.Arena, data: [u8], mut scope: Scope, resources: syntax.Dict, owner: u64,
+    depth: u64) needs { pdffonts.Io } fails { error.Error }
+{
+    w.bytes_seen = w.bytes_seen.saturating_add(data.len())
+    if w.bytes_seen > MAX_CONTENT { return }
+    if !may_show_text(data) { return }
+    let lexer = syntax.Lexer.new(a, data, 0)
+    let args: Vec<Operand> = Vec.new()
+    // Los elementos del último array leído.
+    let items: Vec<Item> = Vec.new()
+    loop {
+        let before = lexer.pos()
+        let token: syntax.Token = .Eof
+        let broken = false
+        try { token = lexer.next()? } catch { e => broken = true }
+        if broken {
+            lexer.seek(std.num.max(before, lexer.pos()) + 1)
+            continue
+        }
+        match token {
+            .Eof => return
+            .Int(n) => args.push(.Num(n.to_f64()))
+            .Real(n) => args.push(.Num(n))
+            .Str(s) => args.push(.Str(s))
+            .Name(n) => args.push(.Name(n))
+            .ArrayStart => {
+                items.truncate(0)
+                read_array(mut lexer, mut items)
+                args.push(.Array)
+            }
+            .DictStart => {
+                skip_dict(mut lexer)
+                args.push(.Other)
+            }
+            .Keyword(word) => {
+                if word == b"BI" {
+                    let rest = lexer.pos()
+                    lexer.seek(skip_inline_image(data, rest))
+                } else {
+                    w.operator(ctx, word, args.view_of(), items.view_of(), mut scope, resources, owner, depth)?
+                }
+                args.clear()
+            }
+            _ => args.push(.Other)
+        }
+        if args.len() > 64 {
+            for i in 1..args.len() { args[i - 1] = args[i] }
+            args.truncate(64)
+        }
+        if w.glyphs.len() > MAX_GLYPHS { return }
+    }
+}
+
+/// El operando `back` desde el final, si es un número finito.
+priv fn number_back(args: [Operand], back: u64) -> Option<f64> {
+    if back >= args.len() { return .None }
+    let .Num(n) = args[args.len() - 1 - back] else { return .None }
+    if !n.is_finite() { return .None }
+    .Some(n)
+}
+
+priv fn Walker.operator(mut w: Walker, ctx: Ctx, op: [u8], args: [Operand], items: [Item], mut scope: Scope,
+    resources: syntax.Dict, owner: u64, depth: u64) needs { pdffonts.Io } fails { error.Error }
+{
+    if op.len() == 1 {
+        match op[0] {
+            'q' => scope.stack.push(scope.gs)
+            'Q' => {
+                if scope.stack.len() > 0 {
+                    scope.gs = scope.stack[scope.stack.len() - 1]
+                    scope.stack.truncate(scope.stack.len() - 1)
+                }
+            }
+            '\'' => w.show_operator(ctx, op, args, items, mut scope)?
+            '"' => w.show_operator(ctx, op, args, items, mut scope)?
+            _ => {}
+        }
+        return
+    }
+    if op.len() != 2 { return }
+    if op == b"cm" {
+        if matrix_from(args) is .Some(m) { scope.gs.ctm = m.then(scope.gs.ctm) }
+    } else if op == b"BT" {
+        scope.tm = geom.Matrix.identity()
+        scope.tlm = geom.Matrix.identity()
+    } else if op == b"Tc" {
+        scope.gs.char_space = number_back(args, 0).unwrap_or(scope.gs.char_space)
+    } else if op == b"Tw" {
+        scope.gs.word_space = number_back(args, 0).unwrap_or(scope.gs.word_space)
+    } else if op == b"Tz" {
+        if number_back(args, 0) is .Some(n) { scope.gs.scale = n / 100.0 }
+    } else if op == b"TL" {
+        scope.gs.leading = number_back(args, 0).unwrap_or(scope.gs.leading)
+    } else if op == b"Ts" {
+        scope.gs.rise = number_back(args, 0).unwrap_or(scope.gs.rise)
+    } else if op == b"Tf" {
+        w.set_font(ctx, args, mut scope, resources, owner)?
+    } else if op == b"Td" || op == b"TD" || op == b"T*" || op == b"Tm" {
+        move_text(op, args, mut scope)
+    } else if op == b"Tj" || op == b"TJ" {
+        w.show_operator(ctx, op, args, items, mut scope)?
+    } else if op == b"Do" {
+        w.form(ctx, args, scope.gs, resources, owner, depth)?
+    }
+}
+
+priv fn move_text(op: [u8], args: [Operand], mut scope: Scope) {
+    if op == b"Tm" {
+        if matrix_from(args) is .Some(m) {
+            scope.tm = m
+            scope.tlm = m
+        }
+    } else if op == b"T*" {
+        next_line(mut scope, 0.0, -scope.gs.leading)
+    } else {
+        let x = number_back(args, 1)
+        let y = number_back(args, 0)
+        let .Some(tx) = x else { return }
+        let .Some(ty) = y else { return }
+        if op == b"TD" { scope.gs.leading = -ty }
+        next_line(mut scope, tx, ty)
+    }
+}
+
+priv fn Walker.show_operator(mut w: Walker, ctx: Ctx, op: [u8], args: [Operand], items: [Item], mut scope: Scope)
+    needs { pdffonts.Io } fails { error.Error }
+{
+    if args.len() == 0 { return }
+    let last = args[args.len() - 1]
+    if op == b"Tj" {
+        if last is .Str(s) { w.show(ctx, s, mut scope)? }
+    } else if op == b"TJ" {
+        if last is .Array {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str(s) => w.show(ctx, s, mut scope)?
+                    .Num(n) => w.kern(n, mut scope)
+                }
+            }
+        }
+    } else if op == b"'" {
+        if last is .Str(s) {
+            next_line(mut scope, 0.0, -scope.gs.leading)
+            w.show(ctx, s, mut scope)?
+        }
+    } else if last is .Str(s) {
+        if args.len() < 3 { return }
+        if args[args.len() - 3] is .Num(aw) {
+            if args[args.len() - 2] is .Num(ac) {
+                scope.gs.word_space = aw
+                scope.gs.char_space = ac
+            }
+        }
+        next_line(mut scope, 0.0, -scope.gs.leading)
+        w.show(ctx, s, mut scope)?
+    }
+}
+
+/// Ajuste de `TJ`, en milésimas del cuerpo.
+priv fn Walker.kern(w: Walker, n: f64, mut scope: Scope) needs { mem.Mem } {
+    let vertical = false
+    if scope.gs.font is .Some(i) { vertical = w.fonts.get(i).is_vertical() }
+    let shift = -n / 1000.0 * scope.gs.size
+    let by = if vertical {
+        geom.Matrix.translate(0.0, shift)
+    } else {
+        geom.Matrix.translate(shift * scope.gs.scale, 0.0)
+    }
+    scope.tm = by.then(scope.tm)
+}
+
+priv fn Walker.set_font(mut w: Walker, ctx: Ctx, args: [Operand], mut scope: Scope, resources: syntax.Dict, owner: u64)
+    needs { pdffonts.Io } fails { error.Error }
+{
+    if args.len() < 2 { return }
+    let .Name(name) = args[args.len() - 2] else { return }
+    let .Num(size) = args[args.len() - 1] else { return }
+    scope.gs.size = size
+    scope.gs.font = w.select(ctx, resources, owner, name)?
+}
+
+priv fn Walker.add_font(mut w: Walker, ctx: Ctx, raw: syntax.Obj) -> u64 needs { pdffonts.Io } {
+    let at = w.fonts.len()
+    let loaded = false
+    try {
+        w.fonts.push(ctx.a, TextFont.load(ctx, raw)?)
+        loaded = true
+    } catch { _ => {} }
+    if !loaded { w.fonts.push(ctx.a, TextFont.fallback(ctx)) }
+    at
+}
+
+/// La fuente que `Tf` elige: la misma cada vez para unos recursos y un nombre.
+priv fn Walker.select(mut w: Walker, ctx: Ctx, resources: syntax.Dict, owner: u64, name: [u8]) -> Option<u64>
+    needs { pdffonts.Io } fails { error.Error }
+{
+    let key = mix_bytes(mix_word(0xcbf29ce484222325, owner), name)
+    while w.by_choice.contains(key) {
+        let at = w.by_choice.get(key) catch { std.NotFound { .. } => 0 }
+        let found = w.chosen.get(at)
+        if found.owner == owner && found.name == name { return found.font }
+        key = key.wrapping_add(1)
+    }
+    let font = w.lookup_font(ctx, resources, name)?
+    w.by_choice.insert(key, w.chosen.len())
+    w.chosen.push(ctx.a, Selected { owner, name: ctx.a.dup(name), font })
+    font
+}
+
+priv fn Walker.lookup_font(mut w: Walker, ctx: Ctx, resources: syntax.Dict, name: [u8]) -> Option<u64>
+    needs { pdffonts.Io } fails { error.Error }
+{
+    let tmp = ctx.arena(SLOT_TF)
+    let found: Option<syntax.Obj> = .None
+    try {
+        if values.get_optional(ctx.d(), tmp, resources, b"Font")? is .Some(.Dict(fonts)) { found = fonts.get(name) }
+    } catch { _ => {} }
+    let .Some(raw) = found else { return .None }
+    if raw is .Ref(r) {
+        let key = ref_key(r)
+        if w.by_ref.contains(key) {
+            let index = w.by_ref.get(key) catch { std.NotFound { .. } => 0 }
+            return .Some(index)
+        }
+        let index = w.add_font(ctx, .Ref(r))
+        w.by_ref.insert(key, index)
+        return .Some(index)
+    }
+    let .Dict(dict) = raw else { return .None }
+    // Rust los reconoce por su dirección; aquí, por lo que dicen: la fuente solo depende de eso.
+    let key = mix_dict(0xcbf29ce484222325, dict)
+    while w.by_content.contains(key) {
+        let at = w.by_content.get(key) catch { std.NotFound { .. } => 0 }
+        let cached = w.direct.get(at)
+        if same_dict(cached.dict, dict) { return .Some(cached.font) }
+        key = key.wrapping_add(1)
+    }
+    let kept = copy_dict(ctx.a, dict)
+    let index = w.add_font(ctx, .Dict(kept))
+    w.by_content.insert(key, w.direct.len())
+    w.direct.push(ctx.a, DirectFont { dict: kept, font: index })
+    .Some(index)
+}
+
+priv fn Walker.show(mut w: Walker, ctx: Ctx, bytes: [u8], mut scope: Scope) needs { pdffonts.Io } fails { error.Error } {
+    let .Some(index) = scope.gs.font else { return }
+    let face = w.fonts.get(index)
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let from = w.chars.len()
+        let glyph = face.read(ctx, bytes[pos..bytes.len()], mut w.chars)?
+        pos += std.num.max<u64>(glyph.len, 1)
+        w.place(face, glyph, from, scope.gs, scope.tm)
+        let space = scope.gs.char_space + (if glyph.word_space { scope.gs.word_space } else { 0.0 })
+        let by = if glyph.vertical is .Some(v) {
+            geom.Matrix.translate(0.0, v.advance * scope.gs.size + space)
+        } else {
+            geom.Matrix.translate((glyph.width * scope.gs.size + space) * scope.gs.scale, 0.0)
+        }
+        scope.tm = by.then(scope.tm)
+    }
+}
+
+priv fn Walker.place(mut w: Walker, face: TextFont, glyph: TextGlyph, from: u64, gs: GState, tm: geom.Matrix)
+    needs { libm.Libm }
+{
+    let local = geom.Matrix.new(gs.size * gs.scale, 0.0, 0.0, gs.size, 0.0, gs.rise)
+    let base = local.then(tm).then(gs.ctm).then(w.to_page)
+    let dx = 0.0
+    let dy = 0.0
+    if glyph.vertical is .Some(v) {
+        dx = -v.origin_x
+        dy = -v.origin_y
+    }
+    let origin = base.apply(geom.Point.new(dx, dy))
+    let end = base.apply(geom.Point.new(dx + glyph.width, dy))
+    let bottom = base.apply_vector(geom.Point.new(0.0, face.descent))
+    let top = base.apply_vector(geom.Point.new(0.0, face.ascent))
+    let axis = base.apply_vector(geom.Point.new(1.0, 0.0))
+    let length = libm.Libm.hypot(axis.x, axis.y)
+    let dir = if length > 0.0 { geom.Point.new(axis.x / length, axis.y / length) } else { geom.Point.new(1.0, 0.0) }
+    let em = base.apply_vector(geom.Point.new(0.0, 1.0))
+    let placed = Placed { from, to: w.chars.len(), origin, end, bottom, top, dir, em: libm.Libm.hypot(em.x, em.y) }
+    let finite = origin.x.is_finite() && origin.y.is_finite() && end.x.is_finite() && end.y.is_finite()
+        && top.x.is_finite() && top.y.is_finite() && bottom.x.is_finite() && bottom.y.is_finite()
+    if finite && on_page(placed, w.page_width, w.page_height) {
+        w.glyphs.push(placed)
+    } else {
+        w.chars.truncate(from)
+    }
+}
+
+priv fn least(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    geom.min(geom.min(geom.min(geom.min(std.f64.MAX, a), b), c), d)
+}
+
+priv fn most(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    geom.max(geom.max(geom.max(geom.max(-std.f64.MAX, a), b), c), d)
+}
+
+/// Descarta lo que queda del todo fuera de la página.
+priv fn on_page(g: Placed, width: f64, height: f64) -> bool {
+    let (ax, bx) = (g.origin.x, g.end.x)
+    let (cx, dx) = (g.origin.x + g.top.x, g.origin.x + g.bottom.x)
+    let (ay, by) = (g.origin.y, g.end.y)
+    let (cy, dy) = (g.origin.y + g.top.y, g.origin.y + g.bottom.y)
+    let x0 = least(ax, bx, cx, dx)
+    let x1 = most(ax, bx, cx, dx)
+    let y0 = least(ay, by, cy, dy)
+    let y1 = most(ay, by, cy, dy)
+    x1 >= -1.0 && y1 >= -1.0 && x0 <= width + 1.0 && y0 <= height + 1.0
+}
+
+priv fn Walker.form(mut w: Walker, ctx: Ctx, args: [Operand], gs: GState, resources: syntax.Dict, owner: u64, depth: u64)
+    needs { pdffonts.Io } fails { error.Error }
+{
+    if args.len() == 0 { return }
+    let .Name(name) = args[args.len() - 1] else { return }
+    if depth >= MAX_DEPTH { return }
+    let a = ctx.arena(SLOT_LEVEL + depth)
+    let found: Option<syntax.Obj> = .None
+    try {
+        if values.get_optional(ctx.d(), a, resources, b"XObject")? is .Some(.Dict(xobjects)) { found = xobjects.get(name) }
+    } catch { _ => {} }
+    let .Some(raw) = found else { return }
+    let reference: Option<syntax.ObjRef> = if raw is .Ref(r) { .Some(r) } else { .None }
+    if reference is .Some(r) {
+        if w.textless.contains(ref_key(r)) { return }
+    }
+    if w.forms_run >= MAX_FORMS { return }
+    let target: syntax.Obj = .Null
+    try { target = ctx.d().deref(a, raw)? } catch { _ => {} }
+    let .Stream(held) = target else { return }
+    let stream = held[0]
+    let is_form = false
+    try {
+        if values.get_optional(ctx.d(), a, stream.dict, b"Subtype")? is .Some(.Name(n)) { is_form = n == b"Form" }
+    } catch { _ => {} }
+    if !is_form { return }
+    let data: Vec<u8> = Vec.new()
+    let readable = true
+    try { data = ctx.d().stream_data(a, stream)? } catch { e => readable = false }
+    if !readable { return }
+    let matrix = geom.Matrix.identity()
+    try {
+        if values.get_optional(ctx.d(), a, stream.dict, b"Matrix")? is .Some(list) {
+            let v = values.parse_number_array(ctx.d(), a, list, "Matrix")?
+            if v.len() == 6 { matrix = geom.Matrix.new(v[0], v[1], v[2], v[3], v[4], v[5]) }
+        }
+    } catch { _ => {} }
+    let own: syntax.Dict = resources
+    let holder = owner
+    try {
+        if values.get_optional(ctx.d(), a, stream.dict, b"Resources")? is .Some(.Dict(d)) {
+            own = d
+            // Un flujo siempre es un objeto indirecto.
+            holder = ref_key(stream.id)
+        }
+    } catch { _ => {} }
+    let inner = Scope { gs, stack: Vec.new(), tm: geom.Matrix.identity(), tlm: geom.Matrix.identity() }
+    inner.gs.ctm = matrix.then(gs.ctm)
+    w.forms_run += 1
+    let before = w.glyphs.len()
+    w.run(ctx, a, data.view_of(), mut inner, own, holder, depth + 1)?
+    if reference is .Some(r) {
+        if w.glyphs.len() == before { w.textless.insert(ref_key(r), true) }
+    }
+}
+
+priv fn next_line(mut scope: Scope, tx: f64, ty: f64) {
+    scope.tlm = geom.Matrix.translate(tx, ty).then(scope.tlm)
+    scope.tm = scope.tlm
+}
+
+priv fn matrix_from(args: [Operand]) -> Option<geom.Matrix> {
+    if args.len() < 6 { return .None }
+    let v: [f64; 6] = [0.0; 6]
+    let first = args.len() - 6
+    for i in 0..6 {
+        let .Num(n) = args[first + i] else { return .None }
+        if !n.is_finite() { return .None }
+        v[i] = n
+    }
+    .Some(geom.Matrix.new(v[0], v[1], v[2], v[3], v[4], v[5]))
+}
+
+/// Lee un array hasta su `]`; los elementos que no son números ni cadenas se ignoran.
+priv fn read_array(mut lexer: syntax.Lexer, mut items: Vec<Item>) needs { mem.Mem } {
+    let depth: u64 = 1
+    loop {
+        let token: syntax.Token = .Eof
+        let broken = false
+        try { token = lexer.next()? } catch { e => broken = true }
+        if broken { return }
+        match token {
+            .Int(n) => items.push(.Num(n.to_f64()))
+            .Real(n) => items.push(.Num(n))
+            .Str(s) => { if depth == 1 { items.push(.Str(s)) } }
+            .ArrayStart => depth += 1
+            .ArrayEnd => {
+                depth -= 1
+                if depth == 0 { return }
+            }
+            .Eof => return
+            _ => {}
+        }
+    }
+}
+
+priv fn skip_dict(mut lexer: syntax.Lexer) needs { mem.Mem } {
+    let depth: u64 = 1
+    loop {
+        let token: syntax.Token = .Eof
+        let broken = false
+        try { token = lexer.next()? } catch { e => broken = true }
+        if broken { return }
+        match token {
+            .DictStart => depth += 1
+            .DictEnd => {
+                depth -= 1
+                if depth == 0 { return }
+            }
+            .Eof => return
+            _ => {}
+        }
+    }
+}
+
+/// Indica si el contenido puede tener `BT` o `Do`; sin ellos no hay texto que leer y se evita el léxico, que es lo que
+/// más cuesta en una página grande.
+priv fn may_show_text(data: [u8]) -> bool {
+    for i in 1..data.len() {
+        if data[i] == 'T' && data[i - 1] == 'B' || data[i] == 'o' && data[i - 1] == 'D' { return true }
+    }
+    false
+}
+
+priv fn is_white_byte(b: u8) -> bool { b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 }
+
+/// Dónde sigue el contenido tras una imagen en línea que empieza en `from` (detrás de `BI`). Sin decodificar nada: busca
+/// `ID`, y luego el primer `EI` separado cuyo resto parezca contenido de texto.
+priv fn skip_inline_image(data: [u8], from: u64) -> u64 {
+    let n = data.len()
+    let start = from
+    loop {
+        while start + 2 <= n && !(data[start] == 'I' && data[start + 1] == 'D') { start += 1 }
+        if start + 2 > n { return n }
+        let before = start == from || start > 0 && is_white_byte(data[start - 1])
+        if before && (start + 2 >= n || is_white_byte(data[start + 2])) { break }
+        start += 1
+    }
+    let at = start + 2 + 1
+    while at + 2 <= n {
+        let separated = is_white_byte(data[at - 1])
+        let ends = at + 2 >= n || is_white_byte(data[at + 2])
+        if separated && ends && data[at] == 'E' && data[at + 1] == 'I' && looks_like_content(data[at + 2..n]) { return at + 2 }
+        at += 1
+    }
+    n
+}
+
+/// Lo que sigue a un `EI` verdadero es texto ASCII, no muestras binarias.
+priv fn looks_like_content(rest: [u8]) -> bool {
+    for i in 0..std.num.min<u64>(rest.len(), 48) {
+        let b = rest[i]
+        if !is_white_byte(b) && !(b >= 0x20 && b < 0x7f) { return false }
+    }
+    true
+}

@@ -1,0 +1,229 @@
+/// Hojas del árbol y operaciones de la raíz: formas y su consulta puntual acelerada (`memo/pyramid/leaf.rs` y la
+/// segunda mitad de `plan.rs`).
+namespace memo
+
+/// Error de aplanado admitido, en píxeles del dispositivo, en formas que se ven pequeñas en la página.
+priv const FLATTEN_PX: f64 = 0.02
+/// Cota del error de aplanado relativa a la diagonal de la forma. Aunque la forma se vea diminuta, un aplanado más grueso
+/// acorta los trazos finos y cambia su cobertura media, que es lo que queda tras integrar por área. Con 3e-4 el sesgo del
+/// fractal no crece y se compila un tercio más deprisa que con 1e-4; con 1e-3 el azul ya sube 0,08.
+priv const COARSE_FRACTION: f64 = 3e-4
+/// Lado proyectado (en píxeles) por debajo del cual la forma se consulta pocas veces y basta una rejilla pequeña.
+priv const SMALL_SHAPE_PX: f64 = 64.0
+/// Rejilla de aristas de las formas pequeñas.
+priv const SMALL_CELLS: Cells = Cells { min: 64, max: 256 }
+/// El trazo exacto aplana con 0,04 veces la tolerancia del relleno (`2e-6` de la diagonal).
+priv const STROKE_FRACTION: f64 = 0.04 * 2e-6
+
+@derive(Copy) priv struct FastKept { path: scene.PathRef, fast: mem.Held<FastRef> }
+@derive(Copy) priv struct LineKept { path: scene.PathRef, style: scene.StrokeStyle, shape: mem.Held<exact.StrokeRef> }
+
+/// Las formas y máscaras ya compiladas.
+///
+/// Una forma se reconoce solo por su trazado (y su estilo): vale la primera que se hizo, aunque se aplanara para otra
+/// escala. El dibujo depende de ese orden.
+pub struct ShapeCache {
+    priv fills: mem.List<FastKept>
+    priv strokes: mem.List<LineKept>
+    /// Píxeles del dispositivo por unidad del nodo que se compila (cota superior); cero si no se conoce y hay que aplanar
+    /// con la precisión plena.
+    priv device_scale: f64
+    pub masks: mem.List<MaskDef>
+    /// De nodo de la escena a posición en `masks`.
+    pub mask_of: std.Map<u64, u64>
+}
+
+pub fn ShapeCache.new() -> ShapeCache {
+    ShapeCache { fills: mem.List.new(), strokes: mem.List.new(), device_scale: 0.0, masks: mem.List.new(), mask_of: std.Map.new() }
+}
+
+fn ShapeCache.set_device_scale(mut c: ShapeCache, scale: f64) { c.device_scale = if scale.is_finite() { scale } else { 0.0 } }
+
+/// Tolerancia de aplanado (unidades del trazado) para una forma que se ve a `scale` píxeles por unidad; nunca más fina que
+/// `fine_fraction`, la del camino exacto.
+priv fn coarse_tolerance(path: scene.PathRef, scale: f64, fine_fraction: f64) -> f64 needs { libm.Libm } {
+    let diagonal = if exact.path_bbox(path.segments()) is .Some(r) { libm.Libm.hypot(r.width(), r.height()) } else { 0.0 }
+    geom.max(geom.min(FLATTEN_PX / scale, COARSE_FRACTION * diagonal), fine_fraction * diagonal)
+}
+
+/// Forma de relleno aplanada según su tamaño en el dispositivo, sin caché.
+priv fn build_fill(a: mem.Arena, path: scene.PathRef, scale: f64) -> mem.Held<FastRef> needs { mem.Mem, libm.Libm } {
+    if scale <= 0.0 { return a.hold(a.one(FastRef.build(a, path, 0.0, DEFAULT_CELLS))) }
+    let side = if exact.path_bbox(path.segments()) is .Some(r) { geom.max(r.width(), r.height()) * scale } else { 0.0 }
+    let cells = if side < SMALL_SHAPE_PX { SMALL_CELLS } else { DEFAULT_CELLS }
+    a.hold(a.one(FastRef.build(a, path, coarse_tolerance(path, scale, 0.0), cells)))
+}
+
+/// Forma de relleno de `path`, dibujado con `to_node` dentro del nodo.
+fn ShapeCache.fill(mut c: ShapeCache, a: mem.Arena, s: scene.Scene, path: scene.PathId, to_node: geom.Matrix) -> Option<mem.Held<FastRef>>
+    needs { mem.Mem, libm.Libm }
+{
+    let .Some(data) = s.paths.get(path) else { return .None }
+    for i in 0..c.fills.len() { if same_path(c.fills.get(i).path, data) { return .Some(c.fills.get(i).fast) } }
+    let fast = build_fill(a, data, c.device_scale * norm(to_node))
+    c.fills.push(a, FastKept { path: data, fast })
+    .Some(fast)
+}
+
+/// Forma del trazo de `path`, dibujado con `to_node` dentro del nodo.
+priv fn ShapeCache.stroke(mut c: ShapeCache, a: mem.Arena, s: scene.Scene, path: scene.PathId, style: scene.StrokeId, to_node: geom.Matrix) -> Option<mem.Held<exact.StrokeRef>>
+    needs { mem.Mem, libm.Libm }
+{
+    let .Some(data) = s.paths.get(path) else { return .None }
+    if style.index() >= s.strokes.len() { return .None }
+    let st = s.strokes[style.index()]
+    for i in 0..c.strokes.len() {
+        let kept = c.strokes.get(i)
+        if same_path(kept.path, data) && kept.style == st { return .Some(kept.shape) }
+    }
+    let scale = c.device_scale * norm(to_node)
+    let built = if scale > 0.0 {
+        exact.StrokeShape.new_with_tolerance(data.segments(), st, coarse_tolerance(data, scale, STROKE_FRACTION))
+    } else {
+        exact.StrokeShape.new(data.segments(), st)
+    }
+    let .Ok(shape) = move built else { return .None }
+    let held = a.hold(a.one(shape.keep(a)))
+    c.strokes.push(a, LineKept { path: data, style: st, shape: held })
+    .Some(held)
+}
+
+/// Caja de lo que pinta, en el nodo, sin contar los recortes.
+fn ink_bounds(kind: InkKind) -> Option<geom.Rect> {
+    let local: Option<geom.Rect> = .None
+    let to = geom.Matrix.identity()
+    match kind {
+        .Glyphs { bbox, .. } => return bbox
+        .Fill { fast, inv, .. } => {
+            local = fast[0].bounds()
+            to = inv
+        }
+        .Stroke { shape, inv, .. } => {
+            local = shape[0].bounds()
+            to = inv
+        }
+        .Shade(eval) => {
+            local = eval.bbox
+            to = eval.to_shade
+        }
+    }
+    let .Some(r) = local else { return .None }
+    let .Some(m) = to.invert() else { return .None }
+    .Some(r.transform_bbox(m))
+}
+
+/// La caja con los recortes: `.None` si no se conoce o si alguno la deja vacía.
+priv fn op_bounds(kind: InkKind, state: CompiledState) -> Option<geom.Rect> {
+    let bounds = ink_bounds(kind)
+    for clip in state.clips {
+        let .Some(local) = clip.fast[0].bounds() else { return .None }
+        let .Some(m) = clip.inv.invert() else { return .None }
+        let placed = local.transform_bbox(m)
+        if bounds is .Some(r) {
+            bounds = r.intersect(placed)
+            if bounds is .None { return .None }
+        } else {
+            bounds = .Some(placed)
+        }
+    }
+    bounds
+}
+
+/// Un relleno, un trazo o un sombreado con las formas para puntos sueltos.
+priv fn ShapeCache.compile_ink(mut c: ShapeCache, a: mem.Arena, s: scene.Scene, op: scene.Op) -> Option<InkOp> from {} needs { mem.Mem, libm.Libm } {
+    match op {
+        .Fill { path, to_node, rule, paint, state } => {
+            if to_node.index() >= s.matrices.len() { return .None }
+            let matrix = s.matrices[to_node.index()]
+            let .Some(inv) = matrix.invert() else { return .None }
+            let .Some(color) = paint_rgb(s, paint) else { return .None }
+            let .Some(fast) = c.fill(a, s, path, matrix) else { return .None }
+            let .Some(st) = c.compile_state(a, s, state, false, true) else { return .None }
+            .Some(InkOp { kind: .Fill { fast: fast.get(), inv, rule, color }, state: st, bounds: .None })
+        }
+        .Stroke { path, to_node, style, paint, state } => {
+            if to_node.index() >= s.matrices.len() { return .None }
+            let matrix = s.matrices[to_node.index()]
+            let .Some(inv) = matrix.invert() else { return .None }
+            let .Some(color) = paint_rgb(s, paint) else { return .None }
+            let .Some(shape) = c.stroke(a, s, path, style, matrix) else { return .None }
+            let .Some(st) = c.compile_state(a, s, state, true, true) else { return .None }
+            .Some(InkOp { kind: .Stroke { shape: shape.get(), inv, color }, state: st, bounds: .None })
+        }
+        .Shade { shading, to_node, state } => {
+            if to_node.index() >= s.matrices.len() { return .None }
+            let .Some(eval) = shade_eval(s, shading, s.matrices[to_node.index()], geom.Matrix.identity()) else { return .None }
+            let .Some(st) = c.compile_state(a, s, state, false, true) else { return .None }
+            .Some(InkOp { kind: .Shade(eval), state: st, bounds: .None })
+        }
+        _ => .None
+    }
+}
+
+fn ShapeCache.compile_leaf(mut c: ShapeCache, a: mem.Arena, s: scene.Scene, node: scene.Node) -> Option<LeafModel> from {} needs { mem.Mem, libm.Libm } {
+    let .Some(bbox) = node.bbox else { return .None }
+    if !solid_box(node.bbox) || node.ops.len() == 0 { return .None }
+    let ops: mem.List<InkOp> = mem.List.new()
+    let known = true
+    let joined: Option<geom.Rect> = .None
+    for op in node.ops {
+        let .Some(ink) = c.compile_ink(a, s, op) else { return .None }
+        let bounds = op_bounds(ink.kind, ink.state)
+        ops.push(a, InkOp { bounds, ..ink })
+        if bounds is .Some(r) {
+            joined = .Some(if joined is .Some(u) { u.join(r) } else { r })
+        } else {
+            known = false
+        }
+    }
+    let content_bounds = bbox
+    if known {
+        if joined is .Some(u) { content_bounds = u.intersect(bbox) ?? bbox }
+    }
+    .Some(LeafModel { content_bounds, ops: ops.view(a) })
+}
+
+/// Los glifos de una serie de la raíz; `.None` si falta alguno.
+priv fn compile_glyphs(a: mem.Arena, s: scene.Scene, builtin: Option<font.Builtin>, line: scene.GlyphRun, color: [f32; 3], device_scale: f64) -> Option<InkKind> from {}
+    needs { mem.Mem, libm.Libm }
+{
+    let fonts: mem.List<font.Builtin> = mem.List.new()
+    if builtin is .Some(f) { fonts.push(a, f) }
+    let shapes: mem.List<GlyphShape> = mem.List.new()
+    let joined: Option<geom.Rect> = .None
+    for item in s.glyphs[line.first.to_u64()..line.end.to_u64()] {
+        if fonts.len() == 0 { fonts.push(a, font.Builtin.load(a) catch { _ => return .None }) }
+        let matrix = geom.Matrix.translate(item.x.to_f64(), 0.0).then(line.to_node)
+        let .Some(inv) = matrix.invert() else { return .None }
+        let path = fonts.get(0).outline(item.glyph) catch { _ => return .None }
+        let bbox = path.bbox()
+        let fast = build_fill(a, path.path_ref(), device_scale * norm(matrix))
+        if bbox is .Some(b) {
+            let placed = b.transform_bbox(matrix)
+            joined = .Some(if joined is .Some(u) { u.join(placed) } else { placed })
+        }
+        shapes.push(a, GlyphShape { inv, bbox, fast: fast.get() })
+    }
+    .Some(.Glyphs { shapes: shapes.view(a), bbox: joined, color })
+}
+
+/// Las operaciones de la raíz que rodean a la cadena, para puntos sueltos.
+fn ShapeCache.compile_root(mut c: ShapeCache, a: mem.Arena, s: scene.Scene, builtin: Option<font.Builtin>, ops: [scene.Op]) -> Option<[InkOp]> from {}
+    needs { mem.Mem, libm.Libm }
+{
+    let out: mem.List<InkOp> = mem.List.new()
+    for op in ops {
+        if op is .Glyphs { run, state } {
+            let .Some(st) = c.compile_state(a, s, state, false, true) else { return .None }
+            if run.index() >= s.runs.len() { return .None }
+            let line = s.runs[run.index()]
+            let .Some(color) = paint_rgb(s, line.paint) else { return .None }
+            let .Some(kind) = compile_glyphs(a, s, builtin, line, color, c.device_scale) else { return .None }
+            out.push(a, InkOp { kind, state: st, bounds: .None })
+        } else {
+            let .Some(ink) = c.compile_ink(a, s, op) else { return .None }
+            out.push(a, ink)
+        }
+    }
+    .Some(out.view(a))
+}

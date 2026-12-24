@@ -1,0 +1,232 @@
+/// Limpieza: sombras, lomo, márgenes sucios y grano del papel.
+namespace pliego_motor
+
+@inline(always)
+priv fn smooth(x: f64) -> f64 {
+    let t = js_clamp(x)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Grano monocromo determinista para el papel recién expuesto. Su amplitud se mide en las zonas en blanco de la página
+/// y es cero en papel liso.
+@inline
+@overflow(wrap)
+pub fn texture(x: i32, y: i32, grain: f64) -> f64 {
+    let n: u32 = ((x.to_u32() + 317u32) * 0x71a17bu32) ^ ((y.to_u32() + 173u32) * 0x4f35b1du32)
+    n = (n ^ (n >> 16)) * 0x45d9f3bu32
+    let sum = (n & 255).to_i64() + ((n >> 8) & 255).to_i64() - 255
+    (sum.to_f64() / 128.0) * grain
+}
+
+/// Limpieza de una página fotografiada ya proyectada: el campo de papel se midió sobre la hoja plana ajustada a la
+/// proporción original.
+pub fn clean_photo_params(geometry: Geometry) -> Region {
+    let width = geometry.width.to_f64()
+    let height = geometry.height.to_f64()
+    Region {
+        x: (width * (geometry.sx - 1.0)) / 2.0
+        y: (height * (geometry.sy - 1.0)) / 2.0
+        page_width: width * geometry.sx
+        page_height: height * geometry.sy
+    }
+}
+
+/// Parámetros resueltos de `clean_scan`: se calculan una vez por página y permiten limpiar las filas por separado.
+@derive(Copy) pub struct Cleaner {
+    priv width: u64
+    priv page_w: f64
+    priv page_h: f64
+    priv x0: f64
+    priv y0: f64
+    priv strength: f64
+    priv safe_left: f64
+    priv safe_right: f64
+    priv safe_top: f64
+    priv safe_bottom: f64
+    priv grain: f64
+    priv slope: f64
+    priv cos: f64
+    priv white: f64
+}
+
+/// `.None` si el análisis no tiene papel que limpiar.
+pub fn Cleaner.new(analysis: Analysis, img_w: u64, img_h: u64, area: Option<Region>, strength: f64) -> Option<Cleaner> needs { libm.Libm } {
+    if analysis.stock is .Some(stock) {
+        let frame = stock.frame
+        let radians = analysis.angle.to_f64() * std.f64.PI / 180.0
+        let turn = libm.Libm.sincos(radians)
+        let rim = stock.rim ?? Bounds { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 }
+        return .Some(Cleaner {
+            width: img_w
+            page_w: if area is .Some(r) { r.page_width } else { img_w.to_f64() }
+            page_h: if area is .Some(r) { r.page_height } else { img_h.to_f64() }
+            x0: if area is .Some(r) { r.x } else { 0.0 }
+            y0: if area is .Some(r) { r.y } else { 0.0 }
+            strength
+            safe_left: rmax(frame.left, rim.left)
+            safe_right: rmin(frame.right, rim.right)
+            safe_top: rmax(frame.top, rim.top)
+            safe_bottom: rmin(frame.bottom, rim.bottom)
+            grain: stock.grain * 0.52
+            slope: turn.sin
+            cos: turn.cos
+            white: light(stock.color[0], stock.color[1], stock.color[2])
+        })
+    }
+    .None
+}
+
+/// Búfer de trabajo de una fila.
+pub fn Cleaner.buffer(c: Cleaner) -> Vec<f32> { std.Vec.filled(3 * c.width, 0.0f32) }
+
+/// Limpia la fila `y` (índice dentro de la imagen), cuyos bytes son `data`.
+pub fn Cleaner.row(c: Cleaner, analysis: Analysis, y: u64, mut data: [u8], mut row: [f32]) {
+    if analysis.stock is .Some(stock) {
+        let left_map: [u8] = if stock.fold_left is .Some(m) { m.view_of() } else { stock.field.view_of()[0..0] }
+        let right_map: [u8] = if stock.fold_right is .Some(m) { m.view_of() } else { stock.field.view_of()[0..0] }
+        let field: [u8] = stock.field.view_of()
+        let color = stock.color
+        let print = analysis.print ?? Bounds { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 }
+        let has_bbox = analysis.bbox.is_some()
+        let bbox = analysis.bbox ?? Bounds { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+        clean_row(c, Sheeting {
+            frame: stock.frame
+            color
+            has_left: stock.fold_left.is_some()
+            has_right: stock.fold_right.is_some()
+            print
+            has_bbox
+            bbox
+            ruled: analysis.ruled
+            capture: analysis.capture.is_some()
+        }, field, left_map, right_map, y, mut data, mut row)
+    }
+}
+
+/// Lo que la limpieza de una fila toma del análisis, aparte de los mapas.
+@derive(Copy) priv struct Sheeting {
+    frame: Bounds
+    color: [f64; 3]
+    has_left: bool
+    has_right: bool
+    print: Bounds
+    has_bbox: bool
+    bbox: Bounds
+    ruled: bool
+    capture: bool
+}
+
+@overflow(wrap)
+priv fn clean_row(c: Cleaner, sh: Sheeting, field: [u8], left_map: [u8], right_map: [u8], y: u64, mut data: [u8], mut row: [f32]) {
+    let w = c.page_w
+    let h = c.page_h
+    let x0 = c.x0
+    let y0 = c.y0
+    let frame = sh.frame
+    let red = sh.color[0]
+    let green = sh.color[1]
+    let blue = sh.color[2]
+    let left = sh.print.left
+    let right = sh.print.right
+    let top = sh.print.top
+    let bottom = sh.print.bottom
+    let framed = frame.top > 0.0 || frame.bottom < 1.0 || frame.left > 0.0 || frame.right < 1.0
+    let capture = sh.capture
+    let strength = c.strength
+    let cos = c.cos
+    let slope = c.slope
+    let white = c.white
+    let width = c.width
+    let fy = (y.to_f64() + y0 + 0.5) / h
+    let rotated_left = 0.5 - 0.5 * cos - (((fy - 0.5) * h) / w) * slope
+    if fy >= frame.top && fy <= frame.bottom { paper_row(field, fy, mut row, x0, w) }
+    let vertical = rmin(fy - c.safe_top, c.safe_bottom - fy)
+    let clear_top = rmin(0.031, top - frame.top - 0.012)
+    let clear_bottom = rmin(0.025, frame.bottom - bottom - 0.012)
+    let off_page = rmax(smooth((clear_top - fy + frame.top) / 0.012), smooth((clear_bottom - frame.bottom + fy) / 0.012))
+    for x in 0..width {
+        let fx = (x.to_f64() + x0 + 0.5) / w
+        let edge = rmin(fx - c.safe_left, c.safe_right - fx)
+        let distance = rmin(edge, vertical)
+        let noise = if distance < 0.07 || (sh.has_left && fx < FOLD_WIDTH) || (sh.has_right && fx > 1.0 - FOLD_WIDTH) {
+            texture((x.to_f64() + x0).to_i64().to_i32(), (y.to_f64() + y0).to_i64().to_i32(), c.grain)
+        } else {
+            0.0
+        }
+        let r = data[x * 4].to_f64()
+        let g = data[x * 4 + 1].to_f64()
+        let b = data[x * 4 + 2].to_f64()
+        if distance < 0.0 || off_page >= 1.0 {
+            data[x * 4] = clamped(r + strength * (red + noise - r))
+            data[x * 4 + 1] = clamped(g + strength * (green + noise - g))
+            data[x * 4 + 2] = clamped(b + strength * (blue + noise - b))
+            continue
+        }
+        let i = x * 3
+        let lit: [f32] = row[i..i + 3]
+        let lr = lit[0].to_f64()
+        let lg = lit[1].to_f64()
+        let lb = lit[2].to_f64()
+        let v = light(r, g, b)
+        let local = light(lr, lg, lb)
+        let rel = v / rmax(local, 1.0)
+        let saturation = rmax((r - g - rel * (lr - lg)).abs(), (g - b - rel * (lg - lb)).abs())
+        let paper_like = js_clamp((52.0 - saturation) / 37.0) * js_clamp((rel - 0.48) / 0.4)
+        let outside = rmax(left - fx, fx - right)
+        let margin_distance = if capture && sh.has_bbox {
+            let bx = sh.bbox
+            rmin(rmin(rmin(rmin(distance, fx - bx.left), bx.right - fx), fy - bx.top), bx.bottom - fy)
+        } else {
+            distance
+        }
+        let feather = 1.0 - smooth(margin_distance / if framed { 0.064 } else { 0.053 })
+        let margin = if outside > 0.011 && edge < 0.095 {
+            smooth((outside - 0.011) / 0.03) * (1.0 - smooth((edge - 0.047) / 0.048))
+        } else {
+            0.0
+        }
+        let blank = rmax(rmax(off_page, feather * paper_like), margin * paper_like)
+        if framed { blank = rmax(rmax(blank, margin), feather * smooth((outside - 0.003) / 0.009)) }
+        let adjust = (if framed || capture { 0.88 + 0.12 * feather } else { 0.72 + 0.28 * feather }) * paper_like
+        let rr = r + (red - lr) * adjust
+        let gg = g + (green - lg) * adjust
+        let bb = b + (blue - lb) * adjust
+        let left_side = fx < 0.5
+        let d = rmin(fx, 1.0 - fx)
+        if (if left_side { sh.has_left } else { sh.has_right }) && d < FOLD_WIDTH {
+            let bg = interpolate_fold(if left_side { left_map } else { right_map }, d, fy)
+            let shade = js_clamp((white - bg - 1.0) / (white * 0.18))
+            let weight = smooth((FOLD_WIDTH - d) / 0.07) * shade
+            let normalized = js_clamp(v / rmax(bg - rmin(17.0, bg * 0.22) * shade, 1.0))
+            let value = 1.0 - (1.0 - normalized) * smooth((bg - 26.0) / 21.0)
+            let pigment = smooth((saturation - 48.0) / 46.0) * smooth((bg / white - 0.52) / 0.31)
+            let mix = weight * (1.0 - pigment)
+            rr += (red * value - rr) * mix
+            gg += (green * value - gg) * mix
+            bb += (blue * value - bb) * mix
+            let aligned = rotated_left + fx * cos
+            let clear = if sh.has_bbox { rmax(sh.bbox.left - aligned, aligned - sh.bbox.right) } else { outside }
+            let buffer: f64 = if sh.ruled { 0.028 } else { 0.013 }
+            let beyond = smooth((clear - buffer) / 0.012)
+            let in_shadow = 1.0 - smooth((d - 0.11) / 0.095)
+            let fading = js_clamp((normalized - 0.52) / 0.28) * (1.0 - pigment)
+            blank = rmax(rmax(rmax(blank, in_shadow * beyond), smooth((30.0 - bg) / 14.0)), in_shadow * fading * js_clamp((white - bg + 4.0) / 20.0))
+            if weight > 0.9 && normalized > 0.54 { blank = rmax(blank, smooth((normalized - 0.54) / 0.32) * (1.0 - pigment)) }
+            if bg < white * 0.5 && normalized > 0.52 { blank = rmax(blank, smooth((normalized - 0.52) / 0.33)) }
+        }
+        data[x * 4] = clamped(r + strength * (rr - r + (red + noise - rr) * blank))
+        data[x * 4 + 1] = clamped(g + strength * (gg - g + (green + noise - gg) * blank))
+        data[x * 4 + 2] = clamped(b + strength * (bb - b + (blue + noise - bb) * blank))
+    }
+}
+
+/// Limpieza completa de una imagen, sin paralelismo.
+pub fn clean_scan(mut img: Img, analysis: Analysis, area: Option<Region>, strength: f64) needs { libm.Libm } {
+    if Cleaner.new(analysis, img.w, img.h, area, strength) is .Some(cleaner) {
+        let row = cleaner.buffer()
+        let stride = img.w * 4
+        for y in 0..img.h {
+            cleaner.row(analysis, y, mut img.data.items.slice_mut(y * stride, (y + 1) * stride), mut row.items.slice_mut(0, row.len()))
+        }
+    }
+}

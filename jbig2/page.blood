@@ -1,0 +1,500 @@
+/// La página y el reparto de cada segmento (7.3 y 8.2).
+namespace jbig2
+
+/// Bytes de mapas intermedios, símbolos y patrones guardados como mucho.
+priv const MAX_HELD: u64 = 536870912
+/// Lo que pesa cada objeto guardado además de sus datos.
+priv const OVERHEAD: u64 = 64
+
+/// Lo que un segmento deja para los que lo nombran: índices en las listas de la página.
+@derive(Copy) enum Stored {
+    /// Un diccionario de `dictionaries`.
+    Symbols(u64)
+    /// `count` patrones seguidos en `pool`.
+    Patterns { from: u64, count: u64 }
+    /// Una tabla de `tables`.
+    Table(u64)
+    /// Un mapa de `pool`.
+    Region(u64)
+}
+
+/// La información de región (7.4.1).
+@derive(Copy) priv struct Info {
+    width: u64
+    height: u64
+    x: i64
+    y: i64
+    op: Op
+}
+
+priv fn read_info(mut reader: Reader, data: [u8]) -> Info fails { error.Error } {
+    let width = rd_u32(mut reader, data)?.to_u64()
+    let height = rd_u32(mut reader, data)?.to_u64()
+    let x = rd_u32(mut reader, data)?.to_u64().to_i64()
+    let y = rd_u32(mut reader, data)?.to_u64().to_i64()
+    let op = Op.from_code(rd_u8(mut reader, data)? & 7)
+    Info { width, height, x, y, op }
+}
+
+struct Page {
+    has_bitmap: bool
+    bitmap: Bitmap
+    /// Alto desconocido: crece con cada región.
+    grows: bool
+    fill: u8
+    /// Filas que caben en el tope de salida.
+    limit: u64
+    stored: std.BTreeMap<u32, Stored>
+    held: u64
+    budget: Budget
+    /// Los mapas guardados: símbolos, patrones y regiones intermedias. Nadie los comparte si no es por índice.
+    pool: Vec<Bitmap>
+    dictionaries: Vec<Dictionary>
+    /// Las quince tablas estándar y detrás las del fichero.
+    tables: Vec<Table>
+}
+
+/// Las quince estándar. Los quince números existen: no puede fallar.
+priv fn standard_tables() -> Vec<Table> fails { error.Error } {
+    let tables: Vec<Table> = Vec.with_capacity(16)
+    for number in 1..16u8 { tables.push(Table.standard(number)?) }
+    tables
+}
+
+fn Page.new(limit: u64) -> Page fails { error.Error } {
+    Page {
+        has_bitmap: false,
+        bitmap: Bitmap.empty(),
+        grows: false,
+        fill: 0,
+        limit,
+        stored: std.BTreeMap.new(),
+        held: 0,
+        budget: Budget.new(),
+        pool: [],
+        dictionaries: [],
+        tables: standard_tables()?,
+    }
+}
+
+/// Aplica un segmento; `true` si la página se acabó.
+fn Page.apply(mut p: Page, segment: Segment, data: [u8], referred: [u32]) -> bool fails { error.Error } {
+    let kind = segment.kind
+    // Un número repetido que falle no puede dejar en pie al anterior.
+    if kind == 0 || kind == 4 || kind == 16 || kind == 20 || kind == 36 || kind == 40 || kind == 53 {
+        let _ = p.stored.remove(segment.number)
+    }
+    check_referred(p, kind, referred)?
+    match kind {
+        0 => page_symbols(mut p, segment, data, referred)?
+        4 | 6 | 7 => page_text(mut p, segment, data, referred)?
+        16 => page_patterns(mut p, segment, data)?
+        20 | 22 | 23 => page_halftone(mut p, segment, data, referred)?
+        36 | 38 | 39 => page_generic(mut p, segment, data)?
+        40 | 42 | 43 => page_refinement(mut p, segment, data, referred)?
+        48 => page_start(mut p, data)?
+        49 => return true
+        50 => end_stripe(mut p, data)?
+        53 => page_table(mut p, segment, data)?
+        // Fin de fichero, perfiles y extensiones no dibujan nada.
+        _ => {}
+    }
+    false
+}
+
+/// Lo que un segmento nombra tiene que estar: con un diccionario de menos, los símbolos de los demás cambiarían de
+/// número y saldría otro texto.
+priv fn check_referred(p: Page, kind: u8, referred: [u32]) fails { error.Error } {
+    let needs = kind == 0 || kind == 4 || kind == 6 || kind == 7 || kind == 20 || kind == 22 || kind == 23
+        || kind == 40 || kind == 42 || kind == 43
+    if !needs { return }
+    for n in referred {
+        if !p.stored.contains(n) { fail bad("falta un segmento referido") }
+    }
+}
+
+priv fn stored_at(p: Page, number: u32) -> Option<Stored> { p.stored.get_cloned(number) }
+
+/// Si ya no cabe nada más, no merece la pena seguir decodificando.
+fn Page.full(p: Page) -> bool { p.held > MAX_HELD }
+
+priv fn page_start(mut p: Page, data: [u8]) fails { error.Error } {
+    if p.has_bitmap { return }
+    let reader = Reader { at: 0 }
+    let width = rd_u32(mut reader, data)?.to_u64()
+    let height = rd_u32(mut reader, data)?
+    let _ = reader.skip(data, 8)?
+    let flags = rd_u8(mut reader, data)?
+    p.fill = (flags >> 2) & 1
+    p.grows = height == 4294967295
+    let declared: u64 = if p.grows { 0 } else { height.to_u64() }
+    let rows = rows_that_fit(p.limit, width)
+    let bitmap = Bitmap.new(width, std.num.min<u64>(declared, rows), p.fill, mut p.budget)?
+    p.bitmap = move bitmap
+    p.has_bitmap = true
+}
+
+priv fn rows_that_fit(limit: u64, width: u64) -> u64 {
+    // Da la vuelta como en Rust con un tope enorme.
+    (limit / std.num.max<u64>((std.u64.saturating_add(width, 7)) / 8, 1)).wrapping_add(1)
+}
+
+/// Alarga una página de alto desconocido hasta `height` filas.
+priv fn grow(mut p: Page, height: i64) fails { error.Error } {
+    if !p.has_bitmap { return }
+    let width = p.bitmap.width
+    let rows = rows_that_fit(p.limit, width)
+    if !p.grows { return }
+    let wanted: u64 = if height < 0 { 0 } else { height.to_u64() }
+    let wanted = std.num.min<u64>(wanted, rows)
+    if wanted <= p.bitmap.height { return }
+    let pixels = std.u64.saturating_mul(width, wanted)
+    if pixels > 268435456 { fail bad("página demasiado grande") }
+    p.budget.spend((wanted - p.bitmap.height).wrapping_mul(std.num.max<u64>(width, 1)))?
+    p.bitmap.data.resize_u8(pixels, p.fill)
+    p.bitmap.height = wanted
+}
+
+priv fn end_stripe(mut p: Page, data: [u8]) fails { error.Error } {
+    let reader = Reader { at: 0 }
+    let last = rd_u32(mut reader, data)?
+    grow(mut p, last.to_u64().to_i64() + 1)?
+}
+
+priv fn hold(mut p: Page, bytes: u64) fails { error.Error } {
+    p.held = std.u64.saturating_add(p.held, bytes)
+    if p.held > MAX_HELD { fail bad("demasiados mapas guardados") }
+}
+
+/// Compone una región inmediata o la guarda si es intermedia.
+priv fn place(mut p: Page, segment: Segment, info: Info, move painted: Bitmap) fails { error.Error } {
+    let kind = segment.kind
+    if kind == 4 || kind == 20 || kind == 36 || kind == 40 {
+        hold(mut p, painted.data.len() + OVERHEAD)?
+        p.stored.insert(segment.number, .Region(p.pool.len()))
+        p.pool.push(move painted)
+        return
+    }
+    grow(mut p, info.y + painted.height.to_i64())?
+    if !p.has_bitmap { fail bad("región sin página") }
+    p.budget.spend(painted.data.len() / 8)?
+    p.bitmap.combine(painted, info.x, info.y, info.op)
+}
+
+/// Los símbolos de los diccionarios referidos, seguidos.
+priv fn input_symbols(p: Page, referred: [u32]) -> Vec<u64> fails { error.Error } {
+    let out: Vec<u64> = []
+    for n in referred {
+        if stored_at(p, n) is .Some(.Symbols(d)) {
+            if out.len() + p.dictionaries[d].symbols.len() > 524288 { fail bad("demasiados símbolos") }
+            for symbol in p.dictionaries[d].symbols { out.push(symbol) }
+        }
+    }
+    out
+}
+
+priv fn custom_tables(p: Page, referred: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in referred {
+        if stored_at(p, n) is .Some(.Table(t)) { out.push(t) }
+    }
+    out
+}
+
+priv fn page_symbols(mut p: Page, segment: Segment, data: [u8], referred: [u32]) fails { error.Error } {
+    let inherited = input_symbols(p, referred)?
+    p.budget.spend(inherited.len())?
+    let custom = custom_tables(p, referred)
+    let previous: Option<u64> = .None
+    for n in referred {
+        if stored_at(p, n) is .Some(.Symbols(d)) { previous = .Some(d) }
+    }
+    // Lo que Rust suelta al fallar (los símbolos a medias) se suelta aquí recortando.
+    let mark = p.pool.len()
+    errdefer p.pool.truncate(mark)
+    let dictionary = decode_symbols(data, inherited, custom, previous, p.dictionaries, p.tables, mut p.pool, mut p.budget)?
+    let pixels: u64 = 0
+    for symbol in dictionary.symbols { pixels += p.pool[symbol].data.len() + OVERHEAD }
+    let statistics = dictionary.statistics.generic.len() + dictionary.statistics.refine.len()
+    // Los símbolos nuevos que no se exportan no los nombra nadie más: se sueltan.
+    let kept = Vec.filled(p.pool.len() - mark, false)
+    for symbol in dictionary.symbols {
+        if symbol >= mark { kept[symbol - mark] = true }
+    }
+    for i in 0..kept.len() {
+        if !kept[i] { p.pool[mark + i] = Bitmap.empty() }
+    }
+    hold(mut p, pixels + statistics)?
+    p.stored.insert(segment.number, .Symbols(p.dictionaries.len()))
+    p.dictionaries.push(move dictionary)
+}
+
+priv fn page_patterns(mut p: Page, segment: Segment, data: [u8]) fails { error.Error } {
+    let mark = p.pool.len()
+    errdefer p.pool.truncate(mark)
+    decode_patterns(data, mut p.pool, mut p.budget)?
+    let bytes: u64 = 0
+    for i in mark..p.pool.len() { bytes += p.pool[i].data.len() + OVERHEAD }
+    hold(mut p, bytes)?
+    p.stored.insert(segment.number, .Patterns { from: mark, count: p.pool.len() - mark })
+}
+
+priv fn page_table(mut p: Page, segment: Segment, data: [u8]) fails { error.Error } {
+    let table = Table.parse(data)?
+    hold(mut p, table.weight() + OVERHEAD)?
+    p.stored.insert(segment.number, .Table(p.tables.len()))
+    p.tables.push(move table)
+}
+
+priv fn page_generic(mut p: Page, segment: Segment, data: [u8]) fails { error.Error } {
+    let reader = Reader { at: 0 }
+    let info = read_info(mut reader, data)?
+    let flags = rd_u8(mut reader, data)?
+    if flags & 0x10 != 0 { fail .Unsupported("JBIG2Decode: plantilla de 12 píxeles adaptativos") }
+    if segment.has_rows { info.height = std.num.min<u64>(info.height, segment.rows.to_u64()) }
+    // Lo que cae bajo el tope de salida no hace falta decodificarlo.
+    if p.has_bitmap {
+        let room = rows_that_fit(p.limit, p.bitmap.width).to_i64().wrapping_sub(info.y)
+        info.height = std.num.min<u64>(info.height, std.num.max<i64>(room, 0).to_u64())
+    }
+    let painted = Bitmap.empty()
+    if flags & 1 != 0 {
+        let decoded = decode_mmr_region(rest(reader, data), info.width, info.height, mut p.budget)?
+        std.mem.swap(mut painted, mut decoded.bitmap)
+    } else {
+        let template = (flags >> 1) & 3
+        let adaptive = nominal(template)
+        let pairs: u64 = if template == 0 { 4 } else { 1 }
+        for i in 0..pairs { adaptive[i] = rd_point(mut reader, data)? }
+        let params = GenericParams {
+            width: info.width,
+            height: info.height,
+            template,
+            typical: flags & 8 != 0,
+            adaptive,
+            has_skip: false,
+        }
+        let contexts = Vec.filled(GENERIC_CONTEXTS, 0u8)
+        let body = rest(reader, data)
+        let mq = Mq.new(body)
+        painted = decode_generic(body, mut mq, mut contexts.items.slice_mut(0, GENERIC_CONTEXTS), params, b"", mut p.budget)?
+    }
+    place(mut p, segment, info, move painted)?
+}
+
+priv fn page_refinement(mut p: Page, segment: Segment, data: [u8], referred: [u32]) fails { error.Error } {
+    let reader = Reader { at: 0 }
+    let info = read_info(mut reader, data)?
+    let flags = rd_u8(mut reader, data)?
+    let template = flags & 1
+    let adaptive = [At { x: -1, y: -1 }, At { x: -1, y: -1 }]
+    if template == 0 {
+        adaptive[0] = rd_point(mut reader, data)?
+        adaptive[1] = rd_point(mut reader, data)?
+    }
+    let params = RefineParams {
+        width: info.width,
+        height: info.height,
+        template,
+        typical: flags & 2 != 0,
+        adaptive,
+        dx: 0,
+        dy: 0,
+    }
+    let earlier: Option<u64> = .None
+    for n in referred {
+        if stored_at(p, n) is .Some(.Region(r)) {
+            earlier = .Some(r)
+            break
+        }
+    }
+    // Sin región referida se refina lo que ya hay en la página.
+    let under = Bitmap.empty()
+    if earlier is .None {
+        grow(mut p, info.y + info.height.to_i64())?
+        under = Bitmap.new(info.width, info.height, 0, mut p.budget)?
+        if !p.has_bitmap { fail bad("región sin página") }
+        under.combine(p.bitmap, -info.x, -info.y, .Replace)
+    }
+    let contexts = Vec.filled(REFINE_CONTEXTS, 0u8)
+    let body = rest(reader, data)
+    let mq = Mq.new(body)
+    let painted = Bitmap.empty()
+    if earlier is .Some(r) {
+        painted = decode_refine(body, mut mq, mut contexts.items.slice_mut(0, REFINE_CONTEXTS), p.pool[r], params, mut p.budget)?
+    } else {
+        painted = decode_refine(body, mut mq, mut contexts.items.slice_mut(0, REFINE_CONTEXTS), under, params, mut p.budget)?
+    }
+    place(mut p, segment, info, move painted)?
+}
+
+priv fn page_halftone(mut p: Page, segment: Segment, data: [u8], referred: [u32]) fails { error.Error } {
+    let reader = Reader { at: 0 }
+    let info = read_info(mut reader, data)?
+    // Cada diccionario se puede nombrar muchas veces: se suma antes de reunirlos.
+    let count: u64 = 0
+    for n in referred {
+        if stored_at(p, n) is .Some(.Patterns { count: c, .. }) { count += c }
+    }
+    if count > MAX_PATTERNS { fail bad("demasiados patrones") }
+    let patterns: Vec<u64> = Vec.with_capacity(count)
+    for n in referred {
+        if stored_at(p, n) is .Some(.Patterns { from, count: c }) {
+            for i in from..from + c { patterns.push(i) }
+        }
+    }
+    let painted = decode_halftone(rest(reader, data), info.width, info.height, patterns, p.pool.view_of(), mut p.budget)?
+    place(mut p, segment, info, move painted)?
+}
+
+priv fn page_text(mut p: Page, segment: Segment, data: [u8], referred: [u32]) fails { error.Error } {
+    let reader = Reader { at: 0 }
+    let info = read_info(mut reader, data)?
+    let symbols = input_symbols(p, referred)?
+    // Contextos y códigos de símbolo que se montan para cada región.
+    p.budget.spend(4 * symbols.len() + (1 << 16))?
+    let custom = custom_tables(p, referred)
+    let painted = text_region(mut reader, data, info, symbols, custom, p.pool.view_of(), p.tables.view_of(), mut p.budget)?
+    place(mut p, segment, info, move painted)?
+}
+
+/// La salida empaquetada, o el primer fallo si no hay página.
+fn Page.finish(p: Page, move failure: Option<error.Error>) -> Vec<u8> fails { error.Error } {
+    if !p.has_bitmap {
+        match move failure {
+            .Some(e) => fail e
+            .None => fail bad("sin información de página")
+        }
+    }
+    let width = p.bitmap.width
+    let height = p.bitmap.height
+    let total = p.bitmap.data.len()
+    let data = p.bitmap.data.view_of()
+    if failure is .Some(_) {
+        let blank = true
+        for i in 0..total {
+            if data[i] != p.fill { blank = false; break }
+        }
+        if blank {
+            if move failure is .Some(e) { fail e }
+        }
+    }
+    let stride = (width + 7) / 8
+    let out = Vec.filled(stride * height, 0xffu8)
+    if width > 0 {
+        let row: u64 = 0
+        while row < height {
+            let pixels = data[row * width..(row + 1) * width]
+            let at = row * stride
+            for k in 0..stride {
+                let black: u8 = 0
+                let from = k * 8
+                let n = std.num.min<u64>(8, width - from)
+                for i in 0..n { black |= pixels[from + i] << (7 - i).to_u8() }
+                out[at + k] = ~black
+            }
+            row += 1
+        }
+    }
+    out
+}
+
+/// Una región de texto (7.4.3), ya leída su información de región.
+priv fn text_region(mut reader: Reader, data: [u8], info: Info, symbols: [u64], custom: [u64], pool: [Bitmap], tables: [Table], mut budget: Budget) -> Bitmap fails { error.Error } {
+    let flags = rd_u16(mut reader, data)?
+    let huffman = flags & 1 != 0
+    let huffman_flags: u16 = 0
+    if huffman { huffman_flags = rd_u16(mut reader, data)? }
+    let refine = flags & 2 != 0
+    let refine_template = (flags >> 15).to_u8()
+    let refine_adaptive = [At { x: -1, y: -1 }, At { x: -1, y: -1 }]
+    if refine && refine_template == 0 {
+        refine_adaptive[0] = rd_point(mut reader, data)?
+        refine_adaptive[1] = rd_point(mut reader, data)?
+    }
+    // Cinco bits con signo.
+    let ds_offset = ((flags >> 10) & 31).to_i64() - 32 * ((flags >> 14) & 1).to_i64()
+    let instances = rd_u32(mut reader, data)?.to_u64()
+    let params = TextParams {
+        width: info.width,
+        height: info.height,
+        instances,
+        log_strips: ((flags >> 2) & 3).to_u32(),
+        default_pixel: ((flags >> 9) & 1).to_u8(),
+        op: Op.from_code(((flags >> 7) & 3).to_u8()),
+        transposed: flags & 0x40 != 0,
+        corner: ((flags >> 4) & 3).to_u8(),
+        ds_offset,
+        refine,
+        refine_template,
+        refine_adaptive,
+    }
+    let contexts = Vec.filled(REFINE_CONTEXTS, 0u8)
+    let body = rest(reader, data)
+    if !huffman {
+        let last = if symbols.len() == 0 { 0u64 } else { symbols.len() - 1 }
+        let length = (64 - last.leading_zeros()).to_u32()
+        let coder = Coder {
+            huffman: false,
+            mq: Mq.new(body),
+            bits: Bits { pos: 0 },
+            ints: Integers.new(length),
+            tables: TextTables.none(),
+            ids: .Fixed(0),
+        }
+        return decode_text(params, symbols, pool, tables, mut contexts.items.slice_mut(0, REFINE_CONTEXTS), body, mut coder, mut budget)?
+    }
+    let selected = select_text_tables(huffman_flags, custom)?
+    let bits = Bits { pos: 0 }
+    let codes = symbol_codes(body, mut bits, symbols.len())?
+    let coder = Coder {
+        huffman: true,
+        mq: Mq { at: 0, c: 0, a: 0, ct: 0 },
+        bits,
+        ints: Integers.unused(),
+        tables: selected,
+        ids: .Coded(move codes),
+    }
+    decode_text(params, symbols, pool, tables, mut contexts.items.slice_mut(0, REFINE_CONTEXTS), body, mut coder, mut budget)?
+}
+
+priv fn select_text_tables(flags: u16, custom: [u64]) -> TextTables fails { error.Error } {
+    let picker = Picker { next: 0 }
+    let fs = picker.pick(custom, flags & 3, [6, 7, 0, 0])?
+    let ds = picker.pick(custom, (flags >> 2) & 3, [8, 9, 10, 0])?
+    let dt = picker.pick(custom, (flags >> 4) & 3, [11, 12, 13, 0])?
+    let rdw = picker.pick(custom, (flags >> 6) & 3, [14, 15, 0, 0])?
+    let rdh = picker.pick(custom, (flags >> 8) & 3, [14, 15, 0, 0])?
+    let rdx = picker.pick(custom, (flags >> 10) & 3, [14, 15, 0, 0])?
+    let rdy = picker.pick(custom, (flags >> 12) & 3, [14, 15, 0, 0])?
+    let size = picker.pick(custom, (flags >> 14) & 1, [1, 0])?
+    TextTables { fs, ds, dt, rdw, rdh, rdx, rdy, size }
+}
+
+/// Los códigos de símbolo, que van comprimidos a su vez (7.4.3.1.7).
+priv fn symbol_codes(data: [u8], mut bits: Bits, count: u64) -> Table fails { error.Error } {
+    let lengths: [u8; 35] = [0; 35]
+    for i in 0..35u64 { lengths[i] = bits.read(data, 4)?.to_u8() }
+    let runs = Table.from_lengths(lengths)?
+    let out: Vec<u8> = Vec.with_capacity(count)
+    while out.len() < count {
+        let code = runs.value(data, mut bits)?
+        let value: u8 = 0
+        let repeat: u32 = 1
+        if code >= 0 && code < 32 {
+            value = code.to_u8()
+        } else if code == 32 {
+            if out.is_empty() { fail bad("repetición sin anterior") }
+            value = out[out.len() - 1]
+            repeat = bits.read(data, 2)? + 3
+        } else if code == 33 {
+            repeat = bits.read(data, 3)? + 3
+        } else {
+            repeat = bits.read(data, 7)? + 11
+        }
+        for _i in 0..repeat { out.push(value) }
+    }
+    out.truncate(count)
+    bits.align()
+    Table.from_lengths(out)?
+}

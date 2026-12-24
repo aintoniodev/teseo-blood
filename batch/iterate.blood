@@ -1,0 +1,295 @@
+/// Núcleo general de iteración: ejecuta sobre carriles anchos el programa de registros de `lower.blood`
+/// (`src/function/batch/iterate.rs`).
+///
+/// Cada registro guarda un `f64` por carril (los enteros caben exactos y los booleanos son máscaras), y cada instrucción es
+/// una operación de `Function.eval` sobre todos los carriles, en el mismo orden y sin fundir sumas con productos: el
+/// resultado es el del intérprete bit a bit. Un carril con un resultado no finito o un entero fuera de `i32` se entrega como
+/// fallido y se recalcula punto a punto.
+///
+/// El paso es determinista, así que si el estado se repite bit a bit la órbita es periódica y solo queda el resto de la
+/// división por el periodo. Un punto que cumple la condición de salida es el caso de periodo uno: su estado ya no cambia.
+/// Los contadores (ranuras que solo se incrementan y nadie más lee) no forman parte del estado: avanzan lo mismo en cada
+/// periodo. Si el paso lee el número de vuelta, la ranura no es contador y no se salta nada que dependa de él.
+namespace batch
+
+/// Carriles de un trabajador.
+priv const WIDTH: u64 = 64
+/// Los carriles activos se redondean a múltiplos de este grupo.
+priv const GROUP: u64 = 8
+/// Pasos entre dos revisiones de los carriles.
+priv const BLOCK_STEPS: u32 = 8
+/// Menor distancia entre dos instantáneas del estado.
+priv const MIN_WINDOW: u32 = 16
+
+/// Estado de los carriles.
+priv struct Lanes {
+    /// Un `Vec` de un elemento por registro: cada vuelta los intercambia, y así se mueve el puntero y no el carril.
+    regs: Vec<Vec<[f64; 64]>>
+    /// Instantánea de cada ranura que cambia, en el orden de `Kernel.next`.
+    snap: Vec<[f64; 64]>
+    bad: [u64; 64] = [0; 64]
+    point: [u64; 64] = [0; 64]
+    /// Vueltas dadas (o saltadas) y vueltas que quedan.
+    done: [u32; 64] = [0; 64]
+    left: [u32; 64] = [0; 64]
+    /// Vuelta de la instantánea y vuelta en que se toma la siguiente.
+    snap_at: [u32; 64] = [0; 64]
+    next_snap: [u32; 64] = [0; 64]
+    active: u64 = 0
+}
+
+@inline(always)
+priv fn map(mut out: [f64; 64], a: [f64; 64], width: u64, f: f64 -> f64) {
+    let k: u64 = 0
+    while k < width && k < 64 {
+        out[k] = f(a[k])
+        k += 1
+    }
+}
+
+@inline(always)
+priv fn zip(mut out: [f64; 64], a: [f64; 64], b: [f64; 64], width: u64, f: (f64, f64) -> f64) {
+    let k: u64 = 0
+    while k < width && k < 64 {
+        out[k] = f(a[k], b[k])
+        k += 1
+    }
+}
+
+@inline(always) priv fn of_bits(x: u64) -> f64 { std.f64.from_bits(x) }
+
+priv fn apply(inst: Inst, mut out: [f64; 64], a: [f64; 64], b: [f64; 64], c: [f64; 64], width: u64) needs { libm.Libm } {
+    match inst.code {
+        .Add => zip(mut out, a, b, width, { x, y => x + y })
+        .Sub => zip(mut out, a, b, width, { x, y => x - y })
+        .Mul => zip(mut out, a, b, width, { x, y => x * y })
+        .Div => zip(mut out, a, b, width, { x, y => x / y })
+        .Neg => map(mut out, a, width, { x => -x })
+        .Abs => map(mut out, a, width, { x => x.abs() })
+        .Sqrt => map(mut out, a, width, { x => x.sqrt() })
+        .Sin => map(mut out, a, width, { x => libm.Libm.sin(x * 0.017453292519943295) })
+        .Cos => map(mut out, a, width, { x => libm.Libm.cos(x * 0.017453292519943295) })
+        .Floor => map(mut out, a, width, { x => x.floor() })
+        .Ceiling => map(mut out, a, width, { x => x.ceil() })
+        .Truncate => map(mut out, a, width, { x => x.trunc() })
+        .Round => map(mut out, a, width, { x => half_up(x) })
+        .Copy => map(mut out, a, width, { x => x })
+        .Lt => zip(mut out, a, b, width, { x, y => lane_mask(x < y) })
+        .Le => zip(mut out, a, b, width, { x, y => lane_mask(x <= y) })
+        .Eq => zip(mut out, a, b, width, { x, y => lane_mask(x == y) })
+        .Ne => zip(mut out, a, b, width, { x, y => lane_mask(x != y) })
+        .And => zip(mut out, a, b, width, { x, y => of_bits(x.to_bits() & y.to_bits()) })
+        .Or => zip(mut out, a, b, width, { x, y => of_bits(x.to_bits() | y.to_bits()) })
+        .Xor => zip(mut out, a, b, width, { x, y => of_bits(x.to_bits() ^ y.to_bits()) })
+        .Not => map(mut out, a, width, { x => of_bits(x.to_bits() ^ 0xffff_ffff_ffff_ffff) })
+        .Select => {
+            let k: u64 = 0
+            while k < width && k < 64 {
+                let m = a[k].to_bits()
+                out[k] = of_bits((b[k].to_bits() & m) | (c[k].to_bits() & (m ^ 0xffff_ffff_ffff_ffff)))
+                k += 1
+            }
+        }
+    }
+}
+
+/// Apunta en `bad` los carriles de `out` que no pasan `ok`, solo donde `guard` es todo unos.
+@inline(always)
+priv fn flag(mut bad: [u64; 64], out: [f64; 64], guard: [f64; 64], width: u64, ok: f64 -> bool) {
+    let k: u64 = 0
+    while k < width && k < 64 {
+        bad[k] = bad[k] | (lane_mask(!ok(out[k])).to_bits() & guard[k].to_bits())
+        k += 1
+    }
+}
+
+@inline(always) priv fn finite(v: f64) -> bool { v.abs() < std.f64.INFINITY }
+
+/// Marca los carriles cuyo resultado obliga a evaluar el punto uno a uno.
+priv fn check(kind: Check, mut bad: [u64; 64], out: [f64; 64], guard: [f64; 64], width: u64) {
+    match kind {
+        .None => {}
+        .Finite => flag(mut bad, out, guard, width, { v => finite(v) })
+        .Int => flag(mut bad, out, guard, width, { v => v >= -2147483648.0 && v <= 2147483647.0 })
+        .Product => flag(mut bad, out, guard, width, { v => finite(v) && v.to_bits() != 0x8000_0000_0000_0000 })
+        .Negation => flag(mut bad, out, guard, width, { v => finite(v) && v != 0.0 })
+    }
+}
+
+priv fn Lanes.new(kernel: Kernel) -> Lanes {
+    let regs: Vec<Vec<[f64; 64]>> = Vec.with_capacity(kernel.regs)
+    for _r in 0..kernel.regs { regs.push(Vec.filled(1, [0.0; 64])) }
+    for c in kernel.consts { regs[c.reg.to_u64()][0] = [c.value; 64] }
+    Lanes { regs, snap: Vec.filled(kernel.next.len(), [0.0; 64]) }
+}
+
+priv fn Lanes.take_snapshot(mut s: Lanes, kernel: Kernel, lane: u64) {
+    for i in 0..kernel.next.len() {
+        let of = s.regs[kernel.next[i].slot.to_u64()]
+        s.snap[i][lane] = of[0][lane]
+    }
+    let done = s.done[lane]
+    s.snap_at[lane] = done
+    let step = std.num.max<u32>(done / 4, MIN_WINDOW)
+    s.next_snap[lane] = if done > std.u32.MAX - step { std.u32.MAX } else { done + step }
+}
+
+/// Da `steps` vueltas a los carriles activos. Al terminar, el registro de cada valor nuevo guarda el estado anterior a la
+/// última vuelta.
+priv fn Lanes.run(mut s: Lanes, kernel: Kernel, steps: u32) needs { libm.Libm } {
+    let width = (s.active + GROUP - 1) / GROUP * GROUP
+    for _step in 0..steps {
+        for inst in kernel.code {
+            let dest = inst.dest.to_u64()
+            let out = std.mem.take(mut s.regs[dest])
+            apply(inst, mut out[0], s.regs[inst.a.to_u64()][0], s.regs[inst.b.to_u64()][0], s.regs[inst.c.to_u64()][0], width)
+            if inst.check != Check.None {
+                if inst.guard == NO_REG { check(inst.check, mut s.bad, out[0], ONES, width) }
+                else { check(inst.check, mut s.bad, out[0], s.regs[inst.guard.to_u64()][0], width) }
+            }
+            s.regs[dest] = move out
+        }
+        for n in kernel.next { s.regs.swap(n.slot.to_u64(), n.reg.to_u64()) }
+    }
+    for lane in 0..s.active {
+        s.done[lane] = if s.done[lane] > std.u32.MAX - steps { std.u32.MAX } else { s.done[lane] + steps }
+        s.left[lane] -= steps
+    }
+}
+
+/// El carril `lane` de un registro. Aparte, como `lane_of`: `regs[r][0][lane]` de un tirón copia antes los 512 bytes.
+@inline(always) priv fn first_lane(register: Vec<[f64; 64]>, lane: u64) -> f64 { register[0][lane] }
+
+/// Máscara de los nodos sin guarda: un NaN con todos los bits a uno.
+priv const ONES: [f64; 64] = [std.f64.from_bits(0xffff_ffff_ffff_ffff); 64]
+
+/// Salta `periods` repeticiones de un ciclo en el que cada contador avanzó desde la vuelta anterior (`still`) o desde la
+/// instantánea hasta su valor actual.
+priv fn Lanes.skip(mut s: Lanes, kernel: Kernel, lane: u64, periods: u32, still: bool) {
+    for i in 0..kernel.next.len() {
+        let slot = kernel.next[i].slot.to_u64()
+        if kernel.roles[slot] != Role.Counter { continue }
+        let now = first_lane(s.regs[slot], lane)
+        let from = if still { first_lane(s.regs[kernel.next[i].reg.to_u64()], lane) } else { s.snap[i][lane] }
+        let end = now + periods.to_f64() * (now - from)
+        if !(end >= -2147483648.0 && end <= 2147483647.0) { s.bad[lane] = std.u64.MAX }
+        s.regs[slot][0][lane] = end
+    }
+}
+
+/// Revisa un carril tras un bloque y dice si ha terminado. `still`: su estado es el de la vuelta anterior; `again`: el de la
+/// instantánea.
+priv fn Lanes.finished(mut s: Lanes, kernel: Kernel, lane: u64, still: bool, again: bool) -> bool {
+    if s.bad[lane] != 0 { return true }
+    let left = s.left[lane]
+    if left == 0 { return true }
+    if still {
+        s.skip(kernel, lane, left, true)
+        s.left[lane] = 0
+        return true
+    }
+    let period = s.done[lane] - s.snap_at[lane]
+    if again && period > 0 && left >= period {
+        s.skip(kernel, lane, left / period, false)
+        s.left[lane] = left % period
+        s.take_snapshot(kernel, lane)
+        // El resto es menor que el periodo: ya no se repite.
+        s.next_snap[lane] = std.u32.MAX
+        return s.left[lane] == 0 || s.bad[lane] != 0
+    }
+    if s.done[lane] >= s.next_snap[lane] { s.take_snapshot(kernel, lane) }
+    false
+}
+
+/// Quita el carril `lane` y lo ocupa con el último activo.
+priv fn Lanes.drop_lane(mut s: Lanes, kernel: Kernel, lane: u64) {
+    s.active -= 1
+    let last = s.active
+    if lane == last { return }
+    for slot in 0..kernel.roles.len() {
+        let x = first_lane(s.regs[slot], last)
+        s.regs[slot][0][lane] = x
+    }
+    for i in 0..s.snap.len() { s.snap[i][lane] = s.snap[i][last] }
+    s.bad[lane] = s.bad[last]
+    s.point[lane] = s.point[last]
+    s.done[lane] = s.done[last]
+    s.left[lane] = s.left[last]
+    s.snap_at[lane] = s.snap_at[last]
+    s.next_snap[lane] = s.next_snap[last]
+}
+
+/// Da `count` vueltas del paso a los puntos sin marcar de un trozo: entran por las variables `input_vars` y salen por las que
+/// empiezan en `dest`. Los que hay que evaluar uno a uno quedan marcados en `fallback`.
+fn iterate(kernel: Kernel, count: u32, input_vars: [u32], dest: u64, mut values: Regs, m: u64, mut fallback: Vec<[bool; 128]>)
+    needs { libm.Libm }
+{
+    let s = Lanes.new(kernel)
+    let slots = kernel.roles.len()
+    let next: u64 = 0
+    while true {
+        while s.active < WIDTH && next < m {
+            let point = next
+            next += 1
+            let b = point / BLOCK
+            let l = point % BLOCK
+            if fallback[b][l] { continue }
+            let lane = s.active
+            for slot in 0..slots {
+                let v = input_vars[slot].to_u64()
+                s.regs[slot][0][lane] = match values.types[v] {
+                    .Int => lane_of(values.i[v], point).to_f64()
+                    .Bool => lane_mask(lane_of(values.b[v], point))
+                    _ => lane_of(values.f[v], point)
+                }
+            }
+            s.point[lane] = point
+            s.bad[lane] = 0
+            s.done[lane] = 0
+            s.left[lane] = count
+            s.take_snapshot(kernel, lane)
+            s.active += 1
+        }
+        if s.active == 0 { return }
+        let steps = BLOCK_STEPS
+        for lane in 0..s.active { steps = std.num.min<u32>(steps, s.left[lane]) }
+        let still: [u64; 64] = [0; 64]
+        let again: [u64; 64] = [0; 64]
+        if steps > 0 {
+            s.run(kernel, steps)
+            for i in 0..kernel.next.len() {
+                let n = kernel.next[i]
+                if kernel.roles[n.slot.to_u64()] == Role.Core {
+                    differences(mut still, s.regs[n.slot.to_u64()][0], s.regs[n.reg.to_u64()][0])
+                    differences(mut again, s.regs[n.slot.to_u64()][0], s.snap[i])
+                }
+            }
+        }
+        // De atrás adelante: al retirar un carril solo se mueven los ya vistos.
+        let lane = s.active
+        while lane > 0 {
+            lane -= 1
+            if !s.finished(kernel, lane, steps > 0 && still[lane] == 0, steps > 0 && again[lane] == 0) { continue }
+            let b = s.point[lane] / BLOCK
+            let l = s.point[lane] % BLOCK
+            if s.bad[lane] != 0 {
+                fallback[b][l] = true
+            } else {
+                for slot in 0..slots {
+                    let v = dest + slot
+                    let x = first_lane(s.regs[slot], lane)
+                    match values.types[v] {
+                        .Int => values.i[v][b][l] = x.to_i32()
+                        .Bool => values.b[v][b][l] = x.to_bits() != 0
+                        _ => values.f[v][b][l] = x
+                    }
+                }
+            }
+            s.drop_lane(kernel, lane)
+        }
+    }
+}
+
+priv fn differences(mut out: [u64; 64], a: [f64; 64], b: [f64; 64]) {
+    for k in 0..64u64 { out[k] = out[k] | (a[k].to_bits() ^ b[k].to_bits()) }
+}

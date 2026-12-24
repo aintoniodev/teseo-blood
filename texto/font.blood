@@ -1,0 +1,485 @@
+/// Lo que la extracción necesita de una fuente: dónde acaba cada código, cuánto avanza y qué texto es. Reutiliza
+/// `pdffonts.PdfFont` cuando la fuente se puede cargar y, si no (por ejemplo, sin programa incrustado), lee las métricas
+/// del diccionario. Portado de `src/text/font.rs`.
+namespace texto
+
+/// Arriba y abajo de la caja de un glifo, en em, cuando la fuente no dice.
+priv const DEFAULT_ASCENT: f64 = 0.95
+priv const DEFAULT_DESCENT: f64 = -0.25
+
+/// Un código leído de una cadena. Su texto se añade al `Vec` que se pasa a `read`.
+@derive(Copy) pub struct TextGlyph {
+    pub len: u64
+    /// Avance horizontal en em.
+    pub width: f64
+    /// El espaciado de palabra solo va con el código de un byte 32.
+    pub word_space: bool
+    pub vertical: Option<pdffonts.Vertical>
+}
+
+/// Un tramo de CID y su avance.
+@derive(Copy) priv struct CidWidth { first: u32, last: u32, width: f64 }
+
+/// El texto de un código de una fuente simple: un tramo del búfer de caracteres.
+@derive(Copy) priv struct Named { present: bool, from: u64, to: u64 }
+
+/// El nombre que `Differences` da a un código.
+@derive(Copy) priv struct Differs { present: bool, name: [u8] }
+
+/// De un glifo al menor de sus caracteres.
+@derive(Copy) priv struct Inverted { glyph: u32, unicode: u32 }
+
+/// Cada `Option` de Rust con datos grandes es aquí un tramo de cero o un elementos.
+@derive(Copy) pub struct TextFont {
+    priv pdf: [pdffonts.PdfFont]
+    priv to_unicode: [font.ToUnicode]
+    /// Texto de cada código de una fuente simple, por su codificación; vacío en una compuesta.
+    priv names: [Named]
+    priv pool: [u32]
+    /// De glifo a Unicode, invirtiendo la `cmap` del programa incrustado.
+    priv inverse: mem.Once<mem.Held<Inverted>>
+    priv composite: bool
+    priv cmap: [pdffonts.CMap]
+    priv has_widths: bool
+    priv first_char: i64
+    priv widths: [f64]
+    priv missing_width: f64
+    priv default_width: f64
+    priv cid_widths: [CidWidth]
+    priv monospaced: bool
+    pub ascent: f64
+    pub descent: f64
+}
+
+priv fn entry_of(ctx: Ctx, dict: syntax.Dict, key: [u8]) -> Option<syntax.Obj> from {} needs { pdffonts.Io }
+    fails { error.Error }
+{
+    values.get_optional(ctx.d(), ctx.a, dict, key)?
+}
+
+priv fn dict_of(ctx: Ctx, dict: syntax.Dict, key: [u8]) -> Option<syntax.Dict> from {} needs { pdffonts.Io }
+    fails { error.Error }
+{
+    if entry_of(ctx, dict, key)? is .Some(.Dict(d)) { return .Some(d) }
+    .None
+}
+
+priv fn number_in(ctx: Ctx, dict: syntax.Dict, key: [u8]) -> Option<f64> needs { pdffonts.Io } {
+    let found: Option<f64> = .None
+    try {
+        if entry_of(ctx, dict, key)? is .Some(value) { found = value.as_f64() }
+    } catch { _ => {} }
+    found
+}
+
+/// El valor de un número, directo o por referencia; lo que se resuelva va a `scratch`.
+priv fn resolved_number(ctx: Ctx, obj: syntax.Obj) -> Option<f64> needs { pdffonts.Io } {
+    if !(obj is .Ref(_)) { return obj.as_f64() }
+    let found: Option<f64> = .None
+    try { found = ctx.d().deref(ctx.scratch(), obj)?.as_f64() } catch { _ => {} }
+    found
+}
+
+/// `Widths` como números, o nada si falta o no vale.
+priv fn widths_of(ctx: Ctx, dict: syntax.Dict, mut out: Vec<f64>) -> bool needs { pdffonts.Io } {
+    let ok = false
+    try {
+        if entry_of(ctx, dict, b"Widths")? is .Some(list) {
+            let found = values.parse_number_array(ctx.d(), ctx.a, list, "métrica")?
+            for w in found.view_of() { out.push(w) }
+            ok = true
+        }
+    } catch { _ => {} }
+    ok
+}
+
+/// `W` de una fuente CID: `c [w ...]` o `c1 c2 w`.
+priv fn cid_widths(ctx: Ctx, cid: syntax.Dict) -> [CidWidth] from {} needs { pdffonts.Io } {
+    let items: [syntax.Obj] = ctx.a.keep(Vec<syntax.Obj>.new())
+    try {
+        if entry_of(ctx, cid, b"W")? is .Some(.Array(found)) { items = found }
+    } catch { _ => {} }
+    let out: Vec<CidWidth> = Vec.new()
+    let at: u64 = 0
+    while at + 1 < items.len() {
+        ctx.recycle_scratch()
+        let first = resolved_number(ctx, items[at].clone())
+        let second: syntax.Obj = .Null
+        let good = true
+        try { second = ctx.d().deref(ctx.scratch(), items[at + 1].clone())? } catch { e => good = false }
+        let .Some(start) = first else { break }
+        if !good { break }
+        let begin = geom.max(start, 0.0).to_u32()
+        if second is .Array(list) {
+            for i in 0..list.len() {
+                let code = begin.saturating_add(i.to_u32())
+                let width = resolved_number(ctx, list[i].clone()).unwrap_or(0.0) / 1000.0
+                out.push(CidWidth { first: code, last: code, width })
+            }
+            at += 2
+        } else {
+            if at + 2 >= items.len() { break }
+            let .Some(last) = second.as_f64() else { break }
+            let width = resolved_number(ctx, items[at + 2].clone()).unwrap_or(0.0) / 1000.0
+            out.push(CidWidth { first: begin, last: geom.max(last, 0.0).to_u32(), width })
+            at += 3
+        }
+        if out.len() > 131072 { break }
+    }
+    ctx.a.keep(move out)
+}
+
+/// Lo que dice `Differences`: el último nombre de cada código de un byte.
+priv fn read_differences(ctx: Ctx, list: syntax.Obj, table: mem.List<Differs>) needs { pdffonts.Io } {
+    let .Some(items) = list.as_array() else { return }
+    let code: u64 = 0
+    for i in 0..std.num.min<u64>(items.len(), 4096) {
+        let value: syntax.Obj = .Null
+        let good = true
+        try { value = ctx.d().deref(ctx.a, items[i].clone())? } catch { e => good = false }
+        if !good { continue }
+        if value is .Name(name) {
+            if code < 256 { table.set(code, Differs { present: true, name: ctx.a.hold(name).get() }) }
+            code += 1
+        } else if value is .Int(n) {
+            code = std.num.clamp(n, 0, 65536).to_u64()
+        }
+    }
+}
+
+/// Lo que escribe cada código de las tres codificaciones de base, sin `Differences`. No depende del PDF, y buscar los
+/// nombres en `font` cada vez que se carga una fuente era una cuarta parte de la extracción de un libro.
+@derive(Copy) struct Bases {
+    /// 256 entradas por codificación: Standard, WinAnsi y MacRoman.
+    priv names: [Named]
+    priv pool: [u32]
+}
+
+fn Bases.build(a: mem.Arena) -> Bases from {} needs { mem.Mem } {
+    let names: Vec<Named> = Vec.new()
+    let pool: Vec<u32> = Vec.new()
+    let kinds: [font.BaseEncoding; 3] = [.Standard, .WinAnsi, .MacRoman]
+    for k in 0..3 {
+        for c in 0..256 {
+            let from = pool.len()
+            let present = false
+            if kinds[k].glyph_name(c.to_u8()) is .Some(name) {
+                let bytes: [u8] = name
+                present = glyph_name_text(bytes, mut pool)
+            }
+            names.push(Named { present, from, to: pool.len() })
+        }
+    }
+    Bases { names: a.keep(move names), pool: a.keep(move pool) }
+}
+
+/// Añade a `pool` lo que escribe `code` en `base`.
+priv fn Bases.text_into(b: Bases, base: font.BaseEncoding, code: u64, mut pool: Vec<u32>) -> bool {
+    let first: u64 = match base { .Standard => 0, .WinAnsi => 256, .MacRoman => 512 }
+    let found = b.names[first + code]
+    for i in found.from..found.to { pool.push(b.pool[i]) }
+    found.present
+}
+
+/// Codificación de una fuente simple: base y `Differences`.
+priv fn simple_names(ctx: Ctx, dict: syntax.Dict, truetype: bool, mut names: Vec<Named>, mut pool: Vec<u32>)
+    needs { pdffonts.Io }
+{
+    let differences: mem.List<Differs> = mem.List.new()
+    for _i in 0..256 { differences.push(ctx.a, Differs { present: false, name: b"" }) }
+    let base: Option<font.BaseEncoding> = .None
+    try {
+        if entry_of(ctx, dict, b"Encoding")? is .Some(encoding) {
+            if encoding is .Name(name) {
+                base = font.BaseEncoding.from_name(name)
+            } else if encoding is .Dict(d) {
+                try {
+                    if entry_of(ctx, d, b"BaseEncoding")? is .Some(.Name(name)) { base = font.BaseEncoding.from_name(name) }
+                } catch { _ => {} }
+                try {
+                    if entry_of(ctx, d, b"Differences")? is .Some(list) { read_differences(ctx, list, differences) }
+                } catch { _ => {} }
+            }
+        }
+    } catch { _ => {} }
+    let chosen: font.BaseEncoding = base.unwrap_or(if truetype { font.BaseEncoding.WinAnsi } else { font.BaseEncoding.Standard })
+    let bases = ctx.shared().bases()
+    for code in 0..256 {
+        let given = differences.get(code)
+        let from = pool.len()
+        let present = if given.present { glyph_name_text(given.name, mut pool) } else { bases.text_into(chosen, code, mut pool) }
+        names.push(Named { present, from, to: pool.len() })
+    }
+}
+
+priv fn load_cmap(ctx: Ctx, dict: syntax.Dict, mut out: Vec<pdffonts.CMap>) needs { pdffonts.Io } {
+    try {
+        if entry_of(ctx, dict, b"Encoding")? is .Some(value) {
+            if value is .Name(name) {
+                out.push(pdffonts.CMap.identity(ctx.a, std.bytes.ends_with(name, b"V")))
+            } else if value is .Stream(s) {
+                let data = ctx.d().stream_data(ctx.a, s[0])?
+                out.push(pdffonts.CMap.parse(ctx.a, data.view_of())?)
+            }
+        }
+    } catch { _ => {} }
+}
+
+/// El primero de `DescendantFonts`, si es un diccionario.
+priv fn descendant(ctx: Ctx, dict: syntax.Dict) -> Option<syntax.Dict> from {} needs { pdffonts.Io } {
+    let found: [syntax.Dict] = ctx.a.keep(Vec<syntax.Dict>.new())
+    try {
+        if entry_of(ctx, dict, b"DescendantFonts")? is .Some(.Array(list)) {
+            if list.len() > 0 {
+                if ctx.d().deref(ctx.a, list[0].clone())? is .Dict(d) { found = ctx.a.one(d.clone()) }
+            }
+        }
+    } catch { _ => {} }
+    if found.len() == 0 { .None } else { .Some(found[0]) }
+}
+
+priv fn read_to_unicode(ctx: Ctx, dict: syntax.Dict, mut out: Vec<font.ToUnicode>) needs { pdffonts.Io } {
+    try {
+        if entry_of(ctx, dict, b"ToUnicode")? is .Some(.Stream(s)) {
+            let data = ctx.d().stream_data(ctx.a, s[0])?
+            out.push(font.ToUnicode.parse(ctx.a, data.view_of()))
+        }
+    } catch { _ => {} }
+}
+
+priv fn read_pdf_font(ctx: Ctx, dict: syntax.Dict, subtype: [u8], mut out: Vec<pdffonts.PdfFont>) needs { pdffonts.Io } {
+    try {
+        if ctx.loader.load(dict, subtype)? is .Some(found) { out.push(found) }
+    } catch { _ => {} }
+}
+
+priv fn font_dict(ctx: Ctx, obj: syntax.Obj) -> syntax.Dict from {} needs { pdffonts.Io } fails { error.Error } {
+    let resolved = ctx.d().deref(ctx.a, obj)?
+    let found: Option<syntax.Dict> = resolved.clone().as_dict()
+    let .Some(dict) = found else { fail .Invalid("fuente sin diccionario") }
+    syntax.Dict { entries: ctx.a.hold(dict.entries).get() }
+}
+
+fn TextFont.load(ctx: Ctx, obj: syntax.Obj) -> TextFont from {} needs { pdffonts.Io } fails { error.Error } {
+    let dict = font_dict(ctx, obj)?
+    let subtype: [u8] = b""
+    if entry_of(ctx, dict, b"Subtype")? is .Some(.Name(n)) { subtype = n }
+    let composite = subtype == b"Type0"
+    let pdf: Vec<pdffonts.PdfFont> = Vec.new()
+    read_pdf_font(ctx, dict, subtype, mut pdf)
+    let to_unicode: Vec<font.ToUnicode> = Vec.new()
+    read_to_unicode(ctx, dict, mut to_unicode)
+    let down_dict: Option<syntax.Dict> = if composite { descendant(ctx, dict) } else { .None }
+    let metrics: syntax.Dict = down_dict.unwrap_or(dict)
+    let descriptor = dict_of(ctx, metrics, b"FontDescriptor")?
+    let ascent = DEFAULT_ASCENT
+    let descent = DEFAULT_DESCENT
+    if descriptor is .Some(d) {
+        if number_in(ctx, d, b"Ascent") is .Some(a) {
+            let up = a / 1000.0
+            if up >= 0.5 && up <= 1.3 { ascent = up }
+        }
+        if number_in(ctx, d, b"Descent") is .Some(a) {
+            let down = a / 1000.0
+            if down >= -0.6 && down <= -0.05 { descent = down }
+        }
+    }
+    let monospaced = false
+    if entry_of(ctx, dict, b"BaseFont")? is .Some(.Name(n)) { monospaced = std.bytes.find(n, 0, n.len(), b"Courier") < n.len() }
+    let widths: Vec<f64> = Vec.new()
+    let has_widths = widths_of(ctx, dict, mut widths)
+    let first_char: i64 = 0
+    if has_widths { first_char = number_in(ctx, dict, b"FirstChar").unwrap_or(0.0).to_i64() }
+    let truetype = subtype == b"TrueType"
+    let names: Vec<Named> = Vec.new()
+    let pool: Vec<u32> = Vec.new()
+    if !composite { simple_names(ctx, dict, truetype, mut names, mut pool) }
+    let cmap: Vec<pdffonts.CMap> = Vec.new()
+    if composite { load_cmap(ctx, dict, mut cmap) }
+    let missing: f64 = 0.0
+    if descriptor is .Some(d) { missing = number_in(ctx, d, b"MissingWidth").unwrap_or(0.0) }
+    let default_width = number_in(ctx, metrics, b"DW").unwrap_or(1000.0) / 1000.0
+    let cid: [CidWidth] = if composite { cid_widths(ctx, metrics) } else { ctx.a.keep(Vec<CidWidth>.new()) }
+    TextFont {
+        pdf: ctx.a.keep(move pdf), to_unicode: ctx.a.keep(move to_unicode), names: ctx.a.keep(move names),
+        pool: ctx.a.keep(move pool), inverse: ctx.a.once(), composite, cmap: ctx.a.keep(move cmap), has_widths,
+        first_char, widths: ctx.a.keep(move widths), missing_width: missing / 1000.0, default_width, cid_widths: cid,
+        monospaced, ascent, descent,
+    }
+}
+
+/// Una fuente que no se pudo leer: cada byte es un código y avanza media em.
+fn TextFont.fallback(ctx: Ctx) -> TextFont from {} needs { mem.Mem } {
+    let a = ctx.a
+    let bases = ctx.shared().bases()
+    let names: Vec<Named> = Vec.new()
+    let pool: Vec<u32> = Vec.new()
+    for c in 0..256 {
+        let from = pool.len()
+        let present = bases.text_into(.WinAnsi, c, mut pool)
+        names.push(Named { present, from, to: pool.len() })
+    }
+    TextFont {
+        pdf: a.keep(Vec<pdffonts.PdfFont>.new()), to_unicode: a.keep(Vec<font.ToUnicode>.new()), names: a.keep(move names),
+        pool: a.keep(move pool), inverse: a.once(), composite: false, cmap: a.keep(Vec<pdffonts.CMap>.new()),
+        has_widths: false, first_char: 0, widths: a.keep(Vec<f64>.new()), missing_width: 0.5, default_width: 0.5,
+        cid_widths: a.keep(Vec<CidWidth>.new()), monospaced: false, ascent: DEFAULT_ASCENT, descent: DEFAULT_DESCENT,
+    }
+}
+
+pub fn TextFont.is_vertical(f: TextFont) -> bool { f.pdf.len() != 0 && f.pdf[0].is_vertical() }
+
+/// `bytes[..len]` como número, byte alto primero; lo que no cabe en 32 bits se pierde.
+priv fn code_of(bytes: [u8], len: u64) -> u32 {
+    let code: u32 = 0
+    for i in 0..len { code = code << 8 | bytes[i].to_u32() }
+    code
+}
+
+/// Cuántos tramos empiezan en `cid` o antes. Los tramos no vienen ordenados: la bisección tiene que ser la de
+/// `slice::partition_point` de Rust, paso a paso, para dar lo mismo.
+priv fn starting_by(runs: [CidWidth], cid: u32) -> u64 {
+    let size = runs.len()
+    if size == 0 { return 0 }
+    let base: u64 = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if runs[mid].first <= cid { base = mid }
+        size -= half
+    }
+    if runs[base].first <= cid { base + 1 } else { base }
+}
+
+priv fn TextFont.cid_width(f: TextFont, cid: u32) -> f64 {
+    let after = starting_by(f.cid_widths, cid)
+    let looked: u64 = 0
+    while looked < 4 && looked < after {
+        let run = f.cid_widths[after - 1 - looked]
+        if cid <= run.last { return run.width }
+        looked += 1
+    }
+    f.default_width
+}
+
+priv fn TextFont.simple_width(f: TextFont, ctx: Ctx, code: u8) -> f64 needs { mem.Mem } fails { error.Error } {
+    if f.has_widths {
+        // Como la resta de Rust en release, que da la vuelta con un `FirstChar` enorme.
+        let at = code.to_i64().wrapping_sub(f.first_char)
+        if at >= 0 && at.to_u64() < f.widths.len() { return f.widths[at.to_u64()] / 1000.0 }
+        return f.missing_width
+    }
+    if f.monospaced { return 0.6 }
+    let builtin = ctx.shared().builtin()?
+    builtin.advance(builtin.glyph_for_code(code)) / 1000.0
+}
+
+/// Añade a `out` el texto de un nombre de la codificación, si el código tiene uno.
+priv fn TextFont.named_text(f: TextFont, code: u32, mut out: Vec<u32>) -> bool {
+    if code.to_u64() >= f.names.len() { return false }
+    let named = f.names[code.to_u64()]
+    if !named.present { return false }
+    for i in named.from..named.to { expand_into(f.pool[i], mut out) }
+    true
+}
+
+priv fn invert(a: mem.Arena, pdf: [pdffonts.PdfFont]) -> mem.Held<Inverted> needs { mem.Mem } {
+    let found: Vec<Inverted> = Vec.new()
+    if pdf.len() != 0 {
+        if pdf[0].kind is .Outline(outline) {
+            let cmap: Option<font.Cmap> = match outline.program {
+                .TrueType(f) => f[0].cmaps.unicode
+                .Cff(f) => f[0].cmaps.unicode
+                _ => .None
+            }
+            if cmap is .Some(map) {
+                for e in map.entries { found.push(Inverted { glyph: e.gid.to_u32(), unicode: e.code }) }
+            }
+        }
+    }
+    // Las entradas van por código creciente: tras ordenar, estable, por glifo, el primero de cada uno es el menor.
+    found.sort_by_key({ e => e.glyph })
+    let kept: u64 = 0
+    for i in 0..found.len() {
+        let e = found[i]
+        if kept > 0 && found[kept - 1].glyph == e.glyph { continue }
+        found[kept] = e
+        kept += 1
+    }
+    found.truncate(kept)
+    a.hold(a.keep(move found))
+}
+
+priv fn TextFont.by_glyph(f: TextFont, ctx: Ctx, glyph: u32) -> Option<u32> needs { mem.Mem } {
+    let pdf = f.pdf
+    let held = f.inverse.get_or(ctx.a, { => invert(ctx.a, pdf) })
+    let table = held.get()
+    let low: u64 = 0
+    let high = table.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if table[mid].glyph < glyph { low = mid + 1 } else { high = mid }
+    }
+    if low < table.len() && table[low].glyph == glyph { .Some(table[low].unicode) } else { .None }
+}
+
+/// Texto de un código: `ToUnicode`, la codificación, la `cmap` invertida.
+priv fn TextFont.text_into(f: TextFont, ctx: Ctx, code: u32, gid: Option<u32>, mut out: Vec<u32>) needs { mem.Mem } {
+    if f.to_unicode.len() != 0 {
+        if f.to_unicode[0].get(code) is .Some(text) {
+            for c in text.chars() { expand_into(c, mut out) }
+            return
+        }
+    }
+    if f.named_text(code, mut out) { return }
+    if gid is .Some(g) {
+        if f.by_glyph(ctx, g) is .Some(u) {
+            if is_scalar(u) {
+                expand_into(u, mut out)
+                return
+            }
+        }
+    }
+    out.push(if code == 32 { 32u32 } else { 0xfffdu32 })
+}
+
+/// Lee el primer código de `bytes`, que no puede estar vacío, y añade a `out` su texto con las ligaduras en sus letras.
+fn TextFont.read(f: TextFont, ctx: Ctx, bytes: [u8], mut out: Vec<u32>) -> TextGlyph needs { mem.Mem }
+    fails { error.Error }
+{
+    let len: u64 = 1
+    let code: u32 = 0
+    let width: f64 = 0.0
+    let word_space = false
+    let vertical: Option<pdffonts.Vertical> = .None
+    let gid: Option<u32> = .None
+    if f.pdf.len() != 0 {
+        let shown = f.pdf[0].show(bytes)
+        len = shown.len
+        code = code_of(bytes, std.num.min<u64>(std.num.min<u64>(shown.len, bytes.len()), 4))
+        width = shown.width
+        word_space = shown.word_space
+        vertical = shown.vertical
+        gid = shown.glyph
+    } else if f.composite {
+        let cid: u32 = 0
+        if f.cmap.len() != 0 {
+            let read = f.cmap[0].next(ctx.shared().fonts(), bytes)
+            code = read.code
+            len = read.len
+            cid = read.cid
+        } else {
+            len = std.num.min<u64>(bytes.len(), 2)
+            code = code_of(bytes, len)
+            cid = code
+        }
+        width = f.cid_width(cid)
+        word_space = len == 1 && code == 32
+    } else {
+        code = bytes[0].to_u32()
+        width = f.simple_width(ctx, bytes[0])?
+        word_space = code == 32
+    }
+    f.text_into(ctx, code, gid, mut out)
+    TextGlyph { len, width, word_space, vertical }
+}

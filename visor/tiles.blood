@@ -1,0 +1,362 @@
+/// Azulejos de página: dibujo en hilos aparte y caché acotada (`visor/src/tiles.rs`).
+namespace visor
+
+/// Lado de un azulejo en píxeles físicos.
+pub const TILE: u32 = 2048
+
+/// Un azulejo es un trozo de `TILE`×`TILE` píxeles de una página a una escala.
+@derive(Copy, Eq, Hash) pub struct TileKey {
+    pub page: u32
+    /// Píxeles por punto, como bits de `f32`.
+    pub scale: u32
+    pub tx: u32
+    pub ty: u32
+}
+
+pub fn TileKey.scale_value(k: TileKey) -> f64 { std.f32.from_bits(k.scale).to_f64() }
+
+/// Píxeles ya convertidos a `0x00RRGGBB`, en un bloque propio (`blob`).
+@derive(Copy) pub struct Tile {
+    /// Tamaño de la página entera en puntos.
+    pub page_pt: Size
+    pub width: u32
+    pub height: u32
+    pixels: u64
+}
+
+pub fn Tile.of(page_pt: Size, width: u32, height: u32, pixels: [u32]) -> Tile needs { par.Threads, std.Unsafe, mem.Sys } {
+    Tile { page_pt, width, height, pixels: blob<u32>(pixels) }
+}
+
+pub fn Tile.pixels(t: Tile) -> [u32] from {} needs { std.Unsafe } { view<u32>(t.pixels) }
+
+/// Un azulejo dibujado o el texto de su error.
+@derive(Copy) pub enum Entry {
+    Ready(Tile)
+    Failed(u64)
+}
+
+pub fn Entry.failed(message: str) -> Entry needs { par.Threads, std.Unsafe, mem.Sys } {
+    let bytes: [u8] = message
+    .Failed(blob<u8>(bytes))
+}
+
+/// Lo que pesa en la caché.
+pub fn Entry.bytes(e: Entry) -> u64 {
+    match e {
+        .Ready(t) => t.width.to_u64() * t.height.to_u64() * 4
+        .Failed(_) => 64
+    }
+}
+
+pub fn Entry.drop(e: Entry) needs { par.Threads } {
+    match e {
+        .Ready(t) => free(t.pixels)
+        .Failed(at) => free(at)
+    }
+}
+
+/// Lado largo, en píxeles, de la vista previa que sale antes que el azulejo nítido; es el tamaño de la arena, donde el
+/// motor es más rápido.
+priv const PREVIEW_SIDE: f64 = 1000.0
+
+/// Clave del azulejo de vista previa de una página de `size_pt` puntos.
+pub fn preview_key(page: u32, size_pt: Size) -> TileKey {
+    let scale = (PREVIEW_SIDE / geom.max(size_pt.w, size_pt.h)).to_f32()
+    TileKey { page, scale: scale.to_bits(), tx: 0, ty: 0 }
+}
+
+/// `f64::clamp` con los dos extremos bien puestos: deja pasar un NaN.
+priv fn limit(v: f64, lo: f64, hi: f64) -> f64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+/// Tamaño de la página en píxeles a la escala dada.
+pub fn page_pixels(size_pt: Size, scale: f64) -> (u32, u32) {
+    (limit((size_pt.w * scale).round(), 1.0, 1e9).to_u32(), limit((size_pt.h * scale).round(), 1.0, 1e9).to_u32())
+}
+
+/// Lo que comparten todos los dibujos: los hilos del renderizador, lo que infla y la letra de reserva.
+/// En un bloque aparte y aquí solo su dirección: así quien lo guarda no queda atado a sus trozos.
+@derive(Copy) pub struct Rt { pub pool: par.Pool, at: u64 }
+
+pub fn Rt.new(tools: fastr.Tools) -> Rt needs { par.Threads, std.Unsafe } { Rt { pool: tools.pool, at: boxed<fastr.Tools>(tools) } }
+
+pub fn Rt.tools(rt: Rt) -> fastr.Tools from {} needs { std.Unsafe } { load<fastr.Tools>(rt.at) }
+
+/// Lo que pide dibujar una página.
+pub bundle Render = { flujo.Render, builder.Io, libm.Libm }
+
+priv fn draw(rt: Rt, c: builder.Context, page: pages.PageInfo, v: surface.View) -> surface.Image needs { Render } fails { error.Error } {
+    let flujo.Streamed { image: streamed, .. } = flujo.stream_page(c, page, v, flujo.Kit { gpu: rt.tools().gpu, ..flujo.Kit.none() })?
+    if streamed is .Some(image) { return image }
+    let held = builder.build_scene_for(c, page, view.View { width: v.width, height: v.height, page_to_pixel: v.page_to_pixel })?
+    let s = held.get()[0]
+    fastr.render(rt.tools(), s, v)?
+}
+
+/// Dibuja el azulejo con el motor rápido. `a` y `store` son suyos y se cierran después.
+@overflow(wrap)
+pub fn render_tile(rt: Rt, doc: DocState, a: mem.Arena, store: image.Store, key: TileKey) -> Result<Tile, str> needs { Render, par.Threads, mem.Sys, std.Unsafe } {
+    let scale = key.scale_value()
+    let found: Option<pages.PageInfo> = .None
+    try { found = .Some(doc.tree.page(doc.d, a, key.page)?) } catch { e => return .Err(e.text()) }
+    let .Some(page) = found else { return .Err("la página no está") }
+    let (pw, ph) = surface.page_size_pt(page)
+    let (wpx, hpx) = page_pixels(Size.new(pw, ph), scale)
+    let x0 = key.tx * TILE
+    let y0 = key.ty * TILE
+    if x0 >= wpx || y0 >= hpx { return .Err("azulejo fuera de la página") }
+    let base = surface.View.new(page, 1000)
+    let m = base.page_to_pixel
+    let per_unit = libm.Libm.hypot(m.a, m.b)
+    if per_unit <= 0.0 { return .Err("página sin tamaño") }
+    let factor = scale * page.user_unit / per_unit
+    // El tamaño de la arena debe dar exactamente su matriz: el motor la reconoce.
+    if (factor - 1.0).abs() < 1e-6 { factor = 1.0 }
+    let matrix = m.then(geom.Matrix.scale(factor, factor)).then(geom.Matrix.translate(-x0.to_f64(), -y0.to_f64()))
+    let window = surface.View { width: std.num.min(wpx - x0, TILE), height: std.num.min(hpx - y0, TILE), page_to_pixel: matrix }
+    let c = builder.Context { d: doc.d, a, store, pool: rt.pool, fonts: doc.fonts }
+    let drawn: surface.Image = surface.Image.empty()
+    try { drawn = draw(rt, c, page, window)? } catch { e => return .Err(e.text()) }
+    let n = drawn.rgb.len() / 3
+    let pixels: Vec<u32> = std.Vec.filled(n, 0u32)
+    let rgb = drawn.rgb.view_of()
+    for i in 0..n {
+        pixels[i] = rgb[i * 3].to_u32() << 16 | rgb[i * 3 + 1].to_u32() << 8 | rgb[i * 3 + 2].to_u32()
+    }
+    .Ok(Tile.of(Size.new(pw, ph), drawn.width, drawn.height, pixels.view_of()))
+}
+
+/// Un azulejo terminado, camino de la caché.
+@derive(Copy) pub struct Done { pub key: TileKey, pub entry: Entry }
+
+/// Lo que comparten los hilos de dibujo de un documento, con el cerrojo cogido.
+@derive(Copy) priv struct Queue {
+    /// Del último al primero: se saca por el final.
+    wanted: Shelf<TileKey>
+    in_flight: Shelf<TileKey>
+    inbox: Shelf<Done>
+    doc: Doc
+    shutdown: bool
+    reopens: u32
+}
+
+@derive(Copy) priv struct Shared {
+    mutex: u64
+    cond: u64
+    refs: u64
+    queue: u64
+    rt: Rt
+    wake: Wake
+}
+
+/// Hilos que dibujan los azulejos pedidos, el más importante primero. `Copy`: hay que llamar a `stop` (el `Drop` de
+/// Rust).
+@derive(Copy) pub struct Workers { at: u64 }
+
+priv fn shared(at: u64) -> Shared needs { std.Unsafe } { load<Shared>(at) }
+
+priv fn queue(s: Shared) -> Queue needs { std.Unsafe } { load<Queue>(s.queue) }
+
+/// `wake` se llama desde un hilo de dibujo cada vez que llega un azulejo.
+pub fn Workers.start(rt: Rt, doc: Doc, threads: u64, wake: Wake) -> Workers needs { par.Threads, std.Unsafe, Jobs } {
+    let q = Queue { wanted: Shelf.new(), in_flight: Shelf.new(), inbox: Shelf.new(), doc: doc.retain(), shutdown: false, reopens: 0 }
+    let refs = counters(1)
+    let atoms = words(refs)
+    atoms[0].store(threads + 1, .Release)
+    let at = boxed<Shared>(Shared { mutex: new_lock(), cond: new_signal(), refs, queue: boxed<Queue>(q), rt, wake })
+    for _ in 0..threads { spawn(Jobs.worker(), at) }
+    Workers { at }
+}
+
+priv fn has(s: Shelf<TileKey>, key: TileKey) -> bool needs { std.Unsafe } {
+    for i in 0..s.len { if s.get(i) == key { return true } }
+    false
+}
+
+/// Sustituye la lista de pedidos por `keys` (ordenados por importancia).
+pub fn Workers.set_wanted(w: Workers, keys: [TileKey]) needs { par.Threads, std.Unsafe, mem.Sys } {
+    let s = shared(w.at)
+    lock(s.mutex)
+    let q = queue(s)
+    let held: std.Map<TileKey, bool> = std.Map.new()
+    for i in 0..q.in_flight.len { held.insert(q.in_flight.get(i), true) }
+    for i in 0..q.inbox.len { held.insert(q.inbox.get(i).key, true) }
+    q.wanted.len = 0
+    let k = keys.len()
+    while k > 0 {
+        k -= 1
+        if !held.contains(keys[k]) { q.wanted.push(keys[k]) }
+    }
+    store<Queue>(s.queue, q)
+    unlock(s.mutex)
+    let _ = par.Threads.broadcast(s.cond)
+}
+
+/// Recoge lo que han terminado los hilos.
+pub fn Workers.take_ready(w: Workers) -> Vec<Done> needs { par.Threads, std.Unsafe } {
+    let s = shared(w.at)
+    lock(s.mutex)
+    let q = queue(s)
+    let out: Vec<Done> = Vec.with_capacity(q.inbox.len)
+    for i in 0..q.inbox.len { out.push(q.inbox.get(i)) }
+    q.inbox.len = 0
+    store<Queue>(s.queue, q)
+    unlock(s.mutex)
+    out
+}
+
+/// No queda nada pedido, en marcha ni por recoger. Para las pruebas.
+pub fn Workers.idle(w: Workers) -> bool needs { par.Threads, std.Unsafe } {
+    let s = shared(w.at)
+    lock(s.mutex)
+    let q = queue(s)
+    let out = q.wanted.len == 0 && q.in_flight.len == 0 && q.inbox.len == 0
+    unlock(s.mutex)
+    out
+}
+
+/// Las referencias que quedan: el dueño y los hilos vivos. Para las pruebas.
+pub fn Workers.holders(w: Workers) -> u64 needs { std.Unsafe } {
+    let atoms = words(shared(w.at).refs)
+    atoms[0].load(.Acquire)
+}
+
+/// El `Drop` de Rust: los hilos acaban el azulejo que tengan y se van.
+pub fn Workers.stop(w: Workers) needs { Draw } {
+    let s = shared(w.at)
+    lock(s.mutex)
+    let q = queue(s)
+    q.shutdown = true
+    store<Queue>(s.queue, q)
+    unlock(s.mutex)
+    let _ = par.Threads.broadcast(s.cond)
+    drop_ref(w.at)
+}
+
+/// Quien suelta la última referencia libera lo compartido.
+priv fn drop_ref(at: u64) needs { Draw } {
+    let s = shared(at)
+    let atoms = words(s.refs)
+    if atoms[0].fetch_sub(1, .AcqRel) != 1 { return }
+    let q = queue(s)
+    for i in 0..q.inbox.len { q.inbox.get(i).entry.drop() }
+    q.wanted.close()
+    q.in_flight.close()
+    q.inbox.close()
+    q.doc.release()
+    free_lock(s.mutex)
+    free_signal(s.cond)
+    free(s.refs)
+    free(s.queue)
+    free(at)
+}
+
+/// Lo que pide el hilo de dibujo.
+pub bundle Draw = { Render, Open, par.Threads, std.Unsafe, mem.Sys, Jobs, Calls, cli.Out }
+
+/// Lo que ve la tarea que dibuja un azulejo.
+@derive(Copy) struct TileJob {
+    rt: Rt
+    doc: Doc
+    a: mem.Arena
+    store: image.Store
+    key: TileKey
+    /// Donde deja la entrada.
+    out: u64
+}
+
+/// Lo que va dentro del cortafuegos: dibuja y deja la entrada.
+fn tile_task(job: TileJob) needs { Draw } {
+    tile_hook(job.key)
+    let entry = match render_tile(job.rt, job.doc.state(), job.a, job.store, job.key) {
+        .Ok(tile) => Entry.Ready(tile)
+        .Err(message) => Entry.failed(message)
+    }
+    store<Entry>(job.out, entry)
+}
+
+/// Como mucho tantas veces se abre de nuevo el documento tras un trap.
+priv const MAX_REOPENS: u32 = 20
+
+/// Tras un trap un cerrojo del documento puede haber quedado cogido: se abre otro para los azulejos que vengan.
+priv fn reopen(s: Shared, broken: Doc) needs { Draw } {
+    lock(s.mutex)
+    let q = queue(s)
+    let again = q.doc.refs == broken.refs && q.reopens < MAX_REOPENS
+    unlock(s.mutex)
+    if !again { return }
+    let state = broken.state()
+    try {
+        let fresh = Doc.open(s.rt.pool, s.rt.tools().fl, state.path)?
+        lock(s.mutex)
+        let now = queue(s)
+        if now.doc.refs == broken.refs {
+            now.doc = fresh
+            now.reopens += 1
+            store<Queue>(s.queue, now)
+            unlock(s.mutex)
+            broken.release()
+        } else {
+            unlock(s.mutex)
+            fresh.release()
+        }
+    } catch { _ => {} }
+}
+
+/// Dibuja un azulejo dentro del cortafuegos (`catch_unwind`), con su arena y sus imágenes.
+priv fn draw_one(s: Shared, doc: Doc, key: TileKey) -> Entry needs { Draw } {
+    let a = mem.Arena.open()
+    let store = image.Store.open()
+    let out = block(std.mem.size_of<Entry>() + 16)
+    let ok = s.rt.pool.guard(Jobs.tile(), TileJob { rt: s.rt, doc, a, store, key, out })
+    let entry = if ok {
+        // El almacén no se cierra tras un trap: su cerrojo puede haber quedado cogido.
+        store.close()
+        load<Entry>(out)
+    } else {
+        Entry.failed("el dibujo de la página ha fallado")
+    }
+    free(out)
+    a.close()
+    if !ok { reopen(s, doc) }
+    entry
+}
+
+/// El cuerpo de un hilo de dibujo (`worker_loop`).
+fn work(at: u64) needs { Draw } {
+    let s = shared(at)
+    loop {
+        lock(s.mutex)
+        let q = queue(s)
+        while !q.shutdown && q.wanted.len == 0 {
+            let _ = par.Threads.wait(s.cond, s.mutex)
+            q = queue(s)
+        }
+        if q.shutdown {
+            unlock(s.mutex)
+            break
+        }
+        let key = q.wanted.get(q.wanted.len - 1)
+        q.wanted.len -= 1
+        q.in_flight.push(key)
+        let doc = q.doc.retain()
+        store<Queue>(s.queue, q)
+        unlock(s.mutex)
+        let entry = draw_one(s, doc, key)
+        lock(s.mutex)
+        let after = queue(s)
+        for i in 0..after.in_flight.len {
+            if after.in_flight.get(i) == key {
+                after.in_flight.set(i, after.in_flight.get(after.in_flight.len - 1))
+                after.in_flight.len -= 1
+                break
+            }
+        }
+        after.inbox.push(Done { key, entry })
+        store<Queue>(s.queue, after)
+        unlock(s.mutex)
+        doc.release()
+        s.wake.ring()
+    }
+    drop_ref(at)
+}

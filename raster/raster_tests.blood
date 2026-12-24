@@ -1,0 +1,861 @@
+/// Pruebas del rasterizador exacto y del aplanado, las de `coverage.rs` y `flatten.rs`.
+namespace raster
+
+priv struct Rng { s: u64 }
+priv fn Rng.next(mut g: Rng) -> u64 {
+    g.s ^= g.s << 13
+    g.s ^= g.s >> 7
+    g.s ^= g.s << 17
+    g.s
+}
+priv fn Rng.unit(mut g: Rng) -> f64 { (g.next() >> 11).to_f64() / (1u64 << 53).to_f64() }
+priv fn Rng.range(mut g: Rng, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * g.unit() }
+priv fn Rng.below(mut g: Rng, n: u64) -> u64 { g.next() % n }
+
+priv const TAU: f64 = 6.283185307179586
+
+priv fn pt(x: f64, y: f64) -> geom.Point { geom.Point.new(x, y) }
+priv fn area_of(x0: i32, y0: i32, x1: i32, y1: i32) -> Region { Region { x0, y0, x1, y1 } }
+
+priv fn grid_from_coverage(cov: Coverage, width: u64, height: u64) -> Vec<u16> {
+    let grid: Vec<u16> = Vec.filled(width * height, 0u16)
+    for span in cov.spans() {
+        for i in 0..span.len {
+            let x = (span.x + i).to_u64()
+            let y = span.y.to_u64()
+            assert x < width && y < height
+            grid[y * width + x] = cov.alpha_of(span, i)
+        }
+    }
+    grid
+}
+
+priv fn fill_path(b: scene.PathBuilder, m: geom.Matrix, clip: Region, even_odd: bool) -> Vec<u16> needs { libm.Libm } {
+    let lines: Vec<Line> = Vec.new()
+    flatten(b.path_ref(), m, clip, mut lines)
+    let ras = Rasterizer.new()
+    let cov = Coverage.new()
+    ras.fill(lines.view_of(), even_odd, clip, mut cov)
+    grid_from_coverage(cov, clip.width().to_u64(), clip.height().to_u64())
+}
+
+priv fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64) -> scene.PathBuilder {
+    let b = scene.PathBuilder.new()
+    b.rect(geom.Rect.new(x0, y0, x1, y1))
+    b
+}
+
+priv fn diff(a: u16, b: u16) -> u16 { if a > b { a - b } else { b - a } }
+
+priv fn identity() -> geom.Matrix { geom.Matrix.identity() }
+
+test "un rectángulo de ejes da el producto de sus lados" {
+    provide { libm.Libm } {
+        let grid = fill_path(rect_path(0.25, 0.5, 4.75, 3.25), identity(), area_of(0, 0, 8, 6), false)
+        for y in 0..6 {
+            for x in 0..8 {
+                let fx = geom.max(geom.min(4.75, x.to_f64() + 1.0) - geom.max(0.25, x.to_f64()), 0.0)
+                let fy = geom.max(geom.min(3.25, y.to_f64() + 1.0) - geom.max(0.5, y.to_f64()), 0.0)
+                assert diff(grid[y * 8 + x], quantize(fx * fy)) <= 1
+            }
+        }
+    }
+}
+
+test "un triángulo a mano" {
+    provide { libm.Libm } {
+        let b = scene.PathBuilder.new()
+        b.move_to(pt(0.5, 0.5))
+        b.line_to(pt(3.5, 0.5))
+        b.line_to(pt(0.5, 2.5))
+        b.close()
+        let grid = fill_path(b, identity(), area_of(0, 0, 4, 3), false)
+        assert grid[5] < 65000
+        assert grid[6] == quantize(0.1875)
+    }
+}
+
+test "los rectángulos solapados siguen la regla" {
+    provide { libm.Libm } {
+        let b = scene.PathBuilder.new()
+        b.rect(geom.Rect.new(0.0, 0.0, 4.0, 0.75))
+        b.rect(geom.Rect.new(0.0, 0.25, 4.0, 1.0))
+        let nz = fill_path(b, identity(), area_of(0, 0, 4, 3), false)
+        let eo = fill_path(b, identity(), area_of(0, 0, 4, 3), true)
+        assert nz[0] == 65535
+        assert diff(eo[0], quantize(0.5)) <= 1
+    }
+}
+
+/// La fracción de muestras de cada píxel que cubre el modo exacto.
+priv fn sample_fill_exact(b: scene.PathBuilder, m: geom.Matrix, clip: Region, even_odd: bool, samples: u64) -> Vec<f64> needs { libm.Libm } {
+    let shape = exact.FillShape.new(b.path_ref().segments())
+    let .Some(inv) = m.invert() else {
+        assert false
+        return Vec.new()
+    }
+    let width = clip.width().to_u64()
+    let height = clip.height().to_u64()
+    let counts: Vec<u32> = Vec.filled(width * height, 0u32)
+    let scratch = exact.Scratch.new()
+    let ranges: Vec<exact.Span> = Vec.new()
+    let ts: Vec<f64> = Vec.filled(width, 0.0)
+    let n = samples.to_f64()
+    let rule: scene.FillRule = if even_odd { .EvenOdd } else { .NonZero }
+    for row in 0..height {
+        let row_abs = clip.y0.to_f64() + row.to_f64()
+        let jitter_y = ((row.to_f64() + 1.0) * 0.7548776662466927).fract()
+        for s in 0..samples {
+            let y = row_abs + (((s.to_f64() + 0.5) / n) + jitter_y).fract()
+            let radical = s.to_u32().reverse_bits().to_f64() / 4294967296.0
+            for col in 0..width {
+                let jitter_x = ((col.to_f64() + 1.0) * 0.5698402909980532).fract()
+                ts[col] = clip.x0.to_f64() + col.to_f64() + (radical + jitter_x).fract()
+            }
+            let run = exact.Run { origin: pt(0.0, y), dir: pt(1.0, 0.0), t: ts.view_of() }
+            ranges.truncate(0)
+            shape.cover(run.transform(inv), rule, mut scratch, mut ranges)
+            for r in ranges {
+                for col in r.start..r.end { counts[row * width + col] += 1 }
+            }
+        }
+    }
+    let out: Vec<f64> = Vec.new()
+    for c in counts { out.push(c.to_f64() / samples.to_f64()) }
+    out
+}
+
+/// Media y máximo de las diferencias entre la cobertura y las muestras.
+priv fn mean_worst(grid: [u16], reference: [f64]) -> (f64, f64) {
+    let sum: f64 = 0.0
+    let worst: f64 = 0.0
+    for i in 0..grid.len() {
+        let d = (grid[i].to_f64() / 65535.0 - reference[i]).abs()
+        sum += d
+        worst = geom.max(worst, d)
+    }
+    (sum / reference.len().to_f64(), worst)
+}
+
+/// Área del polígono recortado a `[x0, x1] × [y0, y1]`.
+priv fn clip_polygon_area(poly: [geom.Point], x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let p: Vec<geom.Point> = Vec.new()
+    for q in poly { p.push(q) }
+    for side in 0..4 {
+        let out: Vec<geom.Point> = Vec.new()
+        let n = p.len()
+        let axis = side / 2
+        let keep_ge = side % 2 == 0
+        let bound = if side == 0 { x0 } else if side == 1 { x1 } else if side == 2 { y0 } else { y1 }
+        for i in 0..n {
+            let a = p[i]
+            let b = p[(i + 1) % n]
+            let va = if axis == 0 { a.x } else { a.y }
+            let vb = if axis == 0 { b.x } else { b.y }
+            let ia = if keep_ge { va >= bound } else { va <= bound }
+            let ib = if keep_ge { vb >= bound } else { vb <= bound }
+            if ia { out.push(a) }
+            if ia != ib {
+                let t = (bound - va) / (vb - va)
+                out.push(pt(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)))
+            }
+        }
+        p = out
+        if p.len() < 3 { return 0.0 }
+    }
+    let area: f64 = 0.0
+    let n = p.len()
+    for i in 0..n {
+        let a = p[i]
+        let b = p[(i + 1) % n]
+        area += a.x * b.y - a.y * b.x
+    }
+    0.5 * area.abs()
+}
+
+test "los polígonos simples coinciden con el recorte exacto" {
+    provide { libm.Libm } {
+        let rng = Rng { s: 0xfedc_ba98_7654_3211 }
+        for case in 0..120 {
+            let count = 3 + rng.below(6)
+            let cx = 1.0 + rng.unit() * 12.0
+            let cy = 1.0 + rng.unit() * 10.0
+            let points: Vec<geom.Point> = Vec.new()
+            for k in 0..count {
+                let angle = TAU * (k.to_f64() + rng.unit() * 0.4) / count.to_f64()
+                let rad = 0.2 + rng.unit() * 6.5
+                points.push(pt(cx + rad * libm.Libm.cos(angle), cy + rad * libm.Libm.sin(angle)))
+            }
+            let b = scene.PathBuilder.new()
+            b.move_to(points[0])
+            for k in 1..count { b.line_to(points[k]) }
+            if case % 3 != 0 { b.close() }
+            let grid = fill_path(b, identity(), area_of(0, 0, 14, 12), case % 2 != 0)
+            for y in 0..12 {
+                for x in 0..14 {
+                    let area = clip_polygon_area(points.view_of(), x.to_f64(), y.to_f64(), x.to_f64() + 1.0, y.to_f64() + 1.0)
+                    assert diff(grid[y * 14 + x], quantize(area)) <= 1
+                }
+            }
+        }
+    }
+}
+
+test "estrellas y agujeros solapados contra el muestreo exacto" {
+    provide { libm.Libm } {
+        let rng = Rng { s: 0x0bad_f00d_1234_5678 }
+        let total: f64 = 0.0
+        for case in 0..36 {
+            let b = scene.PathBuilder.new()
+            let contours = 1 + case % 3
+            for c in 0..contours {
+                let center_x = 2.0 + rng.unit() * 8.0
+                let center_y = 2.0 + rng.unit() * 8.0
+                let count = 4 + rng.below(5)
+                let pts: Vec<geom.Point> = Vec.new()
+                for k in 0..count {
+                    let angle = TAU * k.to_f64() / count.to_f64()
+                    let rad = 1.0 + rng.unit() * 4.5
+                    pts.push(pt(center_x + rad * libm.Libm.cos(angle), center_y + rad * libm.Libm.sin(angle)))
+                }
+                if c % 2 == 1 {
+                    for i in 0..count / 2 {
+                        let t = pts[i]
+                        pts[i] = pts[count - 1 - i]
+                        pts[count - 1 - i] = t
+                    }
+                }
+                b.move_to(pts[0])
+                // Estrella: unir cada dos vértices para que se cruce.
+                let idx: u64 = 0
+                let used: Vec<bool> = Vec.filled(count, false)
+                for _ in 0..count {
+                    b.line_to(pts[idx])
+                    used[idx] = true
+                    idx = (idx + 2) % count
+                    if used[idx] {
+                        let next = count
+                        for u in 0..count {
+                            if !used[u] {
+                                next = u
+                                break
+                            }
+                        }
+                        if next == count { break }
+                        idx = next
+                    }
+                }
+                b.close()
+            }
+            let even_odd = case % 2 != 0
+            let m = identity()
+            if case % 3 != 0 {
+                let angle = case.to_f64() * 0.37
+                let s = libm.Libm.sin(angle)
+                let c = libm.Libm.cos(angle)
+                m = geom.Matrix.new(1.1 * c, 1.1 * s, -0.7 * s, 0.7 * c, 1.5, 1.0)
+            }
+            let clip = area_of(0, 0, 12, 12)
+            let grid = fill_path(b, m, clip, even_odd)
+            let reference = sample_fill_exact(b, m, clip, even_odd, 1024)
+            let (mean, _) = mean_worst(grid.view_of(), reference.view_of())
+            total += mean
+            assert mean < 0.03
+        }
+        assert total / 36.0 < 0.012
+    }
+}
+
+test "una aguja fina conserva su cobertura pequeña" {
+    provide { libm.Libm } {
+        let x0: f64 = 1.0
+        let y0: f64 = 0.5
+        let x1: f64 = 18.0
+        let y1: f64 = 5.2
+        let half: f64 = 0.0005
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let len = libm.Libm.hypot(dx, dy)
+        let nx = -dy / len * half
+        let ny = dx / len * half
+        let b = scene.PathBuilder.new()
+        b.move_to(pt(x0 + nx, y0 + ny))
+        b.line_to(pt(x1 + nx, y1 + ny))
+        b.line_to(pt(x1 - nx, y1 - ny))
+        b.line_to(pt(x0 - nx, y0 - ny))
+        b.close()
+        let grid = fill_path(b, identity(), area_of(0, 0, 20, 6), false)
+        let total: u64 = 0
+        let small = false
+        for v in grid {
+            total += v.to_u64()
+            if v > 0 && v < 500 { small = true }
+        }
+        let expected = 0.001 * len * 65535.0
+        assert (total.to_f64() - expected).abs() <= 65535.0 * 0.002 + 3.0
+        assert small
+    }
+}
+
+test "una figura enorme se recorta en f64" {
+    provide { libm.Libm } {
+        let clip = area_of(0, 0, 8, 6)
+        let big: f64 = 1e19
+        let b = scene.PathBuilder.new()
+        b.move_to(pt(-big, -big))
+        b.line_to(pt(big, -big))
+        b.line_to(pt(big, big))
+        b.line_to(pt(-big, big))
+        b.close()
+        for v in fill_path(b, identity(), clip, false) { assert v == 65535 }
+        // Un cuadrado unidad ampliado 10^19 veces cubre toda la región.
+        let small = rect_path(0.0, 0.0, 1.0, 1.0)
+        for v in fill_path(small, geom.Matrix.scale(1e19, 1e19), clip, false) { assert v == 65535 }
+    }
+}
+
+test "por bandas sale como la región entera" {
+    provide { libm.Libm } {
+        let rng = Rng { s: 0xfeed_face_cafe_beef }
+        for case in 0..30 {
+            let b = scene.PathBuilder.new()
+            let count = 3 + rng.below(6)
+            let cx = 4.0 + rng.unit() * 4.0
+            let cy = 4.0 + rng.unit() * 4.0
+            b.move_to(pt(cx + 3.0, cy))
+            for k in 1..count {
+                let angle = TAU * k.to_f64() / count.to_f64()
+                let rad = 1.0 + rng.unit() * 4.0
+                b.line_to(pt(cx + rad * libm.Libm.cos(angle), cy + rad * libm.Libm.sin(angle)))
+            }
+            b.close()
+            let m = geom.Matrix.new(1.0, 0.2, -0.1, 0.9, 0.5, 0.25)
+            let even_odd = case % 2 != 0
+            let full = fill_path(b, m, area_of(0, 0, 16, 16), even_odd)
+            let cuts: [i32; 6] = [0, 3, 4, 9, 11, 16]
+            for p in 0..5 {
+                let g = fill_path(b, m, area_of(0, cuts[p], 16, cuts[p + 1]), even_odd)
+                for i in 0..g.len() { assert diff(full[cuts[p].to_u64() * 16 + i], g[i]) <= 1 }
+            }
+        }
+    }
+}
+
+test "las curvas coinciden con el muestreo exacto" {
+    provide { libm.Libm } {
+        let b = scene.PathBuilder.new()
+        b.move_to(pt(1.0, 1.0))
+        b.cubic_to(pt(9.0, 0.5), pt(11.0, 12.0), pt(2.0, 11.0))
+        b.line_to(pt(1.0, 6.0))
+        b.cubic_to(pt(6.0, 6.5), pt(6.0, 3.5), pt(1.0, 3.0))
+        b.close()
+        let clip = area_of(0, 0, 12, 12)
+        for rule in 0..2 {
+            let grid = fill_path(b, identity(), clip, rule == 1)
+            let reference = sample_fill_exact(b, identity(), clip, rule == 1, 1024)
+            let (mean, _) = mean_worst(grid.view_of(), reference.view_of())
+            assert mean < 0.02
+        }
+    }
+}
+
+test "polígonos al azar contra el muestreo exacto" {
+    provide { libm.Libm } {
+        let rng = Rng { s: 0x1234_5678_9abc_def1 }
+        let clip = area_of(0, 0, 12, 12)
+        let total: f64 = 0.0
+        for case in 0..24 {
+            let vertices = 3 + rng.below(5)
+            let b = scene.PathBuilder.new()
+            let fx = rng.unit() * 10.0 + 1.0
+            let fy = rng.unit() * 10.0 + 1.0
+            b.move_to(pt(fx, fy))
+            for _ in 1..vertices {
+                let px = rng.unit() * 10.0 + 1.0
+                let py = rng.unit() * 10.0 + 1.0
+                b.line_to(pt(px, py))
+            }
+            b.close()
+            let grid = fill_path(b, identity(), clip, case % 2 != 0)
+            let reference = sample_fill_exact(b, identity(), clip, case % 2 != 0, 512)
+            let (mean, worst) = mean_worst(grid.view_of(), reference.view_of())
+            assert worst < 0.12
+            total += mean
+        }
+        assert total / 24.0 < 0.02
+    }
+}
+
+test "agujeros y sentido según la regla" {
+    provide { libm.Libm } {
+        let clip = area_of(0, 0, 4, 4)
+        let opposite = rect_path(0.0, 0.0, 4.0, 4.0)
+        opposite.move_to(pt(1.0, 1.0))
+        opposite.line_to(pt(1.0, 3.0))
+        opposite.line_to(pt(3.0, 3.0))
+        opposite.line_to(pt(3.0, 1.0))
+        opposite.close()
+        for rule in 0..2 {
+            let g = fill_path(opposite, identity(), clip, rule == 1)
+            assert g[0] == 65535
+            assert g[5] == 0
+            assert g[10] == 0
+            assert g[1] == 65535
+        }
+        let same = rect_path(0.0, 0.0, 4.0, 4.0)
+        same.rect(geom.Rect.new(1.0, 1.0, 3.0, 3.0))
+        let nz = fill_path(same, identity(), clip, false)
+        let eo = fill_path(same, identity(), clip, true)
+        assert nz[5] == 65535
+        assert nz[10] == 65535
+        assert eo[5] == 0
+        assert eo[10] == 0
+    }
+}
+
+test "una arista compartida no deja costura" {
+    provide { libm.Libm } {
+        let b = rect_path(0.0, 0.0, 2.0, 2.0)
+        b.rect(geom.Rect.new(2.0, 0.0, 4.0, 2.0))
+        for rule in 0..2 {
+            for v in fill_path(b, identity(), area_of(0, 0, 4, 2), rule == 1) { assert v == 65535 }
+        }
+    }
+}
+
+test "la disposición de los tramos y su reuso" {
+    provide { libm.Libm } {
+        assert std.mem.size_of<Span>() <= 16
+        let clip = area_of(1, 2, 9, 8)
+        let b = rect_path(2.25, 3.5, 6.75, 6.25)
+        let lines: Vec<Line> = Vec.new()
+        flatten(b.path_ref(), identity(), clip, mut lines)
+        let ras = Rasterizer.new()
+        let cov = Coverage.new()
+        ras.fill(lines.view_of(), false, clip, mut cov)
+        let last_y: u32 = 0
+        let last_end: u32 = 0
+        for span in cov.spans() {
+            assert span.len > 0
+            if span.y == last_y { assert span.x >= last_end } else { assert span.y > last_y }
+            last_y = span.y
+            last_end = span.x + span.len
+            if span.is_full() { assert cov.alpha_of(span, 0) == FULL_ALPHA }
+        }
+        let snapshot: Vec<Span> = Vec.new()
+        for s in cov.spans() { snapshot.push(s) }
+        ras.fill(lines.view_of(), false, clip, mut cov)
+        assert cov.spans().len() == snapshot.len()
+        for i in 0..snapshot.len() { assert cov.spans()[i] == snapshot[i] }
+        let rows = cov.rows()
+        let seen: u64 = 0
+        while rows.next() is .Some(row) { seen += row.spans.len() }
+        assert seen == snapshot.len()
+        let mark = cov.mark()
+        cov.push_full(99, 0, 3)
+        cov.rewind(mark)
+        assert cov.spans().len() == snapshot.len()
+        cov.clear()
+        assert cov.is_empty()
+    }
+}
+
+test "un rectángulo recortado por la región da el producto" {
+    provide { libm.Libm } {
+        let grid = fill_path(rect_path(-1.5, -0.5, 3.25, 2.75), identity(), area_of(0, 0, 5, 4), false)
+        for y in 0..4 {
+            for x in 0..5 {
+                let fx = geom.max(geom.min(3.25, x.to_f64() + 1.0) - geom.max(0.0, x.to_f64()), 0.0)
+                let fy = geom.max(geom.min(2.75, y.to_f64() + 1.0) - geom.max(0.0, y.to_f64()), 0.0)
+                assert diff(grid[y * 5 + x], quantize(fx * fy)) <= 1
+            }
+        }
+    }
+}
+
+priv fn triangle(mut b: scene.PathBuilder, a: geom.Point, c: geom.Point, d: geom.Point) {
+    b.move_to(a)
+    b.line_to(c)
+    b.line_to(d)
+    b.close()
+}
+
+test "muchas aristas en filas grandes contra el muestreo exacto" {
+    provide { libm.Libm } {
+        let rng = Rng { s: 0x1357_9bdf_2468_ace0 }
+        let clip = area_of(0, 0, 14, 12)
+        let b = scene.PathBuilder.new()
+        // 90 triángulos largos que se cruzan en las mismas filas: el camino general de filas grandes.
+        for k in 0..90 {
+            let cx = 1.0 + rng.unit() * 12.0
+            let cy = 1.0 + rng.unit() * 10.0
+            let pts: Vec<geom.Point> = Vec.new()
+            for j in 0..3 {
+                let angle = j.to_f64() * TAU / 3.0 + k.to_f64() * 0.17
+                let rad = 6.0 + rng.unit() * 5.0
+                pts.push(pt(cx + rad * libm.Libm.cos(angle), cy + rad * libm.Libm.sin(angle)))
+            }
+            if k % 2 == 0 { triangle(mut b, pts[2], pts[1], pts[0]) } else { triangle(mut b, pts[0], pts[1], pts[2]) }
+        }
+        for rule in 0..2 {
+            let grid = fill_path(b, identity(), clip, rule == 1)
+            let reference = sample_fill_exact(b, identity(), clip, rule == 1, 1024)
+            let (mean, _) = mean_worst(grid.view_of(), reference.view_of())
+            assert mean < 0.03
+        }
+    }
+}
+
+/// Lazo simétrico en área: dos triángulos de área 42/325 cada uno; las diagonales se cruzan en y = 5.5/13.
+priv fn bowtie_path() -> scene.PathBuilder {
+    let b = scene.PathBuilder.new()
+    b.move_to(pt(0.1, 0.1))
+    b.line_to(pt(0.9, 0.8))
+    b.line_to(pt(0.1, 0.7))
+    b.line_to(pt(0.9, 0.1))
+    b.close()
+    b
+}
+
+test "los cruces de una fila pequeña se cortan exactos" {
+    provide { libm.Libm } {
+        let grid = fill_path(bowtie_path(), identity(), area_of(0, 0, 1, 1), true)
+        assert diff(grid[0], quantize(84.0 / 325.0)) <= 1
+    }
+}
+
+test "los cruces se cortan exactos en el camino general" {
+    provide { libm.Libm } {
+        let b = bowtie_path()
+        for k in 0..35 {
+            let x = 10.0 + k.to_f64() * 3.0
+            triangle(mut b, pt(x, 0.1), pt(x + 0.5, 0.1), pt(x + 0.25, 0.9))
+        }
+        let grid = fill_path(b, identity(), area_of(0, 0, 120, 1), true)
+        assert diff(grid[0], quantize(84.0 / 325.0)) <= 1
+    }
+}
+
+/// Las figuras densas de `dense_figures_match_many_sample_reference`.
+priv fn dense_figure(case: u64, mut rng: Rng) -> scene.PathBuilder needs { libm.Libm } {
+    let b = scene.PathBuilder.new()
+    if case == 0 {
+        // Agujas que se cruzan en todas las direcciones.
+        for _ in 0..28 {
+            let cx = rng.range(0.0, 16.0)
+            let cy = rng.range(0.0, 16.0)
+            let angle = rng.range(0.0, TAU)
+            let len = rng.range(4.0, 15.0)
+            let half = rng.range(0.02, 0.16)
+            let ux = libm.Libm.cos(angle)
+            let uy = libm.Libm.sin(angle)
+            let nx = -uy * half
+            let ny = ux * half
+            triangle(mut b, pt(cx + nx, cy + ny), pt(cx + ux * len, cy + uy * len), pt(cx - nx, cy - ny))
+        }
+    } else if case == 1 {
+        // Estrellas que se cruzan.
+        for _ in 0..5 {
+            let cx = rng.range(4.0, 12.0)
+            let cy = rng.range(4.0, 12.0)
+            let n = 5 + 2 * rng.below(4)
+            let step = 2 + rng.below(2)
+            let radius = rng.range(3.0, 7.5)
+            for i in 0..n {
+                let t = i.to_f64() * rng.range(0.9, 1.1) * TAU * step.to_f64() / n.to_f64()
+                let p = pt(cx + radius * libm.Libm.cos(t), cy + radius * libm.Libm.sin(t))
+                if i == 0 { b.move_to(p) } else { b.line_to(p) }
+            }
+            b.close()
+        }
+    } else if case == 2 {
+        // Peine casi vertical.
+        for j in 0..42 {
+            let x = 0.2 + j.to_f64() * 0.37
+            let lean = rng.range(-0.25, 0.25)
+            let half = rng.range(0.01, 0.08)
+            triangle(mut b, pt(x - half, -1.0), pt(x + half, -1.0), pt(x + lean, 17.0))
+        }
+    } else if case == 3 {
+        // Peine casi horizontal.
+        for j in 0..36 {
+            let y = 7.2 + j.to_f64() * 0.045
+            let thick = rng.range(0.01, 0.06)
+            let tilt = rng.range(-0.4, 0.4)
+            triangle(mut b, pt(-1.0, y), pt(-1.0, y + thick), pt(17.0, y + tilt))
+        }
+    } else {
+        // Bordes repetidos y coincidentes.
+        let shapes: Vec<geom.Point> = Vec.new()
+        let ends: Vec<u64> = Vec.new()
+        for _ in 0..6 {
+            let cx = rng.range(3.0, 13.0)
+            let cy = rng.range(3.0, 13.0)
+            let n = 5 + rng.below(4)
+            let radius = rng.range(2.0, 6.0)
+            for i in 0..n {
+                let t = i.to_f64() * TAU / n.to_f64()
+                shapes.push(pt(cx + radius * libm.Libm.cos(t), cy + radius * libm.Libm.sin(t)))
+            }
+            ends.push(shapes.len())
+        }
+        let from: u64 = 0
+        for index in 0..6 {
+            let to = ends[index]
+            let copies: u64 = if index % 2 == 0 { 2 } else { 3 }
+            for copy in 0..copies {
+                let reverse = copy == 1 && index % 4 == 1
+                for i in 0..to - from {
+                    let p = shapes[if reverse { to - 1 - i } else { from + i }]
+                    if i == 0 { b.move_to(p) } else { b.line_to(p) }
+                }
+                b.close()
+            }
+            from = to
+        }
+    }
+    b
+}
+
+test "las figuras densas coinciden con una referencia de muchas muestras" {
+    provide { libm.Libm } {
+        let clip = area_of(0, 0, 16, 16)
+        let rng = Rng { s: 0x51e3_a7c9_2d4b_8f61 }
+        for case in 0..5 {
+            let b = dense_figure(case, mut rng)
+            for rule in 0..2 {
+                let grid = fill_path(b, identity(), clip, rule == 1)
+                let reference = sample_fill_exact(b, identity(), clip, rule == 1, 2048)
+                let (mean, worst) = mean_worst(grid.view_of(), reference.view_of())
+                assert worst <= 1.0 / 32.0
+                assert mean <= 1.0 / 255.0
+            }
+        }
+    }
+}
+
+test "el repliegue denso respeta las cotas de área por subtrazado" {
+    provide { libm.Libm } {
+        let eps: f64 = 1.0 / 255.0
+        let seeds: [u64; 2] = [0x9e37_79b9_7f4a_7c15, 0x1234_5678_9abc_def1]
+        for run in 0..4 {
+            let config = run % 2
+            let rng = Rng { s: seeds[run / 2] }
+            let tris: Vec<geom.Point> = Vec.new()
+            let b = scene.PathBuilder.new()
+            for _ in 0..2200 {
+                let x = rng.range(1.0, 30.0)
+                let half = rng.range(0.01, 0.1)
+                let y: f64 = 0.0
+                let thick: f64 = 0.0
+                if config == 0 {
+                    y = rng.range(0.0, 0.75)
+                    thick = rng.range(0.06, 0.25)
+                } else {
+                    y = rng.range(-0.1, 0.1)
+                    thick = rng.range(0.8, 1.4)
+                }
+                let t0 = pt(x - half, y)
+                let t1 = pt(x + half, y)
+                let t2 = pt(x + rng.range(-0.2, 0.2), y + thick)
+                let area = (t1.x - t0.x) * (t2.y - t0.y) - (t1.y - t0.y) * (t2.x - t0.x)
+                if area < 0.0 {
+                    let held = t1
+                    t1 = t2
+                    t2 = held
+                }
+                triangle(mut b, t0, t1, t2)
+                tris.push(t0)
+                tris.push(t1)
+                tris.push(t2)
+            }
+            let grid = fill_path(b, identity(), area_of(0, 0, 32, 1), false)
+            for xx in 0..32 {
+                let sum: f64 = 0.0
+                let most: f64 = 0.0
+                let all = tris.view_of()
+                for k in 0..2200 {
+                    let a = clip_polygon_area(all[3 * k..3 * k + 3], xx.to_f64(), 0.0, xx.to_f64() + 1.0, 1.0)
+                    sum += a
+                    most = geom.max(most, a)
+                }
+                let got = grid[xx].to_f64() / 65535.0
+                assert got >= geom.max(most - eps, 0.0) && got <= geom.min(geom.min(sum, 1.0) + eps, 1.0)
+            }
+        }
+    }
+}
+
+/// Un rectángulo grande con un agujero fino y `count` triángulos a la derecha: filas densas.
+priv fn dense_hole_path(hole_opposite: bool, count: u64, mut tris: Vec<geom.Point>) -> scene.PathBuilder {
+    let b = scene.PathBuilder.new()
+    b.move_to(pt(0.0, 0.0))
+    b.line_to(pt(20.0, 0.0))
+    b.line_to(pt(20.0, 3.0))
+    b.line_to(pt(0.0, 3.0))
+    b.close()
+    b.move_to(pt(4.0, 0.375))
+    if hole_opposite {
+        b.line_to(pt(4.0, 0.6875))
+        b.line_to(pt(8.0, 0.6875))
+        b.line_to(pt(8.0, 0.375))
+    } else {
+        b.line_to(pt(8.0, 0.375))
+        b.line_to(pt(8.0, 0.6875))
+        b.line_to(pt(4.0, 0.6875))
+    }
+    b.close()
+    for k in 0..count {
+        let x = 100.0 + k.to_f64() * 0.9
+        let t0 = pt(x - 0.2, 0.9)
+        let t1 = pt(x + 0.2, 0.9)
+        let t2 = pt(x, 0.1)
+        triangle(mut b, t0, t1, t2)
+        tris.push(t0)
+        tris.push(t1)
+        tris.push(t2)
+    }
+    b
+}
+
+priv fn hole_width(count: u64) -> i32 { (100.0 + count.to_f64() * 0.9 + 2.0).ceil().to_i32() }
+
+priv fn dense_hole_reference(width: u64, tris: [geom.Point]) -> Vec<f64> {
+    let big: [geom.Point; 4] = [pt(0.0, 0.0), pt(20.0, 0.0), pt(20.0, 3.0), pt(0.0, 3.0)]
+    let hole: [geom.Point; 4] = [pt(4.0, 0.375), pt(8.0, 0.375), pt(8.0, 0.6875), pt(4.0, 0.6875)]
+    let area: Vec<f64> = Vec.filled(width * 3, 0.0)
+    for row in 0..3 {
+        for col in 0..width {
+            let x = col.to_f64()
+            let y = row.to_f64()
+            area[row * width + col] = clip_polygon_area(big, x, y, x + 1.0, y + 1.0) - clip_polygon_area(hole, x, y, x + 1.0, y + 1.0)
+        }
+    }
+    for k in 0..tris.len() / 3 {
+        let t = tris[3 * k..3 * k + 3]
+        let xmin = geom.min(geom.min(t[0].x, t[1].x), t[2].x)
+        let xmax = geom.max(geom.max(t[0].x, t[1].x), t[2].x)
+        let c0 = geom.max(xmin.floor(), 0.0).to_u64()
+        let c1 = geom.min(xmax.ceil(), width.to_f64()).to_u64()
+        for col in c0..c1 {
+            let x = col.to_f64()
+            area[col] += clip_polygon_area(t, x, 0.0, x + 1.0, 1.0)
+        }
+    }
+    area
+}
+
+priv fn assert_matches_reference(grid: [u16], reference: [f64], width: u64, col_end: u64, tolerance: f64) {
+    for row in 0..3 {
+        for col in 0..(if col_end < width { col_end } else { width }) {
+            let got = grid[row * width + col].to_f64() / 65535.0
+            let want = geom.max(geom.min(reference[row * width + col], 1.0), 0.0)
+            assert (got - want).abs() <= tolerance
+        }
+    }
+}
+
+test "denso y ligero: agujero fino par-impar como el recorte" {
+    provide { libm.Libm } {
+        let tris: Vec<geom.Point> = Vec.new()
+        let b = dense_hole_path(false, 11000, mut tris)
+        let clip = area_of(0, 0, hole_width(11000), 3)
+        let grid = fill_path(b, identity(), clip, true)
+        let reference = dense_hole_reference(clip.width().to_u64(), tris.view_of())
+        assert_matches_reference(grid.view_of(), reference.view_of(), clip.width().to_u64(), 24, 1.0 / 255.0)
+    }
+}
+
+test "denso y ligero: agujero fino opuesto en nonzero como el recorte" {
+    provide { libm.Libm } {
+        let tris: Vec<geom.Point> = Vec.new()
+        let b = dense_hole_path(true, 11000, mut tris)
+        let clip = area_of(0, 0, hole_width(11000), 3)
+        let grid = fill_path(b, identity(), clip, false)
+        let reference = dense_hole_reference(clip.width().to_u64(), tris.view_of())
+        assert_matches_reference(grid.view_of(), reference.view_of(), clip.width().to_u64(), 24, 1.0 / 255.0)
+    }
+}
+
+test "denso dentro del presupuesto: figuras finas como el recorte" {
+    provide { libm.Libm } {
+        let tris: Vec<geom.Point> = Vec.new()
+        let b = dense_hole_path(true, 1400, mut tris)
+        let clip = area_of(0, 0, hole_width(1400), 3)
+        let width = clip.width().to_u64()
+        let reference = dense_hole_reference(width, tris.view_of())
+        for rule in 0..2 {
+            let grid = fill_path(b, identity(), clip, rule == 1)
+            assert_matches_reference(grid.view_of(), reference.view_of(), width, width, 1.0 / 255.0)
+        }
+    }
+}
+
+// Las de `flatten.rs`.
+
+priv fn flatten_builder(b: scene.PathBuilder, m: geom.Matrix, clip: Region) -> Vec<Line> needs { libm.Libm } {
+    let out: Vec<Line> = Vec.new()
+    flatten(b.path_ref(), m, clip, mut out)
+    out
+}
+
+priv fn is_line(l: Line, x0: f32, y0: f32, x1: f32, y1: f32) -> bool { l.x0 == x0 && l.y0 == y0 && l.x1 == x1 && l.y1 == y1 }
+
+priv fn segment(ax: f64, ay: f64, bx: f64, by: f64) -> scene.PathBuilder {
+    let b = scene.PathBuilder.new()
+    b.move_to(pt(ax, ay))
+    b.line_to(pt(bx, by))
+    b
+}
+
+test "el recorte proyecta a la izquierda y descarta lo de fuera" {
+    provide { libm.Libm } {
+        let clip = area_of(0, 0, 10, 10)
+        let lines = flatten_builder(segment(-5.0, 2.0, 5.0, 8.0), identity(), clip)
+        // Al cerrarse hay cuatro tramos: la proyección sobre x=0, la parte interior y los dos de vuelta.
+        assert lines.len() == 4
+        assert is_line(lines[0], 0.0f32, 2.0f32, 0.0f32, 5.0f32)
+        assert is_line(lines[1], 0.0f32, 5.0f32, 5.0f32, 8.0f32)
+        assert flatten_builder(segment(1.0, -5.0, 8.0, -2.0), identity(), clip).len() == 0
+        assert flatten_builder(segment(1.0, 12.0, 8.0, 15.0), identity(), clip).len() == 0
+        assert flatten_builder(segment(12.0, 1.0, 15.0, 8.0), identity(), clip).len() == 0
+        let crossing = flatten_builder(segment(5.0, 0.0, 15.0, 10.0), identity(), clip)
+        assert crossing.len() == 2
+        assert is_line(crossing[0], 5.0f32, 0.0f32, 10.0f32, 5.0f32)
+        assert is_line(crossing[1], 10.0f32, 5.0f32, 5.0f32, 0.0f32)
+    }
+}
+
+test "los subtrazados abiertos se cierran" {
+    provide { libm.Libm } {
+        let b = segment(1.0, 1.0, 9.0, 1.0)
+        b.line_to(pt(1.0, 9.0))
+        let lines = flatten_builder(b, identity(), area_of(0, 0, 10, 10))
+        assert lines.len() == 3
+        assert is_line(lines[2], 1.0f32, 9.0f32, 1.0f32, 1.0f32)
+    }
+}
+
+test "una cúbica diminuta es un solo tramo" {
+    provide { libm.Libm } {
+        let b = scene.PathBuilder.new()
+        b.move_to(pt(1.0, 1.0))
+        b.cubic_to(pt(1.002, 1.002), pt(1.004, 0.998), pt(1.006, 1.0))
+        b.close()
+        // Una recta de la cúbica más la arista de cierre.
+        assert flatten_builder(b, identity(), area_of(0, 0, 10, 10)).len() == 2
+    }
+}
+
+test "un tramo enorme se recorta sin perder los valores pequeños" {
+    provide { libm.Libm } {
+        let huge: f64 = 1e19
+        let lines = flatten_builder(segment(-huge, 1e19, -huge, -1e19), identity(), area_of(0, 0, 8, 6))
+        assert lines.len() == 2
+        for line in lines {
+            assert line.x0 == 0.0f32
+            assert line.x1 == 0.0f32
+            assert ((line.y0 - line.y1).abs() - 6.0f32).abs() < 1e-5f32
+        }
+    }
+}

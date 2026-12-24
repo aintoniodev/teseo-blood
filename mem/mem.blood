@@ -1,0 +1,413 @@
+/// Memory that lives as long as a document. It replaces `Arc`, `OnceLock` and `Mutex<HashMap>`.
+///
+/// `keep` returns a plain `[T]` with no origin: it is `Copy`, goes in any struct and is read from any thread with
+/// no `needs`. Nothing is freed one by one; `Arena.close` gives everything back at once.
+///
+/// It is one big reservation of address space, split between workers. A page costs memory only once it is written.
+/// Allocating is an atomic add on the worker's own counter, which nobody else touches, and a `memcpy`.
+namespace mem
+
+pub extern service Sys {
+    fn map(at: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn unmap(at: u64, bytes: u64) -> i32 = "munmap";
+    fn copy(to: u64, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn kind_init(kind: u64) -> i32 = "pthread_mutexattr_init";
+    fn kind_set(kind: u64, value: i32) -> i32 = "pthread_mutexattr_settype";
+    fn lock_init(lock: u64, kind: u64) -> i32 = "pthread_mutex_init";
+    fn lock(lock: u64) -> i32 = "pthread_mutex_lock";
+    fn unlock(lock: u64) -> i32 = "pthread_mutex_unlock";
+    fn advise(at: u64, bytes: u64, advice: i32) -> i32 = "madvise";
+}
+
+/// What a function that allocates writes in `needs`. Reading needs nothing.
+/// A root provides it as `provide { mem.Sys, std.Unsafe } { .. }`: a bundle does not work there.
+pub bundle Mem = { Sys, std.Unsafe }
+
+/// Workers beyond this many share counters, which is slower but still right.
+priv const SHARDS: u64 = 32
+/// Address space per worker: 1 GiB. A worker that fills its own goes on in the last ones, which few use, and a block
+/// that fits in none gets its own reservation. Opening and closing cost time in proportion: 90 us like this.
+priv const SHARD_BYTES: u64 = 1073741824
+/// The first bytes of the reservation hold the counters' header, a spare header, and the counters 128 bytes apart.
+priv const HEAD_BYTES: u64 = 16384
+
+/// The slot next to the first counter: the last block with a reservation of its own, or 0.
+priv const OWN: u64 = 1
+/// What such a block's reservation keeps for itself, before the block.
+priv const OWN_HEAD: u64 = 64
+
+@derive(Copy) @repr(C) priv struct RawSlice { addr: u64, len: u64 }
+
+/// A `Copy` handle to a document's memory, for one worker. It is plain bits, so any struct may hold it.
+@derive(Copy) pub struct Arena { priv base: u64, priv shard: u64, priv shards: u64 }
+
+/// `len` items at `addr` as a slice without origin. `via` is 16 writable bytes, which may be `addr` itself.
+@inline
+priv fn slice_at<T: ?Discard>(via: u64, addr: u64, len: u64) -> [T] needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RawSlice>(via).write(RawSlice { addr, len })
+    std.ffi.Ptr.from_raw<[T]>(via).read()
+}
+/// The address of a slice's first item.
+@inline
+priv fn addr_of<T>(via: u64, s: [T]) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<[T]>(via).write(s.clone())
+    std.ffi.Ptr.from_raw<RawSlice>(via).read().addr
+}
+
+/// MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, whose values each system picks. The 3 that goes with them is read and write.
+priv fn map_flags() -> i32 { if std.os.target() is .MacOs { 0x1042 } else { 0x4022 } }
+
+/// Reserves a document's memory: one system call, and one page really used.
+pub fn Arena.open() -> Arena needs { Mem } { Arena.open_shards(SHARDS) }
+
+/// The same with room for only `shards` workers: opening and closing one shard is cheap enough to do it per block of work.
+pub fn Arena.open_shards(shards: u64) -> Arena needs { Mem } {
+    assert shards != 0 && shards <= SHARDS
+    let bytes = shards * SHARD_BYTES
+    let base = Sys.map(0, bytes, 3, map_flags(), -1, 0)
+    assert base != std.u64.MAX
+    let next = base + 1024
+    for w in 0..shards { std.ffi.MutPtr.from_raw<u64>(next).write_at(w * 16, base + w * SHARD_BYTES + HEAD_BYTES) }
+    std.ffi.MutPtr.from_raw<RawSlice>(base).write(RawSlice { addr: next, len: shards * 16 })
+    Arena { base, shard: 0, shards }
+}
+
+/// Gives back everything at once. Reading any slice of this arena afterwards is a segmentation fault.
+pub fn Arena.close(a: Arena) needs { Mem } {
+    let head = a.counters()
+    let at = head[OWN].load(.Acquire)
+    while at != 0 {
+        let here = std.ffi.Ptr.from_raw<RawSlice>(at).read()
+        let gone = Sys.unmap(at, here.len)
+        assert gone == 0
+        at = here.addr
+    }
+    let rc = Sys.unmap(a.base, a.shards * SHARD_BYTES)
+    assert rc == 0
+}
+
+/// The same memory for worker `w`: give each worker its own so they never wait for each other.
+pub fn Arena.on(a: Arena, w: u64) -> Arena { Arena { shard: w % a.shards, ..a } }
+
+/// Bytes handed out so far, by all workers.
+pub fn Arena.used(a: Arena) -> u64 needs { Mem } {
+    let next = a.counters()
+    let n: u64 = 0
+    let own = next[OWN].load(.Acquire)
+    while own != 0 {
+        let here = std.ffi.Ptr.from_raw<RawSlice>(own).read()
+        n += here.len - OWN_HEAD
+        own = here.addr
+    }
+    for w in 0..a.shards { n += std.num.min(next[w * 16].load(.Relaxed), a.base + (w + 1) * SHARD_BYTES) - (a.base + w * SHARD_BYTES + HEAD_BYTES) }
+    n
+}
+
+/// Each worker's next free address.
+@inline
+priv fn Arena.counters(a: Arena) -> [Atomic<u64>] from {} needs { Mem } { std.ffi.Ptr.from_raw<[Atomic<u64>]>(a.base).read() }
+
+/// `bytes` zeroed bytes, 16-aligned, never fewer than 16.
+@inline
+priv fn Arena.take(a: Arena, bytes: u64) -> u64 needs { Mem } {
+    let n = if bytes < 16 { 16 } else { (bytes + 15) & ~15u64 }
+    let next = a.counters()
+    let at = next[a.shard * 16].fetch_add(n, .Relaxed)
+    if at + n <= a.base + (a.shard + 1) * SHARD_BYTES { return at }
+    a.spill(n)
+}
+
+/// `take` for a full shard: the first one with room, from the last; if none has it, a reservation of its own. What did
+/// not fit goes back to its counter, so smaller blocks still find the room that is left. That is safe: whoever adds in
+/// between also lands past the end and spills.
+@cold
+priv fn Arena.spill(a: Arena, n: u64) -> u64 needs { Mem } {
+    let next = a.counters()
+    let _ = next[a.shard * 16].fetch_sub(n, .Relaxed)
+    let w = a.shards
+    while w > 0 {
+        w -= 1
+        let end = a.base + (w + 1) * SHARD_BYTES
+        if next[w * 16].load(.Relaxed) + n > end { continue }
+        let at = next[w * 16].fetch_add(n, .Relaxed)
+        if at + n <= end { return at }
+        let _ = next[w * 16].fetch_sub(n, .Relaxed)
+    }
+    a.alone(n)
+}
+
+/// A block in its own reservation, which starts with the previous one's address and its own size. `close` walks the list.
+priv fn Arena.alone(a: Arena, n: u64) -> u64 needs { Mem } {
+    let bytes = (n + OWN_HEAD + 16383) & ~16383u64
+    let at = Sys.map(0, bytes, 3, map_flags(), -1, 0)
+    assert at != std.u64.MAX
+    let head = a.counters()
+    let last = head[OWN].load(.Acquire)
+    loop {
+        std.ffi.MutPtr.from_raw<RawSlice>(at).write(RawSlice { addr: last, len: bytes })
+        let (now, mine) = head[OWN].compare_exchange(last, at, .AcqRel, .Acquire)
+        if mine { return at + OWN_HEAD }
+        last = now
+    }
+    0
+}
+
+/// Copies `xs` to `to`, a new block of the arena, through whose first bytes its header goes before the items land.
+@inline
+priv fn fill<T: std.Copy>(to: u64, xs: [T]) needs { Mem } {
+    let from = addr_of<T>(to, xs)
+    let _ = Sys.copy(to, from, xs.len() * std.mem.size_of<T>())
+}
+
+/// Copies a slice into the arena: for a literal or a slice the function was given. For a `Vec` of its own use `keep`.
+@inline
+pub fn Arena.dup<T: std.Copy>(a: Arena, xs: [T]) -> [T] from {} needs { Mem } {
+    let to = a.take(xs.len() * std.mem.size_of<T>())
+    let out = slice_at<T>(to, to, xs.len())
+    fill(to, xs)
+    out
+}
+
+/// Turns a finished `Vec` into a slice of the arena: `Arc<[T]>::from(vec)`. The compiler refuses to return, inside a
+/// struct, a `dup` of a local `Vec`; `keep` takes the `Vec` and has no such trouble.
+@inline
+pub fn Arena.keep<T: std.Copy>(a: Arena, move xs: Vec<T>) -> [T] from {} needs { Mem } {
+    let to = a.take(xs.len() * std.mem.size_of<T>())
+    let out = slice_at<T>(to, to, xs.len())
+    fill<T>(to, xs)
+    out
+}
+
+/// Copies one value: what was `Arc<T>` or `Box<T>` is a field `[T]`, read as `x[0]`.
+@inline
+pub fn Arena.one<T: std.Copy>(a: Arena, x: T) -> [T] from {} needs { Mem } {
+    let to = a.take(std.mem.size_of<T>())
+    let out = slice_at<T>(to, to, 1)
+    std.ffi.MutPtr.from_raw<T>(to).write(x.clone())
+    out
+}
+
+/// A slice kept as plain bits, for a field of a struct that is passed as `mut`.
+///
+/// The compiler ties what a `mut x` method returns to every slice `x` can reach, so a lexer with a `[u8]` field could
+/// not move on while the caller holds a token. A slice read back with `get` has no origin and is tied to nothing.
+@derive(Copy) pub struct Held<T> { priv at: u64 }
+
+/// An unchecked promise that `xs` lives as long as the arena: it must be the mapped file or a slice of the arena.
+pub fn Arena.hold<T: ?Discard>(a: Arena, xs: [T]) -> Held<T> needs { Mem } {
+    let at = a.take(16)
+    std.ffi.MutPtr.from_raw<[T]>(at).write(xs.clone())
+    Held { at }
+}
+@inline
+pub fn Held.get<T: ?Discard>(h: Held<T>) -> [T] from {} needs { Mem } { std.ffi.Ptr.from_raw<[T]>(h.at).read() }
+
+/// `xs[from..to]` for returning or storing: the compiler ties a slice cut from a local variable to that variable.
+@inline
+pub fn sub<T>(xs: [T], from: u64, to: u64) -> [T] { xs[from..to] }
+
+/// `n` zeroed items. Only for types whose zero bytes are a valid value: numbers, `Atomic`, `Mutex` of a number.
+/// Untouched pages cost no memory.
+pub fn Arena.zeroed<T: ?Discard>(a: Arena, n: u64) -> [T] needs { Mem } {
+    let via = a.take(16)
+    slice_at<T>(via, a.take(n * std.mem.size_of<T>()), n)
+}
+
+// Blocks filled through their address.
+
+/// `len` zeroed items of the arena that are written after being allocated, from whoever holds the `Raw`, and then read
+/// as a slice: a big result that would otherwise be built in a `Vec` and copied. Writers of the same items have to take
+/// turns. Untouched pages cost no memory. Only for types whose zero bytes are a valid value.
+@derive(Copy) pub struct Raw<T> { priv at: u64, priv len: u64 }
+
+pub fn Raw.none<T>() -> Raw<T> { Raw { at: 0, len: 0 } }
+@inline pub fn Raw.len<T>(r: Raw<T>) -> u64 { r.len }
+
+pub fn Arena.raw<T: std.Copy>(a: Arena, n: u64) -> Raw<T> needs { Mem } { Raw { at: a.take(n * std.mem.size_of<T>()), len: n } }
+
+@inline
+pub fn Raw.read<T: std.Copy>(r: Raw<T>, i: u64) -> T needs { std.Unsafe } {
+    assert i < r.len
+    std.ffi.Ptr.from_raw<T>(r.at).read_at(i)
+}
+
+/// Writes `x`, one item or an array of them, from item `i` on.
+@inline
+pub fn Raw.put<T: std.Copy, X: std.Copy>(r: Raw<T>, i: u64, x: X) needs { std.Unsafe } {
+    assert i < r.len && std.mem.size_of<X>() <= (r.len - i) * std.mem.size_of<T>()
+    std.ffi.MutPtr.from_raw<X>(r.at + i * std.mem.size_of<T>()).write(x.clone())
+}
+
+/// The first `n` items as a slice of arena `a`, the same memory. Final only if they are not written again.
+pub fn Raw.view<T: std.Copy>(r: Raw<T>, a: Arena, n: u64) -> [T] from {} needs { Mem } {
+    assert n <= r.len
+    slice_at<T>(a.take(16), r.at, n)
+}
+
+/// Gives the system back the whole pages of a block that will not be read again. The addresses stay taken until
+/// `Arena.close`.
+pub fn Raw.discard<T: std.Copy>(r: Raw<T>) needs { Mem } {
+    // 16 KiB is the page of Apple silicon and a multiple of the others.
+    let from = (r.at + 16383) & ~16383u64
+    let to = (r.at + r.len * std.mem.size_of<T>()) & ~16383u64
+    // MADV_FREE_REUSABLE and MADV_DONTNEED.
+    if to > from { let _ = Sys.advise(from, to - from, if std.os.target() is .MacOs { 7 } else { 4 }) }
+}
+
+// Lists that grow inside the arena.
+
+/// A growable list whose memory is the arena's: a `Vec` that is plain bits. Use it for scratch and for building slices
+/// inside a struct passed as `mut`: a struct that owns a `Vec<T>` cannot have methods that return a `[T]`.
+/// Growing leaves the old block behind, so a list wastes at most as much as it uses.
+@derive(Copy) pub struct List<T> { priv at: u64, priv len: u64, priv cap: u64 }
+
+pub fn List.new<T>() -> List<T> { List { at: 0, len: 0, cap: 0 } }
+@inline pub fn List.len<T>(l: List<T>) -> u64 { l.len }
+@inline pub fn List.clear<T>(mut l: List<T>) { l.len = 0 }
+@inline pub fn List.truncate<T>(mut l: List<T>, len: u64) { if len < l.len { l.len = len } }
+
+/// Room for `more` items. The 16 bytes before the items are for `view`'s header.
+@cold
+priv fn List.grow<T: std.Copy>(mut l: List<T>, a: Arena, more: u64) needs { Mem } {
+    let cap = std.num.max(std.num.max(l.cap * 2, l.len + more), 8)
+    let at = a.take(16 + cap * std.mem.size_of<T>()) + 16
+    if l.len != 0 { let _ = Sys.copy(at, l.at, l.len * std.mem.size_of<T>()) }
+    l.at = at
+    l.cap = cap
+}
+@inline
+pub fn List.push<T: std.Copy>(mut l: List<T>, a: Arena, x: T) needs { Mem } {
+    if l.len == l.cap { l.grow(a, 1) }
+    std.ffi.MutPtr.from_raw<T>(l.at).write_at(l.len, x.clone())
+    l.len += 1
+}
+@inline
+pub fn List.get<T: std.Copy>(l: List<T>, i: u64) -> T from {} needs { Mem } {
+    assert i < l.len
+    std.ffi.Ptr.from_raw<T>(l.at).read_at(i)
+}
+@inline
+pub fn List.set<T: std.Copy>(l: List<T>, i: u64, x: T) needs { Mem } {
+    assert i < l.len
+    std.ffi.MutPtr.from_raw<T>(l.at).write_at(i, x.clone())
+}
+/// The items, without copying them. Final only if the list is not written again.
+@inline
+pub fn List.view<T: std.Copy>(l: List<T>, a: Arena) -> [T] from {} needs { Mem } {
+    if l.cap == 0 { return slice_at<T>(a.take(16), 0, 0) }
+    slice_at<T>(l.at - 16, l.at, l.len)
+}
+/// Copies the items from `from` on into the arena for good and removes them: the list goes on as a stack.
+@inline
+pub fn List.drain<T: std.Copy>(mut l: List<T>, a: Arena, from: u64) -> [T] from {} needs { Mem } {
+    assert from <= l.len
+    let n = l.len - from
+    let size = std.mem.size_of<T>()
+    let to = a.take(n * size)
+    let out = slice_at<T>(to, to, n)
+    if n != 0 { let _ = Sys.copy(to, l.at + from * size, n * size) }
+    l.len = from
+    out
+}
+
+// Values computed once.
+
+/// One slot per small dense number, such as a PDF object number. Reading takes no lock and no `needs`.
+/// A slot is 0, or 1 plus the value's position in `all`, which is the whole reservation seen as `T`s.
+@derive(Copy) pub struct Cache<T> { priv slots: [Atomic<u64>], priv all: [T] }
+
+/// An empty cache for the keys `0..n`: 8 bytes of address space each.
+pub fn Arena.cache<T: std.Copy>(a: Arena, n: u64) -> Cache<T> needs { Mem } {
+    Cache { slots: a.zeroed(n), all: slice_at<T>(a.take(16), a.base, SHARDS * SHARD_BYTES / std.mem.size_of<T>()) }
+}
+
+@inline
+pub fn Cache.get<T: std.Copy>(c: Cache<T>, key: u64) -> Option<T> {
+    if key >= c.slots.len() { return .None }
+    let at = c.slots[key].load(.Acquire)
+    if at == 0 { return .None }
+    .Some(c.all[at - 1])
+}
+
+/// Stores `x` unless another worker did it first, and returns the value that stayed. A key past the end stores nothing.
+pub fn Cache.put<T: std.Copy>(c: Cache<T>, a: Arena, key: u64, x: T) -> T needs { Mem } {
+    if key >= c.slots.len() { return x.clone() }
+    let size = std.mem.size_of<T>()
+    // The value must sit a whole number of `T`s from `base`.
+    let at = (a.take(size * 2) - a.base + size - 1) / size
+    std.ffi.MutPtr.from_raw<T>(a.base + at * size).write(x.clone())
+    let (seen, won) = c.slots[key].compare_exchange(0, at + 1, .AcqRel, .Acquire)
+    c.all[if won { at } else { seen - 1 }]
+}
+
+/// The cached value, or `make`'s. Two workers may both compute it, so `make` must give equal answers.
+/// It holds no lock, so `make` may use this cache for other keys.
+@inline
+pub fn Cache.get_or<T: std.Copy>(c: Cache<T>, a: Arena, key: u64, make: () -> T from {} fails E) -> T needs { Mem } fails E {
+    if c.get(key) is .Some(x) { return x }
+    c.put(a, key, make()?)
+}
+
+/// `OnceLock`: `make` runs once and the others wait for it. `make` must not come back to the same `Once`: that traps.
+@derive(Copy) pub struct Once<T> { priv cell: Cache<T>, priv lock: u64 }
+
+pub fn Arena.once<T: std.Copy>(a: Arena) -> Once<T> needs { Mem } {
+    let lock = a.take(128)
+    let kind = lock + 64
+    // An error-checking lock: taking it twice on one thread is an error, not a silent hang.
+    let check: i32 = if std.os.target() is .MacOs { 1 } else { 2 }
+    let rc = Sys.kind_init(kind) + Sys.kind_set(kind, check) + Sys.lock_init(lock, kind)
+    assert rc == 0
+    Once { cell: a.cache(1), lock }
+}
+
+@inline
+pub fn Once.get<T: std.Copy>(o: Once<T>) -> Option<T> { o.cell.get(0) }
+
+priv fn release(lock: u64) needs { Mem } { let _ = Sys.unlock(lock) }
+
+pub fn Once.get_or<T: std.Copy>(o: Once<T>, a: Arena, make: () -> T from {} fails E) -> T needs { Mem } fails E {
+    if o.cell.get(0) is .Some(x) { return x }
+    let rc = Sys.lock(o.lock)
+    assert rc == 0
+    defer release(o.lock)
+    o.cell.get_or(a, 0, make)?
+}
+
+/// A lock in the arena, for what was a Rust `Mutex` around more than a number: `acquire`, then `defer release`.
+@derive(Copy) pub struct Lock { priv at: u64 }
+
+pub fn Arena.lock(a: Arena) -> Lock needs { Mem } {
+    let at = a.take(128)
+    let kind = at + 64
+    // An error-checking lock: taking it twice on one thread is an error, not a silent hang.
+    let check: i32 = if std.os.target() is .MacOs { 1 } else { 2 }
+    let rc = Sys.kind_init(kind) + Sys.kind_set(kind, check) + Sys.lock_init(at, kind)
+    assert rc == 0
+    Lock { at }
+}
+
+pub fn Lock.acquire(l: Lock) needs { Mem } {
+    let rc = Sys.lock(l.at)
+    assert rc == 0
+}
+
+pub fn Lock.release(l: Lock) needs { Mem } { let _ = Sys.unlock(l.at) }
+
+/// The address of a slice of the arena, for passing it to C.
+pub fn address<T>(a: Arena, s: [T]) -> u64 needs { Mem } { addr_of<T>(a.take(16), s) }
+
+// The same arena without passing a handle.
+
+/// The arena of the document being read, for functions that would only pass `a` along.
+pub service Doc { fn arena() -> Arena from {}; }
+/// A root or a worker provides it with its own handle: `provide { mem.Doc.Of(a.on(w)) } { .. }`.
+pub layer Doc.Of(move a: Arena): Doc { fn arena() -> Arena { a } }
+pub bundle DocMem = { Doc, Sys, std.Unsafe }
+
+@inline pub fn dup<T: std.Copy>(xs: [T]) -> [T] from {} needs { DocMem } { Doc.arena().dup(xs) }
+@inline pub fn keep<T: std.Copy>(move xs: Vec<T>) -> [T] from {} needs { DocMem } { Doc.arena().keep(move xs) }
+@inline pub fn one<T: std.Copy>(x: T) -> [T] from {} needs { DocMem } {
+    let a = Doc.arena()
+    a.one(x)
+}

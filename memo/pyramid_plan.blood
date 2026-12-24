@@ -1,0 +1,315 @@
+/// Pirámide de texturas para cadenas de grupos con el mismo operador: reconocimiento y compilación
+/// (`memo/pyramid/plan.rs`).
+///
+/// Cada nivel aplica la misma lista de colocaciones (matrices y estados) al nivel anterior. Se calcula una textura por
+/// nivel, de la hoja hacia arriba, y el nivel superior se muestrea directamente sobre la rejilla de píxeles.
+namespace memo
+
+/// Número máximo de niveles de grupo que se bajan.
+priv const MAX_LEVELS: u64 = 64
+
+/// Hojas mínimas para que una cadena compense componerse sobre medias.
+pub const MIN_LEAVES: u64 = 256
+
+/// Máscara de luminosidad reducida a un sombreado radial concéntrico de gris.
+@derive(Copy) pub struct MaskDef {
+    pub bbox: Option<geom.Rect>
+    pub to_domain: geom.Matrix
+    pub cx: f64
+    pub cy: f64
+    pub inv_r1: f64
+    pub n: f64
+    pub alpha: f32
+}
+
+/// Una colocación de la plantilla. Su estado no recorta; `state.mask` va a `Plan.masks`.
+@derive(Copy) pub struct TemplateOp { pub inv: geom.Matrix, pub placed: geom.Rect, pub state: CompiledState }
+
+@derive(Copy) pub struct BottomOp { pub leaf: u64, pub inv: geom.Matrix, pub placed: geom.Rect }
+
+/// Glifo compilado para consultas puntuales.
+@derive(Copy) pub struct GlyphShape { pub inv: geom.Matrix, pub bbox: Option<geom.Rect>, pub fast: [FastRef] }
+
+/// Lo que pinta una operación de una hoja o de la raíz, con las formas preparadas para puntos sueltos.
+@derive(Copy) pub enum InkKind {
+    /// Solo en la raíz.
+    Glyphs { shapes: [GlyphShape], bbox: Option<geom.Rect>, color: [f32; 3] }
+    Fill { fast: [FastRef], inv: geom.Matrix, rule: scene.FillRule, color: [f32; 3] }
+    Stroke { shape: [exact.StrokeRef], inv: geom.Matrix, color: [f32; 3] }
+    Shade(ShadeEval)
+}
+
+/// Una operación con su estado y, en las hojas, la caja de lo que pinta si se conoce.
+@derive(Copy) pub struct InkOp { pub kind: InkKind, pub state: CompiledState, pub bounds: Option<geom.Rect> }
+
+@derive(Copy) pub struct LeafModel { pub content_bounds: geom.Rect, pub ops: [InkOp] }
+
+/// Plan completo de la pirámide.
+@derive(Copy) pub struct Pyramid {
+    pub top_inv: geom.Matrix
+    pub root_inv: geom.Matrix
+    pub device_to_root: geom.Matrix
+    pub base_bbox: geom.Rect
+    pub template: [TemplateOp]
+    pub bottom: [BottomOp]
+    pub leaves: [LeafModel]
+    pub masks: [MaskDef]
+    pub template_count: u64
+    /// Por cada operación de `template`, si se suma con las anteriores.
+    pub joins: [bool]
+    pub root_before: [InkOp]
+    pub root_after: [InkOp]
+}
+
+/// Hojas que dibuja la cadena.
+pub fn Pyramid.leaf_count(p: Pyramid) -> u64 {
+    let n: u64 = 1
+    for _i in 0..p.template_count { n = n.saturating_mul(p.template.len()) }
+    n.saturating_mul(p.bottom.len())
+}
+
+/// Si la pirámide puede dibujarla. Componer medias es una aproximación que con mezclas no lineales yerra mucho: solo se
+/// admite en cadenas enormes, o cuando toda la plantilla es `Normal` y sin máscara.
+pub fn Pyramid.averaging_allowed(p: Pyramid) -> bool {
+    if p.leaf_count() >= MIN_LEAVES { return true }
+    for op in p.template { if op.state.blend != .Normal || !(op.state.mask is .None) { return false } }
+    true
+}
+
+/// La caja de un grupo aislado con contenido.
+priv fn valid_group(node: scene.Node) -> Option<geom.Rect> {
+    if !isolated(node) || node.ops.len() == 0 || !solid_box(node.bbox) { return .None }
+    node.bbox
+}
+
+fn same_bits(m: geom.Matrix, n: geom.Matrix) -> bool {
+    m.a.to_bits() == n.a.to_bits() && m.b.to_bits() == n.b.to_bits() && m.c.to_bits() == n.c.to_bits() && m.d.to_bits() == n.d.to_bits()
+        && m.e.to_bits() == n.e.to_bits() && m.f.to_bits() == n.f.to_bits()
+}
+
+priv fn same_rect(p: geom.Rect, q: geom.Rect) -> bool {
+    p.x0().to_bits() == q.x0().to_bits() && p.y0().to_bits() == q.y0().to_bits() && p.x1().to_bits() == q.x1().to_bits()
+        && p.y1().to_bits() == q.y1().to_bits()
+}
+
+/// El nodo que dibujan todas las operaciones: `.None` si alguna no es un hijo. `same` dice si es siempre el mismo.
+priv fn only_children(ops: [scene.Op]) -> Option<(scene.NodeId, bool)> {
+    let .Child { node: first, .. } = ops[0] else { return .None }
+    let same = true
+    for op in ops {
+        let .Child { node, .. } = op else { return .None }
+        if node.id != first.id { same = false }
+    }
+    .Some((first, same))
+}
+
+/// Recorre la cadena desde el grupo superior hasta el grupo de hojas. Devuelve los nodos de abajo arriba.
+priv fn chain_nodes(s: scene.Scene, top: scene.NodeId) -> Option<Vec<u64>> {
+    let down: Vec<u64> = Vec.new()
+    let current = top.index()
+    while true {
+        if down.len() >= MAX_LEVELS || current >= s.nodes.len() { return .None }
+        let node = s.nodes[current]
+        if valid_group(node) is .None { return .None }
+        let .Some((first, same)) = only_children(node.ops) else { return .None }
+        if first.index() >= s.nodes.len() { return .None }
+        down.push(current)
+        if s.nodes[first.index()].group is .None { break }
+        if !same { return .None }
+        current = first.index()
+    }
+    let n = down.len()
+    if n < 2 { return .None }
+    let up: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { up.push(down[n - 1 - i]) }
+    .Some(up)
+}
+
+priv fn same_mask(p: Option<scene.SoftMask>, q: Option<scene.SoftMask>) -> bool {
+    let .Some(m) = p else { return q is .None }
+    let .Some(n) = q else { return false }
+    m.node.id == n.node.id && m.params == n.params && same_bits(m.to_node, n.to_node)
+}
+
+priv fn same_parent_op(s: scene.Scene, p: scene.Op, q: scene.Op) -> bool {
+    let .Child { to_node: mp, state: sp, .. } = p else { return false }
+    let .Child { to_node: mq, state: sq, .. } = q else { return false }
+    if mp.index() >= s.matrices.len() || mq.index() >= s.matrices.len() { return false }
+    if !same_bits(s.matrices[mp.index()], s.matrices[mq.index()]) { return false }
+    if sp.index() >= s.states.len() || sq.index() >= s.states.len() { return false }
+    let x = s.states[sp.index()]
+    let y = s.states[sq.index()]
+    x.clip is .None && y.clip is .None && x.blend == y.blend && x.fill_alpha.to_bits() == y.fill_alpha.to_bits()
+        && same_mask(x.soft_mask, y.soft_mask)
+}
+
+priv fn same_parent_levels(s: scene.Scene, chain: [u64], base: geom.Rect) -> bool {
+    let first = s.nodes[chain[1]].ops
+    for k in 1..chain.len() {
+        let node = s.nodes[chain[k]]
+        let .Some(bbox) = node.bbox else { return false }
+        if !same_rect(bbox, base) || node.ops.len() != first.len() { return false }
+        for i in 0..first.len() { if !same_parent_op(s, first[i], node.ops[i]) { return false } }
+    }
+    true
+}
+
+/// Centro, exponente y radio de un sombreado radial concéntrico que va de blanco a negro.
+priv fn radial_gray(s: scene.Scene, id: scene.ShadingId) -> Option<(f64, f64, f64, f64)> {
+    if id.index() >= s.shadings.len() { return .None }
+    let .Radial { coords, domain, function, extend } = s.shadings[id.index()].kind else { return .None }
+    if coords[0] != coords[3] || coords[1] != coords[4] || coords[2] != 0.0 { return .None }
+    if domain[0] != 0.0 || domain[1] != 1.0 || !extend[1] || coords[5] <= 0.0 { return .None }
+    let .GrayToRgb { inner } = function[0].kind else { return .None }
+    let .Type2 { domain: d, c0, c1, n, range } = inner[0].kind else { return .None }
+    if d[0] != 0.0 || d[1] != 1.0 || c0.len() != 1 || c1.len() != 1 { return .None }
+    if c0[0] != 1.0 || c1[0] != 0.0 || n <= 0.0 || !(range is .None) { return .None }
+    .Some((coords[0], coords[1], n, coords[5]))
+}
+
+/// Compila una máscara simple de tipo radial; devuelve su posición en `masks`.
+priv fn ShapeCache.mask_index(mut c: ShapeCache, a: mem.Arena, s: scene.Scene, id: scene.NodeId) -> Option<u64> needs { mem.Mem } {
+    if c.mask_of.lookup(id.index()) is .Some(at) { return .Some(at) }
+    if id.index() >= s.nodes.len() || s.nodes[id.index()].ops.len() != 1 { return .None }
+    let node = s.nodes[id.index()]
+    let .Shade { shading, to_node, state } = node.ops[0] else { return .None }
+    if state.index() >= s.states.len() || to_node.index() >= s.matrices.len() { return .None }
+    let st = s.states[state.index()]
+    if !(st.clip is .None) || !(st.soft_mask is .None) || st.blend != .Normal || st.fill_alpha <= 0.0f32 { return .None }
+    let .Some(to_domain) = s.matrices[to_node.index()].invert() else { return .None }
+    let .Some((cx, cy, n, r1)) = radial_gray(s, shading) else { return .None }
+    let at = c.masks.len()
+    c.masks.push(a, MaskDef { bbox: node.bbox, to_domain, cx, cy, inv_r1: 1.0 / r1, n, alpha: unit(st.fill_alpha) })
+    c.mask_of.insert(id.index(), at)
+    .Some(at)
+}
+
+/// Compila un estado de nodo. Sin `clipped`, un recorte no se admite.
+fn ShapeCache.compile_state(mut c: ShapeCache, a: mem.Arena, s: scene.Scene, id: scene.StateId, stroke: bool, clipped: bool) -> Option<CompiledState> from {}
+    needs { mem.Mem, libm.Libm }
+{
+    if id.index() >= s.states.len() { return .None }
+    let st = s.states[id.index()]
+    let clips: mem.List<ClipData> = mem.List.new()
+    let current = st.clip
+    let steps: u64 = 0
+    while current is .Some(at) {
+        if !clipped || at.index() >= s.clips.len() { return .None }
+        let clip = s.clips[at.index()]
+        let .Some(fast) = c.fill(a, s, clip.path, clip.to_node) else { return .None }
+        let .Some(inv) = clip.to_node.invert() else { return .None }
+        clips.push(a, ClipData { shape: [], fast: fast.get(), rule: clip.rule, inv })
+        current = clip.parent
+        steps += 1
+        if steps > s.clips.len() { return .None }
+    }
+    let mask: Option<MaskUse> = .None
+    if st.soft_mask is .Some(m) {
+        if !(m.params is .None) { return .None }
+        let .Some(at) = c.mask_index(a, s, m.node) else { return .None }
+        let .Some(inv) = m.to_node.invert() else { return .None }
+        mask = .Some(MaskUse { mask: at, inv })
+    }
+    .Some(CompiledState { clips: clips.view(a), blend: st.blend, alpha: if stroke { st.stroke_alpha } else { st.fill_alpha }, mask })
+}
+
+priv fn compile_template(a: mem.Arena, s: scene.Scene, parent: u64, child_bbox: geom.Rect, mut c: ShapeCache) -> Option<[TemplateOp]> from {}
+    needs { mem.Mem, libm.Libm }
+{
+    let out: mem.List<TemplateOp> = mem.List.new()
+    for op in s.nodes[parent].ops {
+        let .Child { to_node, state, .. } = op else { return .None }
+        if to_node.index() >= s.matrices.len() { return .None }
+        let matrix = s.matrices[to_node.index()]
+        let .Some(inv) = matrix.invert() else { return .None }
+        let .Some(compiled) = c.compile_state(a, s, state, false, false) else { return .None }
+        out.push(a, TemplateOp { inv, placed: child_bbox.transform_bbox(matrix), state: compiled })
+    }
+    if out.len() == 0 { return .None }
+    .Some(out.view(a))
+}
+
+@derive(Copy) priv struct Bottom { ops: [BottomOp], leaves: [LeafModel] }
+
+priv fn compile_bottom(a: mem.Arena, s: scene.Scene, base: u64, mut c: ShapeCache) -> Option<Bottom> from {} needs { mem.Mem, libm.Libm } {
+    let ids: Vec<u32> = Vec.new()
+    let leaves: mem.List<LeafModel> = mem.List.new()
+    let out: mem.List<BottomOp> = mem.List.new()
+    for op in s.nodes[base].ops {
+        let .Child { node, to_node, state } = op else { return .None }
+        if state.index() >= s.states.len() || node.index() >= s.nodes.len() || to_node.index() >= s.matrices.len() { return .None }
+        let st = s.states[state.index()]
+        if st.blend != .Normal || st.fill_alpha != 1.0f32 || st.stroke_alpha != 1.0f32 || !(st.clip is .None) || !(st.soft_mask is .None) { return .None }
+        let leaf = s.nodes[node.index()]
+        if !(leaf.group is .None) || leaf.bbox is .None { return .None }
+        let matrix = s.matrices[to_node.index()]
+        let .Some(inv) = matrix.invert() else { return .None }
+        let at = NOWHERE
+        for i in 0..ids.len() {
+            if ids[i] == node.id {
+                at = i
+                break
+            }
+        }
+        if at == NOWHERE {
+            let .Some(model) = c.compile_leaf(a, s, leaf) else { return .None }
+            at = ids.len()
+            ids.push(node.id)
+            leaves.push(a, model)
+        }
+        out.push(a, BottomOp { leaf: at, inv, placed: leaves.get(at).content_bounds.transform_bbox(matrix) })
+    }
+    if out.len() == 0 { return .None }
+    .Some(Bottom { ops: out.view(a), leaves: leaves.view(a) })
+}
+
+/// Cota superior de los píxeles del dispositivo por unidad de una hoja: la escala mayor de cada colocación, compuesta por
+/// todos los niveles.
+priv fn largest_scale(s: scene.Scene, node: u64) -> Option<f64> {
+    let scale = 0.0
+    for op in s.nodes[node].ops {
+        if op is .Child { to_node, .. } {
+            if to_node.index() >= s.matrices.len() { return .None }
+            scale = geom.max(scale, norm(s.matrices[to_node.index()]))
+        }
+    }
+    .Some(scale)
+}
+
+/// Pirámide de la Form `span` con las operaciones de la raíz que la rodean; `.None` si la escena no tiene esta forma.
+pub fn compile_pyramid(
+    a: mem.Arena, s: scene.Scene, view: surface.View, builtin: Option<font.Builtin>, span: scene.Op, before: [scene.Op], after: [scene.Op],
+) -> Option<Pyramid> from {} needs { mem.Mem, libm.Libm } {
+    let .Child { node: top, to_node, state } = span else { return .None }
+    if state.index() >= s.states.len() || to_node.index() >= s.matrices.len() { return .None }
+    let st = s.states[state.index()]
+    if st.blend != .Normal || st.fill_alpha != 1.0f32 || !(st.clip is .None) || !(st.soft_mask is .None) { return .None }
+    let root_matrix = s.matrices[to_node.index()]
+    let .Some(chain) = chain_nodes(s, top) else { return .None }
+    let .Some(base_bbox) = valid_group(s.nodes[chain[0]]) else { return .None }
+    if !same_parent_levels(s, chain.view_of(), base_bbox) { return .None }
+    let c = ShapeCache.new()
+    let .Some(template) = compile_template(a, s, chain[1], base_bbox, mut c) else { return .None }
+    let kept = a.hold(template)
+    let top_to_device = root_matrix.then(view.page_to_pixel)
+    let template_count = chain.len() - 1
+    let .Some(over_template) = largest_scale(s, chain[1]) else { return .None }
+    let .Some(over_bottom) = largest_scale(s, chain[0]) else { return .None }
+    c.set_device_scale(norm(top_to_device) * libm.powi(over_template, template_count.to_i32()) * over_bottom)
+    let .Some(bottom) = compile_bottom(a, s, chain[0], mut c) else { return .None }
+    let ops = a.hold(bottom.ops)
+    let leaves = a.hold(bottom.leaves)
+    c.set_device_scale(norm(view.page_to_pixel))
+    let .Some(first) = c.compile_root(a, s, builtin, before) else { return .None }
+    let root_before = a.hold(first)
+    let .Some(last) = c.compile_root(a, s, builtin, after) else { return .None }
+    let root_after = a.hold(last)
+    let .Some(top_inv) = top_to_device.invert() else { return .None }
+    let .Some(root_inv) = root_matrix.invert() else { return .None }
+    let .Some(device_to_root) = view.page_to_pixel.invert() else { return .None }
+    let joined = joins(base_bbox, kept.get())
+    .Some(Pyramid {
+        top_inv, root_inv, device_to_root, base_bbox, template: kept.get(), bottom: ops.get(), leaves: leaves.get(), masks: c.masks.view(a)
+        template_count, joins: a.keep(move joined), root_before: root_before.get(), root_after: root_after.get()
+    })
+}

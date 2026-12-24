@@ -1,0 +1,148 @@
+/// Una página: se dibuja, se guarda y se dice (`draw_page`, `emit_page` y el cuerpo del bucle de `run`). Todo ello va
+/// en una tarea de `par.Pool.guard`, el `catch_unwind` de Blood: en una biblioteca, un trap deja la tarea a medias y el
+/// programa sigue.
+namespace teseo
+
+/// Lo que dura tanto como el proceso.
+@derive(Copy) pub struct Run {
+    tools: fastr.Tools
+    options: surface.Options
+    side: u32
+    prefix: [u8]
+    /// Lo preparado antes de poner el reloj.
+    kit: flujo.Kit
+}
+
+/// El documento abierto. Tras un trap se abre otro: un cerrojo de sus cachés puede haber quedado cogido.
+@derive(Copy) pub struct Book {
+    d: document.Document
+    tree: pages.PageTree
+    fonts: builder.Fonts
+}
+
+@derive(Copy) pub struct Job {
+    run: Run
+    book: Book
+    number: u32
+    /// Recibe `true` si la página ha dado un error.
+    failed: [Atomic<u64>]
+}
+
+pub shareable extern service PageJobs {
+    @c_symbol("teseo_page") fn page() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Lo que pide dibujar y decir una página.
+pub bundle Page = { flujo.Render, builder.Io, diag.Sys, cli.Out, ppm.Io }
+
+priv struct Drawn {
+    s: f64
+    wpt: f64
+    hpt: f64
+    wpx: u32
+    hpx: u32
+    image: surface.Image
+    /// Lo que gastó el proceso al dibujarla; ver `diag`.
+    probe: str
+    /// Lo que no se pudo dibujar tal cual.
+    warnings: Vec<Vec<u8>>
+}
+
+priv struct Pixels { image: surface.Image, warnings: Vec<Vec<u8>> }
+
+priv fn scene_pixels(run: Run, c: builder.Context, page: pages.PageInfo, v: surface.View) -> Pixels needs { Page } fails { error.Error } {
+    if run.options.mode is .Fast {
+        let flujo.Streamed { image: streamed, .. } = flujo.stream_page(c, page, v, run.kit)?
+        if streamed is .Some(image) { return Pixels { image, warnings: Vec.new() } }
+        let held = builder.build_scene_for(c, page, view.View.new(page, run.side))?
+        let s = held.get()[0]
+        let image = fastr.render(run.tools, s, v)?
+        // Después de dibujar: lo que se corta al dibujar también cuenta.
+        let warnings = s.warnings()
+        return Pixels { image, warnings }
+    }
+    let held = builder.build_scene(c, page)?
+    let s = held.get()[0]
+    let image = exactr.render(run.tools.pool, run.tools.fl, s, v, run.options)?
+    let warnings = s.warnings()
+    Pixels { image, warnings }
+}
+
+/// La arena y las imágenes de la página se cierran aquí, antes de parar el reloj, como Rust suelta la escena.
+priv fn pixels_of(run: Run, book: Book, page: pages.PageInfo, a: mem.Arena, v: surface.View) -> Pixels needs { Page } fails { error.Error } {
+    let store = image.Store.open()
+    defer store.close()
+    scene_pixels(run, builder.Context { d: book.d, a, store, pool: run.tools.pool, fonts: book.fonts }, page, v)?
+}
+
+priv fn draw_page(run: Run, book: Book, number: u32) -> Drawn needs { Page } fails { error.Error } {
+    let pool = run.tools.pool
+    let probe = diag.Probe.start(pool)
+    let start = std.perf.now_ns()
+    pool.rouse()
+    page_hook(pool, number)
+    let a = mem.Arena.open()
+    defer a.close()
+    let page = book.tree.page(book.d, a, number)?
+    let v = surface.View.new(page, run.side)
+    let drawn = pixels_of(run, book, page, a, v)?
+    let s = seconds_since(start)
+    let used = probe.finish(pool)
+    let (wpt, hpt) = surface.page_size_pt(page)
+    let Pixels { image, warnings } = move drawn
+    Drawn { s, wpt, hpt, wpx: v.width, hpx: v.height, image, probe: used, warnings }
+}
+
+/// `Duration::as_secs_f64` de lo que ha pasado desde `start`.
+pub fn seconds_since(start: u64) -> f64 {
+    let ns = std.perf.now_ns().saturating_sub(start)
+    (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000_000.0
+}
+
+priv fn file_of(prefix: [u8], n: u32) -> Vec<u8> {
+    let path: Vec<u8> = []
+    path.push_bytes(prefix)
+    path.push_str("_p$n.ppm")
+    path
+}
+
+priv fn warn(n: u32, warning: [u8]) needs { cli.Out } {
+    let line: Vec<u8> = []
+    line.push_str("aviso: página $n: ")
+    line.push_bytes(warning)
+    cli.complain(line.view_of())
+}
+
+priv fn emit_page(n: u32, page: Drawn) needs { cli.Out } {
+    // Por la salida de errores: la estándar es del protocolo.
+    for warning in page.warnings { warn(n, warning.view_of()) }
+    let _ = cli.emit(page_line(n, page.s, page.wpt, page.hpt, page.wpx, page.hpx, page.probe))
+}
+
+priv fn draw_and_save(job: Job) needs { Page } fails { error.Error } {
+    let page = draw_page(job.run, job.book, job.number)?
+    let path = file_of(job.run.prefix, job.number)
+    ppm.write(path.view_of(), page.image)?
+    emit_page(job.number, page)
+}
+
+priv fn page_task(job: Job) needs { Page } {
+    try { draw_and_save(job)? } catch { e => {
+        emit_error("pagina", .Some(job.number), e.text())
+        job.failed[0].store(1, .Release)
+    } }
+}
+
+@c_fn("teseo_page") pub fn page_worker(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide {
+            mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host,
+            pages.Jobs, filters.PredictorJobs, exactr.Jobs, builder.Jobs, gpu.Metal, batch.TableSys, fastr.Jobs, mandel.Jobs,
+            density.Jobs, shrink.Jobs, hatch.Jobs, dots.Heap, directo.Jobs, flujo.Jobs, diag.Sys, cli.Out, ppm.Sys
+        } {
+            let t = par.Task.of(arg)
+            page_task(t.context<Job>())
+        }
+    }
+    1
+}

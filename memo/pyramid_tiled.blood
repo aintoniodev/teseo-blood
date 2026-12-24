@@ -1,0 +1,619 @@
+/// Estimador puntual por teselas y paquetes de carriles (`memo/pyramid/tiled.rs`): el árbol podado se construye una vez por
+/// tesela horizontal, las muestras del píxel bajan con máscaras de carriles y los eventos enmascarados se reproducen sobre
+/// sus carriles activos.
+namespace memo
+
+/// Eventos de un píxel; si no caben, la fila entera va píxel a píxel.
+priv const MAX_PIXEL_EVENTS: u64 = 1024
+priv const TILE_COLS: u64 = 8
+priv const BLOCK_COLS: u64 = 1024
+priv const NO_OFF: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Carriles activos: un bit por muestra del píxel.
+@derive(Copy) struct Mask { lo: u64, hi: u64 }
+
+@inline(always) fn Mask.none() -> Mask { Mask { lo: 0, hi: 0 } }
+@inline(always) fn Mask.empty(m: Mask) -> bool { m.lo == 0 && m.hi == 0 }
+@inline(always) fn Mask.same(m: Mask, n: Mask) -> bool { m.lo == n.lo && m.hi == n.hi }
+@inline(always) fn Mask.of(bits: [u64; 2]) -> Mask { Mask { lo: bits[0], hi: bits[1] } }
+@inline(always) fn Mask.or(m: Mask, n: Mask) -> Mask { Mask { lo: m.lo | n.lo, hi: m.hi | n.hi } }
+
+/// Los `n` primeros carriles; `n` va de 1 a 127.
+priv fn Mask.full(n: u64) -> Mask {
+    if n < 64 { Mask { lo: (1u64 << n) - 1, hi: 0 } } else { Mask { lo: 0xFFFFFFFFFFFFFFFF, hi: (1u64 << (n - 64)) - 1 } }
+}
+
+@inline(always)
+fn Mask.with(m: Mask, lane: u64) -> Mask { if lane < 64 { Mask { lo: m.lo | 1u64 << lane, hi: m.hi } } else { Mask { lo: m.lo, hi: m.hi | 1u64 << (lane - 64) } } }
+
+/// Saca el primer carril; con la máscara vacía, `.None`.
+@inline(always)
+fn Mask.next(mut m: Mask) -> Option<u64> {
+    if m.lo != 0 {
+        let bit = m.lo.trailing_zeros()
+        m.lo &= m.lo - 1
+        return .Some(bit)
+    }
+    if m.hi != 0 {
+        let bit = m.hi.trailing_zeros()
+        m.hi &= m.hi - 1
+        return .Some(64 + bit)
+    }
+    .None
+}
+
+@inline(always)
+priv fn point_at(origin: geom.Point, dir: geom.Point, t: f64) -> geom.Point { geom.Point.new(origin.x + dir.x * t, origin.y + dir.y * t) }
+
+/// El punto de un carril llevado por `m`; la identidad no toca la aritmética.
+@inline(always)
+priv fn carried(m: geom.Matrix, origin: geom.Point, dir: geom.Point, t: f64) -> geom.Point {
+    if is_identity(m) { point_at(origin, dir, t) } else { point_at(m.apply(origin), m.apply_vector(dir), t) }
+}
+
+@derive(Copy, Eq) priv enum EventKind { Op, Shade, Push, Pop, Factor }
+
+/// Un paso de la composición de un píxel, para los carriles de `mask`. `alphas` es dónde empiezan los alfas de cada carril,
+/// o `NO_OFF` si vale `alpha` para todos; `colors`, dónde empiezan los colores del sombreado.
+@derive(Copy) priv struct Event {
+    kind: EventKind
+    blend: scene.Blend
+    color: [f32; 3]
+    alpha: f32
+    alphas: u64
+    shading: u64
+    colors: u64
+    depth: u64
+    mask: Mask
+}
+
+/// El árbol de una tesela con los orígenes de las muestras en cada nodo y en cada hoja, y sus cajas.
+priv struct TileTree {
+    tree: Pruned
+    prefix_origins: Vec<geom.Point>
+    node_origins: Vec<geom.Point>
+    node_bounds: Vec<[f64; 4]>
+    edge_origins: Vec<geom.Point>
+    edge_bounds: Vec<[f64; 4]>
+}
+
+/// `[x mínima, x máxima, y mínima, y máxima]`.
+priv fn bounds_of(points: [geom.Point]) -> [f64; 4] {
+    let out: [f64; 4] = [std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY]
+    for p in points {
+        out[0] = geom.min(out[0], p.x)
+        out[1] = geom.max(out[1], p.x)
+        out[2] = geom.min(out[2], p.y)
+        out[3] = geom.max(out[3], p.y)
+    }
+    out
+}
+
+/// Caja de las muestras de un píxel de la columna `col`, algo mayor.
+@inline
+priv fn sample_bbox(origins: [f64; 4], dir: geom.Point, col: f64) -> [f64; 4] {
+    let xa = dir.x * col
+    let xb = dir.x * (col + 1.0)
+    let ya = dir.y * col
+    let yb = dir.y * (col + 1.0)
+    let x0 = origins[0] + geom.min(xa, xb)
+    let x1 = origins[1] + geom.max(xa, xb)
+    let y0 = origins[2] + geom.min(ya, yb)
+    let y1 = origins[3] + geom.max(ya, yb)
+    let e = 1e-9 * (1.0 + geom.max(geom.max(geom.max(x0.abs(), x1.abs()), y0.abs()), y1.abs()))
+    [x0 - e, x1 + e, y0 - e, y1 + e]
+}
+
+/// Cómo queda una caja de muestras respecto a un rectángulo.
+@derive(Copy, Eq) priv enum Side { Apart, Within, Mixed }
+
+@inline
+priv fn relation(b: [f64; 4], r: geom.Rect) -> Side {
+    if b[1] < r.x0() || b[0] > r.x1() || b[3] < r.y0() || b[2] > r.y1() { return .Apart }
+    if b[0] >= r.x0() && b[1] <= r.x1() && b[2] >= r.y0() && b[3] <= r.y1() { .Within } else { .Mixed }
+}
+
+/// Los carriles de `mask` cuyo punto cae en `r`. `box` es la caja de sus puntos.
+@inline
+priv fn lanes_in(r: geom.Rect, bounds: [f64; 4], origins: [geom.Point], dir: geom.Point, xs: [f64], mask: Mask) -> Mask {
+    match relation(bounds, r) {
+        .Apart => return Mask.none()
+        .Within => return mask
+        .Mixed => {}
+    }
+    let out = Mask.none()
+    let rest = mask
+    while rest.next() is .Some(lane) { if rect_contains(r, point_at(origins[lane], dir, xs[lane])) { out = out.with(lane) } }
+    out
+}
+
+priv fn TileTree.new() -> TileTree {
+    TileTree { tree: Pruned.new(), prefix_origins: Vec.new(), node_origins: Vec.new(), node_bounds: Vec.new(), edge_origins: Vec.new(), edge_bounds: Vec.new() }
+}
+
+/// Lleva los orígenes del nodo `at` a sus hijos.
+priv fn TileTree.descend(mut t: TileTree, plan: Pyramid, at: u64, s: u64) {
+    let node = t.tree.nodes[at]
+    let base = at * s
+    t.node_bounds[at] = bounds_of(t.node_origins[base..base + s])
+    for e in node.start..node.start + node.count {
+        let entry = t.tree.edges[e]
+        if node.level == 0 {
+            let inv = plan.bottom[entry.op].inv
+            for lane in 0..s { t.edge_origins[e * s + lane] = inv.apply(t.node_origins[base + lane]) }
+            t.edge_bounds[e] = bounds_of(t.edge_origins[e * s..e * s + s])
+        } else {
+            let inv = plan.template[entry.op].inv
+            for lane in 0..s { t.node_origins[entry.child * s + lane] = inv.apply(t.node_origins[base + lane]) }
+            t.descend(plan, entry.child, s)
+        }
+    }
+}
+
+priv fn refill<T: std.Copy>(mut v: Vec<T>, n: u64, value: T) {
+    v.truncate(0)
+    for _i in 0..n { v.push(value.clone()) }
+}
+
+priv fn TileTree.prepare(mut t: TileTree, plan: Pyramid, prefix: Prefix, root_origins: [geom.Point]) {
+    let s = root_origins.len()
+    let zero = geom.Point.new(0.0, 0.0)
+    refill(mut t.prefix_origins, (prefix.depth + 1) * s, zero)
+    refill(mut t.node_origins, t.tree.nodes.len() * s, zero)
+    refill(mut t.node_bounds, t.tree.nodes.len(), [0.0; 4])
+    refill(mut t.edge_origins, t.tree.edges.len() * s, zero)
+    refill(mut t.edge_bounds, t.tree.edges.len(), [0.0; 4])
+    for lane in 0..s {
+        let origin = root_origins[lane]
+        for level in 0..prefix.depth {
+            t.prefix_origins[level * s + lane] = origin
+            origin = plan.template[prefix.path[level].to_u64()].inv.apply(origin)
+        }
+        t.prefix_origins[prefix.depth * s + lane] = origin
+        t.node_origins[lane] = origin
+    }
+    t.descend(plan, 0, s)
+}
+
+/// Lo que se reutiliza al dibujar una fila.
+priv struct Tiler {
+    events: Vec<Event>
+    alphas: Vec<f32>
+    points: Vec<Vec<geom.Point>>
+    colors: Vec<Vec<Option<[f32; 3]>>>
+    /// Los eventos de cada píxel del bloque.
+    spans: Vec<exact.Span>
+    /// El lienzo de cada carril en cada profundidad.
+    frames: Vec<[f32; 4]>
+    geom: exact.Scratch
+    ranges: Vec<exact.Span>
+    pixel_start: u64
+    overflow: bool
+}
+
+priv fn Tiler.emit(mut r: Tiler, ev: Event) {
+    if ev.mask.empty() { return }
+    if r.events.len() - r.pixel_start >= MAX_PIXEL_EVENTS {
+        r.overflow = true
+        return
+    }
+    r.events.push(ev)
+}
+
+@inline
+priv fn event(kind: EventKind, depth: u64, mask: Mask, alpha: Alpha, blend: scene.Blend) -> Event {
+    Event { kind, blend, color: [0.0f32; 3], alpha: alpha.value, alphas: alpha.at, shading: 0, colors: NO_OFF, depth, mask }
+}
+
+/// Un alfa común o uno por carril, y los carriles a los que les queda algo.
+@derive(Copy) priv struct Alpha { value: f32, at: u64, mask: Mask }
+
+@inline(always) priv fn even(value: f32, mask: Mask) -> Alpha { Alpha { value, at: NO_OFF, mask } }
+
+/// Valor de la máscara con las matrices de identidad ya comprobadas.
+@inline(always)
+priv fn mask_lane(def: MaskDef, use: MaskUse, same_node: bool, same_domain: bool, origin: geom.Point, dir: geom.Point, t: f64) -> f32 needs { libm.Libm } {
+    let o = if same_node { origin } else { use.inv.apply(origin) }
+    let d = if same_node { dir } else { use.inv.apply_vector(dir) }
+    let there = point_at(o, d, t)
+    if def.bbox is .Some(bbox) { if !bbox.contains(there) { return 0.0f32 } }
+    let q = if same_domain { there } else { point_at(def.to_domain.apply(o), def.to_domain.apply_vector(d), t) }
+    let dx = q.x - def.cx
+    let dy = q.y - def.cy
+    let r = unit_real((dx * dx + dy * dy).sqrt() * def.inv_r1)
+    let power = if def.n == 1.5 { r * r.sqrt() } else { libm.Libm.pow(r, def.n) }
+    unit_real(unit_real(1.0 - power) * def.alpha.to_f64()).to_f32()
+}
+
+/// Alfa del estado en los carriles de `mask`. Con `trim`, descarta los que se quedan en cero; sin él, los deja: quien
+/// compone ya mira el alfa.
+priv fn Tiler.alpha(mut r: Tiler, plan: Pyramid, state: CompiledState, origins: [geom.Point], dir: geom.Point, xs: [f64], mask: Mask, trim: bool) -> Alpha
+    needs { libm.Libm }
+{
+    let .Some(use) = state.mask else {
+        let alpha = unit(state.alpha * 1.0f32)
+        return even(alpha, if trim && alpha <= 0.0f32 { Mask.none() } else { mask })
+    }
+    let def = plan.masks[use.mask]
+    let same_node = is_identity(use.inv)
+    let same_domain = is_identity(def.to_domain)
+    let at = r.alphas.len()
+    for _i in 0..xs.len() { r.alphas.push(0.0f32) }
+    let out = Mask.none()
+    let rest = mask
+    while rest.next() is .Some(lane) {
+        let alpha = unit(state.alpha * mask_lane(def, use, same_node, same_domain, origins[lane], dir, xs[lane]))
+        r.alphas[at + lane] = alpha
+        if alpha > 0.0f32 { out = out.with(lane) }
+    }
+    if !trim { return Alpha { value: 0.0f32, at, mask } }
+    if out.empty() {
+        r.alphas.truncate(at)
+        return even(0.0f32, out)
+    }
+    Alpha { value: 0.0f32, at, mask: out }
+}
+
+/// Los carriles de `mask` que caen dentro de la forma llevada por `inv`.
+@inline
+priv fn lanes_inside(fast: FastRef, inv: geom.Matrix, rule: scene.FillRule, points: [geom.Point], origins: [geom.Point], dir: geom.Point, xs: [f64], mask: Mask) -> Mask {
+    if is_identity(inv) {
+        if mask.same(Mask.full(xs.len())) { return Mask.of(fast.contains_all(points[0..xs.len()], rule)) }
+        return Mask.of(fast.contains_mask(points, [mask.lo, mask.hi], rule))
+    }
+    let out = Mask.none()
+    let rest = mask
+    while rest.next() is .Some(lane) { if fast.contains(carried(inv, origins[lane], dir, xs[lane]), rule) { out = out.with(lane) } }
+    out
+}
+
+priv fn Tiler.lanes_stroked(mut r: Tiler, shape: exact.StrokeRef, inv: geom.Matrix, points: [geom.Point], origins: [geom.Point], dir: geom.Point, xs: [f64], mask: Mask) -> Mask {
+    if is_identity(inv) {
+        if mask.same(Mask.full(xs.len())) { return Mask.of(shape.point_covered_all(points[0..xs.len()], origins, dir, xs, mut r.geom, mut r.ranges)) }
+        return Mask.of(shape.point_covered_many(points, origins, dir, xs, [mask.lo, mask.hi], mut r.geom, mut r.ranges))
+    }
+    let out = Mask.none()
+    let rest = mask
+    while rest.next() is .Some(lane) {
+        let t: [f64; 1] = [xs[lane]]
+        if shape.point_covered(exact.Run { origin: inv.apply(origins[lane]), dir: inv.apply_vector(dir), t: t[0..1] }, mut r.geom, mut r.ranges) { out = out.with(lane) }
+    }
+    out
+}
+
+priv fn clipped(clips: [ClipData], points: [geom.Point], origins: [geom.Point], dir: geom.Point, xs: [f64], mask: Mask) -> Mask {
+    let out = mask
+    for clip in clips {
+        if out.empty() { break }
+        out = lanes_inside(clip.fast[0], clip.inv, clip.rule, points, origins, dir, xs, out)
+    }
+    out
+}
+
+/// Apunta el sombreado: sus puntos quedan en la lista de su función, carril a carril.
+priv fn Tiler.shade(mut r: Tiler, eval: ShadeEval, depth: u64, alpha: Alpha, mask: Mask, blend: scene.Blend, points: [geom.Point]) {
+    let at = r.points[eval.shading].len()
+    let rest = mask
+    while rest.next() is .Some(lane) { r.points[eval.shading].push(points[lane]) }
+    r.emit(Event { shading: eval.shading, colors: at, ..event(.Shade, depth, mask, alpha, blend) })
+}
+
+/// Las operaciones de una hoja en los carriles de `mask`; devuelve los que pintan algo.
+priv fn Tiler.leaf_ops(mut r: Tiler, plan: Pyramid, leaf: LeafModel, depth: u64, mask: Mask, dir: geom.Point, xs: [f64], origins: [geom.Point], bounds: [f64; 4]) -> Mask
+    needs { libm.Libm }
+{
+    let total = Mask.none()
+    let points: [geom.Point; 128] = [geom.Point.new(0.0, 0.0); 128]
+    let all = mask
+    while all.next() is .Some(lane) { points[lane] = point_at(origins[lane], dir, xs[lane]) }
+    for i in 0..leaf.ops.len() {
+        let op = leaf.ops[i]
+        let state = op.state
+        if state.alpha <= 0.0f32 { continue }
+        let on = mask
+        if op.bounds is .Some(b) { on = lanes_in(b, bounds, origins, dir, xs, on) }
+        on = clipped(state.clips, points[0..128], origins, dir, xs, on)
+        if on.empty() { continue }
+        let alpha = r.alpha(plan, state, origins, dir, xs, on, true)
+        if alpha.mask.empty() { continue }
+        match op.kind {
+            .Fill { fast, inv, rule, color } => {
+                let out = lanes_inside(fast[0], inv, rule, points[0..128], origins, dir, xs, alpha.mask)
+                r.emit(Event { color, ..event(.Op, depth, out, alpha, state.blend) })
+                total = total.or(out)
+            }
+            .Stroke { shape, inv, color } => {
+                let out = r.lanes_stroked(shape[0], inv, points[0..128], origins, dir, xs, alpha.mask)
+                r.emit(Event { color, ..event(.Op, depth, out, alpha, state.blend) })
+                total = total.or(out)
+            }
+            .Shade(eval) => {
+                let out = alpha.mask
+                if eval.bbox is .Some(bbox) {
+                    // Como en Rust, lo rápido compara la caja de las muestras en el sistema de la hoja con la del
+                    // sombreado en el suyo.
+                    match relation(bounds, bbox) {
+                        .Apart => continue
+                        .Within => {}
+                        .Mixed => {
+                            out = Mask.none()
+                            let rest = alpha.mask
+                            while rest.next() is .Some(lane) {
+                                if bbox.contains(carried(eval.to_shade, origins[lane], dir, xs[lane])) { out = out.with(lane) }
+                            }
+                        }
+                    }
+                }
+                if out.empty() { continue }
+                let domains: [geom.Point; 128] = [geom.Point.new(0.0, 0.0); 128]
+                let rest = out
+                while rest.next() is .Some(lane) { domains[lane] = carried(eval.to_domain, origins[lane], dir, xs[lane]) }
+                r.shade(eval, depth, alpha, out, state.blend, domains[0..128])
+                total = total.or(out)
+            }
+            .Glyphs { .. } => {}
+        }
+    }
+    total
+}
+
+/// Baja por el nodo `at` con los carriles de `active`; devuelve los que pintan algo.
+priv fn Tiler.visit(mut r: Tiler, plan: Pyramid, t: TileTree, at: u64, depth: u64, active: Mask, dir: geom.Point, xs: [f64], col: f64) -> Mask
+    needs { libm.Libm }
+{
+    let total = Mask.none()
+    let s = xs.len()
+    let node = t.tree.nodes[at]
+    let origins = t.node_origins[at * s..at * s + s]
+    let bounds = sample_bbox(t.node_bounds[at], dir, col)
+    for e in node.start..node.start + node.count {
+        let entry = t.tree.edges[e]
+        let m = active
+        if node.level == 0 {
+            let op = plan.bottom[entry.op]
+            let leaf = plan.leaves[op.leaf]
+            if !entry.inside { m = lanes_in(op.placed, bounds, origins, dir, xs, m) }
+            if m.empty() { continue }
+            let below = t.edge_origins[e * s..e * s + s]
+            let inner = sample_bbox(t.edge_bounds[e], entry.dir, col)
+            if !entry.child_inside { m = lanes_in(leaf.content_bounds, inner, below, entry.dir, xs, m) }
+            if m.empty() { continue }
+            total = total.or(r.leaf_ops(plan, leaf, depth, m, entry.dir, xs, below, inner))
+            continue
+        }
+        let op = plan.template[entry.op]
+        if !entry.inside { m = lanes_in(op.placed, bounds, origins, dir, xs, m) }
+        if m.empty() { continue }
+        if !entry.child_inside {
+            let below = t.node_origins[entry.child * s..entry.child * s + s]
+            m = lanes_in(plan.base_bbox, sample_bbox(t.node_bounds[entry.child], entry.dir, col), below, entry.dir, xs, m)
+        }
+        if m.empty() { continue }
+        let push = r.events.len()
+        r.emit(event(.Push, depth + 1, m, even(0.0f32, m), .Normal))
+        // Si la lista de eventos del píxel se llenó, el push no entró: la fila entera irá píxel a píxel.
+        if r.overflow { return total }
+        let used = r.visit(plan, t, entry.child, depth + 1, m, entry.dir, xs, col)
+        if used.empty() {
+            if r.events.len() == push + 1 { r.events.truncate(push) }
+            continue
+        }
+        r.events[push] = Event { mask: used, ..r.events[push] }
+        let alpha = r.alpha(plan, op.state, origins, dir, xs, used, false)
+        r.emit(event(.Pop, depth + 1, used, alpha, op.state.blend))
+        total = total.or(used)
+    }
+    total
+}
+
+/// Una operación de la raíz en las muestras de un píxel.
+priv fn Tiler.root_op(mut r: Tiler, plan: Pyramid, op: InkOp, xs: [f64], origins: [geom.Point], dir: geom.Point, col: f64) needs { libm.Libm } {
+    let state = op.state
+    if state.alpha <= 0.0f32 { return }
+    let s = xs.len()
+    let bounds = sample_bbox(bounds_of(origins), dir, col)
+    let on = Mask.full(s)
+    if op.kind is .Glyphs { bbox, .. } { if bbox is .Some(b) { on = lanes_in(b, bounds, origins, dir, xs, on) } }
+    let points: [geom.Point; 128] = [geom.Point.new(0.0, 0.0); 128]
+    for lane in 0..s { points[lane] = point_at(origins[lane], dir, xs[lane]) }
+    on = clipped(state.clips, points[0..128], origins, dir, xs, on)
+    if on.empty() { return }
+    let alpha = r.alpha(plan, state, origins, dir, xs, on, true)
+    if alpha.mask.empty() { return }
+    match op.kind {
+        .Glyphs { shapes, color, .. } => {
+            for i in 0..shapes.len() {
+                let glyph = shapes[i]
+                let out = Mask.none()
+                let rest = alpha.mask
+                while rest.next() is .Some(lane) {
+                    let q = carried(glyph.inv, origins[lane], dir, xs[lane])
+                    if glyph.bbox is .Some(b) { if !rect_contains(b, q) { continue } }
+                    if glyph.fast[0].contains(q, .NonZero) { out = out.with(lane) }
+                }
+                r.emit(Event { color, ..event(.Op, 0, out, alpha, state.blend) })
+            }
+        }
+        .Fill { fast, inv, rule, color } => {
+            let out = lanes_inside(fast[0], inv, rule, points[0..128], origins, dir, xs, alpha.mask)
+            r.emit(Event { color, ..event(.Op, 0, out, alpha, state.blend) })
+        }
+        .Stroke { shape, inv, color } => {
+            let out = Mask.none()
+            let rest = alpha.mask
+            while rest.next() is .Some(lane) {
+                let run = Ray { origin: origins[lane], dir, t: xs[lane] }.moved(inv)
+                let one: [f64; 1] = [run.t]
+                if shape[0].point_covered(exact.Run { origin: run.origin, dir: run.dir, t: one[0..1] }, mut r.geom, mut r.ranges) { out = out.with(lane) }
+            }
+            r.emit(Event { color, ..event(.Op, 0, out, alpha, state.blend) })
+        }
+        .Shade(eval) => {
+            let out = Mask.none()
+            let domains: [geom.Point; 128] = [geom.Point.new(0.0, 0.0); 128]
+            let rest = alpha.mask
+            while rest.next() is .Some(lane) {
+                if eval.bbox is .Some(bbox) { if !bbox.contains(eval.to_shade.apply(points[lane])) { continue } }
+                domains[lane] = eval.to_domain.apply(points[lane])
+                out = out.with(lane)
+            }
+            if !out.empty() { r.shade(eval, 0, alpha, out, state.blend, domains[0..128]) }
+        }
+    }
+}
+
+/// Apunta los eventos de un píxel.
+priv fn Tiler.pixel(mut r: Tiler, plan: Pyramid, prefix: Prefix, t: TileTree, page: [geom.Point], root: [geom.Point], page_dir: geom.Point, xs: [f64], col: f64)
+    needs { libm.Libm }
+{
+    r.pixel_start = r.events.len()
+    for i in 0..plan.root_before.len() { r.root_op(plan, plan.root_before[i], xs, page, page_dir, col) }
+    if !prefix.empty && t.tree.root { r.chain(plan, prefix, t, root, xs, col) }
+    for i in 0..plan.root_after.len() { r.root_op(plan, plan.root_after[i], xs, page, page_dir, col) }
+    r.spans.push(exact.Span { start: r.pixel_start, end: r.events.len() })
+}
+
+/// Apunta la cadena: el prefijo escala lo que salga del árbol de la tesela.
+priv fn Tiler.chain(mut r: Tiler, plan: Pyramid, prefix: Prefix, t: TileTree, root: [geom.Point], xs: [f64], col: f64) needs { libm.Libm } {
+    let s = xs.len()
+    let active = Mask.full(s)
+    for level in 0..prefix.depth { if !(plan.template[prefix.path[level].to_u64()].state.alpha > 0.0f32) { return } }
+    if prefix.check_top {
+        let dir = t.tree.dirs[0]
+        active = lanes_in(plan.base_bbox, sample_bbox(bounds_of(root), dir, col), root, dir, xs, active)
+    }
+    if active.empty() { return }
+    let factors: [u64; 64] = [NO_OFF; 64]
+    for level in 0..prefix.depth {
+        let .Some(use) = plan.template[prefix.path[level].to_u64()].state.mask else { continue }
+        let at = r.alphas.len()
+        for _i in 0..s { r.alphas.push(0.0f32) }
+        let rest = active
+        while rest.next() is .Some(lane) {
+            let run = Ray { origin: t.prefix_origins[level * s + lane], dir: t.tree.dirs[level], t: xs[lane] }
+            r.alphas[at + lane] = mask_value(plan.masks, use, run)
+        }
+        factors[level] = at
+    }
+    let push = r.events.len()
+    r.emit(event(.Push, 1, active, even(0.0f32, active), .Normal))
+    if r.overflow { return }
+    let used = r.visit(plan, t, 0, 1, active, t.tree.dirs[prefix.depth], xs, col)
+    if used.empty() {
+        if r.events.len() == push + 1 { r.events.truncate(push) }
+        return
+    }
+    r.events[push] = Event { mask: used, ..r.events[push] }
+    let left = prefix.depth
+    while left > 0 {
+        left -= 1
+        let value = plan.template[prefix.path[left].to_u64()].state.alpha
+        r.emit(event(.Factor, 1, used, Alpha { value, at: factors[left], mask: used }, .Normal))
+    }
+    r.emit(event(.Pop, 1, used, even(1.0f32, used), .Normal))
+}
+
+/// Compone los eventos de un píxel. Rust junta antes los marcos de un solo hijo: compone lo mismo con menos pasos.
+priv fn Tiler.replay(mut r: Tiler, span: exact.Span, s: u64) -> [f64; 3] {
+    for lane in 0..s { r.frames[lane] = [0.0f32; 4] }
+    for i in span.start..span.end {
+        let ev = r.events[i]
+        let base = ev.depth * s
+        let rest = ev.mask
+        if ev.kind == .Push {
+            while rest.next() is .Some(lane) { r.frames[base + lane] = [0.0f32; 4] }
+            continue
+        }
+        let k = ev.colors
+        while rest.next() is .Some(lane) {
+            let own = if ev.alphas == NO_OFF { ev.alpha } else { r.alphas[ev.alphas + lane] }
+            let at = base + lane
+            match ev.kind {
+                .Op => { r.frames[at] = composite(r.frames[at], ev.color, own, ev.blend) }
+                .Shade => {
+                    if r.colors[ev.shading][k] is .Some(color) { r.frames[at] = composite(r.frames[at], color, own, ev.blend) }
+                    k += 1
+                }
+                .Pop => {
+                    let child = r.frames[at]
+                    let alpha = child[3] * own
+                    if alpha > 0.0f32 { r.frames[at - s] = composite(r.frames[at - s], [child[0], child[1], child[2]], alpha, ev.blend) }
+                }
+                .Factor => {
+                    let v = r.frames[at]
+                    v[3] = if ev.alphas == NO_OFF { unit(v[3] * ev.alpha) } else { unit((v[3] * ev.alpha) * own) }
+                    r.frames[at] = v
+                }
+                .Push => {}
+            }
+        }
+    }
+    let sums: [f64; 3] = [0.0; 3]
+    for lane in 0..s { sums = accumulate(sums, r.frames[lane]) }
+    sums
+}
+
+/// Todos los sombreados se pueden evaluar por lotes.
+priv fn batched(batches: [Option<batch.BatchFunction>], ops: [InkOp]) -> bool {
+    for i in 0..ops.len() { if ops[i].kind is .Shade(eval) { if batches[eval.shading] is .None { return false } } }
+    true
+}
+
+/// Dibuja una fila; `false` si el plan no lo admite o algún píxel desborda los eventos: hay que dibujarla de otra forma.
+fn PointJob.tiled_row(j: PointJob, row: u64) -> bool needs { std.Unsafe, mem.Mem, libm.Libm } {
+    let plan = j.plan[0]
+    for i in 0..plan.leaves.len() { if !batched(j.batches, plan.leaves[i].ops) { return false } }
+    if !batched(j.batches, plan.root_before) || !batched(j.batches, plan.root_after) { return false }
+    let s = POINT_SAMPLES.to_u64()
+    let page_dir = plan.device_to_root.apply_vector(geom.Point.new(1.0, 0.0))
+    let root_dir = plan.root_inv.apply_vector(page_dir)
+    let places = j.spread(row)
+    let root: Vec<geom.Point> = Vec.with_capacity(s)
+    for i in 0..s { root.push(plan.root_inv.apply(places.origins[i])) }
+    let shadings = j.s.shadings.len()
+    let r = Tiler {
+        events: Vec.new(), alphas: Vec.new(), points: Vec.with_capacity(shadings), colors: Vec.with_capacity(shadings), spans: Vec.new()
+        frames: std.Vec.filled((plan.template_count + 4) * s, [0.0f32; 4]), geom: exact.Scratch.new(), ranges: Vec.new(), pixel_start: 0, overflow: false
+    }
+    for _i in 0..shadings {
+        r.points.push(Vec.new())
+        r.colors.push(Vec.new())
+    }
+    let t = TileTree.new()
+    let xs: Vec<f64> = Vec.new()
+    let from: u64 = 0
+    while from < j.width {
+        let to = std.num.min(from + BLOCK_COLS, j.width)
+        r.events.truncate(0)
+        r.alphas.truncate(0)
+        r.spans.truncate(0)
+        for i in 0..shadings {
+            r.points[i].truncate(0)
+            r.colors[i].truncate(0)
+        }
+        let start = from
+        while start < to {
+            let end = std.num.min(start + TILE_COLS, to)
+            let (prefix, tile) = rect_prefix(plan, start.to_f64(), row.to_f64(), end.to_f64(), row.to_f64() + 1.0)
+            t.tree.build(plan, prefix, tile, root_dir)
+            if t.tree.root { t.prepare(plan, prefix, root[..]) }
+            for col in start..end {
+                let shift = column_shift(row, col)
+                xs.truncate(0)
+                for k in 0..s { xs.push(col.to_f64() + fractional(places.radicals[k] + shift)) }
+                r.pixel(plan, prefix, t, places.origins[..], root[..], page_dir, xs[..], col.to_f64())
+                if r.overflow { return false }
+            }
+            start = end
+        }
+        for i in 0..shadings {
+            let n = r.points[i].len()
+            if n == 0 { continue }
+            for _k in 0..n { r.colors[i].push(.None) }
+            if j.batches[i] is .Some(b) { j.s.shadings[i].colors_at(b, r.points[i].view_of(), mut r.colors[i].slice_mut(0, n)) }
+        }
+        for i in 0..to - from { j.put(row, from + i, r.replay(r.spans[i], s)) }
+        from = to
+    }
+    true
+}

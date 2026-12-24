@@ -1,0 +1,731 @@
+/// Lectura de páginas desde PDF, JPEG o PPM, decodificando solo la pedida. Portado de `input.rs`.
+namespace pliegoes
+
+/// Píxeles como máximo de una página (400 megapíxeles).
+pub const MAX_PIXELS: u64 = 400_000_000
+
+/// Resolución que se supone cuando el archivo no dice otra.
+priv const DEFAULT_DPI: f64 = 300.0
+
+/// Una imagen que cubre al menos esta parte de la página la hace "un escaneo".
+priv const SCAN_COVERAGE: f64 = 0.9
+
+/// Una imagen con un lado menor que esto no se toma como escaneo de la página.
+priv const SCAN_MIN_SIDE: u32 = 100
+
+/// Formato del archivo de entrada, detectado por su contenido.
+@derive(Copy, Eq) pub enum Format {
+    Pdf
+    Jpeg
+    /// PPM binario (P6).
+    Ppm
+}
+
+/// Una página decodificada.
+pub struct Page {
+    pub image: surface.Image
+    /// Tamaño físico en puntos PDF (1/72 de pulgada), para conservarlo al escribir la página de salida.
+    pub width_pt: f64
+    pub height_pt: f64
+}
+
+/// Lo que dura tanto como el proceso y usa la lectura: los hilos, la arena de los documentos y las fuentes.
+@derive(Copy) pub struct Reader {
+    pub tools: fastr.Tools
+    pub keep: mem.Arena
+    pub fonts: builder.Fonts
+}
+
+/// El documento abierto y su árbol de páginas.
+@derive(Copy) struct Pdf {
+    d: document.Document
+    tree: pages.PageTree
+}
+
+/// Archivo de entrada con sus páginas por decodificar.
+///
+/// Abrir solo lee la estructura; cada `Input.page` decodifica una página y no guarda nada, de modo que un libro entero
+/// no ocupa memoria a la vez.
+pub struct Input {
+    priv format: Format
+    /// El documento, si es un PDF.
+    priv pdf: Option<mem.Held<Pdf>>
+    priv count: u64
+    /// El archivo entero, si es una imagen.
+    priv bytes: Vec<u8>
+    priv side: Option<u32>
+}
+
+/// Lo que escribe en `needs` quien abre y lee páginas.
+pub bundle Read = { fastr.Render, builder.Io, pages.Open, source.Sys, ppm.Sys }
+
+priv fn system_failure(code: i32) -> Error needs { source.Sys } {
+    let text = source.os_error_text(code)
+    .Failed("error de entrada/salida: $text")
+}
+
+/// `File::open`: el descriptor, abierto para leer.
+priv fn open_file(path: [u8]) -> i32 needs { source.Sys } fails { Error } {
+    for b in path { if b == 0 { fail .Failed("error de entrada/salida: file name contained an unexpected NUL byte") } }
+    let name: Vec<u8> = Vec.with_capacity(path.len() + 1)
+    name.push_bytes(path)
+    name.push(0)
+    // `O_RDONLY | O_CLOEXEC`.
+    let flags: i32 = if std.os.target() is .Linux { 0x80000 } else { 0x1000000 }
+    let fd: i32 = -1
+    try { fd = source.Sys.open(name.view_of(), flags)? } catch { std.os.Errno { code } => { fail system_failure(code) } }
+    fd
+}
+
+priv fn close_file(fd: i32) needs { source.Sys } { let _ = source.Sys.close(fd) }
+
+/// Lee de `fd` hasta el final o hasta tener `limit` bytes.
+priv fn read_up_to(fd: i32, limit: u64) -> Vec<u8> needs { source.Sys, ppm.Sys } fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let block: Vec<u8> = std.Vec.filled(1048576, 0u8)
+    let done = false
+    while !done && out.len() < limit {
+        let want = std.num.min(limit - out.len(), block.len())
+        try {
+            let n = ppm.Sys.read(fd, mut block.slice_mut(0, want))?
+            if n <= 0 { done = true } else { out.push_bytes(block.view_of()[0..n.to_u64()]) }
+        } catch { std.os.Errno { code } => { if code != EINTR { fail system_failure(code) } } }
+    }
+    out
+}
+
+/// Los primeros `limit` bytes del archivo, o el archivo entero.
+priv fn read_file(path: [u8], limit: u64) -> Vec<u8> needs { source.Sys, ppm.Sys } fails { Error } {
+    let fd = open_file(path)?
+    defer close_file(fd)
+    read_up_to(fd, limit)?
+}
+
+priv fn open_pdf(r: Reader, path: [u8]) -> mem.Held<Pdf> from {} needs { Read } fails { error.Error } {
+    let held: [document.Document] = r.keep.one(document.Document.open_on(r.keep, r.tools.fl, path)?)
+    open_tree(r, held[0])?
+}
+
+priv fn pdf_of_bytes(r: Reader, move bytes: Vec<u8>) -> mem.Held<Pdf> from {} needs { Read } fails { error.Error } {
+    let held: [document.Document] = r.keep.one(document.Document.from_bytes(r.keep, move bytes)?)
+    open_tree(r, held[0])?
+}
+
+priv fn open_tree(r: Reader, d: document.Document) -> mem.Held<Pdf> from {} needs { Read } fails { error.Error } {
+    let tree: [pages.PageTree] = r.keep.one(pages.PageTree.open(d, r.keep, r.tools.pool)?)
+    r.keep.hold(r.keep.one(Pdf { d, tree: tree[0] }))
+}
+
+priv fn of_pdf(pdf: mem.Held<Pdf>) -> Input from {} needs { mem.Mem } fails { Error } {
+    let count = pdf.get()[0].tree.len().to_u64()
+    if count == 0 { fail .Failed("el PDF no tiene páginas") }
+    Input { format: .Pdf, pdf: .Some(pdf), count, bytes: Vec.new(), side: .None }
+}
+
+priv fn raster(format: Format, move bytes: Vec<u8>) -> Input from {} fails { Error } {
+    // Se decodifica la cabecera ya para que un archivo roto falle al abrir.
+    if format is .Jpeg {
+        let _ = jpeg_header(bytes.view_of())?
+    } else {
+        let _ = ppm_header(bytes.view_of())?
+    }
+    Input { format, pdf: .None, count: 1, bytes, side: .None }
+}
+
+/// Abre un archivo y detecta el formato por su contenido, no por la extensión.
+pub fn Input.open(r: Reader, path: [u8]) -> Input from {} needs { Read } fails { Error } {
+    let head = read_file(path, 1024)?
+    let format = sniff(head.view_of())?
+    if format is .Pdf {
+        let opened = try open_pdf(r, path)
+        match opened {
+            .Ok(pdf) => return of_pdf(pdf)?
+            .Err(e) => fail failed(e)
+        }
+    }
+    let bytes = read_file(path, std.u64.MAX)?
+    raster(format, move bytes)?
+}
+
+/// Abre un archivo ya leído en memoria.
+pub fn Input.from_bytes(r: Reader, move bytes: Vec<u8>) -> Input from {} needs { Read } fails { Error } {
+    let format = sniff(bytes.view_of())?
+    if format is .Pdf {
+        let opened = try pdf_of_bytes(r, move bytes)
+        match opened {
+            .Ok(pdf) => return of_pdf(pdf)?
+            .Err(e) => fail failed(e)
+        }
+    }
+    raster(format, move bytes)?
+}
+
+/// Fija el lado mayor, en píxeles, con que se dibujan las páginas de un PDF. Sin él (lo normal) se elige solo: el de la
+/// imagen de un escaneo o 300 ppp. No afecta a JPEG ni PPM, que van a su tamaño.
+pub fn Input.set_side(mut input: Input, side: Option<u32>) {
+    input.side = .None
+    if side is .Some(s) {
+        if s > 0 { input.side = .Some(s) }
+    }
+}
+
+pub fn Input.format(input: Input) -> Format { input.format }
+
+/// Número de páginas: las del PDF o 1 para una imagen.
+pub fn Input.len(input: Input) -> u64 { input.count }
+
+pub fn Input.is_empty(input: Input) -> bool { input.len() == 0 }
+
+/// Decodifica la página `index` (desde 0).
+pub fn Input.page(input: Input, r: Reader, index: u64) -> Page needs { Read } fails { Error } {
+    let count = input.len()
+    if index >= count {
+        let number = index + 1
+        fail .Failed("página $number fuera de rango (hay $count)")
+    }
+    if input.pdf is .Some(pdf) { return pdf_page(r, pdf.get()[0], index.to_u32() + 1, input.side)? }
+    let data: [u8] = input.bytes.view_of()
+    if input.format is .Jpeg {
+        let decoded = decode_jpeg(data)?
+        let Decoded { image, dpi } = move decoded
+        return page_at(move image, dpi)
+    }
+    let image = decode_ppm(data)?
+    page_at(move image, DEFAULT_DPI)
+}
+
+/// La página de una imagen suelta, a `dpi` puntos por pulgada.
+priv fn page_at(move image: surface.Image, dpi: f64) -> Page {
+    let width_pt = image.width.to_f64() * 72.0 / dpi
+    let height_pt = image.height.to_f64() * 72.0 / dpi
+    Page { image, width_pt, height_pt }
+}
+
+@derive(Copy) pub struct Size { pub width: f64, pub height: f64 }
+
+/// Tamaño en puntos de la página `index` sin decodificarla.
+pub fn Input.size_pt(input: Input, r: Reader, index: u64) -> Size needs { Read } fails { Error } {
+    if index >= input.len() {
+        let number = index + 1
+        fail .Failed("página $number fuera de rango")
+    }
+    if input.pdf is .Some(pdf) {
+        try { return pdf_size(pdf.get()[0], index.to_u32() + 1)? } catch { e => fail failed(e) }
+    }
+    let data: [u8] = input.bytes.view_of()
+    if input.format is .Jpeg {
+        let h = jpeg_header(data)?
+        let turned = h.meta.orientation >= 5
+        let w = if turned { h.height } else { h.width }
+        let high = if turned { h.width } else { h.height }
+        let dpi = h.meta.dpi()
+        return Size { width: w.to_f64() * 72.0 / dpi, height: high.to_f64() * 72.0 / dpi }
+    }
+    let h = ppm_header(data)?
+    Size { width: h.width.to_f64() * 72.0 / DEFAULT_DPI, height: h.height.to_f64() * 72.0 / DEFAULT_DPI }
+}
+
+priv fn pdf_size(pdf: Pdf, number: u32) -> Size needs { document.Io } fails { error.Error } {
+    let a = mem.Arena.open()
+    defer a.close()
+    let page = pdf.tree.page(pdf.d, a, number)?
+    let (w, h) = view.page_size_pt(page)
+    Size { width: w, height: h }
+}
+
+priv fn starts(head: [u8], prefix: [u8]) -> bool { head.len() >= prefix.len() && head[0..prefix.len()] == prefix }
+
+fn sniff(head: [u8]) -> Format fails { Error } {
+    if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF { return .Jpeg }
+    let p6: [u8] = "P6"
+    if starts(head, p6) { return .Ppm }
+    let mark: [u8] = "%PDF-"
+    let limit = if head.len() >= 5 { std.num.min(head.len() - 4, 1024) } else { 0 }
+    for i in 0..limit {
+        if head[i..i + 5] == mark { return .Pdf }
+    }
+    fail .Failed("formato no reconocido: se admiten PDF, JPEG y PPM (P6)")
+}
+
+priv fn check_pixels(width: u64, height: u64) fails { Error } {
+    if width == 0 || height == 0 { fail .Failed("la imagen está vacía") }
+    if width.saturating_mul(height) > MAX_PIXELS {
+        let limit = MAX_PIXELS / 1_000_000
+        fail .Failed("imagen de ${width}x${height} píxeles: pasa de $limit megapíxeles")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PDF
+
+priv fn render_failed(e: error.Error) -> Error { failed(e) }
+
+/// La página `number` de un PDF, dibujada o tal cual. La arena y las imágenes de la página se cierran al volver.
+priv fn pdf_page(r: Reader, pdf: Pdf, number: u32, side: Option<u32>) -> Page needs { Read } fails { Error } {
+    let a = mem.Arena.open()
+    defer a.close()
+    let store = image.Store.open()
+    defer store.close()
+    let found: Vec<pages.PageInfo> = []
+    try { found.push(pdf.tree.page(pdf.d, a, number)?) } catch { e => fail failed(e) }
+    let info = found[0]
+    let (width_pt, height_pt) = view.page_size_pt(info)
+    let c = builder.Context { d: pdf.d, a, store, pool: r.tools.pool, fonts: r.fonts }
+    let image = render_page(r, c, info, side)?
+    Page { image, width_pt, height_pt }
+}
+
+priv fn scene_of(c: builder.Context, info: pages.PageInfo, mut into: Vec<mem.Held<scene.Scene>>) needs { builder.Io } fails { Error } {
+    try { into.push(builder.build_scene(c, info)?) } catch { e => fail failed(e) }
+}
+
+/// Dibuja la página al tamaño de su escaneo, al lado pedido o a 300 ppp.
+priv fn render_page(r: Reader, c: builder.Context, info: pages.PageInfo, side: Option<u32>) -> surface.Image needs { Read } fails { Error } {
+    let scenes: Vec<mem.Held<scene.Scene>> = []
+    scene_of(c, info, mut scenes)?
+    // La resolución la decide el contenido: un sello no convierte un escaneo en una página con dos imágenes.
+    if info.annots is .Some(_) { scene_of(c, pages.PageInfo { annots: .None, ..info }, mut scenes)? }
+    let content = scenes[scenes.len() - 1].get()[0]
+    let scene = scenes[0].get()[0]
+    // Con anotaciones puestas, los píxeles del escaneo ya no son la página.
+    let annotated = content.nodes.len() != scene.nodes.len()
+    let walk = Walk.new(content)
+    let chosen: f64 = 0.0
+    if side is .Some(s) {
+        chosen = s.to_f64()
+    } else {
+        if walk is .Some(w) {
+            if !annotated {
+                if native_pixels(w, content, info) is .Some(image) { return image }
+            }
+        }
+        let scan: Option<f64> = .None
+        if walk is .Some(w) { scan = scan_side(w, content, info) }
+        match scan {
+            .Some(s) => chosen = s
+            .None => {
+                let (pw, ph) = view.page_size_pt(info)
+                chosen = geom.max(pw, ph) * DEFAULT_DPI / 72.0
+            }
+        }
+    }
+    // Un lado absurdo (página de millones de puntos) se rechaza antes de calcular las dimensiones, que podrían
+    // desbordar.
+    if !chosen.is_finite() || chosen > 1000000.0 { fail .Failed("el tamaño de la página no es razonable") }
+    let pixels_side = std.num.max(chosen.round().to_u32(), 1u32)
+    let v = surface.View.new(info, pixels_side)
+    check_pixels(v.width.to_u64(), v.height.to_u64())?
+    draw(r, scene, v)?
+}
+
+priv fn draw(r: Reader, s: scene.Scene, v: surface.View) -> surface.Image needs { Read } fails { Error } {
+    try { return fastr.render(r.tools, s, v)? } catch { e => fail render_failed(e) }
+    surface.Image { width: 0, height: 0, rgb: Vec.new() }
+}
+
+/// Una imagen dibujada: su índice, la matriz a la página y su estado gráfico.
+@derive(Copy) struct Seen {
+    image: u64
+    m: geom.Matrix
+    state: u64
+}
+
+/// Lo que dibuja una escena: sus imágenes y cuántas operaciones de otra clase hay.
+@derive(Copy) struct Walk {
+    /// Las dos primeras bastan: solo importa si hay exactamente una.
+    first: Seen
+    images: u64
+    others: u64
+}
+
+@derive(Copy) struct Frame {
+    node: u64
+    to_page: geom.Matrix
+    depth: u64
+}
+
+/// Recorre la escena; `.None` si es desmesurada.
+priv fn Walk.new(s: scene.Scene) -> Option<Walk> {
+    let none = Seen { image: 0, m: geom.Matrix.identity(), state: 0 }
+    let walk = Walk { first: none, images: 0, others: 0 }
+    let stack: Vec<Frame> = []
+    stack.push(Frame { node: s.root.index(), to_page: geom.Matrix.identity(), depth: 0 })
+    let visited: u64 = 0
+    while stack.len() > 0 {
+        let .Some(f) = stack.try_pop() else { break }
+        visited += 1
+        // La escena no tiene ciclos, pero el límite protege de una profundidad o una anchura desmesuradas.
+        if visited > 100000 || f.depth > 64 { return .None }
+        if f.node >= s.nodes.len() { return .None }
+        let ops = s.nodes[f.node].ops
+        for i in 0..ops.len() {
+            match ops[i] {
+                .Image { image, to_node, state } => {
+                    if to_node.index() >= s.matrices.len() { return .None }
+                    let m = s.matrices[to_node.index()].then(f.to_page)
+                    if walk.images == 0 { walk.first = Seen { image: image.index(), m, state: state.index() } }
+                    walk.images += 1
+                }
+                .Child { node, to_node, .. } => {
+                    if to_node.index() >= s.matrices.len() { return .None }
+                    let m = s.matrices[to_node.index()].then(f.to_page)
+                    stack.push(Frame { node: node.index(), to_page: m, depth: f.depth + 1 })
+                }
+                _ => walk.others += 1
+            }
+        }
+    }
+    .Some(walk)
+}
+
+/// Lado mayor, en píxeles, que da a la página la resolución nativa de su única imagen, si la página es en esencia esa
+/// imagen.
+///
+/// Es un escaneo si dibuja exactamente una imagen y esta cubre casi toda la página. Otros objetos (fondo blanco, texto
+/// invisible del OCR) se ignoran.
+priv fn scan_side(walk: Walk, s: scene.Scene, info: pages.PageInfo) -> Option<f64> needs { libm.Libm } {
+    if walk.images != 1 { return .None }
+    let image = walk.first.image
+    let m = walk.first.m
+    if image >= s.images.len() { return .None }
+    let source = s.images[image]
+    if std.num.min(source.width, source.height) < SCAN_MIN_SIDE { return .None }
+    let media = info.media_box
+    let corners: [geom.Point; 4] = [
+        m.apply(geom.Point.new(0.0, 0.0)),
+        m.apply(geom.Point.new(1.0, 0.0)),
+        m.apply(geom.Point.new(1.0, 1.0)),
+        m.apply(geom.Point.new(0.0, 1.0)),
+    ]
+    let x0 = std.f64.MAX
+    let y0 = std.f64.MAX
+    let x1 = -std.f64.MAX
+    let y1 = -std.f64.MAX
+    for k in 0..4u64 {
+        let p = corners[k]
+        x0 = geom.min(x0, p.x)
+        y0 = geom.min(y0, p.y)
+        x1 = geom.max(x1, p.x)
+        y1 = geom.max(y1, p.y)
+    }
+    let overlap_w = geom.max(geom.min(x1, media.x1()) - geom.max(x0, media.x0()), 0.0)
+    let overlap_h = geom.max(geom.min(y1, media.y1()) - geom.max(y0, media.y0()), 0.0)
+    let area = media.width() * media.height()
+    if area.is_nan() || area <= 0.0 || overlap_w * overlap_h < SCAN_COVERAGE * area { return .None }
+    // Longitud en puntos de cada eje de la imagen, para sus píxeles.
+    let along_x = libm.Libm.hypot(m.a, m.b) * info.user_unit
+    let along_y = libm.Libm.hypot(m.c, m.d) * info.user_unit
+    if along_x.is_nan() || along_y.is_nan() || along_x <= 0.0 || along_y <= 0.0 { return .None }
+    let pixels_per_pt = geom.max(source.width.to_f64() / along_x, source.height.to_f64() / along_y)
+    let (w, h) = view.page_size_pt(info)
+    let side = (geom.max(w, h) * pixels_per_pt).round()
+    if side.is_finite() { .Some(side) } else { .None }
+}
+
+/// Derecha y a menos de medio píxel de los dos bordes.
+priv fn fits(origin: f64, len: f64, lo: f64, hi: f64, px: u32) -> bool {
+    let tolerance = 0.5 * len.abs() / px.to_f64()
+    len > 0.0 && (origin - lo).abs() <= tolerance && (origin + len - hi).abs() <= tolerance
+}
+
+/// Los píxeles de la imagen tal cual, sin redibujar, cuando la página es solo esa imagen puesta derecha y ajustada a la
+/// `MediaBox`: dibujarla la remuestrearía sin necesidad y costaría varias veces más.
+priv fn native_pixels(walk: Walk, s: scene.Scene, info: pages.PageInfo) -> Option<surface.Image> {
+    if walk.images != 1 { return .None }
+    let image = walk.first.image
+    let m = walk.first.m
+    if image >= s.images.len() { return .None }
+    let source = s.images[image]
+    if !(source.data is .Rgb(_)) { return .None }
+    let state = walk.first.state
+    if state >= s.states.len() { return .None }
+    let plain = s.states[state]
+    if walk.others > 0 || !(info.rotate is .Deg0) || plain.clip is .Some(_) || plain.soft_mask is .Some(_)
+        || !(plain.blend is .Normal) || plain.fill_alpha < 1.0f32 || std.num.min(source.width, source.height) < SCAN_MIN_SIDE {
+        return .None
+    }
+    // Derecha (sin giro ni espejo) y a menos de medio píxel de los bordes.
+    let media = info.media_box
+    let upright = m.b.abs() < 1e-9 && m.c.abs() < 1e-9
+    if !(upright && fits(m.e, m.a, media.x0(), media.x1(), source.width) && fits(m.f, m.d, media.y0(), media.y1(), source.height)) {
+        return .None
+    }
+    if source.data is .Rgb(pixels) {
+        if pixels.len() != source.width.to_u64() * source.height.to_u64() * 3 { return .None }
+        let rgb: Vec<u8> = Vec.with_capacity(pixels.len())
+        rgb.push_bytes(pixels)
+        return .Some(surface.Image { width: source.width, height: source.height, rgb })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// JPEG
+
+/// Lo que importa de los segmentos APPn de un JPEG.
+@derive(Copy) struct JpegMeta {
+    /// Puntos por pulgada del JFIF, si da unidades en pulgadas.
+    jfif_dpi: Option<f64>
+    /// Orientación EXIF de 1 a 8 (0 si no hay).
+    orientation: u8
+    /// Hay marcador de Adobe: los valores de CMYK van invertidos.
+    adobe: bool
+}
+
+/// Densidad a usar: la del archivo si es verosímil. Las cámaras ponen 72 o 96 sin significado y darían páginas de
+/// metros.
+priv fn JpegMeta.dpi(m: JpegMeta) -> f64 {
+    if m.jfif_dpi is .Some(d) {
+        if d >= 100.0 && d <= 2400.0 { return d }
+    }
+    DEFAULT_DPI
+}
+
+@derive(Copy) struct JpegHeader {
+    width: u32
+    height: u32
+    meta: JpegMeta
+}
+
+priv fn prefixed(body: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    starts(body, p)
+}
+
+/// Dimensiones y metadatos leídos de la cabecera, sin decodificar.
+priv fn jpeg_header(data: [u8]) -> JpegHeader fails { Error } {
+    let info = probe(data)?
+    check_pixels(info.width.to_u64(), info.height.to_u64())?
+    let meta = JpegMeta { jfif_dpi: .None, orientation: 0, adobe: false }
+    let pos: u64 = 2
+    while pos + 4 <= data.len() && data[pos] == 0xFF {
+        let marker = data[pos + 1]
+        if marker == 0xFF {
+            pos += 1
+            continue
+        }
+        if marker == 0xDA || marker == 0xD9 { break }
+        let length = (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+        let from = pos + 4
+        let to = pos + 2 + length
+        if from > to || to > data.len() { break }
+        let body: [u8] = data[from..to]
+        if marker == 0xE0 && prefixed(body, "JFIF\0") && body.len() >= 12 {
+            let x = ((body[8].to_u64() << 8) | body[9].to_u64()).to_f64()
+            if body[7] == 1 && x > 0.0 { meta.jfif_dpi = .Some(x) }
+        } else if marker == 0xE1 && prefixed(body, "Exif\0\0") {
+            meta.orientation = exif_orientation(body[6..body.len()]) ?? 0
+        } else if marker == 0xEE && prefixed(body, "Adobe") {
+            meta.adobe = true
+        }
+        pos += 2 + length
+    }
+    JpegHeader { width: info.width, height: info.height, meta }
+}
+
+priv fn tiff_u16(tiff: [u8], little: bool, at: u64) -> Option<u64> {
+    if at + 2 > tiff.len() { return .None }
+    let a = tiff[at].to_u64()
+    let b = tiff[at + 1].to_u64()
+    .Some(if little { a | (b << 8) } else { (a << 8) | b })
+}
+
+priv fn tiff_u32(tiff: [u8], little: bool, at: u64) -> Option<u64> {
+    let first = tiff_u16(tiff, little, at)?
+    let second = tiff_u16(tiff, little, at + 2)?
+    .Some(if little { first | (second << 16) } else { (first << 16) | second })
+}
+
+/// Etiqueta de orientación (0x0112) del primer IFD de un bloque TIFF.
+fn exif_orientation(tiff: [u8]) -> Option<u8> {
+    if tiff.len() < 2 { return .None }
+    let little = if tiff[0] == 'I' && tiff[1] == 'I' {
+        true
+    } else if tiff[0] == 'M' && tiff[1] == 'M' {
+        false
+    } else {
+        return .None
+    }
+    let ifd = tiff_u32(tiff, little, 4)?
+    let entries = tiff_u16(tiff, little, ifd)?
+    for i in 0..entries {
+        let entry = ifd + 2 + i * 12
+        if tiff_u16(tiff, little, entry)? == 0x0112 {
+            let value = tiff_u16(tiff, little, entry + 8)?
+            return if value >= 1 && value <= 8 { .Some(value.to_u8()) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Una fila decodificada, a RGB sobre la imagen.
+@overflow(wrap)
+priv fn put_row(mut rgb: [u8], y: u64, w: u64, row: [u8], components: u64, adobe: bool) {
+    let from = y * w * 3
+    let to = (y + 1) * w * 3
+    if to > rgb.len() { return }
+    fill_row(mut rgb[from..to], w, row, components, adobe)
+}
+
+@overflow(wrap)
+priv fn fill_row(mut out: [u8], w: u64, row: [u8], components: u64, adobe: bool) {
+    if components == 1 {
+        let n = std.num.min(w, row.len())
+        for x in 0..n {
+            let v = row[x]
+            out[x * 3] = v
+            out[x * 3 + 1] = v
+            out[x * 3 + 2] = v
+        }
+    } else if components == 3 {
+        let _ = std.slice.copy_bytes(mut out, row)
+    } else {
+        let n = std.num.min(w, row.len() / 4)
+        // Los CMYK de Adobe guardan 255 como "sin tinta".
+        let flip: u8 = if adobe { 0 } else { 255 }
+        for x in 0..n {
+            let p: [u8] = row[x * 4..x * 4 + 4]
+            let k = (p[3] ^ flip).to_u32()
+            for c in 0..3u64 { out[x * 3 + c] = (((p[c] ^ flip).to_u32() * k + 127) / 255).to_u8() }
+        }
+    }
+}
+
+priv struct Decoded {
+    image: surface.Image
+    dpi: f64
+}
+
+priv fn decode_into(data: [u8], width: u32, height: u32, adobe: bool) -> surface.Image fails { error.Error } {
+    let decoder = jpeg.Decoder.new(data)?
+    let w = decoder.width()
+    let h = decoder.height()
+    if w != width.to_u64() || h != height.to_u64() { fail .Invalid("") }
+    let components = decoder.components()
+    let total = w * h * 3
+    let rgb: Vec<u8> = std.Vec.filled(total, 0u8)
+    decoder.decode(.None, { y, row => put_row(mut rgb.slice_mut(0, total), y, w, row, components, adobe) })?
+    surface.Image { width, height, rgb }
+}
+
+priv fn jpeg_size_matches(data: [u8], width: u32, height: u32) -> bool fails { error.Error } {
+    let decoder = jpeg.Decoder.new(data)?
+    decoder.width() == width.to_u64() && decoder.height() == height.to_u64()
+}
+
+priv fn decode_jpeg(data: [u8]) -> Decoded fails { Error } {
+    let h = jpeg_header(data)?
+    let matches = false
+    try { matches = jpeg_size_matches(data, h.width, h.height)? } catch { e => fail failed(e) }
+    if !matches { fail .Failed("JPEG corrupto: las dimensiones no coinciden") }
+    let decoded: Vec<surface.Image> = []
+    try { decoded.push(decode_into(data, h.width, h.height, h.meta.adobe)?) } catch { e => fail failed(e) }
+    let .Some(image) = decoded.try_pop() else { fail .Failed("JPEG corrupto: las dimensiones no coinciden") }
+    Decoded { image: orient(move image, h.meta.orientation), dpi: h.meta.dpi() }
+}
+
+/// Gira o voltea la imagen según la orientación EXIF (1 a 8).
+@overflow(wrap)
+priv fn orient(move image: surface.Image, orientation: u8) -> surface.Image {
+    if orientation < 2 || orientation > 8 { return image }
+    let w = image.width.to_u64()
+    let h = image.height.to_u64()
+    let dw = if orientation >= 5 { h } else { w }
+    let dh = if orientation >= 5 { w } else { h }
+    let total = dw * dh * 3
+    let out: Vec<u8> = std.Vec.filled(total, 0u8)
+    let to: [u8] = out.items.slice_mut(0, total)
+    let from: [u8] = image.rgb.view_of()
+    for y in 0..dh {
+        for x in 0..dw {
+            let sx: u64 = if orientation == 2 || orientation == 3 {
+                w - 1 - x
+            } else if orientation == 4 {
+                x
+            } else if orientation == 5 || orientation == 6 {
+                y
+            } else {
+                w - 1 - y
+            }
+            let sy: u64 = if orientation == 2 {
+                y
+            } else if orientation == 3 || orientation == 4 {
+                h - 1 - y
+            } else if orientation == 5 || orientation == 8 {
+                x
+            } else {
+                h - 1 - x
+            }
+            let at = (sy * w + sx) * 3
+            let d = (y * dw + x) * 3
+            to[d] = from[at]
+            to[d + 1] = from[at + 1]
+            to[d + 2] = from[at + 2]
+        }
+    }
+    surface.Image { width: dw.to_u32(), height: dh.to_u32(), rgb: out }
+}
+
+// ---------------------------------------------------------------------------
+// PPM
+
+@derive(Copy) struct PpmHeader {
+    width: u32
+    height: u32
+    start: u64
+}
+
+priv fn bad(what: str) -> Error {
+    let text: str = "PPM no válido: "
+    text.push(what)
+    .Failed(text)
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == 12 || c == '\r' }
+
+/// Ancho, alto y desplazamiento de los píxeles de un P6 de 8 bits.
+priv fn ppm_header(data: [u8]) -> PpmHeader fails { Error } {
+    let p6: [u8] = "P6"
+    if !starts(data, p6) { fail bad("falta P6") }
+    let pos: u64 = 2
+    let fields: [u64; 3] = [0; 3]
+    for k in 0..3u64 {
+        // Comentarios con `#` hasta el fin de línea y espacios entre campos.
+        while pos < data.len() {
+            if data[pos] == '#' {
+                while pos < data.len() && data[pos] != '\n' { pos += 1 }
+            } else if is_space(data[pos]) {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        let start = pos
+        let value: u64 = 0
+        while pos < data.len() && data[pos] >= '0' && data[pos] <= '9' {
+            value = value * 10 + (data[pos] - '0').to_u64()
+            if value > std.u32.MAX.to_u64() { fail bad("número desmesurado") }
+            pos += 1
+        }
+        if pos == start { fail bad("cabecera incompleta") }
+        fields[k] = value
+    }
+    // Un único espacio separa la cabecera de los píxeles.
+    if pos >= data.len() || !is_space(data[pos]) { fail bad("cabecera incompleta") }
+    pos += 1
+    let width = fields[0]
+    let height = fields[1]
+    if fields[2] != 255 { fail .Failed("PPM no admitido: solo se admiten 8 bits por canal") }
+    check_pixels(width, height)?
+    let needed = width * height * 3
+    if data.len() - pos < needed { fail bad("datos truncados") }
+    PpmHeader { width: width.to_u32(), height: height.to_u32(), start: pos }
+}
+
+priv fn decode_ppm(data: [u8]) -> surface.Image fails { Error } {
+    let h = ppm_header(data)?
+    let len = h.width.to_u64() * h.height.to_u64() * 3
+    let rgb: Vec<u8> = Vec.with_capacity(len)
+    rgb.push_bytes(data[h.start..h.start + len])
+    surface.Image { width: h.width, height: h.height, rgb }
+}

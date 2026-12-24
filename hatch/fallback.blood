@@ -1,0 +1,442 @@
+/// Dibujo de una trama reconocida por franjas y cobertura exacta en 1D (`hatch/fast_fallback.rs`): el que se usa cuando
+/// las franjas de una familia no comparten la fase de su guion.
+///
+/// Cada franja de una familia es una banda paralela; la cobertura de un píxel (o de una banda horizontal suya) por una de
+/// sus fronteras es una función cuadrática a trozos de la distancia con signo. El barrido por filas recorre las fronteras
+/// en orden y compone el color una vez por tramo.
+///
+/// Solo recibe tramas con `Hatch.fast`: tres familias y una sola horizontal. Rust admite además otras cuentas de
+/// familias, a las que ningún camino llega.
+namespace hatch
+
+priv const WHOLE: f64 = 1e-12
+
+/// Frontera de una familia en x creciente, con la tinta y el desfase de la franja a cada lado.
+@derive(Copy) pub struct Step {
+    pub x_base: f64
+    pub left: u32
+    pub right: u32
+    pub ink_left: f32
+    pub ink_right: f32
+    pub shift_left: f32
+    pub shift_right: f32
+}
+
+/// Una familia para los hilos. La horizontal no tiene fronteras.
+@derive(Copy) pub struct Side { pub nx: f64, pub ny: f64, pub inv_nx: f64, pub strips: [Strip], pub steps: [Step] }
+
+/// Datos del dibujo, en la arena.
+@derive(Copy) pub struct Fallback {
+    pub width: u64
+    pub sides: [Side]
+    pub horizontal: u64
+    pub slanted: [u64; 2]
+    pub bounds: [Bounds]
+    pub colors: [[f32; 3]; 3]
+    pub relation: Option<Relation>
+}
+
+/// Una frontera que cruza la fila. `slot` es la posición de su familia en `slanted`.
+@derive(Copy) priv struct Event { x: f64, slot: u64, lo_after: i64, hi_before: i64, step: Step }
+
+/// Memoria de un hilo.
+pub struct Tracer {
+    events: Vec<Event>
+    counts: Vec<u8>
+    first: Vec<u32>
+    second: Vec<u32>
+    w1: Vec<f32>
+    w2: Vec<f32>
+    touched: Vec<u32>
+    states: Vec<[f32; 3]>
+    row: Vec<[f32; 3]>
+    layer: Vec<[f32; 3]>
+}
+
+pub fn Fallback.new(a: mem.Arena, h: Hatch) -> Fallback from {} needs { mem.Mem } {
+    let horizontal: u64 = 0
+    let found = false
+    let colors: [[f32; 3]; 3] = [[1.0f32; 3]; 3]
+    let sides: Vec<Side> = Vec.with_capacity(MAX_FAMILIES)
+    for f in 0..h.families.len() {
+        let normal = h.families[f].normal
+        if normal.x.abs() < 1e-12 && !found {
+            horizontal = f
+            found = true
+        }
+        colors[f] = color32(h.families[f].strips[0].color)
+        let strips = h.families[f].strips.view_of()
+        let steps: Vec<Step> = Vec.new()
+        let list = crossings(h.families[f])
+        for i in 0..list.len() {
+            let c = list[i]
+            let (ink_left, shift_left) = strip_values(strips, c.left)
+            let (ink_right, shift_right) = strip_values(strips, c.right)
+            steps.push(Step { x_base: c.x_base, left: c.left, right: c.right, ink_left, ink_right, shift_left, shift_right })
+        }
+        sides.push(Side { nx: normal.x, ny: normal.y, inv_nx: h.families[f].inv_nx, strips: a.keep(h.families[f].strips.clone()), steps: a.keep(move steps) })
+    }
+    let bounds: Vec<Bounds> = Vec.new()
+    for i in 0..h.families[horizontal].strips.len() {
+        let s = h.families[horizontal].strips[i]
+        bounds.push(Bounds { lo: s.lo, hi: s.hi })
+    }
+    let slanted: [u64; 2] = if horizontal == 0 { [1, 2] } else if horizontal == 1 { [0, 2] } else { [0, 1] }
+    Fallback {
+        width: h.width.to_u64(), sides: a.keep(move sides), horizontal, slanted, bounds: a.keep(move bounds), colors, relation: h.relation
+    }
+}
+
+priv fn strip_values(strips: [Strip], strip: u32) -> (f32, f32) {
+    if strip == NO_STRIP { return (0.0f32, 0.0f32) }
+    let s = strips[strip.to_u64()]
+    (s.ink.to_f32(), s.relation_shift.to_f32())
+}
+
+pub fn Tracer.new(width: u64) -> Tracer {
+    Tracer {
+        events: Vec.with_capacity(1024), counts: std.Vec.filled(width, 0u8), first: std.Vec.filled(width, 0u32)
+        second: std.Vec.filled(width, 0u32), w1: std.Vec.filled(width, 0.0f32), w2: std.Vec.filled(width, 0.0f32)
+        touched: Vec.with_capacity(width), states: Vec.with_capacity(1024), row: std.Vec.filled(width, [0.0f32; 3])
+        layer: std.Vec.filled(width, [0.0f32; 3])
+    }
+}
+
+/// Dibuja la fila `row` en `out` desde el byte `base`.
+pub fn Tracer.render_row(mut t: Tracer, d: Fallback, row: u64, mut out: [u8], base: u64) {
+    let y0 = row.to_f64()
+    let bands: [Band; 5] = [Band { y_mid: y0 + 0.5, h: 1.0, horizontal: NO_STRIP }; 5]
+    let count = collect_bands(d.sides[d.horizontal].ny, d.bounds, y0, true, mut bands)
+    let whole = count == 1 && !((bands[0].h - 1.0).abs() > WHOLE)
+    std.slice.fill(mut t.row, [0.0f32; 3])
+    for i in 0..count {
+        let band = bands[i]
+        t.collect_events(d, band)
+        t.prepare_states(d, band)
+        if whole || i == 0 {
+            paint(d, band, if whole { 1.0f32 } else { band.h.to_f32() }, t.events.view_of(), t.states.view_of(), t.touched.view_of(), t.counts.view_of(), t.first.view_of(), t.second.view_of(), t.w1.view_of(), t.w2.view_of(), mut t.row)
+        } else {
+            paint(d, band, band.h.to_f32(), t.events.view_of(), t.states.view_of(), t.touched.view_of(), t.counts.view_of(), t.first.view_of(), t.second.view_of(), t.w1.view_of(), t.w2.view_of(), mut t.layer)
+            for x in 0..d.width {
+                for c in 0..3u64 { t.row[x][c] = t.row[x][c] + t.layer[x][c] }
+            }
+        }
+    }
+    for x in 0..d.width {
+        let color = t.row[x]
+        for c in 0..3u64 { out[base + x * 3 + c] = quantize(color[c]) }
+    }
+}
+
+/// Cómo cae una familia inclinada en la banda: desplazamiento de sus fronteras y anchura de su huella.
+@derive(Copy) priv struct Slope { offset: f64, dx: f64, inv_dx: f64, radius: f64 }
+
+priv fn slope_of(s: Side, band: Band) -> Slope {
+    let dx = s.ny.abs() * band.h / s.nx.abs()
+    Slope { offset: -s.ny * s.inv_nx * band.y_mid, dx, inv_dx: if dx > 0.0 { 1.0 / dx } else { 0.0 }, radius: 0.5 * (1.0 + dx) }
+}
+
+/// Las fronteras de las dos familias inclinadas que se ven en la fila, en orden, y los píxeles que toca cada una.
+priv fn Tracer.collect_events(mut t: Tracer, d: Fallback, band: Band) {
+    t.events.clear()
+    t.touched.clear()
+    std.slice.fill(mut t.counts, 0u8)
+    let limit = d.width.to_f64() + 1.0
+    let s0 = d.sides[d.slanted[0]]
+    let s1 = d.sides[d.slanted[1]]
+    let k0 = slope_of(s0, band)
+    let k1 = slope_of(s1, band)
+    let l0 = s0.steps
+    let l1 = s1.steps
+    let i0 = partition(l0.len(), { i => l0[i].x_base + k0.offset <= -1.0 })
+    let i1 = partition(l1.len(), { i => l1[i].x_base + k1.offset <= -1.0 })
+    let x0 = step_x(l0, i0, k0.offset)
+    let x1 = step_x(l1, i1, k1.offset)
+    loop {
+        let take0 = x0 <= x1
+        let x = if take0 { x0 } else { x1 }
+        if x > limit || x == std.f64.INFINITY { return }
+        if take0 {
+            if x > -1.0 { t.push_event(d.width, x, 0, l0[i0], k0) }
+            i0 += 1
+            x0 = step_x(l0, i0, k0.offset)
+        } else {
+            if x > -1.0 { t.push_event(d.width, x, 1, l1[i1], k1) }
+            i1 += 1
+            x1 = step_x(l1, i1, k1.offset)
+        }
+    }
+}
+
+@inline(always)
+priv fn step_x(list: [Step], i: u64, offset: f64) -> f64 { if i < list.len() { list[i].x_base + offset } else { std.f64.INFINITY } }
+
+@inline
+priv fn Tracer.push_event(mut t: Tracer, width: u64, x: f64, slot: u64, step: Step, k: Slope) {
+    let index = t.events.len().to_u32()
+    t.events.push(Event { x, slot, step, lo_after: (x - 0.5).floor().to_i64() + 1, hi_before: (x - 0.5).ceil().to_i64() - 1 })
+    let lo = std.num.max((x - k.radius - 0.5).floor().to_i64() + 1, 0)
+    let hi = std.num.min((x + k.radius - 0.5).ceil().to_i64() - 1, width.to_i64() - 1)
+    if lo > hi { return }
+    let delta = x - (lo.to_f64() + 0.5)
+    if hi == lo {
+        t.mark(lo.to_u64(), index, unit_cdf(delta, k.dx, k.inv_dx).to_f32())
+        return
+    }
+    let t_low = delta + 0.5 * (1.0 + k.dx) - 1.0
+    let rest = k.dx - t_low
+    t.mark(lo.to_u64(), index, (1.0 - 0.5 * rest * rest * k.inv_dx).to_f32())
+    t.mark(hi.to_u64(), index, (0.5 * t_low * t_low * k.inv_dx).to_f32())
+}
+
+/// Apunta que la frontera `event` toca el píxel. Solo cuentan las dos primeras.
+@inline
+priv fn Tracer.mark(mut t: Tracer, pixel: u64, event: u32, weight: f32) {
+    let count = t.counts[pixel]
+    if count == 0 {
+        t.counts[pixel] = 1
+        t.touched.push(pixel.to_u32())
+        t.first[pixel] = event
+        t.w1[pixel] = weight
+    } else if count == 1 {
+        t.counts[pixel] = 2
+        t.second[pixel] = event
+        t.w2[pixel] = weight
+    }
+}
+
+/// El color de cada tramo entre dos fronteras seguidas.
+priv fn Tracer.prepare_states(mut t: Tracer, d: Fallback, band: Band) {
+    let width = d.width.to_f64()
+    let count = t.events.len()
+    let p: [f32; 3] = [0.0f32; 3]
+    let shift = 0.0f32
+    for f in 0..MAX_FAMILIES {
+        let s = d.sides[f]
+        let strip = band.horizontal
+        if f != d.horizontal {
+            let w = -s.nx + s.ny * band.y_mid
+            strip = find_active(s.strips, w + s.nx * 1e-12 * (1.0 + w.abs()))
+        }
+        if strip != NO_STRIP {
+            let (ink, own) = strip_values(s.strips, strip)
+            p[f] = ink
+            shift += own
+        }
+    }
+    let related = d.relation is .Some(_)
+    let rx = 0.0f32
+    let row_residual = 0.0f32
+    if d.relation is .Some(r) {
+        rx = r.residual.x.to_f32()
+        row_residual = r.residual.y.to_f32() * band.y_mid.to_f32()
+    }
+    t.states.clear()
+    let from: f64 = -1.0
+    for i in 0..count + 1 {
+        if i > 0 {
+            let e = t.events[i - 1]
+            shift -= e.step.shift_left
+            shift += e.step.shift_right
+            p[d.slanted[e.slot]] = e.step.ink_right
+            from = e.x
+        }
+        let to = if i < count { t.events[i].x } else { width + 1.0 }
+        let mid = 0.5 * (from + to)
+        let sample = (if mid < 0.0 { 0.0 } else if mid > width { width } else { mid }).to_f32()
+        t.states.push(compose(p, shift + row_residual + rx * sample, d.colors, related))
+    }
+}
+
+/// El color de tres tintas; con `related`, corregido por la covariación de sus fases en `delta`.
+@inline
+priv fn compose(p: [f32; 3], delta: f32, c: [[f32; 3]; 3], related: bool) -> [f32; 3] {
+    let q1 = 1.0f32 - p[1]
+    let q2 = 1.0f32 - p[2]
+    let w0 = p[0] * q1 * q2
+    let w1 = p[1] * q2
+    let ww = (1.0f32 - p[0]) * q1 * q2
+    let corr = if related { (torus_intersection_f32(p[0], p[1], p[2], delta) - p[0] * p[1] * p[2]) * COVARIANCE_SCALE } else { 0.0f32 }
+    let out: [f32; 3] = [0.0f32; 3]
+    for k in 0..3u64 { out[k] = ww + w0 * c[0][k] + w1 * c[1][k] + p[2] * c[2][k] + corr * (c[0][k] - 1.0f32) }
+    out
+}
+
+/// Pinta la banda en `row`: los tramos lisos y, encima, los píxeles que toca alguna frontera.
+priv fn paint(
+    d: Fallback, band: Band, weight: f32, events: [Event], states: [[f32; 3]], touched: [u32], counts: [u8], first: [u32], second: [u32]
+    w1: [f32], w2: [f32], mut row: [[f32; 3]],
+) {
+    let width = d.width.to_i64()
+    for i in 0..events.len() + 1 {
+        let lo = if i == 0 { 0i64 } else { std.num.max(events[i - 1].lo_after, 0) }
+        let hi = if i < events.len() { std.num.min(events[i].hi_before, width - 1) } else { width - 1 }
+        if lo <= hi { std.slice.fill(mut row[lo.to_u64()..hi.to_u64() + 1], scaled(states[i], weight)) }
+    }
+    for k in 0..touched.len() {
+        let x = touched[k].to_u64()
+        let e = first[x].to_u64()
+        if counts[x] == 1 {
+            let wl = w1[x]
+            let wr = 1.0f32 - wl
+            let a = states[e]
+            let b = states[e + 1]
+            row[x] = scaled([a[0] * wl + b[0] * wr, a[1] * wl + b[1] * wr, a[2] * wl + b[2] * wr], weight)
+        } else {
+            row[x] = scaled(multi_color(d, band, x, events[e], w1[x], events[second[x].to_u64()], w2[x]), weight)
+        }
+    }
+}
+
+@inline(always)
+priv fn scaled(c: [f32; 3], w: f32) -> [f32; 3] { [c[0] * w, c[1] * w, c[2] * w] }
+
+/// El color de un píxel que tocan dos fronteras o más; `w1` y `w2` son lo que queda a la izquierda de las dos primeras.
+priv fn multi_color(d: Fallback, band: Band, x: u64, e1: Event, w1: f32, e2: Event, w2: f32) -> [f32; 3] {
+    let gaps = e1.step.left == NO_STRIP || e1.step.right == NO_STRIP || e2.step.left == NO_STRIP || e2.step.right == NO_STRIP
+    if band.horizontal != NO_STRIP && !gaps {
+        if e1.slot == e2.slot { return same_family_color(d, band, x, e1, w1, e2, w2) }
+        return if e1.slot == 0 { crossing_color(d, band, x, e1.step, w1, e2.step, w2) } else { crossing_color(d, band, x, e2.step, w2, e1.step, w1) }
+    }
+    parts_color(d, band, x, e1, w1, e2, w2)
+}
+
+/// Se cruzan una frontera de cada familia inclinada, sin huecos: las cuatro combinaciones de franjas.
+priv fn crossing_color(d: Fallback, band: Band, x: u64, a: Step, wa: f32, b: Step, wb: f32) -> [f32; 3] {
+    let (ink0, shift0) = strip_values(d.sides[d.horizontal].strips, band.horizontal)
+    let position = 0.0f32
+    if d.relation is .Some(r) {
+        position = r.residual.x.to_f32() * (x.to_f32() + 0.5f32) + r.residual.y.to_f32() * band.y_mid.to_f32()
+    }
+    let base = position + shift0
+    let related = d.relation is .Some(_)
+    let out: [f32; 3] = [0.0f32; 3]
+    for j in 0..4u64 {
+        let left_a = j < 2
+        let left_b = j & 1 == 0
+        let p: [f32; 3] = [0.0f32; 3]
+        p[d.horizontal] = ink0
+        p[d.slanted[0]] = if left_a { a.ink_left } else { a.ink_right }
+        p[d.slanted[1]] = if left_b { b.ink_left } else { b.ink_right }
+        let delta = base + (if left_a { a.shift_left } else { a.shift_right }) + (if left_b { b.shift_left } else { b.shift_right })
+        let w = (if left_a { wa } else { 1.0f32 - wa }) * (if left_b { wb } else { 1.0f32 - wb })
+        let color = compose(p, delta, d.colors, related)
+        for c in 0..3u64 { out[c] = out[c] + w * color[c] }
+    }
+    out
+}
+
+/// Dos fronteras de la misma familia en un píxel, sin huecos. Rust las compone como si fueran de dos familias distintas,
+/// en las posiciones segunda y tercera.
+priv fn same_family_color(d: Fallback, band: Band, x: u64, e1: Event, w1: f32, e2: Event, w2: f32) -> [f32; 3] {
+    let strips = d.sides[d.slanted[e1.slot]].strips
+    let s0 = d.sides[d.horizontal].strips[band.horizontal.to_u64()]
+    let a: [Strip; 2] = [strips[e1.step.left.to_u64()], strips[e1.step.right.to_u64()]]
+    let b: [Strip; 2] = [strips[e2.step.left.to_u64()], strips[e2.step.right.to_u64()]]
+    let wa: [f32; 2] = [w1, 1.0f32 - w1]
+    let wb: [f32; 2] = [w2, 1.0f32 - w2]
+    let p0 = s0.ink.to_f32()
+    let p1 = wa[0] * a[0].ink.to_f32() + wa[1] * a[1].ink.to_f32()
+    let p2 = wb[0] * b[0].ink.to_f32() + wb[1] * b[1].ink.to_f32()
+    let out = compose([p0, p1, p2], 0.0f32, d.colors, false)
+    let .Some(r) = d.relation else { return out }
+    let position = r.residual.x * (x.to_f64() + 0.5) + r.residual.y * band.y_mid
+    let sum = 0.0f32
+    for i in 0..2u64 {
+        for j in 0..2u64 {
+            let pa = a[i].ink.to_f32()
+            let pb = b[j].ink.to_f32()
+            let delta = position + s0.relation_shift + a[i].relation_shift + b[j].relation_shift
+            sum += wa[i] * wb[j] * (torus_intersection_f32(p0, pa, pb, delta.to_f32()) - p0 * pa * pb)
+        }
+    }
+    for c in 0..3u64 { out[c] = out[c] + sum * COVARIANCE_SCALE * (d.colors[0][c] - 1.0f32) }
+    out
+}
+
+/// Una franja (o un hueco) dentro de un píxel, con la parte que ocupa.
+@derive(Copy) priv struct Part { ink: f32, color: [f32; 3], shift: f64, weight: f64 }
+
+priv fn part_of(s: Strip, weight: f64) -> Part { Part { ink: s.ink.to_f32(), color: color32(s.color), shift: s.relation_shift, weight } }
+
+/// El caso general, con huecos: todas las combinaciones de las franjas que hay en el píxel.
+priv fn parts_color(d: Fallback, band: Band, x: u64, e1: Event, w1: f32, e2: Event, w2: f32) -> [f32; 3] {
+    let gap = Part { ink: 0.0f32, color: [1.0f32; 3], shift: 0.0, weight: 1.0 }
+    let lists: [[Part; 3]; 3] = [[gap; 3]; 3]
+    let counts: [u64; 3] = [1; 3]
+    for f in 0..MAX_FAMILIES {
+        let s = d.sides[f]
+        if f == d.horizontal {
+            if band.horizontal != NO_STRIP { lists[f][0] = part_of(s.strips[band.horizontal.to_u64()], 1.0) }
+            continue
+        }
+        let on1 = d.slanted[e1.slot] == f
+        if !on1 && d.slanted[e2.slot] != f {
+            let w = s.nx * (x.to_f64() + 0.5) + s.ny * band.y_mid
+            let index = find_active(s.strips, w + s.nx * 1e-12 * (1.0 + w.abs()))
+            if index != NO_STRIP { lists[f][0] = part_of(s.strips[index.to_u64()], 1.0) }
+            continue
+        }
+        let step = if on1 { e1.step } else { e2.step }
+        let left = (if on1 { w1 } else { w2 }).to_f64()
+        let count: u64 = 0
+        let sum: f64 = 0.0
+        if step.left != NO_STRIP {
+            lists[f][count] = part_of(s.strips[step.left.to_u64()], left)
+            count += 1
+            sum += left
+        }
+        if step.right != NO_STRIP {
+            lists[f][count] = part_of(s.strips[step.right.to_u64()], 1.0 - left)
+            count += 1
+            sum += 1.0 - left
+        }
+        if sum < 1.0 - 1e-9 {
+            lists[f][count] = Part { weight: 1.0 - sum, ..gap }
+            count += 1
+        }
+        counts[f] = std.num.max(count, 1)
+    }
+    let position: f64 = 0.0
+    if d.relation is .Some(r) { position = r.residual.x * (x.to_f64() + 0.5) + r.residual.y * band.y_mid }
+    let related = d.relation is .Some(_)
+    let total: [f32; 3] = [0.0f32; 3]
+    for a in 0..counts[0] {
+        for b in 0..counts[1] {
+            for c in 0..counts[2] {
+                let p0 = lists[0][a]
+                let p1 = lists[1][b]
+                let p2 = lists[2][c]
+                let shift = position + p0.shift + p1.shift + p2.shift
+                let color = compose([p0.ink, p1.ink, p2.ink], shift.to_f32(), [p0.color, p1.color, p2.color], related)
+                let w = (p0.weight * p1.weight * p2.weight).to_f32()
+                for k in 0..3u64 { total[k] = total[k] + w * color[k] }
+            }
+        }
+    }
+    total
+}
+
+@inline(always)
+priv fn squared(x: f32) -> f32 { x * x }
+
+@inline(always)
+priv fn square_or_zero(x: f32) -> f32 { if x > 0.0f32 { x * x } else { 0.0f32 } }
+
+/// `Q` con un hueco: `d − p` cae en [-1, 1).
+@inline(always)
+priv fn q_one(x: f32) -> f32 { squared(x + 1.0f32) + squared(x + 2.0f32) + square_or_zero(x) }
+
+@inline(always)
+priv fn q_two(x: f32) -> f32 { squared(x + 2.0f32) + square_or_zero(x + 1.0f32) + square_or_zero(x) }
+
+/// Medida de la intersección de tres arcos en el toro, en `f32`: suma de `Q(x) = Σ (x + k)₊²`, con `k` = 0, 1 y 2. Con
+/// `d` en [0, 1) cada argumento cae en un intervalo acotado y se ahorran máximos.
+priv fn torus_intersection_f32(p0: f32, p1: f32, p2: f32, delta: f32) -> f32 {
+    let d = delta - delta.floor()
+    let q_d = squared(d) + squared(d + 1.0f32) + squared(d + 2.0f32)
+    let x = d - p0 - p1 - p2
+    let q_triple = square_or_zero(x + 2.0f32) + square_or_zero(x + 1.0f32) + square_or_zero(x)
+    let inner = q_d - q_one(d - p0) - q_one(d - p1) + q_two(d - p0 - p1) - q_one(d - p2) + q_two(d - p2 - p0) + q_two(d - p2 - p1) - q_triple
+    0.5f32 * inner
+}

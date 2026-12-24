@@ -1,0 +1,321 @@
+/// Fuentes que trae el PDF: simples (TrueType, Type 1, CFF), compuestas (Type 0) y Type 3. Portado de
+/// `src/fonts/mod.rs`.
+///
+/// Los contornos salen en el espacio de texto (un em antes del cuerpo), como los de la fuente incluida, y se interpretan
+/// una sola vez por glifo.
+///
+/// `PdfFont` es `Copy`: se copia a cualquier hilo tal cual y vive en la arena con que se cargó. La caché de contornos
+/// son huecos de una sola escritura y un contador atómico de puntos: leer no coge cerrojo; dos hilos pueden interpretar
+/// el mismo glifo a la vez y queda uno. Pedidos en serie, dan los mismos contornos y el mismo error de tope que Rust.
+///
+/// ```
+/// let shown = font.show(text)
+/// if shown.glyph is .Some(gid) {
+///     if font.outline(gid)? is .Some(path) { draw(path, shown.width) }
+/// }
+/// ```
+namespace pdffonts
+
+/// Puntos guardados en la caché de una fuente como máximo.
+priv const MAX_CACHED_POINTS: u64 = 8388608
+
+/// Una `CFF ` suelta o de un OpenType, con sus `cmap`.
+@derive(Copy) pub struct CffProgram { pub font: font.CffFont, pub cmaps: font.Cmaps }
+
+/// El programa de la fuente. Cada uno es un tramo de un elemento, para que copiar el `enum` cueste poco.
+@derive(Copy) pub enum Program {
+    TrueType([font.TrueTypeFont])
+    Cff([CffProgram])
+    Type1([font.Type1Font])
+    /// La fuente incluida en lugar de una sin incrustar.
+    Substitute([font.Substitute])
+    /// CIDFont sin programa: se dibuja por carácter.
+    Fallback([Fallback])
+}
+
+pub fn Program.outline(p: Program, shared: Shared, gid: u64) -> scene.PathData needs { pdffonts.Io } fails { error.Error } {
+    match p {
+        .TrueType(f) => f[0].outline(gid)?
+        .Cff(f) => {
+            let glyph = font.run_type2(f[0].font, gid, f[0].font.font_matrix(gid))?
+            let font.Type2Glyph { path, width } = move glyph
+            path
+        }
+        .Type1(f) => {
+            let glyph = font.run_type1(f[0], gid, f[0].matrix)?
+            let font.Type1Glyph { path, width } = move glyph
+            path
+        }
+        .Substitute(f) => substitute_outline(shared, f[0], gid)?
+        .Fallback(f) => f[0].outline(shared, gid)?
+    }
+}
+
+/// Avance en em según el propio programa.
+pub fn Program.advance(p: Program, shared: Shared, gid: u64) -> f64 needs { pdffonts.Io } fails { error.Error } {
+    match p {
+        .TrueType(f) => f[0].advance(gid)
+        .Cff(f) => {
+            let matrix = f[0].font.font_matrix(gid)
+            let glyph = font.run_type2(f[0].font, gid, matrix)?
+            f[0].font.width(gid, glyph.width) * matrix.a
+        }
+        .Type1(f) => {
+            let glyph = font.run_type1(f[0], gid, f[0].matrix)?
+            glyph.width * f[0].matrix.a
+        }
+        .Substitute(f) => f[0].advance(gid)
+        .Fallback(f) => f[0].advance(gid)
+    }
+}
+
+/// Cuántos glifos admite pedir.
+priv fn Program.count(p: Program) -> u64 {
+    match p {
+        .TrueType(f) => f[0].num_glyphs
+        .Cff(f) => f[0].font.glyph_count()
+        .Substitute(_) => 256
+        .Type1(_) | .Fallback(_) => std.u64.MAX
+    }
+}
+
+/// Métricas verticales de un CID, en em: avance y vector de posición.
+@derive(Copy) pub struct Vertical { pub advance: f64, pub origin_x: f64, pub origin_y: f64 }
+
+/// Un tramo de CID y su valor.
+@derive(Copy) pub struct Metric<T> { pub first: u32, pub last: u32, pub value: T }
+
+/// Valores por tramos de CID, ordenados por su principio.
+@derive(Copy) pub struct CidMetrics<T> { pub runs: [Metric<T>] }
+
+pub fn CidMetrics.get<T: std.Copy>(m: CidMetrics<T>, cid: u32) -> Option<T> {
+    let runs = m.runs
+    let low: u64 = 0
+    let high = runs.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if runs[mid].first <= cid { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 || cid > runs[low - 1].last { return .None }
+    .Some(runs[low - 1].value)
+}
+
+/// De los CID de una fuente compuesta a glifos y métricas.
+@derive(Copy) pub struct Composite {
+    pub cmap: CMap
+    /// `CIDToGIDMap` en flujo; sin él, identidad.
+    pub cid_to_gid: Option<[u8]>
+    pub default_width: f64
+    pub widths: CidMetrics<f64>
+    /// `DW2`: posición `y` del vector y avance.
+    pub default_position: f64
+    pub default_advance: f64
+    pub vertical: CidMetrics<Vertical>
+    /// Para elegir glifo por carácter en vez de por CID.
+    pub characters: Option<Characters>
+}
+
+priv fn Composite.gid(c: Composite, program: Program, cid: u32) -> Option<u32> {
+    if program is .Cff(cff) && c.cid_to_gid is .None {
+        let .Some(g) = cff[0].font.gid_for_cid(cid) else { return .None }
+        return .Some(g.to_u32())
+    }
+    let .Some(map) = c.cid_to_gid else { return .Some(cid) }
+    let at = cid.to_u64() * 2
+    if at + 2 > map.len() { return .None }
+    .Some(std.bytes.load_u16_be(map, at).to_u32())
+}
+
+/// El glifo de un código: por su carácter o por su CID.
+priv fn Composite.glyph(c: Composite, shared: Shared, program: Program, bytes: [u8], code: u32, cid: u32, width: f64) -> Option<u32>
+    needs { mem.Mem }
+{
+    let .Some(characters) = c.characters else { return c.gid(program, cid) }
+    let predefined = c.cmap.predefined_unicode(shared, bytes)
+    if program is .Fallback(fallback) {
+        let text: Vec<u8> = Vec.new()
+        if !characters.text(shared, code, cid, predefined, mut text) { return .None }
+        return fallback[0].glyph(text.view_of(), width)
+    }
+    if characters.by_cid && cid != std.u32.MAX { return c.gid(program, cid) }
+    let .Some(unicode) = characters.embedded(code, predefined) else { return .None }
+    let cmaps: font.Cmaps = match program {
+        .TrueType(f) => f[0].cmaps
+        .Cff(f) => f[0].cmaps
+        _ => return .None
+    }
+    let .Some(map) = cmaps.unicode else { return .None }
+    let .Some(g) = map.get(unicode) else { return .None }
+    .Some(g.to_u32())
+}
+
+priv fn Composite.vertical_metrics(c: Composite, cid: u32, width: f64) -> Vertical {
+    c.vertical.get(cid).unwrap_or(Vertical { advance: c.default_advance, origin_x: width / 2.0, origin_y: c.default_position })
+}
+
+/// El glifo de un código simple y su avance en em.
+@derive(Copy) pub struct Slot { pub glyph: Option<u32>, pub width: f64 }
+
+@derive(Copy) pub enum Mapping {
+    /// Un byte por código: 256 entradas.
+    Simple([Slot])
+    Composite([Composite])
+}
+
+/// Fuente con contornos.
+@derive(Copy) pub struct OutlineFont { pub program: Program, pub mapping: Mapping }
+
+/// El procedimiento y el avance (en espacio de glifo) de un código Type 3.
+@derive(Copy) pub struct Proc { pub content: Option<syntax.ObjRef>, pub width: f64 }
+
+/// Fuente Type 3: cada glifo es un flujo de contenido.
+@derive(Copy) pub struct Type3Font {
+    pub matrix: geom.Matrix
+    /// Los 256 códigos.
+    pub glyphs: [Proc]
+    pub resources: FormResources
+}
+
+@derive(Copy) pub enum Kind {
+    Outline(OutlineFont)
+    Type3([Type3Font])
+}
+
+/// Lo que un código de la cadena pide pintar.
+@derive(Copy) pub struct Shown {
+    /// Bytes consumidos.
+    pub len: u64
+    /// El espaciado de palabra solo va con el código de un byte 32.
+    pub word_space: bool
+    /// Glifo (o código, en Type 3); `.None` si no existe.
+    pub glyph: Option<u32>
+    /// Avance horizontal en em.
+    pub width: f64
+    pub vertical: Option<Vertical>
+}
+
+/// Un contorno guardado en la arena.
+@derive(Copy) priv struct Kept { verbs: mem.Held<u8>, points: mem.Held<geom.Point> }
+
+priv fn Kept.path(k: Kept) -> scene.PathRef from {} needs { mem.Mem } {
+    scene.PathRef { verbs: k.verbs.get(), points: k.points.get() }
+}
+
+/// Los contornos ya interpretados de una fuente.
+@derive(Copy) priv struct Cache { glyphs: Sparse<Kept>, points: [Atomic<u64>] }
+
+priv fn Cache.new(a: mem.Arena) -> Cache from {} needs { mem.Mem } {
+    Cache { glyphs: Sparse.new(a, 256), points: a.zeroed(1) }
+}
+
+@derive(Copy) pub struct PdfFont {
+    pub kind: Kind
+    /// `BaseFont`, para nombrarla en los avisos.
+    pub name: [u8]
+    priv cache: Cache
+    priv shared: [Shared]
+    priv a: mem.Arena
+}
+
+/// La fuente, con el `BaseFont` de su diccionario.
+fn PdfFont.new(a: mem.Arena, shared: [Shared], kind: Kind, dict: syntax.Dict) -> PdfFont from {} needs { mem.Mem } {
+    let name: [u8] = match dict.get(b"BaseFont") {
+        .Some(.Name(n)) => a.hold(n).get()
+        _ => b""
+    }
+    PdfFont { kind: a.one(kind.clone())[0], name, cache: Cache.new(a), shared: a.hold(shared).get(), a }
+}
+
+pub fn PdfFont.is_vertical(f: PdfFont) -> bool {
+    let .Outline(outline) = f.kind else { return false }
+    let .Composite(c) = outline.mapping else { return false }
+    c[0].cmap.vertical
+}
+
+priv fn simple(bytes: [u8], glyph: Option<u32>, width: f64) -> Shown {
+    Shown { len: 1, word_space: bytes[0] == 32, glyph, width, vertical: .None }
+}
+
+/// Lee el primer código de `bytes`, que no puede estar vacío.
+pub fn PdfFont.show(f: PdfFont, bytes: [u8]) -> Shown needs { mem.Mem } {
+    match f.kind {
+        .Type3(t) => {
+            let code = bytes[0]
+            let proc = t[0].glyphs[code.to_u64()]
+            let glyph: Option<u32> = if proc.content is .Some(_) { .Some(code.to_u32()) } else { .None }
+            simple(bytes, glyph, proc.width * t[0].matrix.a)
+        }
+        .Outline(outline) => match outline.mapping {
+            .Simple(table) => {
+                let slot = table[bytes[0].to_u64()]
+                simple(bytes, slot.glyph, slot.width)
+            }
+            .Composite(composite) => {
+                let shared = f.shared[0]
+                let read = composite[0].cmap.next(shared, bytes)
+                let width = composite[0].widths.get(read.cid).unwrap_or(composite[0].default_width)
+                let glyph = composite[0].glyph(shared, outline.program, bytes[0..read.len], read.code, read.cid, width)
+                let vertical: Option<Vertical> = if composite[0].cmap.vertical {
+                    .Some(composite[0].vertical_metrics(read.cid, width))
+                } else {
+                    .None
+                }
+                Shown { len: read.len, word_space: read.len == 1 && read.code == 32, glyph, width, vertical }
+            }
+        }
+    }
+}
+
+/// Si lo pedido es texto que no se va a ver por no haber con qué dibujarlo.
+pub fn PdfFont.lost(f: PdfFont, glyph: Option<u32>) -> bool needs { pdffonts.Io } {
+    let .Outline(outline) = f.kind else { return false }
+    let visible = match glyph {
+        .Some(g) => match outline.program {
+            .Fallback(fallback) => fallback[0].is_visible(g.to_u64())
+            .Substitute(sub) => sub[0].is_missing(g.to_u64())
+            _ => false
+        }
+        // Un código de una CIDFont del que no se sabe el carácter.
+        .None => {
+            let .Composite(c) = outline.mapping else { return false }
+            return c[0].characters is .Some(_)
+        }
+    }
+    if !visible { return false }
+    let .Some(g) = glyph else { return false }
+    let empty = false
+    try {
+        if f.outline(g)? is .Some(path) { empty = path.verbs.len() == 0 }
+    } catch { _ => {} }
+    empty
+}
+
+priv fn finite(points: [geom.Point]) -> bool {
+    for p in points { if !p.x.is_finite() || !p.y.is_finite() { return false } }
+    true
+}
+
+/// Contorno de un glifo, de la caché o recién interpretado. `.None` si el glifo no existe o la fuente no tiene
+/// contornos. Vive en la arena de la fuente.
+pub fn PdfFont.outline(f: PdfFont, gid: u32) -> Option<scene.PathRef> from {} needs { pdffonts.Io } fails { error.Error } {
+    let .Outline(outline) = f.kind else { return .None }
+    let key = gid.to_u64()
+    if key >= outline.program.count() { return .None }
+    if f.cache.glyphs.get(key) is .Some(kept) { return .Some(kept.path()) }
+    let path = scene.PathData { verbs: Vec.new(), points: Vec.new() }
+    try { path = outline.program.outline(f.shared[0], key)? } catch {
+        // Un glifo dañado se salta; el resto de la página se dibuja.
+        error.Error.Invalid(_) => {}
+        e => fail e
+    }
+    if !finite(path.points.view_of()) { fail .Invalid("glifo con coordenadas no finitas") }
+    let added = path.points.len() + 1
+    // Ningún programa tiene glifos de 65536 en adelante: salen vacíos y no se guardan ni se cuentan.
+    let kept_key = key < 65536
+    let total = if kept_key { f.cache.points[0].fetch_add(added, .Relaxed) + added } else { f.cache.points[0].load(.Relaxed) + added }
+    if total > MAX_CACHED_POINTS { fail .Invalid("fuente con demasiados contornos") }
+    let scene.PathData { verbs, points } = move path
+    let kept = Kept { verbs: f.a.hold(f.a.keep(move verbs)), points: f.a.hold(f.a.keep(move points)) }
+    if !kept_key { return .Some(kept.path()) }
+    .Some(f.cache.glyphs.put(f.a, key, kept).path())
+}

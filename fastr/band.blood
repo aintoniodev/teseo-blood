@@ -1,0 +1,255 @@
+/// Segunda etapa: cada banda recorre sus pasos en orden sobre un lienzo y compone capas aisladas o no aisladas.
+namespace fastr
+
+pub const MAX_DEPTH: u64 = 300
+
+/// La banda `index` del plan.
+pub fn Band.new(s: scene.Scene, plan: Plan, a: mem.Arena, index: u64) -> Band {
+    let from = index * plan.band_height
+    let rows = std.num.min(plan.height.to_u64() - from, plan.band_height)
+    let top = from.to_i32()
+    Band {
+        scene: s, plan, a, width: plan.width.to_u64(), height: plan.height.to_u64(), index, top, rows
+        area: raster.Region { x0: 0, y0: top, x1: plan.width.to_i32(), y1: top + rows.to_i32() }
+    }
+}
+
+@inline
+pub fn Band.top_rect(b: Band, st: BandState) -> raster.Region {
+    let n = st.stack.len()
+    if n == 0 { b.area } else { st.stack[n - 1].rect }
+}
+
+pub fn Band.push_group(b: Band, mut st: BandState, gp: GroupPlan) {
+    let rect = b.area
+    if gp.bounds is .Some(r) { rect = intersect(rect, pixel_box(r, b.width.to_u32(), b.height.to_u32())) }
+    rect = intersect(rect, b.top_rect(st))
+    let layer = st.spare()
+    if gp.isolated {
+        layer.init_isolated(rect)
+    } else {
+        layer.init_non_isolated(rect, st.stack[st.stack.len() - 1])
+    }
+    st.stack.push(move layer)
+}
+
+/// Cierra un grupo del plan y lo compone sobre la capa de debajo.
+pub fn Band.pop_group(b: Band, mut st: BandState, id: u32) needs { Draw } fails { error.Error } {
+    let gp = b.plan.groups[id.to_u64()]
+    let clip = b.clip_mask_plan(mut st, gp.clip)?
+    b.composite_pop(mut st, gp, clip)?
+}
+
+/// Suelta `clip`.
+priv fn Band.composite_pop(b: Band, mut st: BandState, gp: GroupPlan, clip: ClipMask) needs { Draw } fails { error.Error } {
+    let child = st.pop_layer()
+    let mask: MaskMul = .None
+    let hidden = clip.is_empty()
+    if !hidden && gp.mask is .Some(m) {
+        if b.scene.states[m.state.index()].soft_mask is .Some(soft) {
+            if soft.is_blank() {
+                hidden = true
+            } else {
+                mask = .Values(b.mask_values(mut st, m.state, m.node_to_device, gp.in_cell, gp.depth.to_u64(), child.rect)?)
+            }
+        }
+    }
+    if !hidden {
+        let parent = st.pop_layer()
+        let ink = Ink { alpha: gp.alpha, blend: gp.blend, clip, mask }
+        let clip_cov = st.bufs.view(clip.buf())
+        let values = st.bufs.view(mask.buf())
+        if gp.isolated {
+            composite_isolated(b, mut parent, child, ink, clip_cov, values)
+        } else {
+            composite_non_isolated(b, mut parent, child, ink, clip_cov, values)
+        }
+        st.stack.push(move parent)
+        st.bufs.release(mask.buf())
+    }
+    st.free.push(move child)
+    st.drop_clip(clip)
+}
+
+priv fn composite_isolated(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) {
+    let r = child.rect
+    let index: u64 = 0
+    for row in r.y0..r.y1 {
+        for col in r.x0..r.x1 {
+            let p = child.rgba[index * 4..index * 4 + 4]
+            index += 1
+            let ca = unit(p[3])
+            if ca <= 0.0f32 { continue }
+            let clip_a = ink.clip.alpha_at(clip, col, row, b.top, b.width)
+            if clip_a <= 0.0f32 { continue }
+            let cs: [f32; 3] = [unit(p[0] / ca), unit(p[1] / ca), unit(p[2] / ca)]
+            let alpha = ca * ink.alpha * ink.mask.at(mask, col, row) * clip_a
+            if alpha > 0.0f32 { parent.composite(col, row, cs, alpha, ink.blend) }
+        }
+    }
+}
+
+priv fn composite_non_isolated(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) {
+    let r = child.rect
+    let fast_normal = ink.blend == .Normal && ink.alpha == 1.0f32 && ink.mask is .None
+    let index: u64 = 0
+    for row in r.y0..r.y1 {
+        for col in r.x0..r.x1 {
+            let at = index
+            index += 1
+            let ag = unit(child.own_alpha[at])
+            if ag <= 0.0f32 { continue }
+            let w = ink.clip.alpha_at(clip, col, row, b.top, b.width)
+            if w <= 0.0f32 { continue }
+            let pn = child.rgba[at * 4..at * 4 + 4]
+            let under = parent.index_of(col, row)
+            let base = under * 4
+            if fast_normal {
+                for ch in 0..4u64 {
+                    let p0 = parent.rgba[base + ch]
+                    parent.rgba[base + ch] = if w >= 1.0f32 { pn[ch] } else { p0 * (1.0f32 - w) + pn[ch] * w }
+                }
+                if parent.track_own {
+                    let a = ag * w
+                    let old = parent.own_alpha[under]
+                    parent.own_alpha[under] = old + a - old * a
+                }
+                continue
+            }
+            let an = pn[3]
+            if an <= 0.0f32 { continue }
+            let a0 = parent.rgba[base + 3]
+            let coeff = a0 / ag - a0
+            let c: [f32; 3] = [0.0f32; 3]
+            for ch in 0..3u64 {
+                let cn = pn[ch] / an
+                let c0 = if a0 > 0.0f32 { parent.rgba[base + ch] / a0 } else { 0.0f32 }
+                c[ch] = cn + (cn - c0) * coeff
+            }
+            let alpha = ag * ink.alpha * ink.mask.at(mask, col, row) * w
+            if alpha > 0.0f32 { parent.composite(col, row, c, alpha, ink.blend) }
+        }
+    }
+}
+
+/// Dibuja un nodo sin plan: el contenido de una celda o de una máscara.
+pub fn Band.render_node(
+    b: Band, mut st: BandState, id: scene.NodeId, to_device: geom.Matrix, inherited: [ResolvedClip], in_cell: bool, depth: u64, skip_bbox: bool,
+) needs { Draw } fails { error.Error } {
+    if depth > MAX_DEPTH { fail .Invalid("la escena supera los 300 niveles de anidamiento") }
+    if id.index() >= b.scene.nodes.len() { fail .Invalid("nodo inexistente") }
+    let node = b.scene.nodes[id.index()]
+    let clips: Vec<ResolvedClip> = Vec.with_capacity(inherited.len() + 4)
+    for c in inherited { clips.push(c) }
+    if !skip_bbox && node.bbox is .Some(r) {
+        clips.push(ResolvedClip { source: .Rect(r), to_device, rule: .NonZero })
+    }
+    // Los recortes de cada operación van detrás de los del nodo y se quitan al acabarla.
+    let own = clips.len()
+    for op in node.ops {
+        clips.truncate(own)
+        let state = b.state(op_state(op))?
+        if op is .Child { node: child, to_node, .. } {
+            b.render_child(mut st, op, state, child, to_node, to_device, mut clips, in_cell, depth)?
+            continue
+        }
+        if !append_state_clips(b.scene, state, to_device, mut clips) { continue }
+        b.draw_op(mut st, op, DrawCtx {
+            state: op_state(op), node_to_device: to_device, clips: .Direct(clips.view_of()), in_cell, depth, hint: .None, stroke_fast: .None
+        })?
+    }
+}
+
+priv fn Band.render_child(
+    b: Band, mut st: BandState, op: scene.Op, state: scene.State, child: scene.NodeId, to_node: scene.MatrixId, to_device: geom.Matrix
+    mut clips: Vec<ResolvedClip>, in_cell: bool, depth: u64,
+) needs { Draw } fails { error.Error } {
+    if in_cell && state.blend != .Normal { fail .Unsupported("mezcla dentro de celda de patrón") }
+    let m = b.scene.matrices[to_node.index()]
+    if m.invert() is .None { return }
+    let child_m = m.then(to_device)
+    if child.index() >= b.scene.nodes.len() { fail .Invalid("nodo hijo inexistente") }
+    let node = b.scene.nodes[child.index()]
+    let .Some(group) = node.group else {
+        if state.blend != .Normal || state.fill_alpha != 1.0f32 || state.stroke_alpha != 1.0f32 || state.soft_mask is .Some(_) {
+            fail .Unsupported("hijo sin grupo con mezcla, alfa o máscara")
+        }
+        if append_state_clips(b.scene, state, to_device, mut clips) {
+            b.render_node(mut st, child, child_m, clips.view_of(), in_cell, depth + 1, false)?
+        }
+        return
+    }
+    if group.knockout { fail .Unsupported("grupo knockout") }
+    if state.fill_alpha <= 0.0f32 { return }
+    if !append_state_clips(b.scene, state, to_device, mut clips) { return }
+    let bounds: Option<geom.Rect> = .None
+    if node.bbox is .Some(r) {
+        clips.push(ResolvedClip { source: .Rect(r), to_device: child_m, rule: .NonZero })
+        bounds = .Some(r.transform_bbox(child_m))
+    }
+    let gp = GroupPlan {
+        isolated: group.isolated
+        blend: state.blend
+        alpha: state.fill_alpha
+        mask: if state.soft_mask is .Some(_) { .Some(MaskPlan { state: op_state(op), node_to_device: to_device }) } else { .None }
+        clip: CLIP_NONE
+        bounds
+        in_cell
+        depth: depth.to_u32()
+    }
+    b.push_group(mut st, gp)
+    b.render_node(mut st, child, child_m, [], in_cell, depth + 1, true)?
+    let clip = b.clip_mask_direct(mut st, clips.view_of())?
+    b.composite_pop(mut st, gp, clip)?
+}
+
+/// Dibuja una banda sobre `under`, la página de debajo si la hay, y escribe sus bytes RGB en `out`, a partir de `at`. La imagen
+/// llega en blanco.
+pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8>, at: u64) needs { Draw } fails { error.Error } {
+    let steps = b.plan.band(b.index)
+    if steps.len() == 0 && under.len() == 0 {
+        // Una franja sin pasos ni fondo queda transparente sobre blanco, como ya está la imagen.
+        return
+    }
+    st.reset()
+    let root = st.spare()
+    root.init_isolated(b.area)
+    if under.len() != 0 {
+        let from = b.top.to_u64() * b.width * 4
+        let _ = std.slice.copy_from(mut root.rgba[0..b.width * b.rows * 4], under[from..from + b.width * b.rows * 4])
+    }
+    st.stack.push(move root)
+    for step in steps {
+        match b.plan.steps[step.to_u64()] {
+            .Draw { op, ctx, clip } => {
+                let context = b.plan.contexts[ctx.to_u64()]
+                b.draw_op(mut st, op, DrawCtx {
+                    state: op_state(op)
+                    node_to_device: context.node_to_device
+                    clips: .Plan(clip)
+                    in_cell: context.in_cell
+                    depth: context.depth.to_u64()
+                    hint: .Some(b.plan.boxes[step.to_u64()])
+                    stroke_fast: if op is .Stroke { .. } { b.plan.find_stroke(step) } else { .None }
+                })?
+            }
+            .GroupStart(id) => {
+                b.flush_batch(mut st)
+                st.multi_broken = true
+                b.push_group(mut st, b.plan.groups[id.to_u64()])
+            }
+            .GroupEnd(id) => {
+                b.flush_batch(mut st)
+                b.pop_group(mut st, id)?
+            }
+        }
+    }
+    b.flush_batch(mut st)
+    let done = st.pop_layer()
+    // En un búfer propio y de una vez a la imagen, que es de todos los hilos.
+    let size = b.width * b.rows * 3
+    if st.bytes.len() < size { st.bytes = std.Vec.filled(size, 0u8) }
+    band_to_rgb(done, b.top, b.width, b.rows, mut st.bytes[0..size])
+    let _ = mem.Sys.copy(out.raw() + at, mem.address(b.a, st.bytes.view_of()), size)
+    st.free.push(move done)
+}

@@ -1,0 +1,233 @@
+/// `comparar document CASOS`: abre PDF enteros y vuelca cada objeto, sus flujos y cada página. Es el mismo recorrido que
+/// `referencia/src/document.rs`.
+///
+/// Con `q` delante del tope no vuelca nada y solo cuenta: es la medida de velocidad.
+///
+/// Cada línea de `CASOS` es `ruta \t páginas \t tope \t consultas`. Una consulta es `N.G` o `A:B:S` (los números de `A` a
+/// `B` de `S` en `S`, generación 0). `tope`: los flujos de más bytes en el archivo no se descodifican.
+namespace comparar
+
+priv const RECYCLE: u64 = 67108864
+priv const FLUSH: u64 = 65536
+
+priv fn flush(mut o: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let written = try std.sys.Stdio.write_out(o)
+    o = std.bytes.Bytes.new()
+    written is .Ok(_)
+}
+
+priv fn doc_failure(mut o: std.bytes.Bytes, e: error.Error) { o.push_str("E "); o.push_str(e.text()) }
+
+priv fn doc_number(mut o: std.bytes.Bytes, n: u64) { o.push_byte(' '); o.push_u64(n) }
+
+priv fn doc_stream(mut o: std.bytes.Bytes, d: document.Document, a: mem.Arena, s: syntax.Stream, limit: u64) needs { document.Io } {
+    o.push_str(" S")
+    doc_number(mut o, s.id.num.to_u64())
+    doc_number(mut o, s.id.gen.to_u64())
+    doc_number(mut o, s.start)
+    doc_number(mut o, s.end)
+    o.push_byte(' ')
+    dump(mut o, .Dict(s.dict))
+    o.push_str(" raw ")
+    let size: u64 = 0
+    try {
+        let raw = d.raw_stream(a, s)?
+        size = raw.len()
+        doc_number(mut o, raw.len())
+        doc_number(mut o, filters_digest(raw))
+    } catch { e => doc_failure(mut o, e) }
+    o.push_str(" data ")
+    if size > limit { o.push_str("saltado"); return }
+    try {
+        let data = d.stream_data(a, s)?
+        doc_number(mut o, data.len())
+        doc_number(mut o, filters_digest(data.view_of()))
+    } catch { e => doc_failure(mut o, e) }
+}
+
+/// El valor de un objeto en forma canónica.
+priv fn doc_value(mut o: std.bytes.Bytes, d: document.Document, a: mem.Arena, x: syntax.Obj, limit: u64) needs { document.Io } {
+    if x.clone().as_stream() is .Some(s) { doc_stream(mut o, d, a, s, limit) } else { dump(mut o, x) }
+}
+
+priv fn doc_object(mut o: std.bytes.Bytes, d: document.Document, a: mem.Arena, num: u32, gen: u16, limit: u64) needs { document.Io } {
+    o.push_u64(num.to_u64())
+    o.push_byte('.')
+    o.push_u64(gen.to_u64())
+    o.push_byte(' ')
+    try {
+        let x = d.resolve(a, syntax.ObjRef { num, gen })?
+        doc_value(mut o, d, a, x.clone(), limit)
+    } catch { e => doc_failure(mut o, e) }
+    o.push_byte('\n')
+}
+
+priv fn doc_rect(mut o: std.bytes.Bytes, r: geom.Rect) { for x in [r.x0(), r.y0(), r.x1(), r.y1()] { real(mut o, x) } }
+
+priv fn doc_page(mut o: std.bytes.Bytes, d: document.Document, a: mem.Arena, t: pages.PageTree, number: u32) needs { document.Io } {
+    o.push_str("p ")
+    o.push_u64(number.to_u64())
+    try {
+        let p = t.page(d, a, number)?
+        doc_rect(mut o, p.media_box)
+        doc_rect(mut o, p.crop_box)
+        doc_number(mut o, p.rotate.degrees().to_u64())
+        real(mut o, p.user_unit)
+        o.push_byte(' ')
+        dump(mut o, .Dict(p.resources))
+        o.push_str(" c")
+        for r in p.contents { doc_number(mut o, r.num.to_u64()); doc_number(mut o, r.gen.to_u64()) }
+        if p.group is .Some(g) {
+            o.push_str(if g.isolated { " g1" } else { " g0" })
+            o.push_str(if g.knockout { "k1" } else { "k0" })
+        }
+        if p.annots is .Some(v) { o.push_str(" a "); dump(mut o, v.clone()) }
+    } catch { e => { o.push_byte(' '); doc_failure(mut o, e) } }
+    o.push_byte('\n')
+}
+
+priv fn doc_decimal(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { if b >= '0' && b <= '9' { n = n * 10 + (b - '0').to_u64() } }
+    n
+}
+
+/// El primer `sep` desde `from`, o la longitud.
+priv fn doc_find(s: [u8], from: u64, sep: u8) -> u64 {
+    let i = from
+    while i < s.len() && s[i] != sep { i += 1 }
+    i
+}
+
+/// Resuelve el objeto, descodifica su flujo si cabe en `limit` y devuelve los bytes que salen.
+priv fn doc_touch(d: document.Document, a: mem.Arena, num: u32, gen: u16, limit: u64) -> u64 needs { document.Io } {
+    let seen: u64 = 0
+    try {
+        let x = d.resolve(a, syntax.ObjRef { num, gen })?
+        seen = 1
+        if x.clone().as_stream() is .Some(s) {
+            if limit > 0 { seen += d.stream_data(a, s)?.len() }
+        }
+    } catch { _ => {} }
+    seen
+}
+
+/// Un caso entero. `false` si no se puede escribir.
+priv fn doc_case(mut o: std.bytes.Bytes, fl: inflate.Flate, line: [u8], pool: par.Pool) -> bool needs { pages.Open, std.sys.Stdio } {
+    let t1 = doc_find(line, 0, '\t')
+    let t2 = doc_find(line, t1 + 1, '\t')
+    let t3 = doc_find(line, t2 + 1, '\t')
+    let path = line[0..t1]
+    let max_pages = doc_decimal(line[t1 + 1..t2]).to_u32()
+    let limit = doc_decimal(line[t2 + 1..t3])
+    let quiet = line[t2 + 1] == 'q'
+    let touched: u64 = 0
+    let queries = line[t3 + 1..]
+    let keep = mem.Arena.open()
+    defer keep.close()
+    let opened = try document.Document.open_on(keep, fl, path)
+    let d = match move opened {
+        .Ok(d) => d
+        .Err(e) => { o.push_str("open "); doc_failure(mut o, e); o.push_byte('\n'); return true }
+    }
+    defer d.close()
+    o.push_str("open ok\nT ")
+    let trailer = d.trailer()
+    dump(mut o, .Dict(trailer))
+    o.push_byte('\n')
+    let scratch = mem.Arena.open()
+    let at: u64 = 0
+    let ok = true
+    while at < queries.len() {
+        let stop = doc_find(queries, at, ' ')
+        let token = queries[at..stop]
+        at = stop + 1
+        if token.len() == 0 { continue }
+        let colon = doc_find(token, 0, ':')
+        let from: u64 = 0
+        let to: u64 = 0
+        let step: u64 = 1
+        let gen: u16 = 0
+        if colon < token.len() {
+            let second = doc_find(token, colon + 1, ':')
+            from = doc_decimal(token[0..colon])
+            to = doc_decimal(token[colon + 1..second])
+            step = std.num.max(doc_decimal(token[second + 1..]), 1)
+        } else {
+            let dot = doc_find(token, 0, '.')
+            from = doc_decimal(token[0..dot])
+            to = from
+            gen = doc_decimal(token[dot + 1..]).to_u16()
+        }
+        let num = from
+        while num <= to {
+            if scratch.used() > RECYCLE { scratch.close(); scratch = mem.Arena.open() }
+            if quiet { touched += doc_touch(d, scratch, num.to_u32(), gen, limit) }
+            else { doc_object(mut o, d, scratch, num.to_u32(), gen, limit) }
+            if o.len() > FLUSH { ok = flush(mut o) && ok }
+            num += step
+        }
+    }
+    let opened_tree = try pages.PageTree.open(d, keep, pool)
+    match move opened_tree {
+        .Err(e) => { o.push_str("P "); doc_failure(mut o, e); o.push_byte('\n') }
+        .Ok(tree) => {
+            let len = tree.len()
+            o.push_str("P ")
+            o.push_u64(len.to_u64())
+            o.push_byte('\n')
+            // La 0 y la siguiente a la última, que no existen; las primeras; y una muestra del resto.
+            if quiet {
+                for number in 1..std.num.min(len, max_pages) + 1 {
+                    if scratch.used() > RECYCLE { scratch.close(); scratch = mem.Arena.open() }
+                    if (try tree.page(d, scratch, number)) is .Ok(p) { touched += p.contents.len() + 1 }
+                }
+                o.push_u64(touched)
+                o.push_byte('\n')
+                scratch.close()
+                return ok
+            }
+            let first = std.num.min(len, max_pages)
+            let rest: u32 = (len - first) / 16 + 1
+            let number: u32 = 0
+            loop {
+                if scratch.used() > RECYCLE { scratch.close(); scratch = mem.Arena.open() }
+                doc_page(mut o, d, scratch, tree, number)
+                if o.len() > FLUSH { ok = flush(mut o) && ok }
+                if number >= len { break }
+                number = if number < first { number + 1 } else if len - number <= rest { len } else { number + rest }
+            }
+            if len < 4294967295 { doc_page(mut o, d, scratch, tree, len + 1) }
+        }
+    }
+    scratch.close()
+    ok
+}
+
+fn document_cases(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, mem.Sys, std.Unsafe, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, pages.Jobs } {
+    let file: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 1 }
+    let a = mem.Arena.open()
+    defer a.close()
+    let text = a.keep(move file)
+    // Los hilos de `TESEO_THREADS`, como en Rust.
+    let pool = par.Pool.open()
+    let e = inflate.Engine.open(pool)
+    let ok = true
+    let at: u64 = 0
+    let k: u64 = 0
+    while at < text.len() {
+        let stop = doc_find(text, at, '\n')
+        let o = std.bytes.Bytes.new()
+        o.push_str("# ")
+        o.push_u64(k)
+        o.push_byte('\n')
+        if !flush(mut o) { ok = false; break }
+        if !doc_case(mut o, e.flate(), text[at..stop], pool) { ok = false; break }
+        if !flush(mut o) { ok = false; break }
+        at = stop + 1
+        k += 1
+    }
+    e.close()
+    pool.close()
+    if ok { 0 } else { 1 }
+}

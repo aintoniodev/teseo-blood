@@ -1,0 +1,303 @@
+/// Aplanado de curvas y recorte de tramos a la región de píxeles.
+///
+/// Todas las cuentas de posición se hacen en `f64` y en coordenadas de la página (píxeles del dispositivo). Solo al
+/// final, ya recortadas y relativas al origen de la región, se convierten a `f32`.
+namespace raster
+
+/// Error máximo de aplanado de una cúbica, en píxeles. Con 0,08 en vez de 0,02 el pergamino hace un 19 % menos de
+/// instrucciones; frente al modo exacto queda en media 0,05 y p99 2 (`docs/medidas/aplanado1.md`).
+pub const FLATTEN_TOLERANCE: f64 = 0.08
+
+/// Tramo en píxeles, relativo al origen de la región.
+@derive(Copy, Eq, Show) pub struct Line { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+/// Región de píxeles de la imagen: `[x0, x1) × [y0, y1)`.
+@derive(Copy, Eq, Show) pub struct Region { pub x0: i32, pub y0: i32, pub x1: i32, pub y1: i32 }
+
+/// Ancho en píxeles de la región, cero si está vacía.
+@inline
+pub fn Region.width(r: Region) -> i32 {
+    let w = r.x1.wrapping_sub(r.x0)
+    if w > 0 { w } else { 0 }
+}
+/// Alto en píxeles de la región, cero si está vacía.
+@inline
+pub fn Region.height(r: Region) -> i32 {
+    let h = r.y1.wrapping_sub(r.y0)
+    if h > 0 { h } else { 0 }
+}
+@inline
+pub fn Region.is_empty(r: Region) -> bool { r.x1 <= r.x0 || r.y1 <= r.y0 }
+
+/// Aplana un trazado, lo cierra y lo recorta a la región.
+///
+/// Vacía `out` y añade los tramos resultantes en coordenadas relativas al origen de la región.
+pub fn flatten(path: scene.PathRef, to_device: geom.Matrix, clip: Region, mut out: Vec<Line>) needs { libm.Libm } {
+    out.truncate(0)
+    if clip.is_empty() { return }
+    // El subtrazado activo (su comienzo y su punto actual) y el punto del que arranca el siguiente tras un `Close`.
+    let active = false
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let pending = false
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+
+    let segments = path.segments()
+    while segments.next() is .Some(segment) {
+        match segment {
+            .Move(p) => {
+                if active && (cx != sx || cy != sy) { emit_clipped(geom.Point { x: cx, y: cy }, geom.Point { x: sx, y: sy }, clip, mut out) }
+                pending = false
+                let q = to_device.apply(p)
+                active = true
+                sx = q.x
+                sy = q.y
+                cx = q.x
+                cy = q.y
+            }
+            .Line(p) => {
+                let q = to_device.apply(p)
+                if !active {
+                    sx = if pending { px } else { q.x }
+                    sy = if pending { py } else { q.y }
+                    pending = false
+                    cx = sx
+                    cy = sy
+                    active = true
+                }
+                if cx != q.x || cy != q.y {
+                    emit_clipped(geom.Point { x: cx, y: cy }, q, clip, mut out)
+                    cx = q.x
+                    cy = q.y
+                }
+            }
+            .Cubic(c1, c2, p) => {
+                if !active {
+                    let q = to_device.apply(p)
+                    sx = if pending { px } else { q.x }
+                    sy = if pending { py } else { q.y }
+                    pending = false
+                    cx = sx
+                    cy = sy
+                    active = true
+                }
+                let c1d = to_device.apply(c1)
+                let c2d = to_device.apply(c2)
+                let p3d = to_device.apply(p)
+                let p0d = geom.Point { x: cx, y: cy }
+                let top = clip.y0.to_f64()
+                let right = clip.x1.to_f64()
+                let bottom = clip.y1.to_f64()
+                let min_x = geom.min(geom.min(geom.min(p0d.x, c1d.x), c2d.x), p3d.x)
+                let max_x = geom.max(geom.max(geom.max(p0d.x, c1d.x), c2d.x), p3d.x)
+                let min_y = geom.min(geom.min(geom.min(p0d.y, c1d.y), c2d.y), p3d.y)
+                let max_y = geom.max(geom.max(geom.max(p0d.y, c1d.y), c2d.y), p3d.y)
+                if max_y < top || min_y > bottom || min_x > right || max_x.is_nan() {
+                    cx = p3d.x
+                    cy = p3d.y
+                    continue
+                }
+                let steps = cubic_steps(p0d, c1d, c2d, p3d)
+                let count = steps.to_f64()
+                let ax = p0d.x
+                let ay = p0d.y
+                for step in 1..steps + 1 {
+                    let t = step.to_f64() / count
+                    let q = cubic_point(p0d, c1d, c2d, p3d, t)
+                    if q.x != ax || q.y != ay {
+                        emit_clipped(geom.Point { x: ax, y: ay }, q, clip, mut out)
+                        ax = q.x
+                        ay = q.y
+                    }
+                }
+                cx = ax
+                cy = ay
+            }
+            .Close => {
+                if active {
+                    active = false
+                    if cx != sx || cy != sy { emit_clipped(geom.Point { x: cx, y: cy }, geom.Point { x: sx, y: sy }, clip, mut out) }
+                    pending = true
+                    px = sx
+                    py = sy
+                }
+            }
+        }
+    }
+    if active && (cx != sx || cy != sy) { emit_clipped(geom.Point { x: cx, y: cy }, geom.Point { x: sx, y: sy }, clip, mut out) }
+}
+
+/// Número de tramos de una cúbica en coordenadas de dispositivo.
+///
+/// Se obtiene de las segundas diferencias de los puntos de control: el error de la poligonal uniforme de `n` tramos
+/// está acotado por `(3/4) * M / n²`, con `M` el mayor de `|p0 - 2p1 + p2|` y `|p1 - 2p2 + p3|`.
+@inline
+pub fn cubic_steps(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point) -> u64 needs { libm.Libm } {
+    let d0x = p0.x - 2.0 * c1.x + c2.x
+    let d0y = p0.y - 2.0 * c1.y + c2.y
+    let d1x = c1.x - 2.0 * c2.x + p3.x
+    let d1y = c1.y - 2.0 * c2.y + p3.y
+    let m = geom.max(libm.Libm.hypot(d0x, d0y), libm.Libm.hypot(d1x, d1y))
+    if !m.is_finite() || m <= 0.0 { return 1 }
+    let needed = (0.75 * m / FLATTEN_TOLERANCE).sqrt().ceil()
+    if !needed.is_finite() || needed <= 1.0 {
+        1
+    } else if needed > 1_000_000.0 {
+        1_000_000
+    } else {
+        needed.to_u64()
+    }
+}
+
+@inline
+priv fn cubic_point(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point, t: f64) -> geom.Point {
+    let u = 1.0 - t
+    let uu = u * u
+    let tt = t * t
+    let w0 = uu * u
+    let w1 = 3.0 * uu * t
+    let w2 = 3.0 * u * tt
+    let w3 = tt * t
+    geom.Point {
+        x: w0 * p0.x + w1 * c1.x + w2 * c2.x + w3 * p3.x
+        y: w0 * p0.y + w1 * c1.y + w2 * c2.y + w3 * p3.y
+    }
+}
+
+/// `f64::clamp` de Rust: un NaN y el cero con signo pasan tal cual.
+@inline
+priv fn clamp(x: f64, low: f64, high: f64) -> f64 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+/// Recorta un tramo en coordenadas de dispositivo y lo emite relativo a la región.
+@inline
+pub fn emit_clipped(p0: geom.Point, p1: geom.Point, clip: Region, mut out: Vec<Line>) {
+    let left = clip.x0.to_f64()
+    let top = clip.y0.to_f64()
+    let right = clip.x1.to_f64()
+    let bottom = clip.y1.to_f64()
+    // Tramo entero dentro de la región: no hay nada que recortar.
+    if p0.x > left && p0.x < right && p1.x > left && p1.x < right && p0.y >= top && p0.y <= bottom && p1.y >= top
+        && p1.y <= bottom {
+        let line = Line { x0: (p0.x - left).to_f32(), y0: (p0.y - top).to_f32(), x1: (p1.x - left).to_f32(), y1: (p1.y - top).to_f32() }
+        if line.x0 != line.x1 || line.y0 != line.y1 { out.push(line) }
+        return
+    }
+    emit_outside(p0, p1, left, top, right, bottom, mut out)
+}
+
+priv fn emit_outside(p0: geom.Point, p1: geom.Point, left: f64, top: f64, right: f64, bottom: f64, mut out: Vec<Line>) {
+    if !(p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite() && p1.y.is_finite()) { return }
+    let c = clip_line_raw(p0.x, p0.y, p1.x, p1.y, left, top, right, bottom)
+    if c.count >= 1 { push_relative(c.first, left, top, right, bottom, mut out) }
+    if c.count >= 2 { push_relative(c.second, left, top, right, bottom, mut out) }
+}
+
+priv fn push_relative(s: Segment64, left: f64, top: f64, right: f64, bottom: f64, mut out: Vec<Line>) {
+    let rx0 = clamp(s.x0 - left, 0.0, right - left).to_f32()
+    let ry0 = clamp(s.y0 - top, 0.0, bottom - top).to_f32()
+    let rx1 = clamp(s.x1 - left, 0.0, right - left).to_f32()
+    let ry1 = clamp(s.y1 - top, 0.0, bottom - top).to_f32()
+    if rx0 != rx1 || ry0 != ry1 { out.push(Line { x0: rx0, y0: ry0, x1: rx1, y1: ry1 }) }
+}
+
+/// Un tramo en `f64`.
+@derive(Copy, Eq, Show) pub struct Segment64 { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
+/// Lo que queda de un tramo recortado: `count` tramos, de 0 a 2, en `first` y `second` por ese orden.
+@derive(Copy, Eq, Show) pub struct Clipped { pub count: u32, pub first: Segment64, pub second: Segment64 }
+
+priv fn none() -> Clipped {
+    let z = Segment64 { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    Clipped { count: 0, first: z, second: z }
+}
+@inline
+priv fn one(x0: f64, y0: f64, x1: f64, y1: f64) -> Clipped {
+    Clipped { count: 1, first: Segment64 { x0, y0, x1, y1 }, second: Segment64 { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } }
+}
+/// Añade un tramo a los emitidos.
+@inline
+priv fn also(c: Clipped, x0: f64, y0: f64, x1: f64, y1: f64) -> Clipped {
+    if c.count == 0 { return one(x0, y0, x1, y1) }
+    Clipped { count: 2, first: c.first, second: Segment64 { x0, y0, x1, y1 } }
+}
+
+/// Recorta un tramo al rectángulo `[left, right] × [top, bottom]`.
+///
+/// Lo que queda por encima, por debajo o a la derecha se descarta. Lo que queda a la izquierda se proyecta sobre el
+/// borde izquierdo conservando la `y`, para que el número de vueltas que entra por la izquierda no cambie. Los tramos
+/// devueltos conservan la dirección del original.
+pub fn clip_line_raw(x_a: f64, y_a: f64, x_b: f64, y_b: f64, left: f64, top: f64, right: f64, bottom: f64) -> Clipped {
+    let ax = x_a
+    let ay = y_a
+    let bx = x_b
+    let by = y_b
+
+    // Recorte vertical a [top, bottom]. Se fijan las `y` en el borde y se interpola solo la `x`, para no perder las
+    // cifras pequeñas al restar coordenadas enormes.
+    if by == ay {
+        if ay < top || ay > bottom { return none() }
+    } else {
+        if (ay < top && by < top) || (ay > bottom && by > bottom) { return none() }
+        let x0 = ax
+        let x1 = bx
+        let y0 = ay
+        let y1 = by
+        let ny0 = clamp(y0, top, bottom)
+        let ny1 = clamp(y1, top, bottom)
+        if ny0 == ny1 { return none() }
+        let dy = y1 - y0
+        ax = if ny0 == y0 { x0 } else { x0 + (x1 - x0) * ((ny0 - y0) / dy) }
+        bx = if ny1 == y1 { x1 } else { x0 + (x1 - x0) * ((ny1 - y0) / dy) }
+        ay = ny0
+        by = ny1
+    }
+
+    // Recorte por la derecha: se descarta.
+    if ax > right && bx > right { return none() }
+    if ax > right || bx > right {
+        let dx = bx - ax
+        if dx == 0.0 { return none() }
+        let x0 = ax
+        let y0 = ay
+        let y1 = by
+        let t = (right - x0) / dx
+        let y = y0 + (y1 - y0) * t
+        if ax > right {
+            ax = right
+            ay = y
+        } else {
+            bx = right
+            by = y
+        }
+    }
+
+    // Recorte por la izquierda: se proyecta sobre el borde.
+    if ax < left && bx < left {
+        return if ay != by { one(left, ay, left, by) } else { none() }
+    }
+    if ax < left {
+        let dx = bx - ax
+        if dx <= 0.0 { return none() }
+        let cross_y = ay + (by - ay) * ((left - ax) / dx)
+        let c = none()
+        if cross_y != ay { c = one(left, ay, left, cross_y) }
+        if bx != left || by != cross_y { c = also(c, left, cross_y, bx, by) }
+        return c
+    }
+    if bx < left {
+        let dx = bx - ax
+        if dx >= 0.0 { return none() }
+        let cross_y = ay + (by - ay) * ((left - ax) / dx)
+        let c = none()
+        if ax != left || ay != cross_y { c = one(ax, ay, left, cross_y) }
+        if by != cross_y { c = also(c, left, cross_y, left, by) }
+        return c
+    }
+
+    if ax != bx || ay != by { one(ax, ay, bx, by) } else { none() }
+}

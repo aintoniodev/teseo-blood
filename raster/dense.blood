@@ -1,0 +1,545 @@
+/// Filas densas: franjas horizontales y área con signo acumulada por columna a partir de sucesos en sus extremos.
+namespace raster
+
+/// Deja `v` con al menos `n` elementos y los `n` primeros a cero.
+priv fn zeros(mut v: Vec<f64>, n: u64) {
+    while v.len() < n { v.push(0.0) }
+    std.slice.fill(mut v.slice_mut(0, n), 0.0)
+}
+
+/// Cortes en `y` de las aristas activas, ordenados (`total_cmp`: aquí no hay ceros negativos ni NaN, así que es el
+/// orden de sus bits y los empates son el mismo valor) y sin los que distan `1e-7` o menos del anterior.
+@overflow(wrap)
+priv fn active_breaks(active: [ActiveEdge], mut bits: Vec<u64>, mut out: Vec<f64>) {
+    bits.truncate(0)
+    bits.push(0.0f64.to_bits())
+    bits.push(1.0f64.to_bits())
+    for edge in active {
+        let ya = edge.ya
+        let yb = geom.min(edge.yb_rem, 1.0)
+        if ya > 1e-7 && ya < 1.0 - 1e-7 { bits.push(ya.to_bits()) }
+        if yb > 1e-7 && yb < 1.0 - 1e-7 { bits.push(yb.to_bits()) }
+    }
+    std.slice.sort_unstable(mut bits.slice_mut(0, bits.len()))
+    out.truncate(0)
+    let sorted = bits.view_of()
+    let kept: f64 = 0.0
+    out.push(kept)
+    for i in 1..sorted.len() {
+        let x = std.f64.from_bits(sorted[i])
+        if !((x - kept).abs() <= 1e-7) {
+            out.push(x)
+            kept = x
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn row_dense(active: [ActiveEdge], mut d: Dense, mut sorter: Sorter, mut thin: Thin, lines: [Line], row: u32, even_odd: bool, width: u64, mut out: Coverage, mut stats: [u64; 27]) {
+    let count = active.len()
+    thin.selected.truncate(0)
+    thin.set_aside = 0
+    let has_partial = false
+    let tiny_count: u64 = 0
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let small_active = count <= 8192
+    stats[STAT_DENSE_ROW] += 1
+    if small_active {
+        for edge in active {
+            let ya = edge.ya
+            let yb = geom.min(edge.yb_rem, 1.0)
+            let xa = edge.x_row
+            let xb = edge.x_row + edge.slope
+            if xa.is_finite() && xb.is_finite() {
+                min_x = lesser(min_x, lesser(xa, xb))
+                max_x = greater(max_x, greater(xa, xb))
+            }
+            if ya > 1e-7 || yb < 1.0 - 1e-7 {
+                has_partial = true
+                if yb - ya < TINY_EDGE_SPAN { tiny_count += 1 }
+            }
+        }
+    } else {
+        stats[STAT_DENSE_HUGE] += 1
+        for edge in active {
+            if edge.ya > 1e-5 || geom.min(edge.yb_rem, 1.0) < 1.0 - 1e-5 {
+                has_partial = true
+                break
+            }
+        }
+        min_x = 0.0
+        max_x = width.to_f64()
+    }
+    let offset: u64 = 0
+    let ncols = width
+    if small_active {
+        let iw = width.to_i64()
+        let lo = clamp_i64(min_x.floor().to_i64(), 0, iw).to_u64()
+        let hi = clamp_i64(max_x.ceil().to_i64(), 0, iw).to_u64()
+        if hi > lo {
+            offset = lo
+            ncols = hi - lo
+        }
+    }
+    zeros(mut d.diff_a, ncols + 1)
+    zeros(mut d.diff_b, ncols + 1)
+    let a = d.diff_a.slice_mut(0, ncols + 1)
+    let b = d.diff_b.slice_mut(0, ncols + 1)
+    let tiny_many = tiny_count * 2 > count && count > TINY_ACTIVE_MIN
+    let cut_mode = false
+    if has_partial && count <= CUT_MAX_ACTIVE && !tiny_many {
+        active_breaks(active, mut d.bits, mut d.breaks)
+        let strips = d.breaks.len() - 1
+        if strips <= CUT_MAX_BREAKS && count * strips <= CUT_BUDGET {
+            cut_mode = true
+            stats[STAT_CUT] += 1
+            let min_height: f64 = 1.0 / 256.0
+            let breaks = d.breaks.view_of()
+            for p in 0..strips {
+                let v0 = breaks[p]
+                let v1 = breaks[p + 1]
+                if v1 <= v0 { continue }
+                d.edges.truncate(0)
+                for i in 0..count {
+                    let edge = active[i]
+                    if edge.ya <= v0 + 1e-6 && geom.min(edge.yb_rem, 1.0) >= v1 - 1e-6 { d.edges.push(i.to_u32()) }
+                }
+                if d.edges.len() != 0 {
+                    cut_strip(active, d.edges.view_of(), v0, v1, 0, min_height, even_odd, width, offset, mut d.lines, mut sorter, mut a, mut b, mut stats)
+                }
+            }
+        } else {
+            stats[STAT_CUT_REFUSED] += 1
+        }
+    }
+    if !cut_mode {
+        if !has_partial {
+            stats[STAT_NO_PARTIAL] += 1
+            let min_height: f64 = 1.0 / 128.0
+            d.edges.truncate(0)
+            for i in 0..count { d.edges.push(i.to_u32()) }
+            cut_strip(active, d.edges.view_of(), 0.0, 1.0, 0, min_height, even_odd, width, offset, mut d.lines, mut sorter, mut a, mut b, mut stats)
+        } else {
+            let strips = if tiny_many { TINY_FALLBACK_STRIPS } else if count <= CUT_MAX_ACTIVE { FINE_FALLBACK_STRIPS } else { FALLBACK_STRIPS }
+            let inv = 1.0 / strips.to_f64()
+            let scale = KEY_SCALE / (if width > 1 { width } else { 1 }).to_f64()
+            if tiny_many {
+                stats[STAT_BUCKETS] += 1
+                fill_buckets(active, mut d.bucket_ends, mut d.buckets, strips, inv, scale)
+                let total = d.buckets.len()
+                let flat = d.buckets.slice_mut(0, total)
+                let from: u64 = 0
+                for s in 0..strips {
+                    let to = d.bucket_ends[s]
+                    if to != from {
+                        sort_dense_lines(mut flat[from..to], mut sorter, mut stats)
+                        add_sorted_intervals(flat[from..to], even_odd, inv, width, offset, mut a, mut b)
+                    }
+                    from = to
+                }
+            } else if count > CUT_MAX_ACTIVE {
+                active_breaks(active, mut d.bits, mut d.breaks)
+                let work = count * d.breaks.len()
+                if count <= 32768 && work <= 120_000_000 {
+                    stats[STAT_HUGE_BREAKS] += 1
+                    let min_height: f64 = 1.0 / 2048.0
+                    let breaks = d.breaks.view_of()
+                    for p in 0..breaks.len() - 1 {
+                        let v0 = breaks[p]
+                        let v1 = breaks[p + 1]
+                        if v1 <= v0 { continue }
+                        d.edges.truncate(0)
+                        let mid = 0.5 * (v0 + v1)
+                        for i in 0..count {
+                            let edge = active[i]
+                            if mid < edge.ya || mid > geom.min(edge.yb_rem, 1.0) { continue }
+                            d.edges.push(i.to_u32())
+                        }
+                        if d.edges.len() == 0 { continue }
+                        cut_strip(active, d.edges.view_of(), v0, v1, 0, min_height, even_odd, width, offset, mut d.lines, mut sorter, mut a, mut b, mut stats)
+                    }
+                } else {
+                    stats[STAT_HUGE_INPUTS] += 1
+                    huge_strips(active, mut d.inputs, mut d.lines, mut sorter, mut thin, lines, row, even_odd, width, offset, strips, inv, mut a, mut b, mut stats)
+                }
+            } else {
+                stats[STAT_FINE_STRIPS] += 1
+                for s in 0..strips {
+                    let v0 = s.to_f64() * inv
+                    let v1 = v0 + inv
+                    let mid = 0.5 * (v0 + v1)
+                    let step = inv
+                    d.lines.truncate(0)
+                    for edge in active {
+                        if mid < edge.ya || mid > geom.min(edge.yb_rem, 1.0) { continue }
+                        let xa = edge.x_row + v0 * edge.slope
+                        let xb = xa + step * edge.slope
+                        d.lines.push(dense_line(xa, xb, edge.dir, scale))
+                    }
+                    if d.lines.len() == 0 { continue }
+                    let n = d.lines.len()
+                    let ls = d.lines.slice_mut(0, n)
+                    sort_dense_lines(mut ls, mut sorter, mut stats)
+                    add_sorted_intervals(d.lines.view_of(), even_odd, inv, width, offset, mut a, mut b)
+                }
+            }
+        }
+    }
+    zeros(mut d.cells, ncols)
+    {
+        let cells = d.cells.slice_mut(0, ncols)
+        let sum_a: f64 = 0.0
+        let sum_b: f64 = 0.0
+        for c in 0..ncols {
+            sum_a += a[c]
+            sum_b += b[c]
+            cells[c] = sum_a * (offset + c).to_f64() + sum_b
+        }
+        if thin.set_aside != 0 {
+            stats[STAT_THIN_APPLIED] += 1
+            apply_thin_polys(mut thin, row, mut cells, offset)
+        }
+    }
+    out.push_dense_row(row, offset.to_u32(), d.cells.view_of()[0..ncols])
+}
+
+/// Reparte las aristas menudas en las franjas cuya mitad cruzan. `ends[s]` queda con el final de la franja `s` dentro
+/// de `flat`, y cada franja conserva el orden de las aristas.
+@overflow(wrap)
+priv fn fill_buckets(active: [ActiveEdge], mut ends: Vec<u64>, mut flat: Vec<DenseLine>, strips: u64, inv: f64, scale: f64) {
+    ends.truncate(0)
+    for _s in 0..strips { ends.push(0u64) }
+    let strips_f = strips.to_f64()
+    let last = strips.to_i64()
+    let e = ends.slice_mut(0, strips)
+    for edge in active {
+        let ya = edge.ya
+        let yb = geom.min(edge.yb_rem, 1.0)
+        if yb < ya { continue }
+        let start = ya * strips_f - 0.5
+        let end = yb * strips_f - 0.5
+        let smin = start.ceil().to_i64()
+        if smin > end.floor().to_i64() || smin < 0 || smin >= last { continue }
+        let smax = end.floor().to_i64()
+        if smax > last - 1 { smax = last - 1 }
+        for s in smin..smax + 1 { e[s.to_u64()] += 1 }
+    }
+    // De cuentas a comienzos.
+    let total: u64 = 0
+    for s in 0..strips {
+        let c = e[s]
+        e[s] = total
+        total += c
+    }
+    flat.truncate(0)
+    let zero = DenseLine { x0: 0.0f32, x1: 0.0f32, key_dir: 0 }
+    for _i in 0..total { flat.push(zero) }
+    let lines = flat.slice_mut(0, total)
+    for edge in active {
+        let ya = edge.ya
+        let yb = geom.min(edge.yb_rem, 1.0)
+        if yb < ya { continue }
+        let slope = edge.slope
+        let x_row = edge.x_row
+        let dir = edge.dir
+        let start = ya * strips_f - 0.5
+        let end = yb * strips_f - 0.5
+        let smin = start.ceil().to_i64()
+        if smin > end.floor().to_i64() || smin < 0 || smin >= last { continue }
+        let step = inv * slope
+        let smax = end.floor().to_i64()
+        if smax > last - 1 { smax = last - 1 }
+        for s in smin..smax + 1 {
+            let xa = x_row + (s.to_f64() * inv) * slope
+            let xb = xa + step
+            let k = s.to_u64()
+            let at = e[k]
+            lines[at] = dense_line(xa, xb, dir, scale)
+            e[k] = at + 1
+        }
+    }
+}
+
+/// El repliegue de las filas con más aristas de las que caben en los presupuestos: 16 franjas en `f32`.
+@overflow(wrap)
+priv fn huge_strips(active: [ActiveEdge], mut held: Vec<DenseInput>, mut built: Vec<DenseLine>, mut sorter: Sorter, mut thin: Thin, lines: [Line], row: u32, even_odd: bool, width: u64, offset: u64, strips: u64, inv: f64, mut a: [f64], mut b: [f64], mut stats: [u64; 27]) {
+    ensure_thin_polys(mut thin, lines)
+    select_thin_polys(active, mut thin, row, even_odd)
+    let scale_f = (KEY_SCALE / (if width > 1 { width } else { 1 }).to_f64()).to_f32()
+    let inv_f = inv.to_f32()
+    held.truncate(0)
+    for edge in active {
+        let poly = thin.line_poly[edge.line.to_u64()]
+        // Con la regla par-impar y contornos finos no hay selección: Rust entra en pánico aquí, y esto aborta igual.
+        if poly != NONE && thin.selected[poly.to_u64()] { continue }
+        let ya = edge.ya.to_f32()
+        let yb = geom.min(edge.yb_rem, 1.0).to_f32()
+        if yb <= ya { continue }
+        held.push(DenseInput { x: edge.x_row.to_f32(), slope: edge.slope.to_f32(), ya, yb, dir: edge.dir })
+    }
+    for s in 0..strips {
+        let v0 = s.to_f32() * inv_f
+        let mid = v0 + 0.5f32 * inv_f
+        built.truncate(0)
+        {
+            let inputs = held.view_of()
+            for edge in inputs {
+                if mid < edge.ya || mid > edge.yb { continue }
+                let xa = edge.x + v0 * edge.slope
+                let xb = xa + inv_f * edge.slope
+                built.push(dense_line_f32(xa, xb, edge.dir, scale_f))
+            }
+        }
+        if built.len() == 0 { continue }
+        let n = built.len()
+        sort_dense_lines(mut built.slice_mut(0, n), mut sorter, mut stats)
+        add_sorted_intervals(built.view_of(), even_odd, inv, width, offset, mut a, mut b)
+    }
+}
+
+/// Una franja de aristas que la cruzan entera: se parte mientras sus bordes se crucen.
+@overflow(wrap)
+priv fn cut_strip(active: [ActiveEdge], edges: [u32], v0: f64, v1: f64, depth: u8, min_height: f64, even_odd: bool, width: u64, offset: u64, mut lines: Vec<DenseLine>, mut sorter: Sorter, mut a: [f64], mut b: [f64], mut stats: [u64; 27]) {
+    if v1 <= v0 || edges.len() == 0 { return }
+    lines.truncate(0)
+    let scale = KEY_SCALE / (if width > 1 { width } else { 1 }).to_f64()
+    for i in edges {
+        let edge = active[i.to_u64()]
+        let slope = edge.slope
+        let base = edge.x_row
+        let xa = base + v0 * slope
+        let xb = base + v1 * slope
+        lines.push(dense_line(xa, xb, edge.dir, scale))
+    }
+    let n = lines.len()
+    sort_dense_lines(mut lines.slice_mut(0, n), mut sorter, mut stats)
+    let crossing = has_crossing(lines.view_of())
+    let height = v1 - v0
+    if crossing && height > min_height && depth < 12 {
+        stats[STAT_CUT_SPLIT] += 1
+        let mid = 0.5 * (v0 + v1)
+        cut_strip(active, edges, v0, mid, depth + 1, min_height, even_odd, width, offset, mut lines, mut sorter, mut a, mut b, mut stats)
+        cut_strip(active, edges, mid, v1, depth + 1, min_height, even_odd, width, offset, mut lines, mut sorter, mut a, mut b, mut stats)
+        return
+    }
+    add_sorted_intervals(lines.view_of(), even_odd, height, width, offset, mut a, mut b)
+}
+
+/// El orden de los tramos de una franja: inserción por la `x` media hasta 16, la ordenación inestable de Rust por la
+/// clave hasta 128 y dos pasadas por dígitos de 12 bits por encima.
+@overflow(wrap)
+priv fn sort_dense_lines(mut lines: [DenseLine], mut s: Sorter, mut stats: [u64; 27]) {
+    let n = lines.len()
+    if n < 2 { return }
+    if n <= 16 {
+        stats[STAT_SORT_INSERTION] += 1
+        for i in 1..n {
+            let cur = lines[i]
+            let cur_mid = cur.x0 + cur.x1
+            let j = i
+            while j > 0 && lines[j - 1].x0 + lines[j - 1].x1 > cur_mid {
+                lines[j] = lines[j - 1]
+                j -= 1
+            }
+            lines[j] = cur
+        }
+        return
+    }
+    let zero = DenseLine { x0: 0.0f32, x1: 0.0f32, key_dir: 0 }
+    while s.tmp.len() < n { s.tmp.push(zero) }
+    let tmp = s.tmp.slice_mut(0, n)
+    if n <= 128 {
+        stats[STAT_SORT_UNSTABLE] += 1
+        let words: [u64; 128] = [0; 128]
+        for i in 0..n {
+            let line = lines[i]
+            tmp[i] = line
+            words[i & 127] = ((line.key_dir & 0x7fff_ffff).to_u64() << 32) | i
+        }
+        sort_packed(mut words[0..n])
+        for i in 0..n { lines[i] = tmp[words[i & 127] & 0xffff_ffff] }
+        return
+    }
+    stats[STAT_SORT_RADIX] += 1
+    let counts = s.counts.slice_mut(0, RADIX_BUCKETS)
+    radix_pass(lines, mut tmp, mut counts, 0)
+    radix_pass(tmp, mut lines, mut counts, RADIX_BITS)
+}
+
+/// Una pasada estable por el dígito que empieza en el bit `shift`.
+@overflow(wrap)
+priv fn radix_pass(source: [DenseLine], mut dest: [DenseLine], mut counts: [u32], shift: u32) {
+    std.slice.fill(mut counts, 0u32)
+    for line in source { counts[((line.key_dir >> shift) & 4095).to_u64()] += 1 }
+    let sum: u32 = 0
+    for i in 0..counts.len() {
+        let k = counts[i]
+        counts[i] = sum
+        sum += k
+    }
+    for line in source {
+        let b = ((line.key_dir >> shift) & 4095).to_u64()
+        let at = counts[b]
+        counts[b] = at + 1
+        dest[at.to_u64()] = line
+    }
+}
+
+@inline @overflow(wrap)
+priv fn has_crossing(lines: [DenseLine]) -> bool {
+    for i in 1..lines.len() {
+        let p = lines[i - 1]
+        let q = lines[i]
+        if p.x0 > q.x0 + 1e-4f32 || p.x1 > q.x1 + 1e-4f32 { return true }
+    }
+    false
+}
+
+/// El borde de un intervalo: en una sola columna, sus dos sucesos; si cruza varias, `add_edge_contribution`.
+@inline @overflow(wrap)
+priv fn add_boundary(x0: f64, x1: f64, height: f64, sign: f64, width: u64, offset: u64, mut a: [f64], mut b: [f64]) {
+    let c0 = x0.floor()
+    let c1 = x1.floor()
+    if c0 == c1 && c0 >= offset.to_f64() && c0.to_u64() < width {
+        let c = c0.to_u64() - offset
+        // Un borde justo tras la última columna de la fila (`c` igual al número de columnas) no tiene celda propia,
+        // pero sí cubre las de su izquierda: sin él la fila entera salía vacía.
+        if c < b.len() {
+            if c > 0 {
+                let value = sign * height
+                b[0] += value
+                b[c] -= value
+            }
+            if c + 1 < b.len() {
+                let frac = 0.5 * (x0 + x1) - c0
+                let value = sign * height * frac
+                b[c] += value
+                b[c + 1] -= value
+            }
+        }
+        return
+    }
+    add_edge_contribution(mut a, mut b, x0, x1, height, sign, width, offset)
+}
+
+/// Suma a la fila `sign * P(c)` para la arista que va de `x0` a `x1` a lo largo de una altura `height`, donde `P(c)` es
+/// la integral de `clamp(x(y) - c, 0, 1)`. La actualización es O(1) en el número de columnas.
+@overflow(wrap)
+priv fn add_edge_contribution(mut diff_a: [f64], mut diff_b: [f64], x0: f64, x1: f64, height: f64, sign: f64, width: u64, offset: u64) {
+    if height <= 0.0 { return }
+    let c0 = x0.floor()
+    let c1 = x1.floor()
+    let max_index = diff_b.len() - 1
+    if c0 == c1 && c0 >= offset.to_f64() && c0.to_u64() < width {
+        let c = c0.to_u64() - offset
+        if c >= max_index { return }
+        if c > 0 {
+            let value = sign * height
+            diff_b[0] += value
+            diff_b[c] -= value
+        }
+        let frac = 0.5 * (x0 + x1) - c0
+        let value = sign * height * frac
+        diff_b[c] += value
+        diff_b[c + 1] -= value
+        return
+    }
+    let dx = x1 - x0
+    let xmin = lesser(x0, x1)
+    let xmax = greater(x0, x1)
+    let io = offset.to_i64()
+    let iw = width.to_i64()
+    let full_end = clamp_i64(xmin.floor().to_i64(), io, iw).to_u64()
+    if full_end > offset {
+        let end = if full_end - offset < max_index { full_end - offset } else { max_index }
+        let value = sign * height
+        diff_b[0] += value
+        diff_b[end] -= value
+    }
+    if dx == 0.0 {
+        let c = x0.floor()
+        let frac = x0 - c
+        if frac > 0.0 && c >= 0.0 && c.to_u64() < width && c.to_u64() >= offset {
+            let ci = c.to_u64() - offset
+            if ci < max_index {
+                let value = sign * height * frac
+                diff_b[ci] += value
+                diff_b[ci + 1] -= value
+            }
+        }
+        return
+    }
+    let c_start = xmin.ceil().to_i64()
+    let c_end = (xmax - 1.0).floor().to_i64()
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    if dx > 0.0 {
+        let inv = height / dx
+        a = -inv
+        b = inv * (x1 - 0.5)
+    } else {
+        let inv = height / dx
+        a = inv
+        b = inv * (0.5 - x0)
+    }
+    let l = if c_start > io { c_start } else { io }
+    let past = (if c_end < iw - 1 { c_end } else { iw - 1 }) + 1
+    let r = (if past > 0 { past } else { 0 }).to_u64()
+    if l < r.to_i64() && l.to_u64() < width {
+        let ll = l.to_u64() - offset
+        let top = (if r < width { r } else { width }) - offset
+        let rr = if top < max_index { top } else { max_index }
+        if ll < rr {
+            diff_a[ll] += sign * a
+            diff_a[rr] -= sign * a
+            diff_b[ll] += sign * b
+            diff_b[rr] -= sign * b
+        }
+    }
+    let b0 = xmin.floor().to_i64()
+    let b1 = xmax.floor().to_i64()
+    for bi in 0..2 {
+        if bi == 1 && b1 == b0 { continue }
+        let c = if bi == 0 { b0 } else { b1 }
+        if c < io || c >= iw { continue }
+        if c.to_u64() < full_end { continue }
+        if c >= c_start && c <= c_end { continue }
+        let p = (height / dx) * (primitive_g(x1 - c.to_f64()) - primitive_g(x0 - c.to_f64()))
+        let value = sign * p
+        let ci = c.to_u64() - offset
+        if ci < max_index {
+            diff_b[ci] += value
+            diff_b[ci + 1] -= value
+        }
+    }
+}
+
+/// Los intervalos cubiertos según la regla, con los tramos ya ordenados.
+@overflow(wrap)
+priv fn add_sorted_intervals(lines: [DenseLine], even_odd: bool, height: f64, width: u64, offset: u64, mut a: [f64], mut b: [f64]) {
+    if height <= 0.0 { return }
+    let winding: i32 = 0
+    let has_left = false
+    let left_x0: f32 = 0.0f32
+    let left_x1: f32 = 0.0f32
+    for line in lines {
+        let was = rule_inside(even_odd, winding)
+        winding += if line.key_dir & DIR_BIT != 0 { 1i32 } else { -1i32 }
+        let now = rule_inside(even_odd, winding)
+        if !was && now {
+            has_left = true
+            left_x0 = line.x0
+            left_x1 = line.x1
+        } else if was && !now && has_left {
+            has_left = false
+            add_boundary(left_x0.to_f64(), left_x1.to_f64(), height, -1.0, width, offset, mut a, mut b)
+            add_boundary(line.x0.to_f64(), line.x1.to_f64(), height, 1.0, width, offset, mut a, mut b)
+        }
+    }
+    if has_left {
+        let w = width.to_f64()
+        add_boundary(left_x0.to_f64(), left_x1.to_f64(), height, -1.0, width, offset, mut a, mut b)
+        add_boundary(w, w, height, 1.0, width, offset, mut a, mut b)
+    }
+}

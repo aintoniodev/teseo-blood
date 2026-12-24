@@ -1,0 +1,167 @@
+# Base para alcanzar el Rust nuevo (`f649d0fc` → `3e96b466`)
+
+## Aviso: esta copia se ha rehecho
+
+El Mac se reinició el 24 de diciembre a las 11:44 y borró `/tmp`. Todo se ha rehecho:
+
+- `w/nuevo` sale de `blood/` del árbol (estado `union15`), con las rutas de `comparar/` apuntadas al Rust nuevo.
+  `base/nuevo` es su gemela sin tocar.
+- **Falta `union16`** (la pieza de velocidad `vmalla`: `shading`, `document.from_slice_on`, `mem`). Solo estaba en
+  `/tmp` y no llegó a `blood/`. Hay que rehacerla y unirla aparte.
+- `rust-nuevo` es `git archive 3e96b466`; `cambios.txt` es `git diff --numstat f649d0fc 3e96b466`.
+- También se perdieron `ENCARGO.md`, `ENCARGO-NUEVO.md`, `copia2.sh`, el corpus `corpus/hostil` (los comparadores se
+  han corrido con `.arena/out/hostil`), `ref-target` y `rust-prog`.
+
+## Qué está hecho
+
+**Referencias en Rust.** Las once (`comparar/referencia*`) compilan contra el Rust nuevo sin tocarlo, y vuelcan lo
+nuevo: `Mark`, `alpha_is_shape`, `skipped`, `cut`, `Converted`, `Calibrated`, los arrays con defectos, `Broken`,
+`narrow`/`heavy_sans` y los glifos de repuesto.
+
+**Tipos compartidos en Blood.**
+
+| Qué | Dónde |
+|---|---|
+| `Paint.Mark`, `Cut`, `AlphaLevels`, `ImageData.Flate.cut`, `ImageAlpha.levels` | `scene/types.blood` |
+| `Scene.alpha_is_shape`, `skipped`, avisos «contenido dañado», AIS con knockout | `scene/scene.blood`, `validate.blood`, `builder/*` |
+| `MaskParams.luminosity` | `scene/mask.blood` |
+| Espacios de color (tipos y conversión), `Space.Calibrated` con su conversión | `function/space.blood` (nuevo, `namespace color`) |
+| `FunctionKind.Converted`, `Function.converted` | `function/function.blood` |
+| `SoftMaskAction.Broken` | `gstate/soft_mask.blood` |
+| `parse_array` devuelve también «con defectos» | `content/operands.blood` |
+| `par.for_each_job`, con su prueba | `par/pure.blood` |
+| `59endobj` | `syntax/syntax.blood` |
+| Los avisos se leen después de dibujar | `teseo/page.blood` |
+| Los formatos nuevos de volcado | `comparar/{scene,scenedump,interp,content,function,image,charstrings}.blood`, `scene.py` |
+
+`Error::copy` de Rust no necesita nada: en Blood el error ya se copia.
+
+**Dos cosas que conviene saber al portar encima.**
+
+- Con `AlphaLevels` (que lleva un `mem.Once`), una `ImageSource` copiada a una variable local queda prestada de esa
+  variable. Lo que devuelva vistas de ella tiene que declarar `from { s }` (como `ImageSource.decoded`) o usar el
+  elemento del trozo sin copiarlo (como `fastr.materialize_within`).
+- Los espacios de color están en el paquete `function` y su lectura en `color`, los dos en `namespace color`. No ha
+  hecho falta añadir dependencias.
+
+## Comparadores
+
+Corridos con el comparador ya cambiado contra las referencias nuevas. Corpus: `conforme`, `hostil` y `reales` de la
+arena salvo que se diga otra cosa. «= antigua» quiere decir que el comparador del port sin tocar (`base/nuevo`) da el
+mismo número: esas diferencias son del Rust nuevo, no de la base. La causa de cada fila sale de una muestra de las
+diferencias y de qué ficheros de Rust cambiaron; no se ha aislado caso por caso.
+
+**Sin diferencias**
+
+| Comparador | Casos |
+|---|---|
+| `scene` | 53630 |
+| `brotli` | 30907 |
+| `jpeg` | 20243 |
+| `jpx` | 19413 |
+| `flate` | 14243 |
+| `stroke` | 8144 |
+| `platform` | 7464 |
+| `batch` | 4033 |
+| `comparar` | 1757 |
+| `trama` | 507 |
+| `inflate` | 277 |
+| `kernels` | 139 |
+| `pliego` | 143 × 3 |
+| `malla` | termina bien (rc=0) |
+
+**Con diferencias**
+
+| Comparador | Diferencias / casos | = antigua | Rust que lo explica | Pieza |
+|---|---|---|---|---|
+| `filters` | 784 / 10539 | sí | `filters.rs`, `filters/ascii*`: ASCII85 y Hex, datos dañados tolerados | 2 |
+| `crypt` | 33 / 3589 | sí | `crypt/standard.rs`, `document.rs`: mensajes de error | 2 |
+| `document` (30 PDF, `--scale 0.1`) | 193 / 282 | sí | `document.rs`, `document/recover` | 2 |
+| `pageindex` (sin `reales`) | 418 / 830 | sí | `pages.rs`, `pages/count`: recuperación de `MediaBox` y `Count` | 2 |
+| `texto` | 229 / 664 | sí | `pages.rs`: `Rotate` que no es múltiplo de 90 | 2 |
+| `shrink` | 6 / 12528 | sí | `stream/annotations`, recuperación del documento | 2, 3 |
+| `content` | 404 / 18595 | sí | `content/operands.rs`: arrays dañados | 3 |
+| `interp` (sin `reales`) | 2810 en 9400 páginas | no se puede (formato) | `content/{interp,lenient}.rs`: se salta la pieza dañada y dibuja el resto | 3 |
+| `function` | 444 / 15872 | sí | `function.rs`, `function/extended.rs`: `Encode` sin ordenar | 1 |
+| `shading` | 248 / 5704 | sí | `shading/{color,freeform,tessellate}`: `DeviceN` y otros | 1 |
+| `image` (sin `reales`) | 364 / 946 | sí | `color/cmyk` (colores), `filters/ccitt.rs` (JBIG2), `document.rs` (cadenas) | 1, 2, 4 |
+| `fastr` (parte 1 de 8) | 72 en 165 casos (149 iguales) | sí | `img` y `mat`: `render/fast/{image,image_masked,stream_image}.rs` | 4 |
+| `jbig2` | 15 / 23106 | no corrido | `filters/ccitt.rs`: ancho MMR hasta `MAX_STRIP` | 4 |
+| `pdffonts` | 543 / 1560 | sí | `fonts/{included,standard,load}.rs` | 5 |
+| `charstrings` | 89 / 10933, todas en «sustitutas» | 350 la antigua | `fonts/{standard,included}.rs` | 5 |
+| `rounds` | 2 / 1425 | sí | `function/rounds.rs`, `batch` | 5 |
+| `raster` | 108 / 14942, y un caso 101 / 0 | sí | `render/fast/coverage*` (ver dudas) | 6 |
+| `accum` | 71, 1 aborto / 52923 | sí | la misma trampa, `raster/dense.blood:275` | 6 |
+| `acel1` | 249 / 948 | 270 la antigua | `render/fast/{density/union,dots}` | 6 |
+| `restos` | 30 líneas, todas `spill` | sí | `render/fast/rect_stroke.rs` | 6 |
+| `memo` | 18 líneas (píxeles a ±1) | sí | rasterizado; causa sin aislar | 6 |
+| `flujo` (parte 0 de 4) | 456 / 1104 | sí, 180 en `ajustes` y 276 en `hostil` | `stroke.rs`, `content/state.rs` (CMYK) y recuperación | 1, 2, 6 |
+| `exactr` | 14 | 18 la antigua | `render/exact/knockout.rs`: patrón de mosaico en knockout | 8 |
+| `directo` (solo `conforme`) | 293 / 4944 | 295 la antigua; los casos que bailan son carreras | `content/parallel/direct`, `content/state.rs` | 8 |
+| `dibujo` | 485 / 1282 páginas | 492 la antigua | suma de todo lo anterior | varias |
+| `cli` | 29 / 348 | no corrido | recuperación de documentos y piezas dañadas | 2, 3 |
+| `pliegoes` | 23 / 1210 | no corrido | recuperación de documentos y piezas dañadas | 2, 3 |
+| `visor` | 18 / 103 | no corrido | recuperación y `B`/`b` en knockout | 2, 3, 8 |
+
+**Lo que no cupo en el tope de tiempo** (unos 3 minutos):
+
+- `image`, `pageindex`, `interp` y `fastr` no acaban con el corpus entero; van reducidos, como dice la tabla.
+  `image`, `pageindex` e `interp` además sin `hostil/diccionario_ancho.pdf`, que Blood no acaba en 12 s
+  (seguramente por el índice de `Dict` que falta; no está comprobado).
+- `document` con `--scale 1` se queda parado: el proceso de la **referencia Rust** sigue calculando una tanda, igual
+  con el comparador antiguo. A escala 0.1 acaba en 15 s.
+- `directo` se corre solo con `conforme`; `flujo`, una de cuatro partes.
+
+## Huecos dejados (`PENDIENTE`)
+
+| Marca | Sitio | Qué falta | Hoy |
+|---|---|---|---|
+| `marcas` | `scene/types.blood` (`Paint.Mark`) | `mark_op` y `settle` (`content/marks.rs`) | nadie la pone |
+| `marcas` | `scene/scene.blood` (`skipped`) | contar piezas omitidas (`content/lenient.rs`) | siempre 0 |
+| `recuperacion` | `scene/types.blood` (`Flate.cut`) | ponerla al dibujar (`render/fast/stream_image.rs`) | nunca se pone |
+| `recuperacion` | `gstate/soft_mask.blood` | dar `Broken` (`content/extgstate.rs`) | nadie la da |
+| `recuperacion` | `builder/builder.blood` | `blank_mask` para `Broken` | error «máscara suave dañada» |
+| `recuperacion` | `content/operands.blood` | leer arrays sin `]` o con basura | el error de siempre |
+| `imagenes` | `scene/types.blood` (`AlphaLevels`) | pedir los niveles (`image_masked/levels.rs`) | siempre `none()` |
+| `jpx` | `par/pure.blood` | usar `for_each_job` | nadie la llama |
+| `color` | `color/color.blood` | leer `CalGray`/`CalRGB` como `Calibrated` | espacio de dispositivo |
+| `color` | `function/space.blood` | CMYK medido, `formula_matters`, modo de máscara | resta del negro |
+| `color` | `function/function.blood` | evaluar `Converted` en su modo (`device_formula`) | una sola fórmula |
+| `sombreados` | `function/function.blood` | construir `Converted` (`shading/color.rs`, `ramp.rs`) | nadie la construye |
+| `fuentes` | `comparar/charstrings.blood` | `narrow` y `heavy_sans` | van a 0 |
+
+Sin marca, porque no hay sitio en Blood donde ponerla todavía:
+
+- `referencia-batch` pone `straight: None`: el comparador `batch` solo ejercita el camino compilado, no el
+  reconocedor nuevo (`function/straight*.rs`).
+- El índice de `Dict` con más de 32 claves (`syntax.rs`) es solo velocidad.
+- `content/soft_mask.rs` cambia un error de `Unsupported` a `Invalid` y usa la fórmula de máscara: va con `color`.
+- El CMYK del color inicial (`content/state.rs`) va con `color`.
+
+## Reparto propuesto
+
+Líneas de producción añadidas por el Rust (sin pruebas, comentarios ni blancos): 10161. Las 89 de la base ya están.
+
+| # | Pieza | Líneas | Ficheros de Rust | Depende de |
+|---|---|---|---|---|
+| 1 | `color` | 735 | `color.rs`, `color/{calibrated,cmyk}`, `shading.rs`, `shading/{color,freeform,tessellate,axial}`, `function.rs`, `function/{extended,bounds}`, `interp/shading_pattern`, `content/{state,soft_mask}` | — |
+| 2 | `lectura` | 797 | `document.rs`, `document/recover`, `pages.rs`, `pages/{count,table}`, `filters*`, `flate*`, `crypt/standard`, `syntax.rs` | — |
+| 3 | `marcas` | 1564 | `content/{interp,marks,lenient,operands,lexer,inline,extgstate,resources,annotations}`, `deferred/damaged`, `render/fast/stream_image*` | 2 |
+| 4 | `imagenes` | 1198 | `content/{pixels,bits,images,image_mask*,jpx_image,deferred*,image_budget*,stencil}`, `jpx/*`, `render/fast/{image,image_masked*}` | 1; se une después de 3 |
+| 5 | `fuentes-funciones` | 1139 | `fonts/*`, `content/embedded_text`, `function/{straight*,cuts,rounds*,batch}` | — |
+| 6 | `trazos` | 2024 | `render/fast/{dots/*,density*,subpixel*,coverage*,stroke,rect_stroke,glyphs,draw}` | — |
+| 7 | `nido` | 1147 | `render/fast/nest/*` | esperar a la pieza de velocidad del nido |
+| 8 | `composicion` | 1468 | `render/exact*`, `render/fast/{pair,knockout,plan,stream*,shade,tables,band}`, `shading/ramp`, `content/{builder,room,parallel/*}`, `interp/fill_stroke` | 1, 7 |
+
+Orden: primero **1 y 2** (quitan ruido a todos los comparadores), con 5 y 6 a la vez, que son independientes; luego
+3, 4; al final 7 y 8.
+
+Ficheros compartidos que habrá que unir a tres bandas:
+
+- `builder/*.blood` (el `content/interp.rs` de Rust): 1 (patrones de sombreado), 3, 4 y 8.
+- `scene/types.blood`: 3 y 4.
+- `fastr/plan.blood`: 7 y 8.
+- `fastr/draw.blood`: 3, 6 y 8.
+
+`trazos` es la mayor; si hace falta, se parte en puntos y densidad (`dots`, `density`, unas 1050) y trazos finos y
+cobertura (`subpixel`, `coverage`, `stroke`, el resto).

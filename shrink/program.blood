@@ -1,0 +1,292 @@
+/// De la escena a una lista de recortes, restauraciones y rellenos (`src/render/fast/shrink/program.rs`).
+namespace shrink
+
+/// Marca de la raíz: sin recorte.
+pub const ROOT: u32 = 0xffffffff
+/// Figuras que prepara de una vez cada hilo.
+priv const SHAPE_CHUNK: u64 = 1024
+/// Holgura, en píxeles, con la que una caja tapa la página (`src/view.rs`).
+priv const EDGE_SLACK: f64 = 0.001
+
+/// Un paso del dibujo de una banda.
+@derive(Copy) pub enum Step {
+    /// Guarda el recorte vigente, que más tarde habrá que recuperar.
+    Save(u32)
+    /// Vuelve al recorte guardado con esa marca.
+    Restore(u32)
+    /// Interseca el recorte vigente con la figura.
+    Clip(u32)
+    /// Pinta la figura con un color y una opacidad.
+    Fill { shape: u32, color: [f32; 3], alpha: f32 }
+}
+
+pub struct Program {
+    pub steps: Vec<Step>
+    pub shapes: Vec<Shape>
+    /// Lados de las figuras poligonales.
+    pub edges: Vec<Edge>
+}
+
+/// Color, opacidad y recorte de un relleno. `shape` es su figura en la lectura en flujo.
+@derive(Copy) pub struct Fill { pub color: [f32; 3], pub alpha: f32, pub clip: Option<scene.ClipId>, pub shape: u32 }
+
+/// Cambios de recorte entre dos operaciones: hasta dónde se vuelve y qué se añade después (`pushed[from..to]`).
+@derive(Copy) priv struct Change { back: bool, mark: u32, from: u64, to: u64 }
+
+struct Chain {
+    changes: Vec<Change>
+    pushed: Vec<scene.ClipId>
+    saved: Vec<bool>
+    root_saved: bool
+}
+
+/// Recorre las operaciones y sigue la cadena de recortes como una pila. `parents` es el padre de cada recorte.
+fn follow_clips(parents: [Option<scene.ClipId>], fills: [Fill]) -> Option<Chain> {
+    let changes: Vec<Change> = Vec.with_capacity(fills.len())
+    let pushed: Vec<scene.ClipId> = []
+    let saved: Vec<bool> = std.Vec.filled(parents.len(), false)
+    let root_saved = false
+    let stack: Vec<scene.ClipId> = []
+    let depth: Vec<u64> = std.Vec.filled(parents.len(), std.u64.MAX)
+    for fill in fills {
+        let start = pushed.len()
+        let current = fill.clip
+        let keep: u64 = 0
+        while current is .Some(id) {
+            let at = id.index()
+            if at >= depth.len() { return .None }
+            let level = depth[at]
+            if level < stack.len() && stack[level] == id {
+                keep = level + 1
+                break
+            }
+            pushed.push(id)
+            current = parents[at]
+        }
+        let end = pushed.len()
+        if end > start {
+            let i = start
+            let j = end - 1
+            while i < j {
+                let t = pushed[i]
+                pushed[i] = pushed[j]
+                pushed[j] = t
+                i += 1
+                j -= 1
+            }
+        }
+        let back = false
+        let mark: u32 = 0
+        if keep < stack.len() {
+            stack.truncate(keep)
+            back = true
+            if stack.len() > 0 {
+                let id = stack[stack.len() - 1]
+                saved[id.index()] = true
+                mark = id.id
+            } else {
+                root_saved = true
+                mark = ROOT
+            }
+        }
+        for i in start..end {
+            let id = pushed[i]
+            depth[id.index()] = stack.len()
+            stack.push(id)
+        }
+        changes.push(Change { back, mark, from: start, to: end })
+    }
+    .Some(Chain { changes, pushed, saved, root_saved })
+}
+
+/// Los pasos de la cadena. La figura del recorte `id`, el `i`-ésimo que se apila, es `clip_shapes[id]` o, si va vacío,
+/// `base + i`; la de la operación `op`, `fills[op].shape`.
+fn chain_steps(chain: Chain, fills: [Fill], clip_shapes: [u32], base: u64) -> Vec<Step> {
+    let steps: Vec<Step> = Vec.with_capacity(fills.len() + chain.pushed.len())
+    if chain.root_saved { steps.push(.Save(ROOT)) }
+    for op in 0..chain.changes.len() {
+        let change = chain.changes[op]
+        if change.back { steps.push(.Restore(change.mark)) }
+        for i in change.from..change.to {
+            let id = chain.pushed[i]
+            steps.push(.Clip(if clip_shapes.len() == 0 { (base + i).to_u32() } else { clip_shapes[id.index()] }))
+            if chain.saved[id.index()] { steps.push(.Save(id.id)) }
+        }
+        let fill = fills[op]
+        steps.push(.Fill { shape: fill.shape, color: fill.color, alpha: fill.alpha })
+    }
+    steps
+}
+
+@inline
+priv fn unit(a: f32) -> f32 { if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a } }
+
+/// Color, opacidad y recorte de cada operación; `.None` si alguna no es un relleno liso en modo normal.
+priv fn plain_fills(s: scene.Scene, ops: [scene.Op]) -> Option<Vec<Fill>> {
+    let out: Vec<Fill> = Vec.with_capacity(ops.len())
+    for i in 0..ops.len() {
+        let .Fill { paint, state, .. } = ops[i] else { return .None }
+        if state.index() >= s.states.len() { return .None }
+        let st = s.states[state.index()]
+        if st.blend != .Normal || st.soft_mask is .Some(_) { return .None }
+        if paint.index() >= s.paints.len() { return .None }
+        let .Rgb(color) = s.paints[paint.index()] else { return .None }
+        out.push(Fill { color, alpha: unit(st.fill_alpha), clip: st.clip, shape: i.to_u32() })
+    }
+    .Some(out)
+}
+
+/// Lo que hace falta de la escena para preparar las figuras.
+@derive(Copy) priv struct Source {
+    paths: scene.PathStore
+    ops: [scene.Op]
+    matrices: [geom.Matrix]
+    clips: [scene.Clip]
+    /// Los recortes que se apilan, por su orden.
+    pushed: [scene.ClipId]
+    view: surface.View
+}
+
+priv fn op_shape(x: Source, i: u64, mut outlines: Outlines, used: [std.sync.Atomic<u64>]) -> Shape needs { libm.Libm } {
+    let .Fill { path, to_node, rule, .. } = x.ops[i] else { return .Empty }
+    if to_node.index() >= x.matrices.len() { return .Empty }
+    shape_in(x.paths, path, x.matrices[to_node.index()].then(x.view.page_to_pixel), rule, mut outlines, used)
+}
+
+priv fn clip_shape(x: Source, i: u64, mut outlines: Outlines, used: [std.sync.Atomic<u64>]) -> Shape needs { libm.Libm } {
+    let clip = x.clips[x.pushed[i].index()]
+    shape_in(x.paths, clip.path, clip.to_node.then(x.view.page_to_pixel), clip.rule, mut outlines, used)
+}
+
+/// Las figuras de una tanda y los lados de sus polígonos.
+struct Part { shapes: Vec<Shape>, edges: Vec<Edge> }
+
+@derive(Copy) priv struct ShapeJob {
+    source: Source
+    total: u64
+    used: [std.sync.Atomic<u64>]
+    out: [std.sync.Mutex<Vec<Part>>]
+}
+
+priv fn shape_part(job: ShapeJob, chunk: u64) -> Part needs { libm.Libm } {
+    let from = chunk * SHAPE_CHUNK
+    let to = std.num.min(from + SHAPE_CHUNK, job.total)
+    let outlines = Outlines.new(job.source.view.width, job.source.view.height)
+    let shapes: Vec<Shape> = Vec.with_capacity(to - from)
+    let ops = job.source.ops.len()
+    for i in from..to {
+        shapes.push(if i < ops { op_shape(job.source, i, mut outlines, job.used) } else { clip_shape(job.source, i - ops, mut outlines, job.used) })
+    }
+    let Outlines { edges, .. } = move outlines
+    Part { shapes, edges }
+}
+
+@c_fn("shrink_shapes") pub fn shapes_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { libm.Libm } {
+        let t = par.Task.of(arg)
+        let job = t.context<ShapeJob>()
+        while t.next() is .Some(chunk) {
+            let part = shape_part(job, chunk)
+            let held: Vec<Part> = []
+            held.push(move part)
+            job.out[chunk].with { mut slot => std.mem.swap(mut slot, mut held) }
+        }
+    } }
+    1
+}
+
+/// Cambia cada polígono por su trazado.
+priv fn flatten_per_band(mut shapes: Vec<Shape>, x: Source) {
+    for i in 0..shapes.len() {
+        let .Polygon(polygon) = shapes[i] else { continue }
+        let rule = polygon.rule
+        let shape: Shape = .Empty
+        if i < x.ops.len() && x.ops[i] is .Fill { path, to_node, .. } {
+            if to_node.index() < x.matrices.len() {
+                shape = .Path { path, to_device: x.matrices[to_node.index()].then(x.view.page_to_pixel), rule }
+            }
+        } else {
+            let clip = x.clips[x.pushed[i - x.ops.len()].index()]
+            shape = .Path { path: clip.path, to_device: clip.to_node.then(x.view.page_to_pixel), rule }
+        }
+        shapes[i] = shape
+    }
+}
+
+/// Prepara en paralelo las figuras de los rellenos y de los recortes, y los lados de sus polígonos.
+priv fn shapes_of(pool: par.Pool, x: Source, mut shapes: Vec<Shape>, mut edges: Vec<Edge>) needs { Render } {
+    let total = x.ops.len() + x.pushed.len()
+    let chunks = par.parts(total, SHAPE_CHUNK)
+    let used: Vec<std.sync.Atomic<u64>> = Vec.new()
+    used.push(std.sync.Atomic.new(0u64))
+    let cells: Vec<std.sync.Mutex<Vec<Part>>> = Vec.new_linear()
+    for _ in 0..chunks {
+        let none: Vec<Part> = []
+        cells.push_linear(std.sync.Mutex.new(move none))
+    }
+    pool.each(chunks, Jobs.shapes(), ShapeJob { source: x, total, used: used.view_of(), out: cells.view_of() })
+    // El total no depende del reparto, así que la decisión tampoco.
+    let counter = used.view_of()
+    let count: u64 = counter[0].load(.Relaxed)
+    let fits = count <= MAX_EDGES
+    if fits { edges.reserve(count) }
+    shapes.reserve(total)
+    for m in move cells {
+        let slot = std.sync.Mutex.into_inner(move m)
+        if slot.try_pop() is .Some(part) { gather(part, fits, mut shapes, mut edges) }
+    }
+    if !fits { flatten_per_band(mut shapes, x) }
+}
+
+/// Junta los lados de una tanda detrás de los de las anteriores.
+priv fn gather(move part: Part, fits: bool, mut shapes: Vec<Shape>, mut edges: Vec<Edge>) {
+    let base = edges.len().to_u32()
+    for shape in part.shapes {
+        if fits && shape is .Polygon(polygon) {
+            shapes.push(.Polygon(Polygon { start: polygon.start + base, ..polygon }))
+        } else {
+            shapes.push(shape)
+        }
+    }
+    if fits { for e in part.edges { edges.push(e) } }
+}
+
+/// Un relleno sin recorte que no cubre la página obliga a seguir el recorte fila a fila en todas las bandas: se deja a la
+/// composición por capas.
+fn covers_page(shape: Shape, view: surface.View) -> bool {
+    let .Rect { x0, y0, x1, y1 } = shape else { return false }
+    x0.to_f64() <= EDGE_SLACK && y0.to_f64() <= EDGE_SLACK && x1.to_f64() >= view.width.to_f64() - EDGE_SLACK
+        && y1.to_f64() >= view.height.to_f64() - EDGE_SLACK
+}
+
+/// Hay un relleno sin recorte que no cubre la página. Solo prepara las figuras sin recorte y para en la primera parcial.
+priv fn has_loose_partial(x: Source, fills: [Fill]) -> bool needs { libm.Libm } {
+    let used: Vec<std.sync.Atomic<u64>> = Vec.new()
+    used.push(std.sync.Atomic.new(0u64))
+    let outlines = Outlines.new(x.view.width, x.view.height)
+    for i in 0..fills.len() {
+        if fills[i].clip is .Some(_) { continue }
+        if !covers_page(op_shape(x, i, mut outlines, used.view_of()), x.view) { return true }
+    }
+    false
+}
+
+/// El programa de las operaciones `ops` de la raíz. Con `strict`, un relleno parcial sin recorte la rechaza (páginas con
+/// muchos recortes, donde seguir el recorte fila a fila en cada banda sale caro).
+pub fn build_program(pool: par.Pool, s: scene.Scene, ops: [scene.Op], view: surface.View, strict: bool) -> Option<Program> needs { Render } {
+    if s.root.index() >= s.nodes.len() { return .None }
+    let root = s.nodes[s.root.index()]
+    if root.bbox is .Some(_) || root.group is .Some(_) { return .None }
+    let .Some(fills) = plain_fills(s, ops) else { return .None }
+    let source = Source { paths: s.paths, ops, matrices: s.matrices, clips: s.clips, pushed: [], view }
+    if strict && has_loose_partial(source, fills.view_of()) { return .None }
+    let parents: Vec<Option<scene.ClipId>> = Vec.with_capacity(s.clips.len())
+    for c in s.clips { parents.push(c.parent) }
+    let .Some(chain) = follow_clips(parents.view_of(), fills.view_of()) else { return .None }
+    let shapes: Vec<Shape> = []
+    let edges: Vec<Edge> = []
+    shapes_of(pool, Source { pushed: chain.pushed.view_of(), ..source }, mut shapes, mut edges)
+    let none: Vec<u32> = []
+    let steps = chain_steps(chain, fills.view_of(), none.view_of(), ops.len())
+    .Some(Program { steps, shapes, edges })
+}

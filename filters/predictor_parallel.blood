@@ -1,0 +1,375 @@
+/// Un Flate con predictor deshecho mientras se infla, repartido entre hilos. Portado de
+/// `src/filters/predictor/parallel.rs`.
+///
+/// La salida inflada se junta en bloques de filas enteras y el hilo que completa un bloque lo deshace. Las filas sin
+/// filtro o con `Sub` no miran a la de arriba, así que desde la primera de ellas el bloque no depende de nadie. Solo lo de
+/// delante, la cabecera, espera a la última fila del bloque anterior: si aún no está, se deja apartada y la deshace quien
+/// la termine. Nadie espera a nadie. El tope de memoria lo pone la cadena del inflado, que no se adelanta más de `AHEAD` a
+/// lo entregado entero.
+///
+/// Con TIFF 2 ninguna fila depende de otra.
+namespace filters
+
+/// Bytes codificados de un bloque de filas; una fila más larga va sola.
+const BLOCK_BYTES: u64 = 4194304
+/// Cuánto se adelanta el inflado a lo ya entregado entero.
+priv const AHEAD: u64 = 33554432
+/// Tope de bytes decodificados sin entregar.
+priv const IN_FLIGHT: u64 = 100663296
+/// Flujos comprimidos menores que esto se leen en serie: así su salida, que puede ser enorme, no se monta nunca entera.
+priv const SERIAL_INPUT: u64 = 1048576
+/// Las filas más cortas que esto se juntan antes de entregarlas.
+const BATCH: u64 = 65536
+
+/// El trabajo que reparte `inflate_predicted`. Lo provee la raíz que lo llame.
+pub shareable extern service PredictorJobs {
+    @c_symbol("filters_feed") fn feed() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Cómo caen las filas en la salida inflada.
+@derive(Copy) struct RowLayout {
+    predictor: Predictor
+    /// Bytes de una fila deshecha.
+    row: u64
+    /// Bytes de una fila codificada: la del PNG lleva delante su filtro.
+    stride: u64
+    /// Filas de cada bloque.
+    rows: u64
+    /// Bytes que se entregan.
+    expected: u64
+    /// Bytes codificados que hacen falta para darlos.
+    needed: u64
+    /// Bytes codificados que se usan si el flujo los trae: con TIFF de 16 bits, uno más cuando lo pedido acaba a media
+    /// muestra, para el acarreo.
+    wanted: u64
+}
+
+fn RowLayout.new(predictor: Predictor, expected: u64) -> RowLayout {
+    let row = predictor.row_bytes()
+    let tag: u64 = if predictor.png { 1 } else { 0 }
+    let stride = row + tag
+    let rest = expected % row
+    let last = if rest == 0 { 0 } else { rest + tag }
+    let needed = (expected / row) * stride + last
+    let half = !predictor.png && predictor.bits == 16 && last % 2 == 1
+    RowLayout {
+        predictor, row, stride, rows: std.num.max<u64>(BLOCK_BYTES / stride, 1), expected, needed,
+        wanted: needed + if half { 1 } else { 0 },
+    }
+}
+priv fn RowLayout.block_bytes(l: RowLayout) -> u64 { l.rows * l.stride }
+priv fn RowLayout.block_len(l: RowLayout, index: u64) -> u64 { std.num.min<u64>(l.block_bytes(), l.wanted - index * l.block_bytes()) }
+
+/// Un bloque que todavía se está llenando. Los hilos copian en `bytes` sin cerrojo, cada uno en su tramo, y se apuntan
+/// después.
+struct Filling { index: u64, bytes: Vec<u8>, filled: u64 }
+struct Bottom { index: u64, row: Vec<u8> }
+/// Una cabecera que espera la fila de arriba: los primeros `len` bytes de `block`. Con `whole`, es el bloque entero y de
+/// ella sale a su vez su última fila. `len == 0`: el bloque no tiene cabecera y la fila de arriba sobra.
+struct Head { index: u64, block: Vec<u8>, len: u64, whole: bool }
+
+/// Lo que se deben los bloques entre sí. Son pocos a la vez: basta con recorrerlos.
+struct Links {
+    filling: Vec<Filling>
+    /// Última fila ya deshecha de un bloque, para la cabecera del siguiente.
+    bottoms: Vec<Bottom>
+    heads: Vec<Head>
+    spare: Vec<Vec<u8>>
+}
+
+@derive(Copy) struct Work {
+    layout: RowLayout
+    links: [std.sync.Mutex<Links>]
+    bad_row: [std.sync.Atomic<u64>]
+    entry: u64
+    ctx: u64
+}
+
+@c_fn("filters_feed") pub fn feed_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { inflate.Sys, par.Indirect } {
+        let s = inflate.Slice.of(arg)
+        s.context<Work>().feed(s.pos, s.bytes, s.worker)
+    } }
+    1
+}
+
+/// Recoge un trozo de la salida inflada, que empieza en `pos`.
+priv fn Work.feed(w: Work, pos: u64, bytes: [u8], worker: u64) needs { inflate.Sys, par.Indirect, std.Unsafe } {
+    let size = w.layout.block_bytes()
+    let from: u64 = 0
+    while from < bytes.len() && pos + from < w.layout.wanted {
+        let index = (pos + from) / size
+        let len = w.layout.block_len(index)
+        let at = pos + from - index * size
+        let take = std.num.min<u64>(bytes.len() - from, len - at)
+        let to = w.links[0].with { mut k => k.slot(index, len) }
+        let _ = inflate.Sys.copy(to + at, bytes[from..from + take])
+        let done = w.links[0].with { mut k => k.filled(index, take, len) }
+        if move done is .Some(block) { w.block(index, move block, len, worker) }
+        from += take
+    }
+}
+
+/// La dirección del bloque `index`, que se empieza si hace falta.
+priv fn Links.slot(mut k: Links, index: u64, len: u64) -> u64 needs { inflate.Sys } {
+    for i in 0..k.filling.len() { if k.filling[i].index == index { return inflate.Sys.address(k.filling[i].bytes, 0, 0) } }
+    let bytes = k.spare.try_pop() ?? []
+    if bytes.cap() < len { bytes = std.Vec.zeroed_u8(len) } else if bytes.len() < len { bytes.resize_u8(len, 0) }
+    let at = inflate.Sys.address(bytes, 0, 0)
+    k.filling.push(Filling { index, bytes: move bytes, filled: 0 })
+    at
+}
+
+/// Apunta `take` bytes más y, si con ellos está entero, saca el bloque.
+priv fn Links.filled(mut k: Links, index: u64, take: u64, len: u64) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    while i < k.filling.len() && k.filling[i].index != index { i += 1 }
+    if i == k.filling.len() { return .None }
+    k.filling[i].filled += take
+    if k.filling[i].filled < len { return .None }
+    k.take_filling(i)
+}
+priv fn Links.take_filling(mut k: Links, i: u64) -> Option<Vec<u8>> {
+    let gone = try k.filling.remove(i)
+    match move gone {
+        .Ok(f) => {
+            let Filling { bytes, .. } = move f
+            .Some(move bytes)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Primera fila del bloque que no mira a la de arriba, o todas si no hay.
+priv fn Work.cut(w: Work, index: u64, block: [u8]) -> u64 {
+    if index == 0 || !w.layout.predictor.png { return 0 }
+    let y: u64 = 0
+    while y * w.layout.stride < block.len() {
+        if block[y * w.layout.stride] < 2 { return y }
+        y += 1
+    }
+    y
+}
+
+/// Deshace un bloque completo: primero lo que no depende de nadie.
+priv fn Work.block(w: Work, index: u64, move given: Vec<u8>, len: u64, worker: u64) needs { inflate.Sys, par.Indirect, std.Unsafe } {
+    let block = move given
+    let skipped = w.cut(index, block[0..len])
+    let cut = skipped * w.layout.stride
+    let whole = cut >= len
+    if !whole {
+        let bottom = w.rows(index * w.layout.rows + skipped, mut block, cut, len, .None, worker)
+        if bottom is .Some(at) { w.publish(index, block[at..len].to_vec(), worker) } else { return }
+    }
+    if cut == 0 {
+        // La última fila del bloque anterior no le hace falta a nadie, haya llegado ya o no.
+        let one: Vec<Vec<u8>> = Vec.with_capacity(1)
+        one.push(move block)
+        w.links[0].with { mut k => k.drop_above(index, mut one) }
+        return
+    }
+    let one: Vec<Head> = Vec.with_capacity(1)
+    one.push(Head { index, block: move block, len: std.num.min<u64>(cut, len), whole })
+    let above = w.links[0].with { mut k => k.above_or_wait(index, mut one) }
+    if move above is .Some(row) {
+        if one.try_pop() is .Some(h) {
+            if w.head(move h, row, worker) is .Some(bottom) { if whole { w.publish(index, move bottom, worker) } }
+        }
+    }
+}
+
+priv fn Links.take_bottom(mut k: Links, index: u64) -> Option<Vec<u8>> {
+    for i in 0..k.bottoms.len() {
+        if k.bottoms[i].index == index {
+            let gone = try k.bottoms.remove(i)
+            if move gone is .Ok(b) {
+                let Bottom { row, .. } = move b
+                return .Some(move row)
+            }
+        }
+    }
+    .None
+}
+priv fn Links.drop_above(mut k: Links, index: u64, mut one: Vec<Vec<u8>>) {
+    if one.try_pop() is .Some(b) { k.spare.push(move b) }
+    if index == 0 { return }
+    if k.take_bottom(index - 1) is .None { k.heads.push(Head { index, block: [], len: 0, whole: false }) }
+}
+/// La fila de arriba de la cabecera de `one`; si aún no está, la cabecera se queda aquí esperándola.
+priv fn Links.above_or_wait(mut k: Links, index: u64, mut one: Vec<Head>) -> Option<Vec<u8>> {
+    let above = k.take_bottom(index - 1)
+    if above is .None { if one.try_pop() is .Some(h) { k.heads.push(move h) } }
+    above
+}
+
+/// Deshace una cabecera y devuelve su última fila.
+priv fn Work.head(w: Work, move h: Head, above: [u8], worker: u64) -> Option<Vec<u8>> needs { inflate.Sys, par.Indirect, std.Unsafe } {
+    let Head { index, block, len, .. } = move h
+    let at = w.rows(index * w.layout.rows, mut block, 0, len, .Some(above), worker)
+    let bottom: Option<Vec<u8>> = if at is .Some(from) { .Some(block[from..len].to_vec()) } else { .None }
+    let one: Vec<Vec<u8>> = Vec.with_capacity(1)
+    one.push(move block)
+    w.links[0].with { mut k => k.keep_spare(mut one) }
+    bottom
+}
+priv fn Links.keep_spare(mut k: Links, mut one: Vec<Vec<u8>>) { if one.try_pop() is .Some(b) { k.spare.push(move b) } }
+
+/// Deja la última fila de un bloque y sigue con las cabeceras que la esperaban, en cadena mientras sean bloques enteros.
+priv fn Work.publish(w: Work, first: u64, move row: Vec<u8>, worker: u64) needs { inflate.Sys, par.Indirect, std.Unsafe } {
+    let index = first
+    let bottom: Vec<Vec<u8>> = Vec.with_capacity(1)
+    bottom.push(move row)
+    loop {
+        let waiting = w.links[0].with { mut k => k.head_or_leave(index, mut bottom) }
+        if move waiting is .Some(h) {
+            if h.len == 0 { return }
+            let whole = h.whole
+            index += 1
+            let above = bottom.try_pop() ?? []
+            if w.head(move h, above, worker) is .Some(next) {
+                if !whole { return }
+                bottom.push(move next)
+            } else {
+                return
+            }
+        } else {
+            return
+        }
+    }
+}
+/// La cabecera que esperaba la última fila del bloque `index`; si no hay, la fila se queda aquí.
+priv fn Links.head_or_leave(mut k: Links, index: u64, mut bottom: Vec<Vec<u8>>) -> Option<Head> {
+    for i in 0..k.heads.len() {
+        if k.heads[i].index == index + 1 {
+            let gone = try k.heads.remove(i)
+            if move gone is .Ok(h) { return .Some(move h) }
+        }
+    }
+    if bottom.try_pop() is .Some(row) { k.bottoms.push(Bottom { index, row: move row }) }
+    .None
+}
+
+/// Junta las filas seguidas de un bloque para no entregarlas de una en una.
+struct Batch { at: u64, bytes: Vec<u8>, sheet: u64 }
+
+/// Añade la fila que va en `at`, a continuación de la anterior.
+priv fn Work.deliver(w: Work, mut b: Batch, at: u64, full: [u8], worker: u64) needs { par.Indirect, std.Unsafe } {
+    let row = full[0..std.num.min<u64>(full.len(), w.layout.expected.saturating_sub(at))]
+    if row.len() >= BATCH {
+        inflate.hand_over(b.sheet, w.entry, inflate.Slice.new(at, row, worker, w.ctx))
+        return
+    }
+    if b.bytes.len() == 0 { b.at = at }
+    b.bytes.push_bytes(row)
+    if b.bytes.len() >= BATCH { w.flush(mut b, worker) }
+}
+priv fn Work.flush(w: Work, mut b: Batch, worker: u64) needs { par.Indirect, std.Unsafe } {
+    if b.bytes.len() == 0 { return }
+    inflate.hand_over(b.sheet, w.entry, inflate.Slice.new(b.at, b.bytes, worker, w.ctx))
+    b.bytes.clear()
+}
+
+/// Deshace en su sitio las filas codificadas de `block[from..to]`, la primera de ellas la `first` de la imagen, y las
+/// entrega. Devuelve dónde empieza la última, sin su filtro, o nada si un filtro no es válido.
+priv fn Work.rows(w: Work, first: u64, mut block: Vec<u8>, from: u64, to: u64, above: Option<[u8]>, worker: u64) -> Option<u64> needs { inflate.Sys, par.Indirect, std.Unsafe } {
+    let l = w.layout
+    let png = l.predictor.png
+    let pixel = (l.predictor.colors * l.predictor.bits + 7) / 8
+    let sheet = inflate.Sys.calloc(1, std.mem.size_of<inflate.Slice>())
+    assert sheet != 0
+    let batch = Batch { at: 0, bytes: Vec.with_capacity(BATCH + std.num.min<u64>(l.row, BATCH)), sheet }
+    // La fila de arriba, aparte: el compilador no presta a la vez dos trozos del mismo búfer. Solo se copia si la fila la
+    // mira.
+    let up: Vec<u8> = if png { Vec.with_capacity(l.row) } else { [] }
+    let start = from
+    let last = from
+    let y: u64 = 0
+    let ok = true
+    while start < to {
+        let end = std.num.min<u64>(start + l.stride, to)
+        if png {
+            let tag = block[start]
+            let none = y == 0 && above is .None
+            if tag > 1 && !none {
+                up.clear()
+                let n = end - start - 1
+                if y == 0 { if above is .Some(a) { up.push_bytes(a[0..n]) } } else { up.push_bytes(block[start - l.row..start - l.row + n]) }
+            }
+            if !unfilter_row(tag, mut block.slice_mut(start + 1, end), up, none, pixel) { ok = false; break }
+            last = start + 1
+        } else {
+            l.predictor.apply_tiff(mut block.slice_mut(start, end))
+            last = start
+        }
+        w.deliver(mut batch, (first + y) * l.row, block[last..end], worker)
+        start = end
+        y += 1
+    }
+    if ok { w.flush(mut batch, worker) } else { w.bad_row[0].store(1, .Relaxed) }
+    inflate.Sys.free(sheet)
+    if ok && y != 0 { .Some(last) } else { .None }
+}
+
+/// Lee en serie y va entregando hasta el final del flujo, como el inflado en paralelo: lo que venga mal detrás de lo
+/// pedido es error en los dos. Devuelve los bytes inflados.
+priv fn Work.serial(w: Work, input: [u8]) -> u64 needs { inflate.Sys, par.Indirect, std.Unsafe } fails { error.Error } {
+    let decoder = flate.Decoder.new(input)?
+    let buffer: Vec<u8> = Vec.filled(262144, 0u8)
+    let pos: u64 = 0
+    loop {
+        let got = try decoder.read(mut buffer.slice_mut(0, 262144))
+        let read: u64 = 0
+        match got {
+            .Ok(n) => { read = n }
+            .Err(e) => {
+                let text = if e is .Io(t) { t.clone() } else { e.text() }
+                fail .Invalid("flate: $text")
+            }
+        }
+        if read == 0 { return pos }
+        w.feed(pos, buffer[0..read], 0)
+        pos += read
+    }
+}
+
+/// Si el flujo acaba justo sin el byte de más, deshace el último bloque sin él.
+priv fn Work.finish(w: Work) needs { inflate.Sys, par.Indirect, std.Unsafe } {
+    let l = w.layout
+    if l.wanted == l.needed { return }
+    let index = (l.needed - 1) / l.block_bytes()
+    let len = l.block_len(index)
+    let last = w.links[0].with { mut k => k.short_of_one(index, len) }
+    if move last is .Some(block) { w.block(index, move block, len - 1, 0) }
+}
+priv fn Links.short_of_one(mut k: Links, index: u64, len: u64) -> Option<Vec<u8>> {
+    for i in 0..k.filling.len() { if k.filling[i].index == index && k.filling[i].filled + 1 == len { return k.take_filling(i) } }
+    .None
+}
+
+/// Infla `input`, deshace `predictor` y entrega a `entry` los primeros `expected` bytes, desde varios hilos, en cualquier
+/// orden y cada byte una sola vez. `entry` es una función como la de `inflate.Flate.chunks`: lee su tramo con
+/// `inflate.Slice.of(arg)`. Devuelve `false` si el flujo se queda corto; un tipo de fila desconocido o un flujo dañado
+/// son error.
+pub fn inflate_predicted<C: std.Copy>(fl: inflate.Flate, input: [u8], predictor: Predictor, expected: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> bool needs { inflate.Io, PredictorJobs } fails { error.Error } {
+    let alone = input.len() < SERIAL_INPUT || fl.threads() < 2
+    predicted_run(fl, input, RowLayout.new(predictor, expected), alone, entry, ctx)?
+}
+
+fn predicted_run<C: std.Copy>(fl: inflate.Flate, input: [u8], layout: RowLayout, alone: bool, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> bool needs { inflate.Io, PredictorJobs } fails { error.Error } {
+    let at = inflate.context_at(ctx)
+    let links: Vec<std.sync.Mutex<Links>> = Vec.new_linear()
+    links.push_linear(std.sync.Mutex.new(Links { filling: [], bottoms: [], heads: [], spare: [] }))
+    let bad = std.Vec.zeroed_atomic_u64(1)
+    let w = Work { layout, links: links.view_of(), bad_row: bad.view_of(), entry: entry.raw(), ctx: at }
+    let total = if alone { try w.serial(input) } else { try fl.chunks_windowed(input, .None, IN_FLIGHT, AHEAD, PredictorJobs.feed(), w) }
+    if total is .Ok(_) { w.finish() }
+    let wrong = flagged(w.bad_row)
+    for m in move links { let _ = std.sync.Mutex.into_inner(move m) }
+    inflate.Sys.free(at)
+    if wrong { fail .Invalid("tipo de fila PNG desconocido") }
+    match move total {
+        .Ok(n) => n >= layout.needed
+        .Err(e) => { fail e }
+    }
+}
+priv fn flagged(bad: [std.sync.Atomic<u64>]) -> bool { bad[0].load(.Relaxed) != 0 }

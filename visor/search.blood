@@ -1,0 +1,471 @@
+/// Búsqueda de texto (Cmd/Ctrl+F): estado, recorrido del documento en hilos aparte y caché del texto extraído
+/// (`visor/src/search.rs`).
+///
+/// El recorrido empieza por la página visible y avanza hacia las dos direcciones a la vez, así que la primera
+/// coincidencia cercana sale enseguida aunque recorrer todo el documento tarde. Cada consulta nueva cancela la anterior:
+/// los hilos comprueban una generación compartida entre página y página.
+namespace visor
+
+/// Texto extraído que se conserva, en bytes aproximados.
+priv const TEXT_BYTES: u64 = 134217728
+priv const FILL: u32 = 0x00ffd600
+priv const FILL_CURRENT: u32 = 0x00ff6a00
+priv const BAR: u32 = 0x00303038
+priv const BAR_TEXT: u32 = 0x00f0f0f0
+priv const BAR_DIM: u32 = 0x00a8a8b4
+
+/// Página que toca en el turno `ticket` de un recorrido que empieza en `start`: la inicial, y luego una por delante y
+/// otra por detrás, y cuando se acaba un lado, el otro. Recorre las `total` páginas sin repetir ninguna.
+@overflow(wrap)
+pub fn page_for_ticket(ticket: u32, start: u32, total: u32) -> Option<u32> {
+    if ticket >= total || start == 0 || start > total { return .None }
+    let below = start - 1
+    let above = total - start
+    let paired = std.num.min(below, above)
+    let in_pairs = 1 + 2 * paired.to_u64()
+    if ticket.to_u64() < in_pairs {
+        if ticket == 0 { return .Some(start) }
+        if ticket % 2 == 1 { return .Some(start + ticket / 2 + 1) }
+        return .Some(start - ticket / 2)
+    }
+    let rest = (ticket.to_u64() - in_pairs).to_u32()
+    if above > below { .Some(start + paired + 1 + rest) } else { .Some(start - paired - 1 - rest) }
+}
+
+/// Lo que halla un hilo en una página. `matches` es un bloque (`blob`) de palabras, o 0.
+@derive(Copy) struct Found {
+    generation: u64
+    page: u32
+    matches: u64
+}
+
+/// El canal de Rust: los hilos ponen y la vista recoge.
+@derive(Copy) struct Mail {
+    list: Shelf<Found>
+    closed: bool
+}
+
+/// `refs` son los contadores `[quién lo usa, generación viva]`.
+@derive(Copy) struct Mailbox { lock: u64, state: u64, refs: u64 }
+
+priv fn new_mailbox() -> Mailbox needs { par.Threads, std.Unsafe } {
+    let refs = counters(2)
+    let atoms = words(refs)
+    atoms[0].store(1, .Release)
+    Mailbox { lock: new_lock(), state: boxed<Mail>(Mail { list: Shelf.new(), closed: false }), refs }
+}
+
+priv fn mailbox_release(m: Mailbox) needs { par.Threads, std.Unsafe } {
+    let atoms = words(m.refs)
+    if atoms[0].fetch_sub(1, .AcqRel) != 1 { return }
+    let mail = load<Mail>(m.state)
+    for i in 0..mail.list.len { free(mail.list.get(i).matches) }
+    mail.list.close()
+    free(m.state)
+    free(m.refs)
+    free_lock(m.lock)
+}
+
+/// Lo que comparten los hilos de una consulta. `counts` son `[turno, hilos vivos]`.
+@derive(Copy) struct SearchJob {
+    doc: Doc
+    cache: TextCache
+    mail: Mailbox
+    query: u64
+    start: u32
+    total: u32
+    generation: u64
+    counts: u64
+    pool: par.Pool
+    wake: Wake
+}
+
+/// El documento en el que se busca.
+@derive(Copy) pub struct SearchCtx { pub doc: Doc, pub cache: TextCache }
+
+pub struct Search {
+    open: bool
+    query: Vec<u8>
+    mail: Mailbox
+    generation: u64
+    results: Results
+    /// La actual la elige la búsqueda (la más cercana a `start`) y no el usuario.
+    auto: bool
+    start: u32
+    scanned: u32
+    total: u32
+    jump: bool
+    context: Option<SearchCtx>
+    pool: par.Pool
+    wake: Wake
+}
+
+/// Lo que pide buscar.
+pub bundle Find = { Open, par.Threads, std.Unsafe, mem.Sys, Jobs, Calls }
+
+pub fn Search.new(pool: par.Pool, wake: Wake) -> Search from {} needs { par.Threads, std.Unsafe } {
+    Search {
+        open: false, query: Vec.new(), mail: new_mailbox(), generation: 0, results: Results.new(), auto: true, start: 1, scanned: 0,
+        total: 0, jump: false, context: .None, pool, wake
+    }
+}
+
+priv fn Search.drop_context(mut s: Search) needs { Find } {
+    if s.context is .Some(c) {
+        c.doc.release()
+        c.cache.release()
+    }
+    s.context = .None
+}
+
+/// Cambia de documento: se cancela todo y la barra se cierra.
+pub fn Search.set_doc(mut s: Search, doc: Option<Doc>) needs { Find } {
+    s.cancel()
+    s.open = false
+    s.query.clear()
+    s.drop_context()
+    if doc is .Some(d) {
+        s.context = .Some(SearchCtx { doc: d.retain(), cache: TextCache.new(TEXT_BYTES, d.state().tree.len()) })
+    }
+}
+
+pub fn Search.is_open(s: Search) -> bool { s.open }
+
+pub fn Search.query(s: Search) -> [u8] { s.query.view_of() }
+
+/// Hay un recorrido sin terminar.
+pub fn Search.searching(s: Search) -> bool { s.total > 0 && s.scanned < s.total }
+
+pub fn Search.open(mut s: Search, page: u32) needs { Find } {
+    if !s.open {
+        s.open = true
+        s.restart(page)
+    }
+}
+
+pub fn Search.close(mut s: Search) needs { Find } {
+    s.open = false
+    s.cancel()
+}
+
+pub fn Search.push_str(mut s: Search, text: [u8], page: u32) needs { Find } {
+    s.query.push_bytes(text)
+    s.restart(page)
+}
+
+/// Quita el último carácter de la consulta (`String::pop`).
+pub fn Search.pop(mut s: Search, page: u32) needs { Find } {
+    let n = s.query.len()
+    if n > 0 {
+        n -= 1
+        while n > 0 && s.query[n] & 0xC0 == 0x80 { n -= 1 }
+        s.query.truncate(n)
+    }
+    s.restart(page)
+}
+
+priv fn Search.cancel(mut s: Search) needs { par.Threads, std.Unsafe } {
+    let atoms = words(s.mail.refs)
+    s.generation = atoms[1].fetch_add(1, .AcqRel) + 1
+    s.results = Results.new()
+    s.scanned = 0
+    s.total = 0
+    s.jump = false
+    lock(s.mail.lock)
+    let mail = load<Mail>(s.mail.state)
+    for i in 0..mail.list.len { free(mail.list.get(i).matches) }
+    mail.list.len = 0
+    store<Mail>(s.mail.state, mail)
+    unlock(s.mail.lock)
+}
+
+/// Los caracteres `White_Space` de Unicode: lo que quita `str::trim`.
+priv fn is_blank(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn Search.blank_query(s: Search) -> bool {
+    for c in code_points(s.query.view_of()) { if !is_blank(c) { return false } }
+    true
+}
+
+/// Empieza de nuevo la búsqueda de la consulta actual desde `page`.
+priv fn Search.restart(mut s: Search, page: u32) needs { Find } {
+    s.cancel()
+    let .Some(context) = s.context else { return }
+    if s.blank_query() { return }
+    s.auto = true
+    s.total = context.doc.state().tree.len()
+    let top = std.num.max(s.total, 1)
+    s.start = if page < 1 { 1 } else if page > top { top } else { page }
+    let threads = std.num.min(std.num.max(par.machine_threads() / 2, 1), 3)
+    let counts = counters(2)
+    let atoms = words(counts)
+    atoms[1].store(threads, .Release)
+    let atoms = words(s.mail.refs)
+    let _ = atoms[0].fetch_add(1, .AcqRel)
+    let job = boxed<SearchJob>(SearchJob {
+        doc: context.doc.retain(), cache: context.cache.retain(), mail: s.mail, query: blob<u8>(s.query.view_of()), start: s.start,
+        total: s.total, generation: s.generation, counts, pool: s.pool, wake: s.wake
+    })
+    for _ in 0..threads { spawn(Jobs.search(), job) }
+}
+
+priv fn decode(at: u64) -> Vec<Hit> needs { std.Unsafe } {
+    let out: Vec<Hit> = Vec.new()
+    if at == 0 { return out }
+    let w = view<u64>(at)
+    let i: u64 = 1
+    for _ in 0..w[0] {
+        let start = w[i]
+        let end = w[i + 1]
+        let n = w[i + 2]
+        i += 3
+        let rects: Vec<geom.Rect> = Vec.with_capacity(n)
+        for _k in 0..n {
+                rects.push(geom.Rect.new(std.f64.from_bits(w[i]), std.f64.from_bits(w[i + 1]), std.f64.from_bits(w[i + 2]), std.f64.from_bits(w[i + 3])))
+            i += 4
+        }
+        out.push(Hit { start, end, rects })
+    }
+    out
+}
+
+/// Recoge lo que han hallado los hilos. Devuelve `true` si algo cambió.
+pub fn Search.poll(mut s: Search) -> bool needs { par.Threads, std.Unsafe } {
+    lock(s.mail.lock)
+    let mail = load<Mail>(s.mail.state)
+    let arrived: Vec<Found> = Vec.with_capacity(mail.list.len)
+    for i in 0..mail.list.len { arrived.push(mail.list.get(i)) }
+    mail.list.len = 0
+    store<Mail>(s.mail.state, mail)
+    unlock(s.mail.lock)
+    let changed = false
+    for found in arrived {
+        if found.generation == s.generation {
+            s.scanned += 1
+            changed = true
+            s.results.add(found.page, decode(found.matches))
+        }
+        free(found.matches)
+    }
+    if changed && s.auto {
+        let best = s.results.first_from(s.start)
+        if !same_spot(best, s.results.current()) {
+            s.results.set_current(best)
+            s.jump = best is .Some(_)
+        }
+    }
+    changed
+}
+
+priv fn same_spot(a: Option<Spot>, b: Option<Spot>) -> bool {
+    match a {
+        .Some(x) => if b is .Some(y) { x == y } else { false }
+        .None => b is .None
+    }
+}
+
+/// Va a la coincidencia siguiente (`forward`) o a la anterior.
+pub fn Search.step(mut s: Search, forward: bool) {
+    s.auto = false
+    if s.results.step(forward) is .Some(next) {
+        s.results.set_current(.Some(next))
+        s.jump = true
+    }
+}
+
+/// Página y caja de la actual, si la vista tiene que ir hasta ella.
+@derive(Copy) pub struct Jump { pub page: u32, pub rect: geom.Rect }
+
+pub fn Search.take_jump(mut s: Search) -> Option<Jump> {
+    if !s.jump { return .None }
+    s.jump = false
+    let .Some(at) = s.results.current() else { return .None }
+    if at.index >= s.results.on_page(at.page) || s.results.rect_count(at.page, at.index) == 0 { return .None }
+    .Some(Jump { page: at.page, rect: s.results.rect(at.page, at.index, 0) })
+}
+
+priv fn push_progress(mut out: str, progress: f64) {
+    out.push("BUSCANDO ")
+    std.text.push_f64_ties_even(mut out, progress, 1)
+    out.push("%")
+}
+
+/// Texto de la barra a la derecha: la posición o cómo va el recorrido.
+pub fn Search.status_text(s: Search) -> str {
+    let total = s.results.total()
+    let progress = if s.total > 0 { s.scanned.to_f64() * 100.0 / s.total.to_f64() } else { 100.0 }
+    let out: str = ""
+    if s.blank_query() { return out }
+    if s.results.position() is .Some(n) {
+        out.push("$n DE $total")
+        if s.searching() {
+            out.push(" - ")
+            push_progress(mut out, progress)
+        }
+    } else if s.searching() {
+        push_progress(mut out, progress)
+    } else {
+        out.push("NO HAY NINGUNA")
+    }
+    out
+}
+
+/// Dibuja la barra arriba del lienzo, con `scale` píxeles por punto de la fuente.
+@overflow(wrap)
+pub fn Search.draw_bar(s: Search, mut canvas: Canvas, scale: i64) {
+    let height = 7 * scale + 8 * scale
+    canvas.fill(0, 0, canvas.width.to_i64(), height, BAR)
+    let y = 4 * scale
+    let text = s.status_text()
+    let bytes: [u8] = text
+    let status = code_points(bytes)
+    let status_w = text_width(status.len(), scale)
+    let room = canvas.width.to_i64() - status_w - 12 * scale
+    let label: Vec<u8> = Vec.new()
+    label.push_str("BUSCAR: ")
+    label.push_bytes(s.query.view_of())
+    label.push('_')
+    let chars = code_points(label.view_of())
+    let fit = room / (6 * scale)
+    let keep = if fit > 1 { fit.to_u64() } else { 1 }
+    let skip = if chars.len() > keep { chars.len() - keep } else { 0 }
+    canvas.text(4 * scale, y, chars[skip..chars.len()], scale, BAR_TEXT)
+    let x = canvas.width.to_i64() - status_w - 4 * scale
+    canvas.text(x, y, status.view_of(), scale, BAR_DIM)
+}
+
+/// Resalta las coincidencias de `page`, colocada con su esquina en `(x, y)` píxeles y a `zoom` píxeles por punto.
+@overflow(wrap)
+pub fn Search.draw_highlights(s: Search, mut canvas: Canvas, page: u32, x: i64, y: i64, zoom: f64) {
+    let current = s.results.current()
+    for i in 0..s.results.on_page(page) {
+        let is_current = if current is .Some(at) { at.page == page && at.index == i } else { false }
+        let color = if is_current { FILL_CURRENT } else { FILL }
+        let alpha: u32 = if is_current { 140 } else { 110 }
+        for k in 0..s.results.rect_count(page, i) {
+            let rect = s.results.rect(page, i, k)
+            let x0 = (x.to_f64() + rect.x0() * zoom).floor().to_i64()
+            let x1 = (x.to_f64() + rect.x1() * zoom).ceil().to_i64()
+            let y0 = (y.to_f64() + rect.y0() * zoom).floor().to_i64()
+            let y1 = (y.to_f64() + rect.y1() * zoom).ceil().to_i64()
+            canvas.blend(x0, y0, x1 - x0, y1 - y0, color, alpha)
+        }
+    }
+}
+
+/// El `Drop` de Rust: los hilos paran en la página siguiente y se sueltan el documento y el buzón.
+pub fn Search.stop(mut s: Search) needs { Find } {
+    let atoms = words(s.mail.refs)
+    let _ = atoms[1].fetch_add(1, .AcqRel)
+    s.drop_context()
+    mailbox_release(s.mail)
+}
+
+// Los hilos.
+
+/// Lo que ve la tarea que busca en una página.
+@derive(Copy) struct PageJob {
+    job: SearchJob
+    a: mem.Arena
+    page: u32
+    /// Donde deja el bloque de coincidencias.
+    out: u64
+}
+
+/// Las coincidencias como palabras: cuántas, y por cada una `start`, `end`, cuántas cajas y sus esquinas.
+priv fn encode(matches: [texto.Match]) -> u64 needs { par.Threads, std.Unsafe, mem.Sys } {
+    if matches.len() == 0 { return 0 }
+    let w: Vec<u64> = Vec.new()
+    w.push(matches.len())
+    for m in matches {
+        w.push(m.start)
+        w.push(m.end)
+        w.push(m.rects.len())
+        for r in m.rects {
+            w.push(r.x0().to_bits())
+            w.push(r.y0().to_bits())
+            w.push(r.x1().to_bits())
+            w.push(r.y1().to_bits())
+        }
+    }
+    blob<u64>(w.view_of())
+}
+
+priv fn search_in(a: mem.Arena, chars: [texto.TextChar], query: [u8]) -> u64 needs { Find } {
+    let text: str = ""
+    try { text = std.text.from_utf8_slice(query)? } catch { std.Malformed { .. } => return 0 }
+    encode(texto.search(a, texto.PageText { chars, width: 0.0, height: 0.0 }, text))
+}
+
+priv fn read_text(doc: DocState, a: mem.Arena, page: u32) -> texto.PageText from {} needs { Find } fails { error.Error } {
+    let info = doc.tree.page(doc.d, a, page)?
+    texto.page_text(a, doc.d, doc.texts, info)?
+}
+
+/// El texto de la página (de la caché o leído) y la búsqueda en él.
+fn text_task(t: PageJob) needs { Find } {
+    let job = t.job
+    let query = view<u8>(job.query)
+    lock(job.cache.lock)
+    if job.cache.peek(t.page) is .Some(chars) {
+        store<u64>(t.out, search_in(t.a, chars, query))
+        unlock(job.cache.lock)
+        return
+    }
+    unlock(job.cache.lock)
+    try {
+        let text = read_text(job.doc.state(), t.a, t.page)?
+        if text.chars.len() != 0 {
+            lock(job.cache.lock)
+            job.cache.insert(t.page, text.chars)
+            unlock(job.cache.lock)
+        }
+        store<u64>(t.out, search_in(t.a, text.chars, query))
+    } catch { _ => {} }
+}
+
+/// Entrega lo hallado; `false` si ya nadie escucha.
+priv fn send(m: Mailbox, found: Found) needs { par.Threads, std.Unsafe, mem.Sys } {
+    lock(m.lock)
+    let mail = load<Mail>(m.state)
+    mail.list.push(found)
+    store<Mail>(m.state, mail)
+    unlock(m.lock)
+}
+
+/// El cuerpo de un hilo de búsqueda (`Job::run`).
+fn hunt(at: u64) needs { Find } {
+    let job = load<SearchJob>(at)
+    let live = words(job.mail.refs)
+    let counts = words(job.counts)
+    let failed = false
+    while live[1].load(.Acquire) == job.generation {
+        let ticket = (counts[0].fetch_add(1, .Relaxed) & 0xffffffff).to_u32()
+        let .Some(page) = page_for_ticket(ticket, job.start, job.total) else { break }
+        let a = mem.Arena.open()
+        let out = block(8)
+        let ok = job.pool.guard(Jobs.text(), PageJob { job, a, page, out })
+        let matches = if ok { load<u64>(out) } else { 0 }
+        free(out)
+        a.close()
+        // Como un hilo de Rust que entra en pánico: se para sin contar la página ni avisar.
+        if !ok {
+            failed = true
+            break
+        }
+        send(job.mail, Found { generation: job.generation, page, matches })
+        if matches != 0 || ticket % 32 == 0 { job.wake.ring() }
+    }
+    if !failed { job.wake.ring() }
+    if counts[1].fetch_sub(1, .AcqRel) == 1 {
+        free(job.query)
+        free(job.counts)
+        job.doc.release()
+        job.cache.release()
+        mailbox_release(job.mail)
+        free(at)
+    }
+}

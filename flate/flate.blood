@@ -1,0 +1,428 @@
+/// Descompresión Flate (formato zlib), portada de `src/flate.rs`.
+///
+/// Implementación propia, sin dependencias. El núcleo es común a `inflate`, `Decoder` y `WindowDecoder`: búfer de bits
+/// de 64 bits, tablas de dos niveles y camino rápido mientras haya holgura de entrada y salida. El flate con predictor
+/// v1 no se admite (vive en otro módulo).
+namespace flate
+
+/// Comprueba la cabecera zlib y devuelve lo que la sigue.
+pub fn parse_zlib_header(input: [u8]) -> [u8] from { input } fails { error.Error } {
+    if input.len() < 2 { truncated()? }
+    let cmf = input[0].to_u64()
+    let flg = input[1].to_u64()
+    if cmf & 15 != 8 { invalid("flate: método de compresión no válido")? }
+    if cmf >> 4 > 7 { invalid("flate: ventana mayor de 32 KiB")? }
+    if ((cmf << 8) | flg) % 31 != 0 { invalid("flate: cabecera zlib incorrecta")? }
+    if flg & 0x20 != 0 { invalid("flate: diccionario predefinido no admitido")? }
+    input[2..]
+}
+
+@derive(Copy) priv enum BlockState {
+    Header
+    Stored { remaining: u64, last: bool }
+    Huffman { last: bool }
+    Done
+}
+
+@derive(Copy) priv struct ChunkResult { end: u64, finished: bool }
+
+/// El `InflateCore` de Rust sin sus tablas, que van aparte (en la pila de `inflate` o en el lector), ni su entrada, que
+/// se pasa en cada trozo: así no guarda ningún préstamo.
+@derive(Copy) priv struct Core { pos: u64, bitbuf: u64, bitcount: u64, state: BlockState }
+
+priv fn Core.new() -> Core { Core { pos: 0, bitbuf: 0, bitcount: 0, state: .Header } }
+
+priv fn Core.bits(c: Core, input: [u8]) -> BitReader from { input } {
+    BitReader { input, pos: c.pos, bitbuf: c.bitbuf, bitcount: c.bitcount }
+}
+
+priv fn after(last: bool) -> BlockState { if last { .Done } else { .Header } }
+
+priv fn Core.decode_chunk(mut c: Core, input: [u8], mut tables: DecodeTables, mut buf: [u8], start: u64) -> ChunkResult fails { error.Error } {
+    let bits = c.bits(input)
+    let out_pos = start
+    let finished = false
+    loop {
+        match c.state {
+            .Done => {
+                finished = true
+                break
+            }
+            .Header => {
+                let last = bits.read_bits(1)? != 0
+                let btype = bits.read_bits(2)?
+                if btype == 0 {
+                    bits.align_to_byte()
+                    let len = bits.read_bits(16)?
+                    let nlen = bits.read_bits(16)?
+                    if len ^ nlen != 0xFFFF { invalid("flate: LEN y NLEN no coinciden")? }
+                    c.state = .Stored { remaining: len, last }
+                } else if btype == 1 {
+                    tables.build_fixed()
+                    c.state = .Huffman { last }
+                } else if btype == 2 {
+                    tables.build_dynamic(mut bits)?
+                    c.state = .Huffman { last }
+                } else {
+                    invalid("flate: tipo de bloque 3")?
+                }
+            }
+            .Stored { remaining, last } => {
+                if remaining == 0 {
+                    c.state = after(last)
+                    continue
+                }
+                let space = buf.len() - out_pos
+                if space == 0 { break }
+                let want = std.num.min<u64>(remaining, space)
+                bits.read_aligned_exact(mut buf[out_pos..out_pos + want])?
+                out_pos += want
+                let rem = remaining - want
+                c.state = if rem == 0 { after(last) } else { .Stored { remaining: rem, last } }
+            }
+            .Huffman { last } => {
+                let res = decode_huffman_block(mut bits, tables, mut buf, out_pos)?
+                out_pos = res.end
+                if !res.eob { break }
+                c.state = after(last)
+            }
+        }
+    }
+    c.pos = bits.pos
+    c.bitbuf = bits.bitbuf
+    c.bitcount = bits.bitcount
+    ChunkResult { end: out_pos, finished }
+}
+
+priv fn Core.read_adler(c: Core, input: [u8]) -> u32 fails { error.Error } {
+    let bits = c.bits(input)
+    bits.align_to_byte()
+    let byte_pos = bits.bit_position() / 8
+    let len = input.len()
+    if len < 4 || byte_pos > len - 4 { truncated()? }
+    std.bytes.load_u32_le(input, byte_pos).swap_bytes()
+}
+
+/// Descomprime un flujo zlib completo. `size_hint` reserva capacidad inicial; un valor enorme se recorta a
+/// `MAX_INITIAL_RESERVE` para que una pista falsa no infle la memoria.
+pub fn inflate(input: [u8], size_hint: Option<u64>) -> Vec<u8> fails { error.Error } {
+    inflate_limited(input, size_hint, std.u64.MAX)?
+}
+
+/// Como `inflate`, pero deja de descomprimir en cuanto la salida pasa de `limit` y la devuelve así, más larga que el
+/// tope y sin comprobar el resto.
+pub fn inflate_limited(input: [u8], size_hint: Option<u64>, limit: u64) -> Vec<u8> fails { error.Error } {
+    let tables = DecodeTables.new()
+    inflate_limited_with(mut tables, input, size_hint, limit)?
+}
+
+/// Unas tablas en el montón, para guardarlas y reutilizarlas.
+pub fn new_tables() -> Vec<DecodeTables> {
+    let tables: Vec<DecodeTables> = Vec.with_capacity(1)
+    tables.push(DecodeTables.new())
+    tables
+}
+
+/// `inflate_limited` con las tablas de quien llama. No importa qué tuvieran: cada bloque escribe todo lo que luego lee.
+/// Estrenar 90 KiB en cada flujo costaba más que descomprimir los de cien bytes.
+pub fn inflate_limited_with(mut tables: DecodeTables, input: [u8], size_hint: Option<u64>, limit: u64) -> Vec<u8> fails { error.Error } {
+    let payload = parse_zlib_header(input)?
+    let exact: Option<u64> = match size_hint {
+        .Some(hint) if hint <= MAX_INITIAL_RESERVE - HUFFMAN_SLACK => .Some(hint + HUFFMAN_SLACK)
+        _ => .None
+    }
+    let initial: u64 = match size_hint {
+        .Some(hint) => exact ?? std.num.min<u64>(hint, MAX_INITIAL_RESERVE)
+        .None => 0
+    }
+    let output: Vec<u8> = Vec.with_capacity(initial)
+    let capacity = initial
+    let core = Core.new()
+    let adler: u32 = 1
+    // Sin pista, el primer trozo se ajusta a la entrada y crece al doble hasta `BUF_SIZE`: poner a cero 128 KiB por
+    // cada flujo de 200 bytes costaba más que descomprimirlo.
+    let step = std.num.clamp(payload.len().saturating_mul(4), MIN_FIRST_CHUNK, BUF_SIZE)
+    loop {
+        let start = output.len()
+        let desired: u64 = match exact {
+            .Some(target) if target > start.saturating_add(HUFFMAN_SLACK) => target
+            _ => start + step
+        }
+        step = std.num.min<u64>(step * 2, BUF_SIZE)
+        // Crece al doble, como `Vec` en Rust: de trozo en trozo se copiaría la salida una y otra vez.
+        if desired > capacity {
+            capacity = std.num.max<u64>(desired, capacity * 2)
+            output.reserve(capacity - start)
+        }
+        output.resize_u8(desired, 0)
+        let chunk = core.decode_chunk(payload, mut tables, mut output.slice_mut(0, desired), start)?
+        let end = chunk.end
+        if end > start { adler = adler32_update(adler, output[start..end]) }
+        if chunk.finished {
+            let expected = core.read_adler(payload)?
+            if expected != adler { invalid("flate: Adler-32 incorrecto")? }
+            output.truncate(end)
+            return output
+        }
+        output.truncate(end)
+        if end > limit { return output }
+    }
+}
+
+/// Igual que `inflate`, pero escribe sobre `buf`, que se reutiliza entre llamadas sin volver a ponerlo a cero ni
+/// reservarlo: así quien descomprime muchos flujos seguidos no paga la reserva, la puesta a cero ni los fallos de página
+/// de cada uno. Devuelve la longitud descomprimida; solo `buf[..len]` es válido y el resto conserva restos de llamadas
+/// anteriores.
+pub fn inflate_reusing(input: [u8], mut buf: Vec<u8>) -> u64 fails { error.Error } {
+    let tables = DecodeTables.new()
+    inflate_reusing_with(mut tables, input, mut buf)?
+}
+
+/// `inflate_reusing` con las tablas de quien llama.
+pub fn inflate_reusing_with(mut tables: DecodeTables, input: [u8], mut buf: Vec<u8>) -> u64 fails { error.Error } {
+    let payload = parse_zlib_header(input)?
+    let core = Core.new()
+    let adler: u32 = 1
+    let start: u64 = 0
+    loop {
+        let desired = start + BUF_SIZE
+        if buf.len() < desired {
+            buf.resize_u8(std.num.max<u64>(desired, buf.len() * 2), 0)
+        }
+        // El búfer entero: un trozo más largo solo cambia dónde se pausa la decodificación, no lo que sale, y deja más
+        // tramo al camino rápido.
+        let len = buf.len()
+        let chunk = core.decode_chunk(payload, mut tables, mut buf.slice_mut(0, len), start)?
+        let end = chunk.end
+        if end > start { adler = adler32_update(adler, buf[start..end]) }
+        if chunk.finished {
+            if core.read_adler(payload)? != adler { invalid("flate: Adler-32 incorrecto")? }
+            return end
+        }
+        start = end
+    }
+}
+
+/// `to_io_error`.
+priv fn io_text(e: error.Error) -> error.Error {
+    match e {
+        .Io(text) => .Io(text.clone())
+        other => .Io(other.text())
+    }
+}
+
+/// Descompresor por trozos para flujos grandes.
+pub struct Decoder {
+    priv input: [u8]
+    priv core: Core
+    /// Una sola: en el montón, como el `Box` de Rust.
+    priv tables: Vec<DecodeTables>
+    priv buf: Vec<u8>
+    priv start: u64
+    priv end: u64
+    priv adler: u32
+    priv done: bool
+    priv failed: bool
+    /// El flujo deflate acabó bien y su Adler-32 está, pero no cuadra.
+    priv unverified: bool
+}
+
+/// Prepara la descompresión de un flujo zlib.
+pub fn Decoder.new(input: [u8]) -> Decoder from { input } fails { error.Error } {
+    Decoder.with_tables(input, new_tables())?
+}
+
+/// Como `new`, con unas tablas ya usadas, que devuelve `into_tables`.
+pub fn Decoder.with_tables(input: [u8], move tables: Vec<DecodeTables>) -> Decoder from { input } fails { error.Error } {
+    let payload = parse_zlib_header(input)?
+    Decoder {
+        input: payload, core: Core.new(), tables, buf: Vec.filled(BUF_SIZE, 0u8), start: 0, end: 0, adler: 1, done: false,
+        failed: false, unverified: false,
+    }
+}
+
+/// Las tablas, para otro lector; vacío si acabó en error.
+pub fn Decoder.into_tables(move d: Decoder) -> Vec<DecodeTables> {
+    let Decoder { tables, .. } = move d
+    move tables
+}
+
+/// Lo que se descodificó del último trozo y `read` no entregó porque el Adler-32 no cuadra; vacío en los demás casos. El
+/// inflado en orden de Rust entrega todo antes de comprobarlo, y quien lo imita necesita este resto.
+pub fn Decoder.unverified(d: Decoder) -> Vec<u8> {
+    if d.unverified { d.buf[d.start..d.end].to_vec() } else { [] }
+}
+
+/// Mueve la historia al principio y devuelve cuántos bytes se conservan.
+priv fn keep_history(mut buf: Vec<u8>, total: u64) -> u64 {
+    let keep = std.num.min<u64>(total, HISTORY_SIZE)
+    if total != keep { buf.copy_within(0, total - keep, keep) }
+    keep
+}
+
+/// El `Read` de Rust. El error es siempre `.Io(texto)`, con el `Display` del `io::Error` de Rust: quien lo convierte con
+/// `?` obtiene `error de entrada/salida: …`, como allí, y quien escribe `{error}` usa solo el texto.
+///
+/// No es un trait: Blood no deja llamar con `mut` a un método de trait sobre un valor que presta su entrada. Quien
+/// necesite una fuente genérica recibe la clausura `{ out => try decoder.read(mut out) }`.
+pub fn Decoder.read(mut d: Decoder, mut out: [u8]) -> u64 fails { error.Error } {
+    if out.len() == 0 { return 0 }
+    if d.failed { fail .Io("flate: error previo") }
+    loop {
+        if d.start < d.end {
+            let n = std.num.min<u64>(d.end - d.start, out.len())
+            let _ = std.slice.copy_from(mut out[0..n], d.buf[d.start..d.start + n])
+            d.start += n
+            return n
+        }
+        if d.done { return 0 }
+        try {
+            d.step()?
+        } catch {
+            e => {
+                d.failed = true
+                fail io_text(e)
+            }
+        }
+    }
+}
+
+/// `Read::read_exact` de Rust: llena `out` entero o falla.
+pub fn Decoder.read_exact(mut d: Decoder, mut out: [u8]) fails { error.Error } {
+    let filled: u64 = 0
+    let len = out.len()
+    while filled < len {
+        let n = d.read(mut out[filled..len])?
+        if n == 0 { fail .Io("failed to fill whole buffer") }
+        filled += n
+    }
+}
+
+priv fn Decoder.step(mut d: Decoder) fails { error.Error } {
+    let keep = keep_history(mut d.buf, d.end)
+    d.start = keep
+    d.end = keep
+    // Las tablas salen mientras se decodifica: el compilador no presta dos campos a la vez. Tras un error no vuelven, y
+    // el lector ya no decodifica más.
+    let tables = std.mem.replace(mut d.tables, [])
+    let chunk = d.core.decode_chunk(d.input, mut tables[0], mut d.buf.slice_mut(0, BUF_SIZE), keep)?
+    d.tables = move tables
+    let end = chunk.end
+    if end > keep { d.adler = adler32_update(d.adler, d.buf[keep..end]) }
+    d.end = end
+    if chunk.finished {
+        let expected = d.core.read_adler(d.input)?
+        d.unverified = true
+        if expected != d.adler { invalid("flate: Adler-32 incorrecto")? }
+        d.unverified = false
+        d.done = true
+    }
+}
+
+/// Bytes de entrada comprimida que tiene a mano `WindowDecoder`.
+priv const WINDOW_SIZE: u64 = 4_194_304
+/// Entrada que debe quedar por delante antes de descomprimir un trozo. Un trozo de salida cabe en mucha menos entrada
+/// salvo en flujos patológicos, que fallan como truncados y el llamador sigue por otro camino.
+priv const WINDOW_MARGIN: u64 = 2_097_152
+
+/// Descompresor por trozos que lee la entrada comprimida por ventanas con `fetch(desplazamiento, destino)`, sin tenerla
+/// entera en memoria. Así un flujo enorme de un archivo mapeado no ocupa memoria residente.
+///
+/// Las clausuras de Blood no se guardan: `fetch` se pasa a `new` y a cada `read`, y debe ser la misma lectura.
+/// Devuelve cuántos bytes puso o su error; cero es entrada truncada.
+pub struct WindowDecoder {
+    /// Longitud total de la entrada comprimida.
+    priv total: u64
+    priv window: Vec<u8>
+    /// Desplazamiento en la entrada del primer byte de `window`.
+    priv window_start: u64
+    /// Estado del lector de bits, relativo a `window`.
+    priv core: Core
+    priv tables: Vec<DecodeTables>
+    priv buf: Vec<u8>
+    priv start: u64
+    priv end: u64
+    priv adler: u32
+    priv done: bool
+    priv failed: bool
+}
+
+/// Prepara la descompresión de un flujo zlib de `total` bytes.
+pub fn WindowDecoder.new(total: u64, fetch: (u64, mut [u8]) -> Result<u64, error.Error>) -> WindowDecoder fails { error.Error } {
+    let tables: Vec<DecodeTables> = Vec.with_capacity(1)
+    tables.push(DecodeTables.new())
+    let d = WindowDecoder {
+        total, window: Vec.with_capacity(std.num.min<u64>(WINDOW_SIZE, total)), window_start: 0,
+        core: Core.new(), tables, buf: Vec.filled(BUF_SIZE, 0u8), start: 0, end: 0, adler: 1, done: false,
+        failed: false,
+    }
+    d.fill_window(fetch)?
+    let header = d.window.len() - parse_zlib_header(d.window)?.len()
+    d.core.pos = header
+    d
+}
+
+/// Desplaza la ventana hasta la posición de lectura y la rellena.
+priv fn WindowDecoder.fill_window(mut d: WindowDecoder, fetch: (u64, mut [u8]) -> Result<u64, error.Error>) fails { error.Error } {
+    let keep = std.num.min<u64>(d.core.pos, d.window.len())
+    let rest = d.window.len() - keep
+    if keep != 0 {
+        d.window.copy_within(0, keep, rest)
+        d.window.truncate(rest)
+    }
+    d.window_start += keep
+    d.core.pos -= keep
+    let have = d.window_start + rest
+    let want = std.num.min<u64>(d.total - have, WINDOW_SIZE - rest)
+    let size = rest + want
+    d.window.resize_u8(size, 0)
+    let filled = rest
+    while filled < size {
+        let n = fetch(d.window_start + filled, mut d.window.slice_mut(filled, size))?
+        if n == 0 { truncated()? }
+        filled = filled.saturating_add(n)
+    }
+}
+
+priv fn WindowDecoder.decode_step(mut d: WindowDecoder, keep: u64, fetch: (u64, mut [u8]) -> Result<u64, error.Error>) fails { error.Error } {
+    let at_end = d.window_start + d.window.len() >= d.total
+    if !at_end && d.window.len() - std.num.min<u64>(d.core.pos, d.window.len()) < WINDOW_MARGIN { d.fill_window(fetch)? }
+    // Las tablas salen mientras se decodifica: el compilador no presta dos campos a la vez. Tras un error no vuelven, y
+    // el lector ya no decodifica más.
+    let tables = std.mem.replace(mut d.tables, [])
+    let chunk = d.core.decode_chunk(d.window, mut tables[0], mut d.buf.slice_mut(0, BUF_SIZE), keep)?
+    d.tables = move tables
+    let end = chunk.end
+    if end > keep { d.adler = adler32_update(d.adler, d.buf[keep..end]) }
+    if chunk.finished {
+        if d.core.read_adler(d.window)? != d.adler { invalid("flate: Adler-32 incorrecto")? }
+        d.done = true
+    }
+    d.end = end
+}
+
+/// Como `Decoder.read`; `fetch` es la lectura que se dio a `new`.
+pub fn WindowDecoder.read(mut d: WindowDecoder, mut out: [u8], fetch: (u64, mut [u8]) -> Result<u64, error.Error>) -> u64 fails { error.Error } {
+    if out.len() == 0 { return 0 }
+    if d.failed { fail .Io("flate: error previo") }
+    loop {
+        if d.start < d.end {
+            let n = std.num.min<u64>(d.end - d.start, out.len())
+            let _ = std.slice.copy_from(mut out[0..n], d.buf[d.start..d.start + n])
+            d.start += n
+            return n
+        }
+        if d.done { return 0 }
+        let keep = keep_history(mut d.buf, d.end)
+        d.start = keep
+        d.end = keep
+        try {
+            d.decode_step(keep, fetch)?
+        } catch {
+            e => {
+                d.failed = true
+                fail io_text(e)
+            }
+        }
+    }
+}

@@ -1,0 +1,522 @@
+/// Zonas en las que la cobertura se calcula en vez de estimarse (`density/zones.rs`).
+///
+/// `1 − exp(−área)` solo vale con muchas agujas solapadas al azar. La página se parte en baldosas de `TILE` píxeles y se
+/// calcula la unión exacta (regla no nula) en las que tienen algún lazo que no es una aguja (tiras, cuadros), en las que
+/// las agujas son pocas y en las que casi todas comparten una o dos direcciones (rayas, peines, abanicos, copias). La
+/// comprobación por muestreo (`check`) decide aparte, sobre toda la página, si el modelo sirve. Todos los lazos son
+/// convexos y del mismo sentido, así que la unión por regla no nula es la unión de sus interiores: en cada línea de
+/// muestra, un intervalo por lazo.
+namespace density
+
+/// Lado de una baldosa en píxeles.
+pub const TILE: u64 = 16
+/// Muestras por píxel en cada eje.
+priv const SUB: u64 = 8
+/// Muestras por lado de una baldosa: caben en una máscara de 128 bits.
+priv const SAMPLES: u64 = TILE * SUB
+/// Nivel de cobertura plena de un píxel.
+pub const FULL: u32 = 64
+/// Vértices como mucho de un lazo.
+pub const MAX_SIDES: u64 = 8
+/// Hasta este número de agujas una baldosa se calcula: no hay a qué promediar.
+pub const SPARSE: u32 = 48
+/// Cubos de dirección en media vuelta, y cubos de una ventana (unos 17°).
+pub const BINS: u64 = 32
+priv const WINDOW: u64 = 3
+/// Parte de las agujas de una baldosa que, en una sola ventana o en dos, delata un orden. El ovillo de la arena, donde
+/// cada punto lo cruzan varios haces, pasa de estas cifras en menos del 1 % de sus baldosas.
+priv const ONE_DIRECTION: f64 = 0.8
+priv const TWO_DIRECTIONS: f64 = 0.92
+/// Lazos anotados en baldosas como mucho: acota la memoria y el tiempo.
+priv const MAX_ENTRIES: u64 = 1 << 22
+/// Agujas que reparte cada pieza del reparto por baldosas.
+priv const CHUNK: u64 = 4096
+/// Palabras de la cobertura calculada de una baldosa (256 bytes).
+priv const TILE_WORDS: u64 = 32
+
+/// Un tramo de baldosas seguidas.
+@derive(Copy) pub struct Run { pub from: u64, pub to: u64 }
+
+/// Lazos de un hilo: agujas, para el modelo, y lo demás, que solo se calcula.
+pub struct Loops {
+    pub needles: Vec<[f32; 6]>
+    /// Vértices de los lazos que no son agujas.
+    pub corners: Vec<[f32; 2]>
+    /// Final, en `corners`, de cada uno de esos lazos.
+    pub ends: Vec<u32>
+    /// Agujas que tocan cada baldosa, por dirección: `BINS` contadores por baldosa. Vacío hasta la primera aguja.
+    pub counts: Vec<u32>
+    /// Tramos del último lazo, para no reservar en cada uno.
+    pub runs: Vec<Run>
+}
+
+pub fn Loops.new() -> Loops {
+    Loops { needles: Vec.new(), corners: Vec.new(), ends: Vec.new(), counts: Vec.new(), runs: Vec.new() }
+}
+
+/// Los lazos de un hilo, para leerlos.
+@derive(Copy) pub struct LoopsView { pub needles: [[f32; 6]], pub corners: [[f32; 2]], pub ends: [u32] }
+
+pub fn Loops.view(l: Loops) -> LoopsView from { l } {
+    LoopsView { needles: l.needles.view_of(), corners: l.corners.view_of(), ends: l.ends.view_of() }
+}
+
+/// Baldosas por fila y por columna.
+pub fn tiles(grid: Grid) -> (u64, u64) { (par.parts(grid.width, TILE), par.parts(grid.height, TILE)) }
+
+/// `f32::min` de Rust: un NaN cede ante el otro.
+@inline(always)
+priv fn lower(a: f32, b: f32) -> f32 { if a < b || b != b { a } else { b } }
+
+@inline(always)
+priv fn upper(a: f32, b: f32) -> f32 { if a > b || b != b { a } else { b } }
+
+@inline(always)
+priv fn count_one(n: u32) -> u32 { if n == 0xFFFF_FFFF { n } else { n + 1 } }
+
+/// Una arista con lo que no cambia de una fila de baldosas a otra.
+@derive(Copy) priv struct Edge {
+    y0: f32
+    y1: f32
+    /// Extremo de partida, y la `x` del otro.
+    x: f32
+    y: f32
+    other: f32
+    slope: f32
+}
+
+priv fn Edge.new(a: [f32; 2], b: [f32; 2]) -> Edge {
+    let y0 = lower(a[1], b[1])
+    let y1 = upper(a[1], b[1])
+    let slope = if y1 > y0 { (b[0] - a[0]) / (b[1] - a[1]) } else { 0.0f32 }
+    Edge { y0, y1, x: a[0], y: a[1], other: b[0], slope }
+}
+
+/// Filas de baldosas `[first, end)` entre `low` y `high`, en píxeles.
+@inline(always)
+priv fn row_range(low: f32, high: f32, rows: u64, height: f32) -> (u64, u64) {
+    if high <= 0.0f32 || low >= height { return (0, 0) }
+    let last = std.num.min((high * 0.0625f32).to_u64(), rows - 1)
+    ((upper(low, 0.0f32) * 0.0625f32).to_u64(), last + 1)
+}
+
+/// Lo que una arista cubre en la fila que empieza en `top`, unido a `(left, right)`.
+@inline(always)
+priv fn widen(e: Edge, top: f32, left: f32, right: f32) -> (f32, f32) {
+    let from = upper(e.y0, top)
+    let to = lower(e.y1, top + 16.0f32)
+    if from > to { return (left, right) }
+    let sloped = e.y1 > e.y0
+    let x0 = if sloped { e.x + (from - e.y) * e.slope } else { e.x }
+    let x1 = if sloped { e.x + (to - e.y) * e.slope } else { e.other }
+    (lower(left, lower(x0, x1)), upper(right, upper(x0, x1)))
+}
+
+/// El tramo de baldosas de una fila entre `left` y `right`; vacío (`from == to`) si no toca ninguna.
+@inline(always)
+priv fn run_at(row: u64, left: f32, right: f32, columns: u64, width: f32) -> Run {
+    if right <= 0.0f32 || left >= width || left > right { return Run { from: 0, to: 0 } }
+    let end = std.num.min((right * 0.0625f32).to_u64(), columns - 1)
+    let start = (upper(left, 0.0f32) * 0.0625f32).to_u64()
+    // En Rust un tramo vacío (`start > end`) no recorre nada.
+    if start > end { return Run { from: 0, to: 0 } }
+    Run { from: row * columns + start, to: row * columns + end + 1 }
+}
+
+/// Las tres aristas de una aguja, con sus filas de baldosas: los triángulos, casi todos, van aparte.
+@derive(Copy) pub struct Triangle { a: Edge, b: Edge, c: Edge, first: u64, end: u64, columns: u64, width: f32 }
+
+@inline(always)
+pub fn Triangle.new(n: [f32; 6], grid: Grid) -> Triangle {
+    let p: [f32; 2] = [n[0], n[1]]
+    let q: [f32; 2] = [n[2], n[3]]
+    let r: [f32; 2] = [n[4], n[5]]
+    let (columns, rows) = tiles(grid)
+    let low = lower(lower(n[1], n[3]), n[5])
+    let high = upper(upper(n[1], n[3]), n[5])
+    let (first, end) = row_range(low, high, rows, grid.height.to_f32())
+    Triangle { a: Edge.new(p, q), b: Edge.new(q, r), c: Edge.new(r, p), first, end, columns, width: grid.width.to_f32() }
+}
+
+/// El tramo de la fila `row`.
+@inline(always)
+pub fn Triangle.run(t: Triangle, row: u64) -> Run {
+    let top = row.to_f32() * 16.0f32
+    let (l0, r0) = widen(t.a, top, std.f32.INFINITY, std.f32.NEG_INFINITY)
+    let (l1, r1) = widen(t.b, top, l0, r0)
+    let (l2, r2) = widen(t.c, top, l1, r1)
+    run_at(row, l2, r2, t.columns, t.width)
+}
+
+/// Deja en `runs` los tramos de baldosas seguidas, uno por fila, que toca el lazo convexo de `count` vértices.
+pub fn touched(points: [[f32; 2]; 8], count: u64, grid: Grid, mut runs: Vec<Run>) {
+    runs.truncate(0)
+    let edges: [Edge; 8] = [Edge { y0: 0.0f32, y1: 0.0f32, x: 0.0f32, y: 0.0f32, other: 0.0f32, slope: 0.0f32 }; 8]
+    let n = std.num.min(count, MAX_SIDES)
+    for i in 0..n { edges[i] = Edge.new(points[i], points[(i + 1) % n]) }
+    let (columns, rows) = tiles(grid)
+    let low = std.f32.INFINITY
+    let high = std.f32.NEG_INFINITY
+    for i in 0..n {
+        low = lower(low, edges[i].y)
+        high = upper(high, edges[i].y)
+    }
+    let (first, end) = row_range(low, high, rows, grid.height.to_f32())
+    for row in first..end {
+        let top = row.to_f32() * 16.0f32
+        let left = std.f32.INFINITY
+        let right = std.f32.NEG_INFINITY
+        for i in 0..n {
+            let (l, r) = widen(edges[i], top, left, right)
+            left = l
+            right = r
+        }
+        let run = run_at(row, left, right, columns, grid.width.to_f32())
+        if run.to != 0 { runs.push(run) }
+    }
+}
+
+/// Los tres vértices de una aguja guardada, como un lazo.
+@inline
+pub fn triangle(n: [f32; 6]) -> [[f32; 2]; 8] {
+    let v: [[f32; 2]; 8] = [[0.0f32; 2]; 8]
+    v[0] = [n[0], n[1]]
+    v[1] = [n[2], n[3]]
+    v[2] = [n[4], n[5]]
+    v
+}
+
+/// Anota una aguja en píxeles; `dx, dy` va de la base a la punta.
+pub fn Loops.needle(mut l: Loops, a: geom.Point, b: geom.Point, c: geom.Point, dx: f64, dy: f64, grid: Grid) {
+    if l.counts.is_empty() {
+        let (columns, rows) = tiles(grid)
+        l.counts = std.Vec.filled(columns * rows * BINS, 0u32)
+    }
+    let n: [f32; 6] = [a.x.to_f32(), a.y.to_f32(), b.x.to_f32(), b.y.to_f32(), c.x.to_f32(), c.y.to_f32()]
+    let at = bin(dx, dy)
+    let t = Triangle.new(n, grid)
+    for row in t.first..t.end {
+        let run = t.run(row)
+        for tile in run.from..run.to {
+            let i = tile * BINS + at
+            l.counts[i] = count_one(l.counts[i])
+        }
+    }
+    l.needles.push(n)
+}
+
+/// Anota un lazo que no es una aguja. `false` si hay demasiados.
+pub fn Loops.shape(mut l: Loops, p: [geom.Point; 8], count: u64) -> bool {
+    for i in 0..count { l.corners.push([p[i].x.to_f32(), p[i].y.to_f32()]) }
+    if l.corners.len() > 0xFFFF_FFFF { return false }
+    l.ends.push(l.corners.len().to_u32())
+    l.ends.len() <= MAX_ENTRIES
+}
+
+/// Cubo de una dirección sin sentido, con el pseudoángulo del rombo.
+pub fn bin(dx0: f64, dy0: f64) -> u64 {
+    let dx = dx0
+    let dy = dy0
+    if dy < 0.0 {
+        dx = -dx
+        dy = -dy
+    }
+    let turn = 1.0 - dx / geom.max(dx.abs() + dy, 2.2250738585072014e-308)
+    std.num.min((turn * 16.0).to_u64(), BINS - 1)
+}
+
+priv fn window(bins: [u32; 32], from: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in from..from + WINDOW { sum += bins[i % BINS].to_f64() }
+    sum
+}
+
+/// Casi todas las agujas de la baldosa van en una o dos direcciones.
+priv fn ordered(bins: [u32; 32]) -> bool {
+    let total: f64 = 0.0
+    for i in 0..BINS { total += bins[i].to_f64() }
+    let best: u64 = 0
+    for b in 0..BINS {
+        if window(bins, b) > window(bins, best) { best = b }
+    }
+    let one = window(bins, best)
+    let other: f64 = 0.0
+    for step in WINDOW..BINS - WINDOW + 1 { other = geom.max(other, window(bins, best + step)) }
+    one > ONE_DIRECTION * total || one + other > TWO_DIRECTIONS * total
+}
+
+/// Agujas de cada baldosa y si hay que calcularla por ellas: son pocas o van en orden.
+pub struct Judged { pub needles: Vec<u32>, pub wanted: Vec<bool> }
+
+/// `counts` es, por cada hilo, `BINS` contadores por baldosa (o nada).
+pub fn judge(counts: [[u32]], count: u64) -> Judged {
+    let bins: Vec<u32> = std.Vec.filled(count * BINS, 0u32)
+    for part in counts {
+        for i in 0..std.num.min(part.len(), bins.len()) { bins[i] = std.u32.saturating_add(bins[i], part[i]) }
+    }
+    let needles: Vec<u32> = Vec.with_capacity(count)
+    let wanted: Vec<bool> = Vec.with_capacity(count)
+    for t in 0..count {
+        let b: [u32; 32] = [0; 32]
+        let n: u32 = 0
+        for i in 0..BINS {
+            b[i] = bins[t * BINS + i]
+            n = std.u32.saturating_add(n, b[i])
+        }
+        needles.push(n)
+        wanted.push(n > 0 && (n <= SPARSE || ordered(b)))
+    }
+    Judged { needles, wanted }
+}
+
+/// Cobertura calculada de las baldosas que no se estiman.
+pub struct Exact {
+    pub columns: u64
+    /// Índice en `levels` de cada baldosa, o `0xFFFF_FFFF` si se estima.
+    pub slot: Vec<u32>
+    /// Muestras cubiertas de cada píxel, de 0 a `FULL`, a byte por píxel: `TILE_WORDS` palabras por baldosa.
+    pub levels: Vec<std.sync.Atomic<u64>>
+}
+
+/// Lo calculado, para leerlo.
+@derive(Copy) pub struct ExactView { pub columns: u64, pub slot: [u32], pub levels: [std.sync.Atomic<u64>] }
+
+pub fn Exact.view(x: Exact) -> ExactView from { x } { ExactView { columns: x.columns, slot: x.slot.view_of(), levels: x.levels.view_of() } }
+
+/// Dónde está en `levels` la cobertura de la baldosa, si se calculó.
+pub fn ExactView.tile(x: ExactView, column: u64, row: u64) -> Option<u64> {
+    let at = row * x.columns + column
+    if at >= x.slot.len() { return .None }
+    let slot = x.slot[at]
+    if slot == 0xFFFF_FFFF { return .None }
+    .Some(slot.to_u64() * TILE_WORDS)
+}
+
+/// Cuántas baldosas se calcularon.
+pub fn Exact.len(x: Exact) -> u64 { x.levels.len() / TILE_WORDS }
+
+/// Un lazo de la lista de una baldosa: cuál, de qué hilo y si no es una aguja.
+@inline
+priv fn entry(worker: u64, shape: bool, index: u64) -> u64 { index | (worker << 32) | (if shape { 1u64 << 48 } else { 0u64 }) }
+
+/// Calcula las baldosas dudosas: las que tienen lazos que no son agujas y las que señala `judge`. `.None` si salen
+/// demasiado caras.
+pub fn resolve(pool: par.Pool, loops: [LoopsView], counts: [[u32]], grid: Grid) -> Option<Exact> needs { par.Par, Jobs } {
+    let (columns, rows) = tiles(grid)
+    let count = columns * rows
+    let judged = judge(counts, count)
+    let entries: u64 = 0
+    let shapes: Vec<u32> = std.Vec.filled(count, 0u32)
+    let runs: Vec<Run> = Vec.new()
+    for w in 0..loops.len() {
+        let part = loops[w]
+        let from: u64 = 0
+        for i in 0..part.ends.len() {
+            let end = part.ends[i].to_u64()
+            let (v, n) = corners_of(part, from, end)
+            from = end
+            touched(v, n, grid, mut runs)
+            for r in 0..runs.len() {
+                let run = runs[r]
+                entries += run.to - run.from
+                for t in run.from..run.to {
+                    judged.wanted[t] = true
+                    shapes[t] = count_one(shapes[t])
+                }
+            }
+            // Dentro del bucle: un lazo grande toca miles de baldosas.
+            if entries > MAX_ENTRIES { return .None }
+        }
+    }
+    for t in 0..count {
+        if judged.wanted[t] { entries += judged.needles[t].to_u64() }
+    }
+    if entries > MAX_ENTRIES { return .None }
+    let slot: Vec<u32> = std.Vec.filled(count, 0xFFFF_FFFFu32)
+    let chosen: Vec<u64> = Vec.new()
+    for t in 0..count {
+        if judged.wanted[t] {
+            slot[t] = chosen.len().to_u32()
+            chosen.push(t)
+        }
+    }
+    let levels: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(chosen.len() * TILE_WORDS)
+    for _ in 0..chosen.len() * TILE_WORDS { levels.push(std.sync.Atomic.new(0u64)) }
+    if chosen.is_empty() { return .Some(Exact { columns, slot, levels }) }
+    // La lista de cada baldosa: primero los lazos, en serie, y luego las agujas de todos los hilos en una región.
+    let starts: Vec<u64> = Vec.with_capacity(chosen.len() + 1)
+    let cursors: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(chosen.len())
+    let total: u64 = 0
+    for i in 0..chosen.len() {
+        let t = chosen[i]
+        starts.push(total)
+        cursors.push(std.sync.Atomic.new(total))
+        total += shapes[t].to_u64() + judged.needles[t].to_u64()
+    }
+    starts.push(total)
+    let lists: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(total)
+    for _ in 0..total { lists.push(std.sync.Atomic.new(0u64)) }
+    let slots = slot.view_of()
+    let into = cursors.view_of()
+    let out = lists.view_of()
+    for w in 0..loops.len() {
+        let part = loops[w]
+        let from: u64 = 0
+        for i in 0..part.ends.len() {
+            let end = part.ends[i].to_u64()
+            let (v, n) = corners_of(part, from, end)
+            from = end
+            touched(v, n, grid, mut runs)
+            for r in 0..runs.len() { add(slots, into, out, runs[r], entry(w, true, i)) }
+        }
+    }
+    let jobs: Vec<u64> = Vec.new()
+    for w in 0..loops.len() {
+        let from: u64 = 0
+        while from < loops[w].needles.len() {
+            jobs.push((w << 32) | from)
+            from += CHUNK
+        }
+    }
+    pool.each(jobs.len(), Jobs.gather(), GatherJob { jobs: jobs.view_of(), loops, slot: slots, cursors: into, lists: out, grid })
+    let draw = DrawJob {
+        loops, chosen: chosen.view_of(), starts: starts.view_of(), lists: out, columns, levels: levels.view_of()
+    }
+    pool.each(par.parts(chosen.len(), 4), Jobs.draw(), draw)
+    .Some(Exact { columns, slot, levels })
+}
+
+priv fn corners_of(part: LoopsView, from: u64, end: u64) -> ([[f32; 2]; 8], u64) {
+    let v: [[f32; 2]; 8] = [[0.0f32; 2]; 8]
+    let n = std.num.min(end - from, MAX_SIDES)
+    for k in 0..n { v[k] = part.corners[from + k] }
+    (v, n)
+}
+
+/// Apunta un lazo en la lista de cada baldosa elegida de un tramo.
+@inline
+priv fn add(slot: [u32], cursors: [std.sync.Atomic<u64>], lists: [std.sync.Atomic<u64>], run: Run, what: u64) {
+    for t in run.from..run.to {
+        let s = slot[t]
+        if s != 0xFFFF_FFFF {
+            let at = cursors[s.to_u64()].fetch_add(1, .Relaxed)
+            if at < lists.len() { lists[at].store(what, .Relaxed) }
+        }
+    }
+}
+
+@derive(Copy) pub struct GatherJob {
+    pub jobs: [u64]
+    pub loops: [LoopsView]
+    pub slot: [u32]
+    pub cursors: [std.sync.Atomic<u64>]
+    pub lists: [std.sync.Atomic<u64>]
+    pub grid: Grid
+}
+
+/// Reparte entre las baldosas las agujas de una pieza.
+pub fn gather(job: GatherJob, piece: u64) {
+    let worker = job.jobs[piece] >> 32
+    let from = job.jobs[piece] & 0xFFFF_FFFF
+    let needles = job.loops[worker].needles
+    let to = std.num.min(needles.len(), from + CHUNK)
+    for i in from..to {
+        let t = Triangle.new(needles[i], job.grid)
+        let what = entry(worker, false, i)
+        for row in t.first..t.end { add(job.slot, job.cursors, job.lists, t.run(row), what) }
+    }
+}
+
+@derive(Copy) pub struct DrawJob {
+    pub loops: [LoopsView]
+    pub chosen: [u64]
+    pub starts: [u64]
+    pub lists: [std.sync.Atomic<u64>]
+    pub columns: u64
+    pub levels: [std.sync.Atomic<u64>]
+}
+
+/// Calcula las cuatro baldosas elegidas de la pieza.
+pub fn draw(job: DrawJob, piece: u64) {
+    for i in piece * 4..std.num.min(piece * 4 + 4, job.chosen.len()) {
+        let tile = job.chosen[i]
+        let ox = (tile % job.columns * TILE).to_f32()
+        let oy = (tile / job.columns * TILE).to_f32()
+        // Fila de muestras `r`: bits 0..64 en `2r` y 64..128 en `2r + 1`.
+        let mask: [u64; 256] = [0; 256]
+        for at in job.starts[i]..job.starts[i + 1] {
+            let e = job.lists[at].load(.Relaxed)
+            let part = job.loops[(e >> 32) & 0xFFFF]
+            let index = e & 0xFFFF_FFFF
+            if (e >> 48) != 0 {
+                let from = if index == 0 { 0u64 } else { part.ends[index - 1].to_u64() }
+                let (v, n) = corners_of(part, from, part.ends[index].to_u64())
+                fill(mut mask, v, n, ox, oy)
+            } else {
+                fill(mut mask, triangle(part.needles[index]), 3, ox, oy)
+            }
+        }
+        count(mask, job.levels, i * TILE_WORDS)
+    }
+}
+
+/// Primera muestra con centro en `[v, …)`.
+@inline
+priv fn first_sample(v: f32) -> u64 {
+    let at = (v - 0.5f32).ceil()
+    if at > 128.0f32 { 128 } else { at.to_u64() }
+}
+
+/// Marca las muestras de la baldosa que caen dentro del lazo convexo.
+pub fn fill(mut mask: [u64; 256], points: [[f32; 2]; 8], count: u64, ox: f32, oy: f32) {
+    let local: [[f32; 2]; 8] = [[0.0f32; 2]; 8]
+    let n = std.num.min(count, MAX_SIDES)
+    let low = std.f32.INFINITY
+    let high = std.f32.NEG_INFINITY
+    for i in 0..n {
+        local[i] = [(points[i][0] - ox) * 8.0f32, (points[i][1] - oy) * 8.0f32]
+        low = lower(low, local[i][1])
+        high = upper(high, local[i][1])
+    }
+    for row in first_sample(low)..first_sample(high) {
+        let y = row.to_f32() + 0.5f32
+        let left = std.f32.INFINITY
+        let right = std.f32.NEG_INFINITY
+        for i in 0..n {
+            let a = local[i]
+            let b = local[(i + 1) % n]
+            if (a[1] <= y) != (b[1] <= y) {
+                let x = a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+                left = lower(left, x)
+                right = upper(right, x)
+            }
+        }
+        if left < right {
+            let from = first_sample(left)
+            let to = first_sample(right)
+            if from < to {
+                if from < 64 { mask[2 * row] |= bits(from, std.num.min(to, 64)) }
+                if to > 64 { mask[2 * row + 1] |= bits(if from > 64 { from - 64 } else { 0u64 }, to - 64) }
+            }
+        }
+    }
+}
+
+/// Los bits `[from, to)` de una palabra, con `from < to <= 64`.
+@inline
+priv fn bits(from: u64, to: u64) -> u64 { (0xFFFF_FFFF_FFFF_FFFFu64 >> (64 - (to - from))) << from }
+
+/// Cuenta las muestras marcadas de cada píxel y las guarda a byte por píxel.
+priv fn count(mask: [u64; 256], out: [std.sync.Atomic<u64>], at: u64) {
+    for row in 0..TILE {
+        for half in 0..2u64 {
+            let word: u64 = 0
+            for column in 0..8u64 {
+                let sum: u64 = 0
+                for s in 0..SUB { sum += (((mask[2 * (row * SUB + s) + half] >> (column * SUB)) & 0xFF).popcount()) }
+                word |= sum << (column * 8)
+            }
+            out[at + row * 2 + half].store(word, .Relaxed)
+        }
+    }
+}

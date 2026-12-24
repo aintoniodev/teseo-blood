@@ -1,0 +1,159 @@
+/// Texto que se pinta glifo a glifo con sus contornos: las fuentes del PDF (también Type 3) y los modos de render
+/// distintos de relleno. Portado de `src/content/embedded_text.rs`.
+namespace builder
+
+/// Puntos de contorno que una página puede copiar al trazar o recortar texto.
+priv const MAX_PLACED_POINTS: u64 = 8388608
+
+/// Estado del constructor para el texto pintado glifo a glifo.
+struct OutlineText {
+    /// Trazados de glifo ya guardados en la escena.
+    paths: std.Map<GlyphKey, scene.PathId>
+    /// Recorte que acumula el texto con modo 4 a 7 hasta `ET`.
+    clip: Option<scene.PathBuilder>
+    /// Dentro de un glifo `d1`.
+    uncolored: bool
+    placed_points: u64
+}
+
+fn OutlineText.new() -> OutlineText { OutlineText { paths: std.Map.new(), clip: .None, uncolored: false, placed_points: 0 } }
+
+/// Añade a `out` la copia de un contorno en otro espacio, descontada del tope de la página.
+priv fn OutlineText.place(mut t: OutlineText, path: scene.PathRef, matrix: geom.Matrix, mut out: scene.PathBuilder) fails { error.Error } {
+    t.placed_points = std.u64.saturating_add(t.placed_points, path.points.len())
+    if t.placed_points > MAX_PLACED_POINTS { fail .Invalid("demasiado texto trazado o recortado") }
+    out.verbs.push_bytes(path.verbs)
+    for p in path.points { out.points.push(matrix.apply(p)) }
+}
+
+/// Lo común a todos los glifos de un operador de texto.
+@derive(Copy) priv struct TextStyle { font: FontDef, tables: Option<CodeTables>, size: f64, hscale: f64, mode: i64 }
+
+priv fn TextStyle.show(s: TextStyle, bytes: [u8]) -> pdffonts.Shown needs { mem.Mem } {
+    if s.font.embedded is .Some(f) { return f[0].show(bytes) }
+    let code = bytes[0]
+    let glyph: Option<u32> = .None
+    let width: f64 = 0.0
+    if s.tables is .Some(t) {
+        if t.outline[code.to_u64()] { glyph = .Some(t.glyphs[code.to_u64()]) }
+        width = standard_width(s.font, t, code)
+    }
+    pdffonts.Shown { len: 1, word_space: code == 32, glyph, width: width / 1000.0, vertical: .None }
+}
+
+fn Builder.show_outlines(mut b: Builder, mut exec: Exec, def: FontDef, bytes: [u8]) needs { Io } fails { error.Error } {
+    // Los contornos se guardan una vez por escena, así que un trozo especulativo no puede ponerlos.
+    if b.spec.on {
+        b.spec.renounced = true
+        return
+    }
+    let tables: Option<CodeTables> = if def.embedded is .None { .Some(context(b.held).fonts.tables(def.standard_encoding)?) } else { .None }
+    let style = TextStyle { font: def, tables, size: exec.state.font_size, hscale: exec.state.horizontal_scale / 100.0, mode: exec.state.render_mode }
+    // El modo de recorte no alcanza a las fuentes Type 3.
+    let type3 = if def.embedded is .Some(f) { f[0].kind is .Type3(_) } else { false }
+    if style.mode >= 4 && !type3 && b.text.clip is .None { b.text.clip = .Some(scene.PathBuilder.new()) }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let shown = style.show(bytes[at..])
+        at += std.num.max(std.num.min(shown.len, bytes.len() - at), 1)
+        if style.mode != 3 && style.mode != 7 && !exec.hidden() {
+            if def.embedded is .Some(f) { if f[0].lost(shown.glyph) { b.scene.lost_text.add(f[0].name) } }
+        }
+        if shown.glyph is .Some(glyph) { b.paint_glyph(mut exec, style, shown, glyph)? }
+        exec.advance(style, shown)
+    }
+}
+
+priv fn Exec.advance(mut exec: Exec, style: TextStyle, shown: pdffonts.Shown) {
+    let word = if shown.word_space { exec.state.word_spacing } else { 0.0 }
+    let spacing = exec.state.char_spacing + word
+    match shown.vertical {
+        .Some(v) => exec.move_text(0.0, v.advance * style.size + spacing)
+        .None => exec.move_text((shown.width * style.size + spacing) * style.hscale, 0.0)
+    }
+}
+
+priv fn Builder.paint_glyph(mut b: Builder, mut exec: Exec, style: TextStyle, shown: pdffonts.Shown, glyph: u32) needs { Io } fails { error.Error } {
+    let origin: (f64, f64) = if shown.vertical is .Some(v) { (v.origin_x, v.origin_y) } else { (0.0, 0.0) }
+    let (dx, dy) = origin
+    // De em al espacio de usuario.
+    let to_user = geom.Matrix.translate(-dx, -dy).then(geom.Matrix.scale(style.size * style.hscale, style.size)).then(geom.Matrix.translate(0.0, exec.state.rise)).then(exec.state.text_matrix)
+    let to_node = to_user.then(exec.state.ctm)
+    let .Some(f) = style.font.embedded else {
+        if to_node.invert() is .None { return }
+        let own = context(b.held).fonts.helvetica()?.outline(scene.GlyphId.of(glyph))?
+        b.paint_outline(mut exec, style, glyph, own.path_ref(), to_user, to_node)?
+        return
+    }
+    if f[0].kind is .Type3(type3) {
+        if style.mode != 3 && style.mode != 7 && !exec.hidden() { b.paint_type3(mut exec, type3[0], glyph, type3[0].matrix.then(to_node))? }
+        return
+    }
+    if style.mode == 3 || to_node.invert() is .None { return }
+    if f[0].outline(glyph)? is .Some(path) { b.paint_outline(mut exec, style, glyph, path, to_user, to_node)? }
+}
+
+priv fn Builder.paint_outline(mut b: Builder, mut exec: Exec, style: TextStyle, glyph: u32, path: scene.PathRef, to_user: geom.Matrix, to_node: geom.Matrix) needs { Io } fails { error.Error } {
+    if path.verbs.len() == 0 { return }
+    let mode = style.mode
+    // En una capa oculta no se pinta, pero el recorte se acumula igual.
+    if (mode == 2 || mode == 6) && !exec.hidden() && !exec.is_opaque() {
+        fail .Unsupported("Tr 2 con transparencia: ISO 32000 11.7.4.4 forma un grupo knockout")
+    }
+    if mode % 2 == 0 && exec.shows_fill() {
+        let id = b.glyph_path(GlyphKey { font: style.font.key, glyph }, path)
+        let paint = b.text_paint(exec, true)?
+        let state = b.state_id(exec)
+        exec.ops.push(.Fill { path: id, to_node: b.intern_matrix(to_node), rule: .NonZero, paint, state })
+    }
+    if (mode % 4 == 1 || mode % 4 == 2) && exec.shows_stroke() {
+        // El ancho de línea va en unidades de usuario, no de em.
+        let placed = scene.PathBuilder.new()
+        b.text.place(path, to_user, mut placed)?
+        let paint = b.text_paint(exec, false)?
+        let line = b.stroke_id(exec)
+        let state = b.state_id(exec)
+        let ctm = b.intern_matrix(exec.state.ctm)
+        let id = b.scene.paths.add_slice(placed.verbs.view_of(), placed.points.view_of())
+        exec.ops.push(.Stroke { path: id, to_node: ctm, style: line, paint, state })
+    }
+    if mode >= 4 {
+        // Se saca mientras se le añade: `place` cambia los demás campos.
+        let clip = std.mem.replace(mut b.text.clip, .None) ?? scene.PathBuilder.new()
+        b.text.place(path, to_node, mut clip)?
+        b.text.clip = .Some(clip)
+    }
+}
+
+/// El trazado de un glifo se guarda una vez por escena.
+priv fn Builder.glyph_path(mut b: Builder, key: GlyphKey, path: scene.PathRef) -> scene.PathId {
+    if b.text.paths.lookup(key) is .Some(id) { return id }
+    let id = b.scene.paths.add_slice(path.verbs, path.points)
+    b.text.paths.insert(key, id)
+    id
+}
+
+/// Un glifo Type 3 es un formulario sin caja cuya matriz es `FontMatrix`.
+priv fn Builder.paint_type3(mut b: Builder, mut exec: Exec, type3: pdffonts.Type3Font, code: u32, placement: geom.Matrix) needs { Io } fails { error.Error } {
+    if code.to_u64() >= type3.glyphs.len() { return }
+    let .Some(object) = type3.glyphs[code.to_u64()].content else { return }
+    if placement.invert() is .None { return }
+    let c = context(b.held)
+    let .Stream(stream) = c.d.resolve(c.a, object)? else { fail .Invalid("CharProc no es un flujo") }
+    let def = FormDef { object, stream: stream[0], bbox: .None, matrix: geom.Matrix.identity(), group: .None, resources: type3.resources }
+    let uncolored = b.text.uncolored
+    let clip = std.mem.replace(mut b.text.clip, .None)
+    b.text.uncolored = false
+    let node = b.build_form_node(def, exec.scope, exec.state, placement, exec.depth + 1)?
+    b.text.uncolored = uncolored
+    b.text.clip = clip
+    let state = b.intern_state(scene.State { clip: exec.state.clip, ..scene.State.new() })
+    exec.ops.push(.Child { node, to_node: b.intern_matrix(placement), state })
+}
+
+/// `ET`: el texto con modo 4 a 7 recorta lo que venga después.
+fn Builder.apply_text_clip(mut b: Builder, mut exec: Exec) {
+    let .Some(clip) = std.mem.replace(mut b.text.clip, .None) else { return }
+    let path = b.scene.paths.add_slice(clip.verbs.view_of(), clip.points.view_of())
+    exec.state.clip = .Some(b.intern_clip(exec.state.clip, path, geom.Matrix.identity(), .NonZero))
+}

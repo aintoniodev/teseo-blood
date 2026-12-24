@@ -1,0 +1,257 @@
+/// Un codificador mínimo (anexos C y D) para probar el decodificador en todos sus modos.
+namespace jpx
+
+/// Codificador MQ (C.2) con la misma tabla de estados que el decodificador.
+priv struct Encoder {
+    c: u32
+    a: u32
+    ct: u32
+    out: Vec<u8>
+}
+
+priv fn new_encoder() -> Encoder {
+    let out: Vec<u8> = []
+    out.push(0)
+    Encoder { c: 0, a: 0x8000, ct: 12, out }
+}
+
+@overflow(wrap)
+priv fn Encoder.encode(mut e: Encoder, mut contexts: [u8; 19], cx: u64, symbol: u8) {
+    let (qe, mps) = probability(contexts, cx)
+    e.a -= qe
+    if symbol == mps {
+        if (e.a & 0x8000) != 0 {
+            e.c += qe
+            return
+        }
+        if e.a < qe { e.a = qe } else { e.c += qe }
+        adapt(mut contexts, cx, true)
+    } else {
+        if e.a < qe { e.c += qe } else { e.a = qe }
+        adapt(mut contexts, cx, false)
+    }
+    while (e.a & 0x8000) == 0 {
+        e.a <<= 1
+        e.c <<= 1
+        e.ct -= 1
+        if e.ct == 0 { e.byte_out() }
+    }
+}
+
+@overflow(wrap)
+priv fn Encoder.byte_out(mut e: Encoder) {
+    let at = e.out.len() - 1
+    let last = e.out[at]
+    if last != 0xFF && e.c >= 0x8000000 {
+        last += 1
+        e.out[at] = last
+        if last == 0xFF { e.c &= 0x7FFFFFF }
+    }
+    let shift: u32 = if last == 0xFF { 20 } else { 19 }
+    let one: u32 = 1
+    e.out.push((e.c >> shift).to_u8())
+    e.c &= (one << shift) - 1
+    e.ct = if last == 0xFF { 7 } else { 8 }
+}
+
+@overflow(wrap)
+priv fn Encoder.finish(mut e: Encoder) -> Vec<u8> {
+    let top = e.c + e.a
+    e.c |= 0xFFFF
+    if e.c >= top { e.c -= 0x8000 }
+    for _i in 0..2 {
+        e.c <<= e.ct
+        e.byte_out()
+    }
+    let end = e.out.len()
+    if e.out[end - 1] == 0xFF { end -= 1 }
+    let data: Vec<u8> = []
+    for i in 1..end { data.push(e.out[i]) }
+    data
+}
+
+priv fn raw_bytes(bits: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < bits.len() {
+        let room: u64 = if !out.is_empty() && out[out.len() - 1] == 0xFF { 7 } else { 8 }
+        let byte: u8 = 0
+        for i in 0..room { byte = (byte << 1) | (if at + i < bits.len() { bits[at + i] } else { 1 }) }
+        at += room
+        out.push(byte)
+    }
+    out
+}
+
+/// Lo que un segmento lleva: símbolos aritméticos o bits en crudo.
+priv struct Writer {
+    mq: Encoder
+    raw: Vec<u8>
+    is_raw: bool
+}
+
+priv fn Writer.put(mut w: Writer, mut contexts: [u8; 19], cx: u64, symbol: u8) {
+    if w.is_raw { w.raw.push(symbol) } else { w.mq.encode(mut contexts, cx, symbol) }
+}
+
+priv fn bit_of(values: Vec<i32>, plane: u32, at: u64) -> u8 {
+    let v = values[at]
+    let magnitude = (if v < 0 { -v } else { v }).to_u32()
+    ((magnitude >> plane) & 1).to_u8()
+}
+
+/// Codifica una muestra que aún no era significativa.
+priv fn zero_coding(mut block: Block, mut out: Writer, values: Vec<i32>, plane: u32, x: u64, y: u64, skip_bit: bool, zero: [u8]) {
+    let at = block.at(x, y)
+    let index = y * block.width + x
+    let bit = bit_of(values, plane, index)
+    if !skip_bit {
+        let cx = zero[block.zero + (block.flags[at] & NEIGHBOURS).to_u64()].to_u64()
+        out.put(mut block.contexts, cx, bit)
+    }
+    if bit == 0 { return }
+    let negative: u8 = if values[index] < 0 { 1 } else { 0 }
+    let (cx, flip) = sign_context(block.flags[at])
+    let symbol = if out.is_raw { negative } else { negative ^ flip }
+    out.put(mut block.contexts, cx, symbol)
+    block.become_significant(x, y, negative, plane)
+}
+
+priv fn code_pass(mut block: Block, mut out: Writer, values: Vec<i32>, plane: u32, kind: u32, zero: [u8]) {
+    let top: u64 = 0
+    while top < block.height {
+        let rows = std.num.min<u64>(4, block.height - top)
+        for x in 0..block.width {
+            let first = top
+            if kind == 0 && rows == 4 && block.quiet_column(x, top) {
+                let found: Option<u64> = .None
+                for y in top..top + 4 {
+                    if found.is_none() && bit_of(values, plane, y * block.width + x) == 1 { found = .Some(y) }
+                }
+                out.put(mut block.contexts, CTX_RUN, if found.is_some() { 1 } else { 0 })
+                let .Some(y) = found else { continue }
+                out.put(mut block.contexts, CTX_UNIFORM, ((y - top) / 2).to_u8())
+                out.put(mut block.contexts, CTX_UNIFORM, ((y - top) % 2).to_u8())
+                zero_coding(mut block, mut out, values, plane, x, y, true, zero)
+                first = y + 1
+            }
+            for y in first..top + rows {
+                let at = block.at(x, y)
+                let flags = block.flags[at]
+                if kind == 1 {
+                    if (flags & SIGNIFICANT) == 0 && (flags & NEIGHBOURS) != 0 {
+                        zero_coding(mut block, mut out, values, plane, x, y, false, zero)
+                        block.flags[at] |= VISITED
+                    }
+                } else if kind == 2 {
+                    if (flags & (SIGNIFICANT | VISITED)) == SIGNIFICANT {
+                        let cx: u64 = if (flags & REFINED) != 0 { 16 } else if (flags & NEIGHBOURS) != 0 { 15 } else { 14 }
+                        let bit = bit_of(values, plane, y * block.width + x)
+                        out.put(mut block.contexts, cx, bit)
+                        block.flags[at] |= REFINED
+                    }
+                } else {
+                    if (flags & (SIGNIFICANT | VISITED)) == 0 { zero_coding(mut block, mut out, values, plane, x, y, false, zero) }
+                    block.flags[at] &= 0xDFFF
+                }
+            }
+        }
+        top += 4
+    }
+}
+
+struct Coded {
+    planes: u32
+    segments: Vec<Segment>
+}
+
+priv fn new_writer(raw: bool) -> Writer { Writer { mq: new_encoder(), raw: [], is_raw: raw } }
+
+/// Planos de bits y segmentos de un bloque de `width` x `height`.
+fn encode_block(values: Vec<i32>, width: u64, height: u64, band: BandKind, style: u8) -> Coded {
+    let largest: u32 = 0
+    for v in values {
+        let magnitude = (if v < 0 { -v } else { v }).to_u32()
+        if magnitude > largest { largest = magnitude }
+    }
+    let planes: u32 = 32 - largest.leading_zeros()
+    let zero = zero_tables()
+    let block = new_block(width, height, band, style)
+    let total: u32 = if planes > 0 { 3 * planes - 2 } else { 0 }
+    let segments: Vec<Segment> = []
+    let writer = new_writer(false)
+    let open = false
+    let passes: u32 = 0
+    for p in 0..total {
+        let raw = is_raw(style, p)
+        if !open {
+            writer = new_writer(raw)
+            open = true
+        }
+        let plane = planes - 1 - (p + 2) / 3
+        let kind = p % 3
+        code_pass(mut block, mut writer, values, plane, kind, zero)
+        if kind == 0 && (style & SEGMENTATION) != 0 {
+            for symbol in [1u8, 0, 1, 0] { writer.put(mut block.contexts, CTX_UNIFORM, symbol) }
+        }
+        if (style & RESET) != 0 { block.contexts = new_contexts() }
+        passes += 1
+        let ends = p + 1 == total || (style & TERMINATE_ALL) != 0 || is_raw(style, p + 1) != raw
+        if ends {
+            let data: Vec<u8> = if raw { raw_bytes(writer.raw) } else { writer.mq.finish() }
+            open = false
+            segments.push(Segment { passes, data })
+            passes = 0
+        }
+    }
+    Coded { planes, segments }
+}
+
+/// Valores pseudoaleatorios con muchos ceros, como los de una sub-banda.
+fn test_samples(count: u64, seed: u32) -> Vec<i32> {
+    let state = seed | 1
+    let out: Vec<i32> = []
+    for _i in 0..count {
+        state ^= state << 13
+        state ^= state >> 17
+        state ^= state << 5
+        let one: u32 = 1
+        let magnitude = (state >> 8) % (one << (state % 11))
+        let kept: i32 = if (state & 0x60) == 0 { magnitude.to_i32() } else { 0 }
+        out.push(if (state & 0x80) == 0 { kept } else { -kept })
+    }
+    out
+}
+
+test "todos los modos van y vuelven" {
+    let styles: [u8; 7] = [0, BYPASS, RESET, TERMINATE_ALL, CAUSAL, SEGMENTATION, 0x3F]
+    let widths: [u64; 5] = [1, 4, 13, 64, 3]
+    let heights: [u64; 5] = [1, 4, 7, 64, 18]
+    let zero = zero_tables()
+    for style in styles {
+        for i in 0..5 {
+            let width = widths[i]
+            let height = heights[i]
+            let values = test_samples(width * height, 77 + i.to_u32() + style.to_u32() * 31)
+            let blank = true
+            for v in values { if v != 0 { blank = false } }
+            if blank { continue }
+            let band: BandKind = if i % 4 == 0 { .Ll } else if i % 4 == 1 { .Hl } else if i % 4 == 2 { .Lh } else { .Hh }
+            let coded = encode_block(values, width, height, band, style)
+            let got = decode_block(width, height, band, style, coded.planes, coded.segments, coded.segments.len(), zero)
+            let wrong: u64 = 0
+            for k in 0..values.len() { if got[k] / 2 != values[k].to_i64() { wrong += 1 } }
+            assert wrong == 0
+        }
+    }
+}
+
+test "un bloque cortado conserva los planos altos" {
+    let values = test_samples(256, 5)
+    let coded = encode_block(values, 16, 16, .Ll, TERMINATE_ALL)
+    let got = decode_block(16, 16, .Ll, TERMINATE_ALL, coded.planes, coded.segments, coded.segments.len() - 6, zero_tables())
+    for k in 0..values.len() {
+        let gap = values[k].to_i64() - got[k] / 2
+        assert gap < 4 && gap > -4
+    }
+}

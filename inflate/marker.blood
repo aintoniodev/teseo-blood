@@ -1,0 +1,568 @@
+/// Salida en `u16` con marcas y sustitución de marcas por bytes. Portado de `src/flate/parallel/marker.rs`.
+///
+/// Mientras la ventana de 32 KiB anterior sea desconocida, cada byte se guarda en un `u16`: los valores 0..=255 son
+/// literales y 256..=33023 marcan una posición de la ventana que se resolverá al encadenar. El bucle rápido replica el
+/// del decodificador de bytes y usa la tabla combinada cuando el bloque lo permite.
+///
+/// Los `u16` van en un `Vec<u8>`, de menor a mayor peso: Blood no tiene vectores de `u16`, y así las copias usan los de
+/// 16 bytes. El valor `i` está en los bytes `2i` y `2i + 1`; las posiciones de este archivo se cuentan en valores salvo
+/// que digan otra cosa.
+namespace inflate
+
+/// Ventana de historia que exige DEFLATE.
+pub const HISTORY: u64 = 32768
+/// Las marcas de la salida en `u16` empiezan aquí; el valor es 256 + posición en la ventana desconocida (0..32768).
+pub const MARKER_BASE: u64 = 256
+
+/// Capacidad de cada búfer de salida en `u16`, 16 MiB de direcciones: por encima de lo que produce un trozo salvo con
+/// expansiones enormes. Solo ocupa lo que se llega a escribir, y un búfer que crece a saltos deja en el asignador de
+/// macOS cada bloque soltado (cientos de megas).
+priv const WIDE_BYTES: u64 = 16777216
+
+/// Sitio que deja quien decodifica en el búfer antes de cada tanda: un símbolo escribe como mucho 258 valores y se pasa
+/// en menos de 16.
+priv const ROOM: u64 = 8192
+/// Holgura de cada símbolo.
+priv const SLACK: u64 = 300
+
+@cold
+fn bad(what: str) fails { error.Error } { fail .Invalid(what.clone()) }
+
+/// Salida de un trozo. Primero `wide[start..len]`, en `u16` con posibles marcas (delante puede ir la historia heredada
+/// del trozo anterior, y `wide` puede conservar una longitud inicializada mayor); después `tail`, ya en bytes. Reúne
+/// las tres formas del `ChunkBody` de Rust: `U16` no tiene `tail`, `Plain` no tiene `wide` y `Split` tiene los dos.
+///
+/// Los primeros `skip` bytes de `tail` son historia con la que se decodificó y no salida: Rust los quita moviendo el
+/// trozo entero.
+pub struct Body { pub wide: Vec<u8>, pub start: u64, pub len: u64, pub tail: Vec<u8>, pub skip: u64 }
+
+pub fn Body.empty() -> Body { Body { wide: [], start: 0, len: 0, tail: [], skip: 0 } }
+/// Lo que ya está en bytes.
+pub fn Body.bytes(b: Body) -> [u8] from { b } { b.tail[b.skip..b.tail.len()] }
+/// Lo que está en `u16`.
+pub fn Body.values(b: Body) -> [u8] from { b } { b.wide[b.start * 2..b.len * 2] }
+pub fn Body.size(b: Body) -> u64 { b.len - b.start + b.tail.len() - b.skip }
+/// Bytes que ocupa.
+pub fn Body.memory(b: Body) -> u64 { b.len * 2 + b.tail.len() - b.skip }
+pub fn Body.needs_window(b: Body) -> bool { b.len > b.start }
+
+@inline(always) @overflow(wrap)
+fn value(v: [u8], i: u64) -> u64 { std.bytes.load_u16_le(v, i * 2).to_u64() }
+@inline(always) @overflow(wrap)
+fn set_value(mut v: [u8], i: u64, x: u64) { std.bytes.store_u16_le_slice(mut v, i * 2, x.to_u16()) }
+
+/// El búfer en el que decodifica un trozo.
+pub struct Wide { pub v: Vec<u8>, pub len: u64, step: u64 }
+
+/// Aprovecha `v`, que puede venir de un trozo anterior, con sitio para `estimate` valores.
+pub fn Wide.new(move v: Vec<u8>, estimate: u64) -> Wide {
+    let initial = std.num.max<u64>(estimate, 65536)
+    let buf = move v
+    // La capacidad se reserva entera desde el principio.
+    if buf.cap() < WIDE_BYTES { buf.reserve_u8(WIDE_BYTES - buf.len()) }
+    if buf.len() < initial * 2 { buf.resize_u8(initial * 2, 0) }
+    Wide { v: move buf, len: 0, step: std.num.max<u64>(initial / 4, 16384) }
+}
+
+/// Empieza con los 32 KiB de historia en `u16` de un trozo anterior: las copias leen de ella y ya no hacen falta marcas
+/// nuevas.
+pub fn Wide.with_history(move v: Vec<u8>, estimate: u64, history: [u8]) -> Wide {
+    let out = Wide.new(move v, std.u64.saturating_add(estimate, HISTORY))
+    let _ = std.slice.copy_from(mut out.v.slice_mut(0, HISTORY * 2), history)
+    out.len = HISTORY
+    out
+}
+
+/// Sitio para `need` valores más.
+pub fn Wide.ensure(mut w: Wide, need: u64) {
+    let required = w.len + need
+    let current = w.v.len() / 2
+    if required <= current { return }
+    let grown = current + std.num.max<u64>(current / 3, w.step)
+    w.v.resize_u8(std.num.max<u64>(required, grown) * 2, 0)
+}
+
+/// Copia una coincidencia ya dentro de los valores escritos, en bytes: `dist <= at`. Puede escribir hasta 14 bytes de
+/// más; la holgura del búfer lo absorbe.
+@inline(never) @overflow(wrap)
+fn copy_values(mut buf: [u8], at: u64, dist: u64, length: u64) {
+    let end = at + length
+    let to = at
+    if dist >= 16 {
+        while to < end {
+            std.simd.u8x16.store(std.simd.u8x16.load(buf, to - dist), mut buf, to)
+            to += 16
+        }
+    } else {
+        // Repite el patrón de `dist` bytes.
+        let idx = std.simd.u8x16.from_array(flate.PATTERN[dist & 15])
+        while to < end {
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(buf, to - dist), idx), mut buf, to)
+            to += 16
+        }
+    }
+}
+
+/// Copia que empieza antes del trozo: marcas para lo que cae en la ventana desconocida y, después, valores ya escritos.
+/// `start` y `length` en valores; `start < dist`.
+@inline(never) @overflow(wrap)
+fn copy_markers(mut buf: [u8], start: u64, dist: u64, length: u64) {
+    let marked = std.num.min<u64>(dist - start, length)
+    let base = MARKER_BASE + HISTORY - dist + start
+    for k in 0..marked { set_value(mut buf, start + k, base + k) }
+    if marked < length { copy_values(mut buf, (start + marked) * 2, dist * 2, (length - marked) * 2) }
+}
+
+@inline(always) @overflow(wrap)
+fn write_match(mut buf: [u8], start: u64, dist: u64, length: u64) {
+    if start < dist { copy_markers(mut buf, start, dist, length) } else { copy_values(mut buf, start * 2, dist * 2, length * 2) }
+}
+
+/// Escribe un literal (`dist == 0`) o copia 16 valores sin solape, siempre todos: lo que pasa de la longitud cae en la
+/// holgura y lo pisa el símbolo siguiente. `span` va del origen a 32 bytes tras el destino y `dist` está en bytes.
+@inline(always) @overflow(wrap)
+fn copy_short_or_literal(mut span: [u8], dist: u64, literals: u64) {
+    if span.len() < dist + 32 { return }
+    // Sin una rama entre literal y copia, que fallaría a menudo.
+    let word = std.bytes.load_u64_le(span, 0)
+    let zero = 0 - ((dist - 1) >> 63)
+    let first = (literals & 255 & zero) | (word & ~zero)
+    let middle = std.simd.u8x16.load(span, 8)
+    let last = std.bytes.load_u64_le(span, 24)
+    std.bytes.store_u64_le_slice(mut span, dist, first)
+    std.simd.u8x16.store(middle, mut span, dist + 8)
+    std.bytes.store_u64_le_slice(mut span, dist + 24, last)
+}
+
+@derive(Copy, Eq) enum BatchEnd {
+    /// Hace falta más sitio.
+    Room
+    /// El símbolo en curso no está en la tabla combinada.
+    Fallback
+    /// Quedan menos de 8 bytes de entrada.
+    Input
+}
+
+/// Decodifica símbolos de la tabla combinada mientras quepan en `buf`. Como el bucle de bytes: recarga sin ramas en cada
+/// vuelta y consulta el símbolo siguiente antes de hacer la copia. Los bits por encima de `bitcount` pueden ser los
+/// siguientes del flujo: los quita quien llama.
+@inline(never) @overflow(wrap)
+fn marker_batch(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: flate.BitReader) -> BatchEnd {
+    let input = bits.input
+    let in_len = input.len()
+    let values = buf.len() / 2
+    if in_len < 8 { return .Input }
+    if values < SLACK { return .Room }
+    let in_limit = in_len - 8
+    let limit = values - SLACK
+    let pos = bits.pos
+    let bitbuf = bits.bitbuf
+    let bitcount = bits.bitcount
+    let len = out
+    let end = BatchEnd.Input
+    if pos <= in_limit {
+        flate.refill(input, mut pos, mut bitbuf, mut bitcount)
+        let entry = t.combined[bitbuf & 4095]
+        loop {
+            if pos > in_limit { break }
+            if len > limit { end = .Room; break }
+            flate.refill(input, mut pos, mut bitbuf, mut bitcount)
+            if entry >= flate.FALLBACK_ENTRY {
+                if flate.length_only_dist(t, bitbuf, entry) is .Some(l) {
+                    bitbuf >>= l.used & 63
+                    bitcount -= l.used
+                    entry = t.combined[bitbuf & 4095]
+                    write_match(mut buf, len, l.dist, l.length)
+                    len += l.length
+                    continue
+                }
+                end = .Fallback
+                break
+            }
+            let total = entry & 63
+            let mask = (entry >> 10) & 0x1FFF
+            let length = (entry >> flate.COMBINED_LEN_SHIFT) & 0x1FF
+            let dist = ((entry >> 23) & 0x7FFF) + ((bitbuf >> ((entry >> 6) & 15)) & mask)
+            let literals = entry >> flate.COMBINED_LIT_SHIFT
+            bitbuf >>= total
+            bitcount -= total
+            entry = t.combined[bitbuf & 4095]
+            // Literales y copias cortas sin solape son casi todo y van juntos.
+            if dist > len {
+                copy_markers(mut buf, len, dist, length)
+            } else if dist - 1 >= literals && length <= 16 {
+                copy_short_or_literal(mut buf[(len - dist) * 2..len * 2 + 32], dist * 2, literals)
+            } else {
+                copy_values(mut buf, len * 2, dist * 2, length * 2)
+            }
+            len += length
+        }
+    }
+    bits.pos = pos
+    bits.bitbuf = bitbuf
+    bits.bitcount = bitcount
+    out = len
+    end
+}
+
+/// Decodifica un símbolo que la tabla combinada dejó como reserva. Quien llama acaba de recargar: hay al menos 56 bits
+/// y el peor símbolo con su distancia gasta 48. Devuelve `true` si era el fin de bloque.
+@cold @overflow(wrap)
+fn marker_fallback(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: flate.BitReader) -> bool fails { error.Error } {
+    let w = bits.bitbuf
+    let e = t.litlen[w & 2047]
+    if e & flate.SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((w >> 11) & 15)) & 8191] }
+    if e & flate.INVALID != 0 { bad("flate: código literal/longitud no válido")? }
+    let total = (e & 255).to_u64()
+    if e & flate.EOB != 0 || e & flate.LENGTH == 0 {
+        bits.consume(total)
+        if e & flate.EOB != 0 { return true }
+        set_value(mut buf, out, ((e >> 8) & 255).to_u64())
+        out += 1
+        return false
+    }
+    let extra = ((e >> 17) & 15).to_u64()
+    let length = ((e >> 8) & 0x1FF).to_u64() + ((w >> (total - extra)) & ((1u64 << extra) - 1))
+    w >>= total
+    let d = t.dist[w & 255]
+    if d & flate.SUBTABLE != 0 { d = t.dist_sub[((d >> 8).to_u64() + ((w >> 8) & 127)) & 4095] }
+    if d & flate.INVALID != 0 { bad("flate: código de distancia no válido")? }
+    let dtotal = (d & 255).to_u64()
+    let dextra = ((d >> 23) & 15).to_u64()
+    let dist = ((d >> 8) & 0x7FFF).to_u64() + ((w >> (dtotal - dextra)) & ((1u64 << dextra) - 1))
+    bits.bitbuf = w >> dtotal
+    bits.bitcount -= total + dtotal
+    write_match(mut buf, out, dist, length)
+    out += length
+    false
+}
+
+/// Bucle con la tabla combinada. El búfer se agranda por tandas. Devuelve si llegó al fin de bloque.
+@overflow(wrap)
+fn marker_combined(t: flate.DecodeTables, mut w: Wide, mut bits: flate.BitReader) -> bool fails { error.Error } {
+    let eob = false
+    loop {
+        w.ensure(ROOM)
+        let size = w.v.len()
+        let len = w.len
+        let step = marker_batch(t, mut w.v.slice_mut(0, size), mut len, mut bits)
+        w.len = len
+        if step == .Room { continue }
+        if step == .Input { break }
+        eob = marker_fallback(t, mut w.v.slice_mut(0, size), mut len, mut bits)?
+        w.len = len
+        if eob { break }
+    }
+    bits.bitbuf &= (1u64 << (bits.bitcount & 63)) - 1
+    eob
+}
+
+/// Bucle rápido sin tabla combinada. Vuelve sin fin de bloque cuando falta sitio (`Room`) o entrada (`Input`).
+@inline(never) @overflow(wrap)
+fn marker_legacy(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: flate.BitReader, mut eob: bool) -> BatchEnd fails { error.Error } {
+    let input = bits.input
+    let in_len = input.len()
+    let values = buf.len() / 2
+    if in_len < 8 { return .Input }
+    if values < 512 { return .Room }
+    let in_limit = in_len - 8
+    let limit = values - 512
+    let pos = bits.pos
+    let bitbuf = bits.bitbuf
+    let bitcount: u32 = bits.bitcount.to_u32()
+    let at = out
+    let end = BatchEnd.Input
+    while pos <= in_limit {
+        if at > limit { end = .Room; break }
+        if bitcount < 15 {
+            let advance = (63 - bitcount) >> 3
+            bitbuf |= (std.bytes.load_u64_le(input, pos) & ((1u64 << (advance * 8)) - 1)) << bitcount
+            pos += advance.to_u64()
+            bitcount += advance * 8
+        }
+        let e = t.litlen[bitbuf & 2047]
+        if e & 0xF000_0000 == 0 {
+            loop {
+                let nb = e & 255
+                bitbuf >>= nb
+                bitcount -= nb
+                let next = if bitcount >= 15 { t.litlen[bitbuf & 2047] } else { flate.INVALID }
+                set_value(mut buf, at, ((e >> 8) & 255).to_u64())
+                at += 1
+                e = next
+                if e & 0xF000_0000 != 0 { break }
+            }
+            if bitcount < 15 { continue }
+        }
+        if e & flate.SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((bitbuf >> 11) & 15)) & 8191] }
+        if e & (flate.INVALID | flate.EOB) != 0 {
+            if e & flate.INVALID != 0 { bad("flate: código literal/longitud no válido")? }
+            let nb = e & 255
+            bitbuf >>= nb
+            bitcount -= nb
+            eob = true
+            break
+        }
+        let total = e & 255
+        if e & flate.LENGTH == 0 {
+            bitbuf >>= total
+            bitcount -= total
+            set_value(mut buf, at, ((e >> 8) & 255).to_u64())
+            at += 1
+            continue
+        }
+        if bitcount < 48 {
+            if pos > in_limit { break }
+            let advance = (63 - bitcount) >> 3
+            bitbuf |= (std.bytes.load_u64_le(input, pos) & ((1u64 << (advance * 8)) - 1)) << bitcount
+            pos += advance.to_u64()
+            bitcount += advance * 8
+        }
+        let extra = (e >> 17) & 15
+        let length = ((e >> 8) & 0x1FF).to_u64() + ((bitbuf >> (total - extra)) & ((1u64 << extra) - 1))
+        bitbuf >>= total
+        bitcount -= total
+        let d = t.dist[bitbuf & 255]
+        if d & flate.SUBTABLE != 0 { d = t.dist_sub[((d >> 8).to_u64() + ((bitbuf >> 8) & 127)) & 4095] }
+        if d & flate.INVALID != 0 { bad("flate: código de distancia no válido")? }
+        let dtotal = d & 255
+        let dextra = (d >> 23) & 15
+        let dist = ((d >> 8) & 0x7FFF).to_u64() + ((bitbuf >> (dtotal - dextra)) & ((1u64 << dextra) - 1))
+        bitbuf >>= dtotal
+        bitcount -= dtotal
+        write_match(mut buf, at, dist, length)
+        at += length
+    }
+    bits.pos = pos
+    bits.bitbuf = bitbuf
+    bits.bitcount = bitcount.to_u64()
+    out = at
+    end
+}
+
+/// Decodifica en `u16` hasta el fin del bloque.
+@overflow(wrap)
+pub fn decode_marker_huffman(mut bits: flate.BitReader, t: flate.DecodeTables, mut w: Wide) fails { error.Error } {
+    if bits.input.len() >= 8 {
+        if t.use_combined {
+            if marker_combined(t, mut w, mut bits)? { return }
+        } else {
+            loop {
+                w.ensure(ROOM)
+                let size = w.v.len()
+                let len = w.len
+                let eob = false
+                let step = marker_legacy(t, mut w.v.slice_mut(0, size), mut len, mut bits, mut eob)?
+                w.len = len
+                if eob { return }
+                if step == .Input { break }
+            }
+        }
+    }
+    // Los últimos bytes de la entrada, símbolo a símbolo.
+    loop {
+        w.ensure(SLACK)
+        bits.ensure_bits(15)?
+        let e = t.litlen[bits.bitbuf & 2047]
+        if e & flate.SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((bits.bitbuf >> 11) & 15)) & 8191] }
+        if e & flate.INVALID != 0 { bad("flate: código literal/longitud no válido")? }
+        let total = (e & 255).to_u64()
+        if e & flate.EOB != 0 {
+            bits.consume(total)
+            return
+        }
+        let size = w.v.len()
+        if e & flate.LENGTH == 0 {
+            bits.consume(total)
+            set_value(mut w.v.slice_mut(0, size), w.len, ((e >> 8) & 255).to_u64())
+            w.len += 1
+            continue
+        }
+        let extra = ((e >> 17) & 15).to_u64()
+        bits.consume(total - extra)
+        let length = ((e >> 8) & 0x1FF).to_u64() + bits.read_bits(extra)?
+        bits.ensure_bits(15)?
+        let d = t.dist[bits.bitbuf & 255]
+        if d & flate.SUBTABLE != 0 { d = t.dist_sub[((d >> 8).to_u64() + ((bits.bitbuf >> 8) & 127)) & 4095] }
+        if d & flate.INVALID != 0 { bad("flate: código de distancia no válido")? }
+        let dextra = ((d >> 23) & 15).to_u64()
+        bits.consume((d & 255).to_u64() - dextra)
+        let dist = ((d >> 8) & 0x7FFF).to_u64() + bits.read_bits(dextra)?
+        write_match(mut w.v.slice_mut(0, size), w.len, dist, length)
+        w.len += length
+    }
+}
+
+/// Un bloque guardado, valor a valor.
+@overflow(wrap)
+fn widen(mut buf: [u8], at: u64, bytes: [u8]) {
+    for i in 0..bytes.len() { set_value(mut buf, at + i, bytes[i].to_u64()) }
+}
+
+/// Si los últimos 32 KiB de la salida ya no tienen marcas.
+@overflow(wrap)
+pub fn should_switch(w: Wide) -> bool {
+    if w.len < HISTORY { return false }
+    let window = w.v[(w.len - HISTORY) * 2..w.len * 2]
+    let at: u64 = 0
+    while at < HISTORY * 2 {
+        let part = window[at..at + 64]
+        let any: u64 = 0
+        for k in 0..8u64 { any |= std.bytes.load_u64_le(part, k * 8) }
+        if any & 0xFF00_FF00_FF00_FF00 != 0 { return false }
+        at += 64
+    }
+    true
+}
+
+/// Añade `bytes` a la ventana y la deja en sus últimos 32 KiB.
+pub fn update_window(mut window: Vec<u8>, bytes: [u8]) {
+    let n = bytes.len()
+    if n >= HISTORY {
+        window.clear()
+        window.push_bytes(bytes[n - HISTORY..n])
+        return
+    }
+    if window.len() + n > HISTORY {
+        let drop = window.len() + n - HISTORY
+        let rest = window.len() - drop
+        window.copy_within(0, drop, rest)
+        window.truncate(rest)
+    }
+    window.push_bytes(bytes)
+}
+
+/// Tabla de sustitución de marcas para una ventana completa de 32 KiB: 64 KiB, para que ningún `u16` se salga.
+pub const LUT_BYTES: u64 = 65536
+
+/// Prepara `lut` si la ventana está completa; si no, la resolución usa el camino con comprobaciones.
+pub fn build_lut(mut lut: Vec<u8>, window: [u8]) -> bool {
+    if window.len() != HISTORY { return false }
+    if lut.len() != LUT_BYTES { lut = std.Vec.zeroed_u8(LUT_BYTES) }
+    for i in 0..256u64 { lut[i] = i.to_u8() }
+    let _ = std.slice.copy_from(mut lut.slice_mut(MARKER_BASE, MARKER_BASE + HISTORY), window)
+    true
+}
+
+/// Junta en 32 bits los bytes bajos de los cuatro `u16` de `word`, que ya tienen el byte alto a cero.
+@inline(always) @overflow(wrap)
+fn narrow4(word: u64) -> u64 {
+    let w = (word | (word >> 8)) & 0x0000_FFFF_0000_FFFF
+    (w | (w >> 16)) & 0xFFFF_FFFF
+}
+
+/// Valores sin marcas a bytes; `values` tiene dos bytes por cada uno de `dest`, que es múltiplo de 16.
+@inline(never) @overflow(wrap)
+fn narrow(mut dest: [u8], values: [u8]) {
+    let n = dest.len()
+    if values.len() != n * 2 { return }
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v = values[i * 2..i * 2 + 32]
+        std.bytes.store_u64_le_slice(mut dest, i, narrow4(std.bytes.load_u64_le(v, 0)) | (narrow4(std.bytes.load_u64_le(v, 8)) << 32))
+        std.bytes.store_u64_le_slice(mut dest, i + 8, narrow4(std.bytes.load_u64_le(v, 16)) | (narrow4(std.bytes.load_u64_le(v, 24)) << 32))
+        i += 16
+    }
+}
+
+/// Los cuatro valores de `word` pasados por la tabla.
+@inline(always) @overflow(wrap)
+fn look4(lut: [u8], w: u64) -> u64 {
+    lut[w & 0xFFFF].to_u64() | (lut[(w >> 16) & 0xFFFF].to_u64() << 8) | (lut[(w >> 32) & 0xFFFF].to_u64() << 16)
+        | (lut[w >> 48].to_u64() << 24)
+}
+
+/// Sustituye las marcas de `values` usando la ventana completa. Los valores se leen de 32 en 32: sin marcas se
+/// estrechan; con alguna, el grupo entero pasa por la tabla, sin una rama por valor.
+@inline(never) @overflow(wrap)
+fn resolve(lut: [u8], values: [u8], mut dest: [u8]) {
+    let n = dest.len()
+    if lut.len() != LUT_BYTES || values.len() != n * 2 { return }
+    let table = lut[0..LUT_BYTES]
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v = values[i * 2..i * 2 + 64]
+        let d = i
+        let w0 = std.bytes.load_u64_le(v, 0)
+        let w1 = std.bytes.load_u64_le(v, 8)
+        let w2 = std.bytes.load_u64_le(v, 16)
+        let w3 = std.bytes.load_u64_le(v, 24)
+        let w4 = std.bytes.load_u64_le(v, 32)
+        let w5 = std.bytes.load_u64_le(v, 40)
+        let w6 = std.bytes.load_u64_le(v, 48)
+        let w7 = std.bytes.load_u64_le(v, 56)
+        if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) & 0xFF00_FF00_FF00_FF00 == 0 {
+            std.bytes.store_u64_le_slice(mut dest, d, narrow4(w0) | (narrow4(w1) << 32))
+            std.bytes.store_u64_le_slice(mut dest, d + 8, narrow4(w2) | (narrow4(w3) << 32))
+            std.bytes.store_u64_le_slice(mut dest, d + 16, narrow4(w4) | (narrow4(w5) << 32))
+            std.bytes.store_u64_le_slice(mut dest, d + 24, narrow4(w6) | (narrow4(w7) << 32))
+        } else {
+            std.bytes.store_u64_le_slice(mut dest, d, look4(table, w0) | (look4(table, w1) << 32))
+            std.bytes.store_u64_le_slice(mut dest, d + 8, look4(table, w2) | (look4(table, w3) << 32))
+            std.bytes.store_u64_le_slice(mut dest, d + 16, look4(table, w4) | (look4(table, w5) << 32))
+            std.bytes.store_u64_le_slice(mut dest, d + 24, look4(table, w6) | (look4(table, w7) << 32))
+        }
+        i += 32
+    }
+    while i < n {
+        dest[i] = table[value(values, i)]
+        i += 1
+    }
+}
+
+/// Sustituye las marcas de `values` (en bytes, dos por valor) con la ventana, completa o no. `lut` vale si `full`.
+@overflow(wrap)
+pub fn resolve_into(values: [u8], lut: [u8], full: bool, window: [u8], mut dest: [u8]) fails { error.Error } {
+    if full {
+        resolve(lut, values, mut dest)
+        return
+    }
+    let base = HISTORY - window.len()
+    for i in 0..dest.len() {
+        let v = value(values, i)
+        if v < MARKER_BASE {
+            dest[i] = v.to_u8()
+        } else {
+            let idx = v - MARKER_BASE
+            if idx < base { bad("flate: distancia mayor que lo escrito")? }
+            dest[i] = window[idx - base]
+        }
+    }
+}
+
+/// Avanza `window` por encima de `body`. `marks` es la ventana a la que apuntan sus marcas, que en un trozo que hereda
+/// la historia de otro es la de antes del primero de la tanda. Si falla, `window` queda como estaba.
+pub fn advance_window(mut window: Vec<u8>, body: Body, marks: [u8], mut lut: Vec<u8>) fails { error.Error } {
+    let wide = body.len - body.start
+    let tail = body.tail.len() - body.skip
+    // De los valores solo hace falta lo que no cubra `tail`; Rust los resuelve todos si `tail` no llega, y por eso falla
+    // con una marca imposible en cualquiera de ellos.
+    if wide != 0 && tail < HISTORY {
+        let keep = if tail == 0 { std.num.min<u64>(wide, HISTORY) } else { wide }
+        let bytes = std.Vec.zeroed_u8(keep)
+        let full = build_lut(mut lut, marks)
+        resolve_into(body.wide[(body.len - keep) * 2..body.len * 2], lut.view_of(), full, marks, mut bytes.slice_mut(0, keep))?
+        update_window(mut window, bytes.view_of())
+    }
+    update_window(mut window, body.bytes())
+}
+
+/// Últimos 32 KiB de `w` como historia de la continuación, en `u16`. Si hay menos, delante van las marcas de la ventana
+/// del primer trozo de la tanda, que es lo que ese trozo veía antes de su comienzo.
+pub fn history_values(w: Wide) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(HISTORY * 2)
+    if w.len >= HISTORY {
+        out.push_bytes(w.v[(w.len - HISTORY) * 2..w.len * 2])
+        return out
+    }
+    // La posición p < 0 del trozo es la marca 256 + 32768 + p; el índice i de la historia es la posición
+    // len - 32768 + i.
+    let missing = HISTORY - w.len
+    for i in 0..missing {
+        let m = MARKER_BASE + w.len + i
+        out.push((m & 255).to_u8())
+        out.push((m >> 8).to_u8())
+    }
+    out.push_bytes(w.v[0..w.len * 2])
+    out
+}

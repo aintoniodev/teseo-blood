@@ -1,0 +1,533 @@
+/// Camino raíz simple con búfer de subpíxeles 4×4 por píxel (`fast/subpixel.rs`).
+///
+/// Para escenas opacas sin grupos ni recortes con muchas marcas menores que el píxel. Se prueba antes de hacer el plan,
+/// con uno compacto (`try_prepare`), y otra vez con el plan ya hecho (`eligible`). `StreamBands` es la misma rejilla
+/// alimentada bloque a bloque, para la página en flujo.
+namespace fastr
+
+/// Operaciones a partir de las cuales compensa este camino.
+pub const MIN_OPS: u64 = 20000
+pub const SIMPLE_BAND_HEIGHT: u64 = 16
+/// Operaciones que toma cada tarea al preparar las cajas o los trazos.
+priv const SUB_CHUNK: u64 = 512
+
+/// Plano compacto para una escena simple: sin pasos expandidos ni contextos.
+@derive(Copy) pub struct SimplePlan {
+    /// La caja de cada operación en cuatro `u16`.
+    priv boxes: [[u16; 4]]
+    /// Las operaciones de la banda `b` son `band_ops[band_at[b]..band_at[b + 1]]`.
+    priv band_at: [u64]
+    priv band_ops: [u32]
+    pub band_count: u64
+    pub band_height: u64
+    priv glyphs: GlyphTables
+    /// Los trazos que son rejillas, por índice de operación (`step`).
+    priv strokes: [RectStroke]
+    priv node_to_device: geom.Matrix
+}
+
+/// Los estados opacos y sin recorte, las pinturas lisas y el nodo raíz sin grupo ni caja.
+priv fn flat_scene(s: scene.Scene) -> bool {
+    if s.nodes.len() != 1 { return false }
+    if !(s.nodes[0].group is .None) || !(s.nodes[0].bbox is .None) { return false }
+    for state in s.states {
+        if !(state.clip is .None) || state.blend != .Normal || state.fill_alpha != 1.0f32 || state.stroke_alpha != 1.0f32 || !(state.soft_mask is .None) {
+            return false
+        }
+    }
+    for paint in s.paints {
+        if !(paint is .Rgb(_)) { return false }
+    }
+    true
+}
+
+/// Si la operación se puede dibujar por subpíxeles. `grid` dice si el trazo ya tiene su rejilla; sin ella, el trazado ha
+/// de caber en el trazador general, que solo mira `eligible`.
+priv fn flat_op(s: scene.Scene, op: scene.Op) -> bool {
+    match op {
+        .Fill { path, to_node, .. } => {
+            if !invertible(s.matrices[to_node.index()]) { return false }
+            let .Some(data) = s.paths.get(path) else { return false }
+            let parts = data.segments()
+            parts.next() is .Some(_)
+        }
+        .Stroke { to_node, .. } => invertible(s.matrices[to_node.index()])
+        .Glyphs { run, .. } => run.index() < s.runs.len() && invertible(s.runs[run.index()].to_node)
+        _ => false
+    }
+}
+
+/// Si la escena entera es un único nodo opaco sin grupos, recortes ni operaciones compuestas, y es bastante grande.
+priv fn simple_fits(s: scene.Scene, view: surface.View) -> bool {
+    if view.width > 65535 || view.height > 65535 { return false }
+    if !flat_scene(s) || s.nodes[0].ops.len() < MIN_OPS { return false }
+    for op in s.nodes[0].ops {
+        if !flat_op(s, op) { return false }
+    }
+    true
+}
+
+/// Prepara el plano compacto si la escena encaja (`.None` si no). Todo lo que devuelve vive en `a`.
+pub fn try_prepare(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View) -> Option<SimplePlan> from { s, t }
+    needs { Render } fails { error.Error }
+{
+    if !simple_fits(s, view) { return .None }
+    let want_areas = false
+    for run in s.runs {
+        let r = run.to_node.then(view.page_to_pixel)
+        let scale = geom.max(geom.max(geom.max(r.a.abs(), r.b.abs()), r.c.abs()), r.d.abs())
+        if scale > 0.0 && scale < TINY_GLYPH_MAX {
+            want_areas = true
+            break
+        }
+    }
+    let glyphs = GlyphTables.from_scene(a, s, t.builtin, want_areas)?
+    let count = s.nodes[0].ops.len()
+    let boxes = a.keep(std.Vec.filled(count, [0u16; 4]))
+    let job = SubJob {
+        kind: .Boxes
+        glyphs
+        boxes: std.ffi.MutPtr.from_raw<[u16; 4]>(mem.address(a, boxes))
+        ..SubJob.new(s, a, view)
+    }
+    share(t.pool, job, count)
+    let band_height = SIMPLE_BAND_HEIGHT
+    let band_count = (view.height.to_u64() + band_height - 1) / band_height
+    let at = Layout { count: band_count, height: band_height, view_width: view.width, view_height: view.height }
+    let .Some(strokes) = prepare_strokes(t.pool, a, s, view, at) else { return .None }
+    let bands = route_boxes(a, boxes, band_count, band_height)
+    .Some(SimplePlan {
+        boxes
+        band_at: bands.at
+        band_ops: bands.ops
+        band_count
+        band_height
+        glyphs
+        strokes
+        node_to_device: view.page_to_pixel
+    })
+}
+
+/// Rejillas rápidas de los trazos de la raíz, por índice de operación. El trazo que no es rejilla se queda sin entrada y
+/// lo dibuja el trazador general; `.None` si alguno tampoco cabe en él. Cada trozo de operaciones guarda solo las
+/// rejillas que encuentra: en una página de un millón de trazos casi ninguno lo es.
+priv fn prepare_strokes(pool: par.Pool, a: mem.Arena, s: scene.Scene, view: surface.View, at: Layout) -> Option<[RectStroke]> from {}
+    needs { Render }
+{
+    let count = s.nodes[0].ops.len()
+    let pieces = (count + SUB_CHUNK - 1) / SUB_CHUNK
+    let found = a.keep(std.Vec.filled(pieces, StrokePiece { declined: false, grids: a.keep(Vec.new()) }))
+    let job = SubJob {
+        kind: .Strokes
+        layout: at
+        strokes: std.ffi.MutPtr.from_raw<StrokePiece>(mem.address(a, found))
+        ..SubJob.new(s, a, view)
+    }
+    share(pool, job, count)
+    let total: u64 = 0
+    for piece in found {
+        if piece.declined { return .None }
+        total += piece.grids.len()
+    }
+    let out: Vec<RectStroke> = Vec.with_capacity(total)
+    for piece in found {
+        for grid in piece.grids { out.push(grid.clone()) }
+    }
+    .Some(a.keep(move out))
+}
+
+/// Las rejillas de un trozo de operaciones, y si alguno de sus trazos obliga a rechazar la página.
+@derive(Copy) priv struct StrokePiece { declined: bool, grids: [RectStroke] }
+
+/// Las operaciones de cada banda, seguidas, y dónde empieza cada una.
+@derive(Copy) priv struct Routed { at: [u64], ops: [u32] }
+
+/// Reparte las cajas por bandas horizontales: primero cuenta y luego coloca, siempre en orden.
+priv fn route_boxes(a: mem.Arena, boxes: [[u16; 4]], count: u64, height: u64) -> Routed from {} needs { mem.Mem } {
+    let ends: Vec<u64> = std.Vec.filled(count + 1, 0u64)
+    if count != 0 {
+        for i in 0..boxes.len() {
+            let b = boxes[i]
+            if b[2] <= b[0] || b[3] <= b[1] { continue }
+            let first = b[1].to_u64() / height
+            let last = std.num.min((std.num.max(b[3].to_u64(), 1) - 1) / height, count - 1)
+            for band in first..last + 1 { ends[band + 1] += 1 }
+        }
+    }
+    for band in 0..count { ends[band + 1] += ends[band] }
+    let at = a.keep(ends.clone())
+    let placed: Vec<u32> = std.Vec.filled(ends[count], 0u32)
+    if count != 0 {
+        for i in 0..boxes.len() {
+            let b = boxes[i]
+            if b[2] <= b[0] || b[3] <= b[1] { continue }
+            let first = b[1].to_u64() / height
+            let last = std.num.min((std.num.max(b[3].to_u64(), 1) - 1) / height, count - 1)
+            for band in first..last + 1 {
+                placed[ends[band]] = i.to_u32()
+                ends[band] += 1
+            }
+        }
+    }
+    Routed { at, ops: a.keep(move placed) }
+}
+
+/// Dibuja con el plano compacto de una escena simple.
+pub fn render_simple(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: SimplePlan, view: surface.View) -> surface.Image
+    needs { Render } fails { error.Error }
+{
+    let job = SubJob { source: .Simple(plan), ..SubJob.new(s, a, view) }
+    render_subpixels(pool, a, job, plan.band_count)?
+}
+
+/// Comprueba que la escena y el plan admiten el camino de subpíxeles.
+pub fn eligible(s: scene.Scene, plan: Plan) -> bool {
+    if s.nodes.len() != 1 || plan.contexts.len() != 1 || plan.groups.len() != 0 { return false }
+    if plan.steps.len() != s.nodes[0].ops.len() || plan.steps.len() < MIN_OPS { return false }
+    if !flat_scene(s) { return false }
+    for index in 0..plan.steps.len() {
+        let .Draw { op, ctx, clip } = plan.steps[index] else { return false }
+        if ctx != 0 || clip != CLIP_NONE { return false }
+        if !flat_op(s, op) { return false }
+        if op is .Stroke { path, .. } {
+            if plan.find_stroke(index.to_u32()) is .None {
+                let .Some(data) = s.paths.get(path) else { return false }
+                if !general_stroke_fits(data) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Dibuja una escena que `eligible` admitió.
+pub fn render_planned(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, view: surface.View) -> surface.Image
+    needs { Render } fails { error.Error }
+{
+    let job = SubJob { source: .Planned(plan), ..SubJob.new(s, a, view) }
+    render_subpixels(pool, a, job, plan.band_count)?
+}
+
+// El reparto entre hilos.
+
+/// De dónde salen los pasos de cada banda.
+@derive(Copy) priv enum SubSource { Nothing, Simple(SimplePlan), Planned(Plan) }
+
+@derive(Copy) priv enum SubKind { Boxes, Strokes, Bands }
+
+/// Lo que comparten los hilos: cada reparto usa sus campos.
+@derive(Copy) priv struct SubJob {
+    kind: SubKind
+    scene: scene.Scene
+    a: mem.Arena
+    view: surface.View
+    glyphs: GlyphTables
+    boxes: std.ffi.MutPtr<[u16; 4]>
+    layout: Layout
+    strokes: std.ffi.MutPtr<StrokePiece>
+    source: SubSource
+    out: std.ffi.MutPtr<u8>
+    first_failed: [Atomic<u64>]
+    /// Piezas en que se reparte.
+    items: u64
+}
+
+/// El trabajo sin nada que repartir: cada uno pone lo suyo.
+priv fn SubJob.new(s: scene.Scene, a: mem.Arena, view: surface.View) -> SubJob from { s } needs { std.Unsafe, mem.Mem } {
+    SubJob {
+        kind: .Bands
+        scene: s
+        a
+        view
+        glyphs: GlyphTables { builtin: .None, boxes: a.keep(Vec.new()), areas: a.keep(Vec.new()), area_of: a.keep(Vec.new()), has_areas: false }
+        boxes: std.ffi.MutPtr.from_raw<[u16; 4]>(0)
+        layout: Layout { count: 0, height: 1, view_width: 0, view_height: 0 }
+        strokes: std.ffi.MutPtr.from_raw<StrokePiece>(0)
+        source: .Nothing
+        out: std.ffi.MutPtr.from_raw<u8>(0)
+        first_failed: a.zeroed<Atomic<u64>>(0)
+        items: 0
+    }
+}
+
+/// Reparte `count` cajas o trazos en trozos; con uno solo, en este hilo.
+priv fn share(pool: par.Pool, job: SubJob, count: u64) needs { Render } {
+    if count == 0 { return }
+    let pieces = (count + SUB_CHUNK - 1) / SUB_CHUNK
+    let sized = SubJob { items: count, ..job }
+    if pieces == 1 || pool.threads() == 1 {
+        for piece in 0..pieces { prepare_piece(sized, 0, piece) }
+    } else {
+        pool.each(pieces, Jobs.subpixel(), sized)
+    }
+}
+
+priv fn prepare_piece(job: SubJob, worker: u64, piece: u64) needs { Draw } {
+    let from = piece * SUB_CHUNK
+    let to = std.num.min(from + SUB_CHUNK, job.items)
+    match job.kind {
+        .Boxes => {
+            let ops = job.scene.nodes[0].ops
+            let ctx = Context { node_to_device: job.view.page_to_pixel, in_cell: false, depth: 0, bounds: .None }
+            for i in from..to {
+                let r = op_box(job.glyphs, job.view.width, job.view.height, job.scene, ops[i], ctx, .None)
+                job.boxes.write_at(i, [sub_packed(r.x0), sub_packed(r.y0), sub_packed(r.x1), sub_packed(r.y1)])
+            }
+        }
+        .Strokes => {
+            let ops = job.scene.nodes[0].ops
+            let a = job.a.on(worker)
+            let grids = mem.List.new<RectStroke>()
+            let declined = false
+            for i in from..to {
+                let .Stroke { path, .. } = ops[i] else { continue }
+                if build_rect_stroke(a, job.scene, ops[i], job.view.page_to_pixel, job.layout) is .Some(fast) {
+                    grids.push(a, RectStroke { step: i.to_u32(), ..fast })
+                } else {
+                    let fits = if job.scene.paths.get(path) is .Some(data) { general_stroke_fits(data) } else { false }
+                    declined = declined || !fits
+                }
+            }
+            job.strokes.write_at(piece, StrokePiece { declined, grids: grids.view(a) })
+        }
+        .Bands => {}
+    }
+}
+
+@inline
+priv fn sub_packed(v: i32) -> u16 { if v < 0 { 0u16 } else if v > 65535 { 65535u16 } else { v.to_u32().to_u16() } }
+
+@c_fn("fastr_subpixel") pub fn fastr_subpixel(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm } {
+        let t = par.Task.of(arg)
+        let job = t.context<SubJob>()
+        if job.kind is .Bands {
+            let w = SubWorker.new()
+            let buf: Vec<u8> = Vec.new()
+            while t.next() is .Some(band) { draw_and_copy(job, mut w, mut buf, band) }
+        } else {
+            while t.next() is .Some(piece) { prepare_piece(job, t.index, piece) }
+        }
+    } }
+    1
+}
+
+/// Una banda y sus bytes a la imagen, que es de todos los hilos. Las que van detrás de una que ya falló no se dibujan.
+priv fn draw_and_copy(job: SubJob, mut w: SubWorker, mut buf: Vec<u8>, band: u64) needs { Draw } {
+    if band > job.first_failed[0].load(.Relaxed) { return }
+    try {
+        let size = draw_band(job, mut w, mut buf, band)?
+        if size != 0 {
+            let at = band * band_rows(job.source) * job.view.width.to_u64() * 3
+            let _ = mem.Sys.copy(job.out.raw() + at, mem.address(job.a, buf.view_of()), size)
+        }
+    } catch { _ => lower_band(job.first_failed, band) }
+}
+
+priv fn lower_band(first: [Atomic<u64>], index: u64) {
+    let seen = first[0].load(.Relaxed)
+    while index < seen {
+        let (now, done) = first[0].compare_exchange(seen, index, .Relaxed, .Relaxed)
+        if done { return }
+        seen = now
+    }
+}
+
+priv fn band_rows(source: SubSource) -> u64 {
+    match source {
+        .Simple(p) => p.band_height
+        .Planned(p) => p.band_height
+        .Nothing => 0
+    }
+}
+
+/// Dibuja la banda `band` y deja sus píxeles al principio de `buf`; devuelve cuántos bytes son.
+priv fn draw_band(job: SubJob, mut w: SubWorker, mut buf: Vec<u8>, band: u64) -> u64 needs { Draw } fails { error.Error } {
+    let width = job.view.width.to_u64()
+    let height = job.view.height.to_u64()
+    let band_height = band_rows(job.source)
+    let top = band * band_height
+    let rows = std.num.min(height.saturating_sub(top), band_height)
+    w.reset_region(width, top.to_i32(), rows)
+    match job.source {
+        .Simple(p) => {
+            let target = SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.node_to_device, over: .None, band }
+            let ops = job.scene.nodes[job.scene.root.index()].ops
+            for index in p.band_ops[p.band_at[band]..p.band_at[band + 1]] {
+                let b = p.boxes[index.to_u64()]
+                let hint = raster.Region { x0: b[0].to_i32(), y0: b[1].to_i32(), x1: b[2].to_i32(), y1: b[3].to_i32() }
+                if hint.is_empty() { continue }
+                let op = ops[index.to_u64()]
+                w.draw_op(target, op, hint, if op is .Stroke { .. } { find_grid(p.strokes, index) } else { .None })?
+            }
+        }
+        .Planned(p) => {
+            let target = SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.contexts[0].node_to_device, over: .None, band }
+            for step in p.band(band) {
+                let .Draw { op, .. } = p.steps[step.to_u64()] else { continue }
+                let hint = p.boxes[step.to_u64()]
+                if hint.is_empty() { continue }
+                w.draw_op(target, op, hint, if op is .Stroke { .. } { p.find_stroke(step) } else { .None })?
+            }
+        }
+        .Nothing => {}
+    }
+    w.flush_batch()
+    let size = width * rows * 3
+    if buf.len() < size { buf = std.Vec.filled(size, 0u8) }
+    w.band.finish(mut buf[0..size])
+    size
+}
+
+/// La rejilla de la operación `index`, en una lista ordenada por `step`.
+priv fn find_grid(list: [RectStroke], index: u32) -> Option<RectStroke> {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let at = list[mid].step
+        if at == index { return .Some(list[mid]) }
+        if at < index { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// Dibuja todas las bandas del plan, cada hilo con su acumulador.
+priv fn render_subpixels(pool: par.Pool, a: mem.Arena, job: SubJob, band_count: u64) -> surface.Image needs { Render } fails { error.Error } {
+    let width = job.view.width.to_u64()
+    let total = width * job.view.height.to_u64() * 3
+    let rgb: Vec<u8> = std.Vec.filled(total, 0u8)
+    if total != 0 && band_count != 0 {
+        let failed_at = a.zeroed<Atomic<u64>>(1)
+        failed_at[0].store(std.u64.MAX, .Relaxed)
+        let ready = SubJob { out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of())), first_failed: failed_at, ..job }
+        if pool.threads() == 1 || band_count == 1 {
+            let w = SubWorker.new()
+            let buf: Vec<u8> = Vec.new()
+            for band in 0..band_count { draw_and_copy(ready, mut w, mut buf, band) }
+        } else {
+            pool.each(band_count, Jobs.subpixel(), ready)
+        }
+        let failed = failed_at[0].load(.Relaxed)
+        if failed != std.u64.MAX {
+            // Un error no se puede pasar entre hilos: se vuelve a dibujar aquí la primera banda que falló, que da el mismo.
+            let w = SubWorker.new()
+            let buf: Vec<u8> = Vec.new()
+            let _ = draw_band(ready, mut w, mut buf, failed)?
+            assert false
+        }
+    }
+    surface.Image.new(job.view.width, job.view.height, move rgb)?
+}
+
+// La rejilla alimentada por bloques.
+
+/// Un bloque de operaciones ya repartido: `band_ops[offsets[b]..offsets[b + 1]]` son los índices en `ops` de las que
+/// tocan la banda `b`, en el orden original. `boxes` va por índice de operación; `strokes` solo tiene los trazos que son
+/// rejillas, ordenados por su índice (`step`).
+@derive(Copy) pub struct StreamChunk {
+    pub scene: scene.Scene
+    pub ops: [scene.Op]
+    pub boxes: [raster.Region]
+    pub glyphs: GlyphTables
+    pub strokes: [RectStroke]
+    pub view: surface.View
+    pub offsets: [u32]
+    pub band_ops: [u32]
+    /// El trazado que sustituye a uno de la escena, si el bloque lleva el suyo.
+    pub over: Option<PathOverride>
+}
+
+/// Los píxeles RGB de una banda.
+pub struct BandRows { pub band: u64, pub rgb: Vec<u8> }
+
+/// Rejilla de bandas de un hilo en el camino en flujo. Cada banda conserva su color acumulado entre bloques; el lote de
+/// cobertura se compone al final de cada bloque, así que el búfer de lote se comparte entre bandas.
+///
+/// Los glifos con contornos del PDF (`use_fonts` en Rust) solo los da el intérprete directo, que es otra pieza.
+pub struct StreamBands {
+    priv scratch: SubWorker
+    /// Bandas de este hilo; cada una se reserva la primera vez que se pinta.
+    priv bands: Vec<SubBand>
+    priv first: u64
+    /// Distancia entre bandas seguidas de este hilo: repartirlas a saltos reparte entre hilos el trabajo de un bloque que
+    /// cae en pocas bandas.
+    priv stride: u64
+    priv width: u64
+    priv height: u64
+    priv band_height: u64
+}
+
+/// Bandas `first`, `first + stride`, ... hasta `end` sin incluirla.
+pub fn StreamBands.new(view: surface.View, first: u64, end: u64, stride: u64, band_height: u64) -> StreamBands {
+    let width = view.width.to_u64()
+    let scratch = SubWorker.new()
+    scratch.reserve_batch(width * band_height)
+    let step = std.num.max(stride, 1)
+    let bands: Vec<SubBand> = Vec.new()
+    let at = first
+    while at < end {
+        bands.push(SubBand.empty())
+        at += step
+    }
+    StreamBands { scratch, bands, first, stride: step, width, height: view.height.to_u64(), band_height }
+}
+
+/// Una banda blanca nueva para el índice global `band`.
+priv fn StreamBands.blank_band(s: StreamBands, band: u64) -> SubBand {
+    let top = band * s.band_height
+    let rows = std.num.min(s.height.saturating_sub(top), s.band_height)
+    SubBand.new(s.width, top.to_i32(), rows)
+}
+
+/// Aplica las operaciones de un bloque a las bandas de este hilo.
+pub fn StreamBands.draw_chunk(mut s: StreamBands, chunk: StreamChunk) needs { Draw } fails { error.Error } {
+    for slot in 0..s.bands.len() {
+        let band = s.first + slot * s.stride
+        let start = chunk.offsets[band].to_u64()
+        let end = chunk.offsets[band + 1].to_u64()
+        if start == end { continue }
+        if s.bands[slot].width == 0 { s.bands[slot] = s.blank_band(band) }
+        let buffer = std.mem.replace(mut s.bands[slot], SubBand.empty())
+        let spare = std.mem.replace(mut s.scratch.band, move buffer)
+        let failed: Option<error.Error> = .None
+        try {
+            draw_chunk_ops(mut s.scratch, chunk, band, chunk.band_ops[start..end])?
+        } catch { e => { failed = .Some(e) } }
+        // El lote se compone al final de cada bloque y no pasa al siguiente: guardarlo por banda costaba decenas de MB.
+        s.scratch.flush_batch()
+        let done = std.mem.replace(mut s.scratch.band, move spare)
+        s.bands[slot] = move done
+        if failed is .Some(e) { fail e }
+    }
+}
+
+priv fn draw_chunk_ops(mut w: SubWorker, c: StreamChunk, band: u64, indices: [u32]) needs { Draw } fails { error.Error } {
+    let target = SubTarget { scene: c.scene, glyphs: c.glyphs, node_to_device: c.view.page_to_pixel, over: c.over, band }
+    for raw in indices {
+        let index = raw.to_u64()
+        let hint = c.boxes[index]
+        if index >= c.ops.len() { fail .Invalid("índice fuera de rango") }
+        let op = c.ops[index]
+        let fast: Option<RectStroke> = .None
+        if op is .Stroke { path, .. } {
+            let known = (c.over is .Some(o) && o.id == path) || c.scene.paths.get(path) is .Some(_)
+            if !known { fail .Invalid("trazado inexistente") }
+            fast = find_grid(c.strokes, raw)
+        }
+        w.draw_op(target, op, hint, fast)?
+    }
+}
+
+/// Los píxeles de todas las bandas de este hilo, blancas las que no se pintaron.
+pub fn StreamBands.finish(move s: StreamBands) -> Vec<BandRows> {
+    let out: Vec<BandRows> = Vec.new()
+    for slot in 0..s.bands.len() {
+        let band = s.first + slot * s.stride
+        let buffer = std.mem.replace(mut s.bands[slot], SubBand.empty())
+        if buffer.width == 0 { buffer = s.blank_band(band) }
+        let rgb: Vec<u8> = std.Vec.filled(buffer.width * buffer.rows * 3, 0u8)
+        buffer.finish(mut rgb[0..rgb.len()])
+        out.push(BandRows { band, rgb })
+    }
+    out
+}

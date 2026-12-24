@@ -1,0 +1,154 @@
+/// Aviso de un cambio de estado entre las etapas de una tubería (`handoff.rs`): quien espera gira antes de dormir lo
+/// que cuesta despertar (`tune.blood`), porque el trabajo suele llegar mucho antes. Con despertares baratos no gira.
+///
+/// Blood no tiene guardas de cerrojo, así que en vez de soltar y retomar el cerrojo del estado, `Signal` cuenta
+/// avisos. Quien espera lee la cuenta antes de mirar el estado y duerme solo si no ha cambiado:
+///
+/// ```
+/// loop {
+///     let seen = sig.epoch()
+///     if state.with { mut s => take(mut s) } is .Some(x) { return x }
+///     sig.wait(seen, 0)
+/// }
+/// // Quien produce: cambia el estado y después `sig.notify()`.
+/// ```
+///
+/// **Ningún aviso se pierde.** Quien avisa sube la cuenta y luego mira cuántos duermen; quien va a dormir se apunta
+/// entre los dormidos, con el cerrojo del aviso, y luego mira la cuenta. Los cuatro accesos son `SeqCst`, así que al
+/// menos uno ve al otro: o quien avisa ve al dormido, coge el cerrojo (que el otro no suelta hasta estar dormido en la
+/// condición) y le despierta, o este ve la cuenta nueva y no duerme. Girar no cambia nada: quien gira acaba siempre
+/// pasando por ahí.
+///
+/// `notify_one` solo vale si los que esperan son intercambiables: la señal se la puede quedar uno que se apuntó ya con
+/// la cuenta nueva y vuelve a dormirse, pero ese ha mirado el estado después del cambio, así que la pieza ya tenía dueño.
+namespace par
+
+/// Lo que se gira sin ceder el núcleo antes de empezar a ceder, en nanosegundos.
+priv const PURE_SPIN_NS: u64 = 50000
+
+priv const S_MUTEX: u64 = 0
+priv const S_COND: u64 = 1
+priv const S_EPOCH: u64 = 2
+priv const S_SLEEPERS: u64 = 3
+priv const S_POOL: u64 = 4
+/// Cuándo se avisó por última vez a un hilo dormido (0: nunca).
+priv const S_WOKEN: u64 = 5
+/// Las pausas de prueba del pool, o 0, copiadas al crear el aviso. Así `notify` no mira el pool: un hilo suelto puede
+/// avisar cuando el pool ya está cerrado.
+priv const S_PAUSES: u64 = 6
+priv const S_LEN: u64 = 7
+
+/// Bits corrientes: cabe en el contexto de una región.
+@derive(Copy) pub struct Signal { priv at: u64 }
+
+/// Un aviso nuevo. `close` lo libera; sin ella dura lo que el proceso.
+pub fn Pool.signal(pool: Pool) -> Signal needs { Threads, std.Unsafe } {
+    let at = block(S_LEN)
+    let s = words(at)
+    set(s, S_MUTEX, new_mutex())
+    set(s, S_COND, new_cond())
+    set(s, S_POOL, pool.at)
+    set(s, S_PAUSES, get(words(pool.at), P_PAUSES))
+    Signal { at }
+}
+
+/// Libera el aviso. Nadie puede estar esperándolo.
+pub fn Signal.close(sig: Signal) needs { Threads, std.Unsafe } {
+    let s = words(sig.at)
+    let _ = Threads.cond_destroy(get(s, S_COND))
+    Threads.free(get(s, S_COND))
+    let _ = Threads.mutex_destroy(get(s, S_MUTEX))
+    Threads.free(get(s, S_MUTEX))
+    Threads.free(sig.at)
+}
+
+/// La cuenta de avisos.
+pub fn Signal.epoch(sig: Signal) -> u64 needs { std.Unsafe } {
+    let s = words(sig.at)
+    s[S_EPOCH].load(.Acquire)
+}
+
+priv fn ring(sig: Signal, all: bool) needs { Threads, std.Unsafe } {
+    let s = words(sig.at)
+    let pauses = get(s, S_PAUSES)
+    pause_in(pauses, .Publish)
+    let _ = s[S_EPOCH].fetch_add(1, .SeqCst)
+    if s[S_SLEEPERS].load(.SeqCst) == 0 { return }
+    set(s, S_WOKEN, std.perf.now_ns())
+    pause_in(pauses, .Notify)
+    lock(get(s, S_MUTEX))
+    let _ = if all { Threads.broadcast(get(s, S_COND)) } else { Threads.signal(get(s, S_COND)) }
+    unlock(get(s, S_MUTEX))
+}
+
+/// Avisa a todos los que esperan.
+pub fn Signal.notify(sig: Signal) needs { Threads, std.Unsafe } { ring(sig, true) }
+
+/// Como `notify`, pero despierta como mucho a un dormido: para un aviso que solo puede aprovechar uno.
+pub fn Signal.notify_one(sig: Signal) needs { Threads, std.Unsafe } { ring(sig, false) }
+
+/// Gira como mucho `spin_ns` esperando un aviso posterior a `seen`, sin dormir. Dice si llegó, mirándolo también al
+/// acabar el giro: quien llama tiene tiempo para hacer otra cosa si no llegó.
+pub fn Signal.spin(sig: Signal, seen: u64, spin_ns: u64) -> bool needs { Threads, std.Unsafe } {
+    pause_in(get(words(sig.at), S_PAUSES), .Sleep)
+    spin_until_epoch(sig, seen, spin_ns)
+    sig.epoch() != seen
+}
+
+priv fn spin_until_epoch(sig: Signal, seen: u64, spin_ns: u64) needs { Threads, std.Unsafe } {
+    let s = words(sig.at)
+    let from = std.perf.now_ns()
+    while s[S_EPOCH].load(.Acquire) == seen {
+        let spent = std.perf.now_ns() - from
+        if spent >= spin_ns { return }
+        if spent < PURE_SPIN_NS {
+            for _ in 0..32u64 { relax() }
+        } else {
+            // Con la máquina ocupada, ceder el núcleo a quien tiene trabajo en vez de quitárselo girando.
+            let _ = Threads.sched_yield()
+        }
+    }
+}
+
+/// Espera un aviso posterior a `seen`: gira y, si no llega, duerme. Gira el doble de lo que cuesta despertar (o
+/// `spin_ns`, si es más): dormir solo compensa si el trabajo tarda más que eso en llegar, y nunca cuesta más del doble
+/// que acertar. Quien llama vuelve a comprobar su condición.
+pub fn Signal.wait(sig: Signal, seen: u64, spin_ns: u64) needs { Threads, std.Unsafe } {
+    let s = words(sig.at)
+    let pool_at = get(s, S_POOL)
+    pause_in(get(s, S_PAUSES), .Sleep)
+    let tu = Pool { at: pool_at, width: 0 }.tuning()
+    // Con despertares baratos el presupuesto es cero: girar solo le quita el núcleo a otro.
+    let spin = std.num.min(std.num.max(spin_ns, tu.spin_budget()), MAX_SPIN_NS)
+    if spin != 0 { spin_until_epoch(sig, seen, spin) }
+    if sleep_until_ring(sig, seen) {
+        // Anota lo que tardó este hilo en volver desde el último aviso.
+        let woken = get(s, S_WOKEN)
+        let now = std.perf.now_ns()
+        if woken != 0 && now >= woken { tu.learn_wake(now - woken) }
+    }
+}
+
+/// Duerme un aviso posterior a `seen` sin girar ni aprender nada: donde Rust espera en una condición a secas
+/// (`sys::threads::wait`), no en un `Signal`.
+pub fn Signal.park(sig: Signal, seen: u64) needs { Threads, std.Unsafe } {
+    pause_in(get(words(sig.at), S_PAUSES), .Sleep)
+    let _ = sleep_until_ring(sig, seen)
+}
+
+/// Duerme mientras la cuenta sea `seen`; dice si llegó a dormirse.
+priv fn sleep_until_ring(sig: Signal, seen: u64) -> bool needs { Threads, std.Unsafe } {
+    let s = words(sig.at)
+    if s[S_EPOCH].load(.Acquire) != seen { return false }
+    let m = get(s, S_MUTEX)
+    lock(m)
+    let _ = s[S_SLEEPERS].fetch_add(1, .SeqCst)
+    let slept = false
+    while s[S_EPOCH].load(.SeqCst) == seen {
+        counted_wait(get(s, S_POOL), get(s, S_COND), m)
+        slept = true
+    }
+    let _ = s[S_SLEEPERS].fetch_sub(1, .SeqCst)
+    unlock(m)
+    slept
+}

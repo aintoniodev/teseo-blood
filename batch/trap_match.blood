@@ -1,0 +1,222 @@
+/// Mandelbrot con trampas: un tramo de pasos puros y otro en el que cada paso va precedido de
+/// `si sin(a·zx)·sin(b·zy) > u entonces zx = r` (grados) (`src/function/batch/trap.rs`).
+///
+/// El cuerpo con trampa se reconoce por la semántica de su plantilla (aquí) y se ejecuta, junto con el tramo puro que lo
+/// precede, como un único bucle con los contadores fuera del estado (`trap.blood`).
+namespace batch
+
+/// Margen en grados bajo el arcoseno del umbral: mucho mayor que el error de redondeo del seno y de la reducción del
+/// ángulo para `|a| < ANGLE_LIMIT`.
+priv const MARGIN_DEGREES: f64 = 0.5
+/// Ángulo a partir del cual no se usa la cota y se calcula el seno.
+const ANGLE_LIMIT: f64 = 1.0e9
+/// Cota del estado tras un paso: con `|z| < 2` antes del paso y `c` y `z` de entrada acotados por `STATE_LIMIT / 4`, `|z|`
+/// después no pasa de ella.
+const STATE_LIMIT: f64 = 16.0
+priv const DEGREES_PER_RAD: f64 = 57.29577951308232
+
+/// Trampa de un paso.
+@derive(Copy) pub struct Trap {
+    pub factor_x: f64
+    pub factor_y: f64
+    pub threshold: f64
+    pub target: f64
+    /// `factor / 180`: ángulo en medias vueltas por unidad de estado.
+    pub unit_x: f64
+    pub unit_y: f64
+    /// Si la parte fraccionaria de las medias vueltas (en `[-0,5, 0,5]`) queda por debajo en valor absoluto, el seno no
+    /// llega al umbral y el producto tampoco. Cero: no se descarta nada y se calcula el seno.
+    pub safe_turns: f64
+}
+
+/// Tramo puro seguido del tramo con trampa.
+@derive(Copy) pub struct TrapPlan {
+    pub plain: u32
+    pub trapped: u32
+    pub trap: Trap
+    /// Nada de lo que se ve depende de `zx` ni `zy` al final: basta con que el contador sea exacto (ver
+    /// `trap_cycle.blood`).
+    pub state_dead: bool
+}
+
+/// Vueltas de los dos tramos.
+fn TrapPlan.laps(p: TrapPlan) -> u32 { std.num.min<u64>(p.plain.to_u64() + p.trapped.to_u64(), 0xffff_ffff).to_u32() }
+
+priv fn constant(t: Template, op: Operand) -> Option<f64> {
+    let .Node(id) = op else { return .None }
+    match t.nodes[id.to_u64()].op {
+        .ConstReal(v) => .Some(v)
+        .ConstInt(v) => .Some(v.to_f64())
+        _ => .None
+    }
+}
+
+/// Operación de un nodo sin guarda (la trampa se evalúa siempre).
+priv fn plain_op(t: Template, op: Operand) -> Option<IrOp> {
+    let .Node(id) = op else { return .None }
+    let node = t.nodes[id.to_u64()]
+    if node.guard is .None { .Some(node.op) } else { .None }
+}
+
+/// `sin(slot · factor)`, en cualquier orden del producto.
+priv fn sine_of(t: Template, op: Operand, slot: u32) -> Option<f64> {
+    let .Some(.Unary(.Sin, arg)) = plain_op(t, op) else { return .None }
+    let .Some(.Binary(.Mul, a, b)) = plain_op(t, arg) else { return .None }
+    let own: Operand = .Slot(slot)
+    let other: Operand = if a == own { b } else if b == own { a } else { return .None }
+    let .Some(factor) = constant(t, other) else { return .None }
+    if factor.is_finite() { .Some(factor) } else { .None }
+}
+
+priv fn both_sines(t: Template, x: Operand, y: Operand) -> Option<(f64, f64)> {
+    let .Some(p) = sine_of(t, x, 3) else { return .None }
+    let .Some(q) = sine_of(t, y, 4) else { return .None }
+    .Some((p, q))
+}
+
+priv fn match_trap(t: Template, op: Operand, target: f64) -> Option<Trap> needs { libm.Libm } {
+    let .Some(condition) = plain_op(t, op) else { return .None }
+    let (low, product): (Operand, Operand) = match condition {
+        .Binary(.Lt, a, b) => (a, b)
+        .Binary(.Gt, a, b) => (b, a)
+        _ => return .None
+    }
+    let .Some(threshold) = constant(t, low) else { return .None }
+    let .Some(.Binary(.Mul, a, b)) = plain_op(t, product) else { return .None }
+    let factors = both_sines(t, a, b)
+    if factors is .None { factors = both_sines(t, b, a) }
+    let .Some((factor_x, factor_y)) = factors else { return .None }
+    // Con ángulos enormes la reducción pierde precisión: no se descarta nada.
+    let small = geom.max(factor_x.abs(), factor_y.abs()) * STATE_LIMIT < ANGLE_LIMIT
+    let safe_angle = if threshold > 0.0 && threshold < 1.0 && small {
+        libm.Libm.asin(threshold) * DEGREES_PER_RAD - MARGIN_DEGREES
+    } else {
+        0.0
+    }
+    .Some(Trap {
+        factor_x, factor_y, threshold, target, unit_x: factor_x / 180.0, unit_y: factor_y / 180.0,
+        safe_turns: safe_angle / 180.0,
+    })
+}
+
+/// Marca como incapaces de fallar los nodos de la trampa: con estado finito, un producto y un seno no dan error.
+priv fn silence(mut t: Template, op: Operand) {
+    let .Node(id) = op else { return }
+    let node = t.nodes[id.to_u64()]
+    t.nodes[id.to_u64()] = IrNode { can_error: false, ..node }
+    match node.op {
+        .Unary(_, a) => silence(mut t, a)
+        .Binary(_, a, b) => {
+            silence(mut t, a)
+            silence(mut t, b)
+        }
+        _ => {}
+    }
+}
+
+/// Reconoce en una plantilla sin fundir `trampa; paso`: si al sustituir la `zx` atrapada por la `zx` de entrada queda el
+/// paso de Mandelbrot exacto.
+pub fn match_body(t: Template) -> Option<Trap> needs { libm.Libm } {
+    if t.outputs.len() < 5 { return .None }
+    let .Node(out_x) = t.outputs[3] else { return .None }
+    let .Select { else_v: trapped, .. } = t.nodes[out_x.to_u64()].op else { return .None }
+    let .Some(.Select { cond: condition, then_v: fired, else_v: kept }) = plain_op(t, trapped) else { return .None }
+    let zx: Operand = .Slot(3)
+    if kept != zx { return .None }
+    // Con `|r| >= 2` el paso que cae en la trampa no vuelve a iterar.
+    let .Some(target) = constant(t, fired) else { return .None }
+    if !target.is_finite() || target.abs() < 2.0 { return .None }
+    let .Some(trap) = match_trap(t, condition, target) else { return .None }
+
+    let step = t.clone()
+    silence(mut step, condition)
+    for i in 0..step.nodes.len() {
+        let node = step.nodes[i]
+        let args = node.op.args()
+        let at = args.at
+        for k in 0..args.n { if at[k] == trapped { at[k] = zx } }
+        step.nodes[i] = IrNode { op: node.op.with(at), ..node }
+    }
+    for i in 0..step.outputs.len() { if step.outputs[i] == trapped { step.outputs[i] = zx } }
+    let continue_outs: Vec<Operand> = []
+    continue_outs.push(.Slot(0))
+    continue_outs.push(.Slot(1))
+    let cond: Operand = zx
+    for slot in 2..5u64 {
+        let .Node(id) = step.outputs[slot] else { return .None }
+        let .Select { cond: c, then_v, .. } = step.nodes[id.to_u64()].op else { return .None }
+        cond = c
+        continue_outs.push(then_v)
+    }
+    if match_template_mandelbrot(step, FixedMeta { cond, continue_outs }) { .Some(trap) } else { .None }
+}
+
+/// Sustituye cada bucle con trampa (y el bucle puro que lo alimenta) por un único `OuterOp.Trapped`.
+fn fuse_loops(a: mem.Arena, ops: [OuterOp]) -> [OuterOp] from {} needs { mem.Mem } {
+    let out: mem.List<OuterOp> = mem.List.new()
+    for op in ops {
+        if op is .Loop { dest, input_vars, body } {
+            if body[0].trap is .Some(trap) {
+                let plain: u32 = 0
+                let read = input_vars
+                if out.len() > 0 {
+                    if out.get(out.len() - 1) is .Loop { dest: first, input_vars: earlier, body: before } {
+                        let chained = before[0].mandelbrot && input_vars.len() == 5
+                        for k in 0..input_vars.len() { chained = chained && input_vars[k] == first + k.to_u32() }
+                        if chained {
+                            plain = before[0].count
+                            read = earlier
+                            out.truncate(out.len() - 1)
+                        }
+                    }
+                }
+                let plan = TrapPlan { plain, trapped: body[0].count, trap, state_dead: false }
+                out.push(a, .Trapped { dest, input_vars: read, plan: a.one(plan) })
+                continue
+            }
+        }
+        out.push(a, op)
+    }
+    out.view(a)
+}
+
+/// Marca los planes cuyas `zx`, `zy` finales no llegan a ninguna salida y solo alimentan operaciones que no fallan con
+/// valores acotados.
+fn mark_dead_state(a: mem.Arena, ops: [OuterOp], vars: u64, output_vars: [u32]) -> [OuterOp] from {} needs { mem.Mem } {
+    let out: mem.List<OuterOp> = mem.List.new()
+    for index in 0..ops.len() {
+        if ops[index] is .Trapped { dest, input_vars, plan } {
+            let state_dead = state_is_dead(ops[index + 1..], vars, output_vars, dest.to_u64())
+            out.push(a, .Trapped { dest, input_vars, plan: a.one(TrapPlan { state_dead, ..plan[0] }) })
+        } else {
+            out.push(a, ops[index])
+        }
+    }
+    out.view(a)
+}
+
+priv fn is_safe(op: function.Op) -> bool { op is .Sin | .Cos | .Add | .Sub | .Mul | .Lt | .Gt }
+
+priv fn state_is_dead(later: [OuterOp], vars: u64, output_vars: [u32], dest: u64) -> bool {
+    let tainted: Vec<bool> = Vec.filled(vars, false)
+    tainted[dest + 3] = true
+    tainted[dest + 4] = true
+    for each in later {
+        let .Node { dest: into, op, guard } = each else { return false }
+        let touched = false
+        let args = op.args()
+        for i in 0..args.n { touched = touched || tainted[outer_var(args.at[i]).to_u64()] }
+        if guard is .Some(g) { touched = touched || tainted[outer_var(g).to_u64()] }
+        let harmless = match op {
+            .Unary(o, _) => is_safe(o)
+            .Binary(o, _, _) => is_safe(o)
+            .Fused { outer, inner, .. } => is_safe(outer) && is_safe(inner)
+            .Fused3 { outer, mid, inner, .. } => is_safe(outer) && is_safe(mid) && is_safe(inner)
+            _ => true
+        }
+        if touched && !harmless { return false }
+        tainted[into.to_u64()] = touched
+    }
+    for v in output_vars { if tainted[v.to_u64()] { return false } }
+    true
+}

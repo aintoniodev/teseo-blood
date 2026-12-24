@@ -1,0 +1,137 @@
+/// Glifos de las fuentes del PDF que dibuja el camino en flujo (`fast/font_glyphs.rs`).
+///
+/// El intérprete directo registra cada fuente una vez y prepara cada glifo la primera vez que un código suyo se muestra;
+/// los hilos de bandas los leen sin cerrojo. Sus identificadores empiezan en `FONT_GLYPH_BASE`, fuera de los de la fuente
+/// incluida: ranura de la fuente y código.
+namespace fastr
+
+/// Primer identificador de glifo de una fuente del PDF.
+pub const FONT_GLYPH_BASE: u32 = 1073741824
+/// Fuentes del PDF que admite una página en flujo.
+priv const MAX_FONTS: u64 = 32
+/// Puntos de contorno que suman como mucho los glifos de una página.
+pub const MAX_PAGE_POINTS: u64 = 1048576
+/// Ems desde el origen a los que llega como mucho un glifo: su área se mide aplanándolo a 64 px por em, y uno descomunal
+/// daría millones de tramos.
+priv const MAX_GLYPH_EMS: f64 = 16.0
+/// Glifos que caben: los de todas las ranuras.
+priv const FONT_CODES: u64 = 8192
+
+/// Glifo con tinta de una fuente registrada. Su área está en el sitio que da `area_slot`.
+@derive(Copy) pub struct FontGlyph { pub outline: scene.PathRef, pub bbox: geom.Rect }
+
+@derive(Copy) priv enum Prepared {
+    Blank
+    Ink(FontGlyph)
+    /// No cabe en los topes: la página va por el camino general.
+    Refused
+}
+
+@derive(Copy) priv struct FontSlot { font: pdffonts.PdfFont, gids: [Option<u32>] }
+
+/// Lo que un código pide pintar: su glifo, si la fuente lo tiene, y avance en em. Que tenga tinta lo dice `inked`.
+@derive(Copy) pub struct CodeEntry { pub glyph: Option<scene.GlyphId>, pub width: f64 }
+
+/// Las fuentes de una página en flujo. Todo vive en la arena de la página.
+@derive(Copy) pub struct FontStore {
+    priv a: mem.Arena
+    priv slots: mem.Cache<FontSlot>
+    priv glyphs: mem.Cache<Prepared>
+    pub points: [Atomic<u64>]
+    /// Las áreas de la fuente incluida y, detrás, un sitio por cada glifo de fuente.
+    priv room: [GlyphArea]
+    priv base: u64
+    /// Para preparar cada glifo una sola vez.
+    priv lock: mem.Lock
+}
+
+/// Un almacén vacío cuyas áreas siguen a las de la fuente incluida, `base`.
+pub fn FontStore.new(a: mem.Arena, base: [GlyphArea]) -> FontStore from {} needs { mem.Mem, std.Unsafe } {
+    let room = a.zeroed<GlyphArea>(base.len() + FONT_CODES)
+    if base.len() != 0 { let _ = mem.Sys.copy(mem.address(a, room), mem.address(a, base), base.len() * std.mem.size_of<GlyphArea>()) }
+    FontStore { a, slots: a.cache(MAX_FONTS), glyphs: a.cache(FONT_CODES), points: a.zeroed<Atomic<u64>>(1), room, base: base.len(), lock: a.lock() }
+}
+
+pub fn FontStore.areas(f: FontStore) -> [GlyphArea] from { f } { f.room }
+
+/// El sitio del área de un glifo registrado.
+pub fn FontStore.area_slot(f: FontStore, glyph: scene.GlyphId) -> u64 { f.base + (glyph.id - FONT_GLYPH_BASE).to_u64() }
+
+/// Registra en la ranura `slot` una fuente simple TrueType incrustada. `.None` si la fuente es de otra clase o no queda
+/// sitio: el llamador sigue por el camino general. La tabla de códigos vive en la arena del almacén.
+pub fn FontStore.register(f: FontStore, slot: u64, font: pdffonts.PdfFont) -> Option<[CodeEntry]> from {} needs { mem.Mem } {
+    let .Outline(outline) = font.kind else { return .None }
+    let .Simple(table) = outline.mapping else { return .None }
+    if !(outline.program is .TrueType(_)) { return .None }
+    if slot >= MAX_FONTS { return .None }
+    let codes: Vec<CodeEntry> = Vec.with_capacity(256)
+    let gids: Vec<Option<u32>> = Vec.with_capacity(256)
+    for code in 0..256u64 {
+        let entry = table[code]
+        let id = FONT_GLYPH_BASE + (slot * 256 + code).to_u32()
+        let glyph: Option<scene.GlyphId> = if entry.glyph is .Some(_) { .Some(scene.GlyphId.of(id)) } else { .None }
+        codes.push(CodeEntry { glyph, width: entry.width })
+        gids.push(entry.glyph)
+    }
+    // La ranura es de una sola fuente: si ya estaba, es la misma.
+    if f.slots.get(slot) is .None { let _ = f.slots.put(f.a, slot, FontSlot { font, gids: f.a.keep(move gids) }) }
+    .Some(f.a.keep(move codes))
+}
+
+/// La posición de un glifo en el almacén, si su ranura está registrada.
+priv fn FontStore.cell(f: FontStore, glyph: scene.GlyphId) -> Option<u64> {
+    if glyph.id < FONT_GLYPH_BASE { return .None }
+    let index = (glyph.id - FONT_GLYPH_BASE).to_u64()
+    if f.slots.get(index / 256) is .None { return .None }
+    .Some(index)
+}
+
+/// Prepara el glifo, si no lo está, y dice si tiene tinta.
+pub fn FontStore.inked(f: FontStore, glyph: scene.GlyphId) -> bool needs { pdffonts.Io } fails { error.Error } {
+    let .Some(index) = f.cell(glyph) else { fail .Invalid("glifo de fuente sin registrar") }
+    let prepared = if f.glyphs.get(index) is .Some(known) { known } else { f.prepare_once(index) }
+    match prepared {
+        .Blank => false
+        .Ink(_) => true
+        .Refused => fail .Unsupported("glifo fuera de los topes")
+    }
+}
+
+priv fn FontStore.prepare_once(f: FontStore, index: u64) -> Prepared needs { pdffonts.Io } {
+    f.lock.acquire()
+    defer f.lock.release()
+    if f.glyphs.get(index) is .Some(known) { return known }
+    f.glyphs.put(f.a, index, f.prepare(index))
+}
+
+/// El contorno de un glifo de la fuente de la ranura: `.None` si no tiene nada que pintar.
+priv fn slot_outline(slot: FontSlot, gid: u32) -> Option<scene.PathRef> from {} needs { pdffonts.Io } fails { error.Error } {
+    slot.font.outline(gid)?
+}
+
+priv fn FontStore.prepare(f: FontStore, index: u64) -> Prepared needs { pdffonts.Io } {
+    let .Some(slot) = f.slots.get(index / 256) else { return .Blank }
+    let .Some(gid) = slot.gids[index % 256] else { return .Blank }
+    let found: Option<scene.PathRef> = .None
+    try { found = slot_outline(slot, gid)? } catch { _ => return .Refused }
+    let .Some(outline) = found else { return .Blank }
+    if outline.is_empty() { return .Blank }
+    let used = f.points[0].fetch_add(outline.point_count(), .Relaxed)
+    let .Some(bbox) = outline.bbox() else { return .Blank }
+    if used.saturating_add(outline.point_count()) > MAX_PAGE_POINTS || !within_ems(bbox.x0()) || !within_ems(bbox.y0()) || !within_ems(bbox.x1())
+        || !within_ems(bbox.y1()) { return .Refused }
+    // El área se escribe antes de publicar el glifo.
+    let data = scene.PathData { verbs: std.slice.to_vec(outline.verbs), points: std.slice.to_vec(outline.points) }
+    std.ffi.MutPtr.from_raw<GlyphArea>(mem.address(f.a, f.room)).write_at(f.base + index, area_info(data, bbox))
+    .Ink(FontGlyph { outline, bbox })
+}
+
+priv fn within_ems(v: f64) -> bool { v.abs() <= MAX_GLYPH_EMS }
+
+/// El glifo ya preparado, si tiene tinta.
+pub fn FontStore.get(f: FontStore, glyph: scene.GlyphId) -> Option<FontGlyph> {
+    let .Some(index) = f.cell(glyph) else { return .None }
+    let .Some(prepared) = f.glyphs.get(index) else { return .None }
+    let .Ink(found) = prepared else { return .None }
+    .Some(found)
+}

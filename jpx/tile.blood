@@ -1,0 +1,393 @@
+/// Decodificación de una tesela: bloques, cuantización (anexo E), ondículas, transformada de color (anexo G) y
+/// desplazamiento de nivel.
+///
+/// Como Rust, los bloques se decodifican en paralelo (`fill`) y cada componente hace su ondícula en un hilo
+/// (`synthesize`). El trabajo se cobra antes, en `blocks`, y los bloques se colocan en orden: la salida no depende de
+/// cuántos hilos haya.
+namespace jpx
+
+/// Muestras de todos los componentes a partir de las cuales se reconstruyen de uno en uno, para no tenerlos todos a
+/// la vez.
+priv const TOGETHER: u64 = 16777216
+
+/// Bloques que se decodifican antes de colocarlos: así no están todos en memoria a la vez.
+priv const BATCH: u64 = 256
+
+/// Coeficientes de una tesela: enteros con la ondícula 5/3, reales con 9/7. Solo se usa uno de los dos.
+struct Values {
+    reversible: bool
+    ints: Vec<i32>
+    floats: Vec<f32>
+}
+
+priv fn zero_values(reversible: bool, count: u64) -> Values {
+    if reversible {
+        let ints: Vec<i32> = std.Vec.filled(count, 0)
+        Values { reversible, ints, floats: [] }
+    } else {
+        let floats: Vec<f32> = std.Vec.filled(count, 0.0)
+        Values { reversible, ints: [], floats }
+    }
+}
+
+/// Un componente reconstruido; `origin` es su esquina en la resolución pedida.
+struct Reconstructed {
+    origin_x: u64
+    origin_y: u64
+    width: u64
+    height: u64
+    values: Values
+}
+
+/// Niveles que se reconstruyen de un componente al quitar `reduce`.
+priv fn kept(component: TileComponent, reduce: u32) -> u64 {
+    let levels = component.resolutions.len() - 1
+    let drop = reduce.to_u64()
+    if levels > drop { levels - drop } else { 0 }
+}
+
+/// Segmentos que hay que decodificar: hasta el último que trae datos.
+priv fn used_segments(block: CodeBlock) -> u64 {
+    let i = block.segments.len()
+    while i > 0 && block.segments[i - 1].data.is_empty() { i -= 1 }
+    i
+}
+
+/// `2^e`, exacto en los exponentes que puede pedir un paso de cuantización.
+priv fn power_of_two(e: i32) -> f32 {
+    std.f32.from_bits((e + 127).to_u32() << 23)
+}
+
+/// Los coeficientes de un bloque, ya sin cuantizar.
+priv fn coefficients(tile: Tile, coded: ComponentParams, index: u64, depth: u8, zero: [u8]) -> Values {
+    let c = tile.blocks[index].component
+    let r = tile.blocks[index].resolution
+    let b = tile.blocks[index].band
+    let band = tile.components[c].resolutions[r].bands[b]
+    let exponent = band.step.exponent.to_u32()
+    let mantissa = band.step.mantissa
+    let roi = coded.roi.to_u32()
+    let magnitude = coded.quant.guard.to_u32() + exponent
+    if magnitude > 0 { magnitude -= 1 }
+    let zeros = tile.blocks[index].zero_planes
+    let planes = if magnitude + roi > zeros { magnitude + roi - zeros } else { 0 }
+    let rect = tile.blocks[index].rect
+    let values = decode_block(rect.width(), rect.height(), band.kind, coded.style.modes, planes,
+        tile.blocks[index].segments, used_segments(tile.blocks[index]), zero)
+    if roi > 0 {
+        // Desplazamiento máximo (anexo H): lo que llega a `2^s` es la región.
+        let one: i64 = 1
+        let threshold = one << std.num.min<u32>(roi + 1, 62).to_i64()
+        let shift = std.num.min<u32>(roi, 62).to_i64()
+        for i in 0..values.len() {
+            let v = values[i]
+            let size = if v < 0 { -v } else { v }
+            if size >= threshold {
+                let scaled = size >> shift
+                values[i] = if v < 0 { -scaled } else { scaled }
+            }
+        }
+    }
+    let limit: i64 = 134217727
+    if coded.style.reversible {
+        let ints: Vec<i32> = std.Vec.filled(values.len(), 0)
+        for i in 0..values.len() {
+            let v = values[i]
+            let half = if v < 0 { -((-v) >> 1) } else { v >> 1 }
+            ints[i] = (if half < -limit { -limit } else if half > limit { limit } else { half }).to_i32()
+        }
+        return Values { reversible: true, ints, floats: [] }
+    }
+    let gain: i32 = match band.kind {
+        .Ll => 0
+        .Hl | .Lh => 1
+        .Hh => 2
+    }
+    let one: f32 = 1.0
+    let step = power_of_two(depth.to_i32() + gain - exponent.to_i32()) * (one + mantissa.to_f32() / 2048.0)
+    let half = step * 0.5
+    let floats: Vec<f32> = std.Vec.filled(values.len(), 0.0)
+    for i in 0..values.len() { floats[i] = values[i].to_f32() * half }
+    Values { reversible: false, ints: [], floats }
+}
+
+/// Copia la resolución anterior a las posiciones pares de la siguiente.
+priv fn interleave<T: std.Copy>(mut next: [T], rect: Rect, current: [T], low: Rect) {
+    let width = rect.width()
+    let low_width = std.num.max<u64>(low.width(), 1)
+    let rows = current.len() / low_width
+    for y in 0..rows {
+        let v = 2 * (low.y0.to_u64() + y) - rect.y0.to_u64()
+        for x in 0..low_width {
+            next[v * width + 2 * (low.x0.to_u64() + x) - rect.x0.to_u64()] = current[y * low_width + x]
+        }
+    }
+}
+
+/// Copia un bloque a su sitio entrelazado (F.3.3).
+priv fn place<T: std.Copy>(mut out: [T], resolution: Rect, kind: BandKind, r: u64, block: Rect, values: [T]) {
+    let step: u64 = if r == 0 { 1 } else { 2 }
+    let odd_x: u64 = if r != 0 && kind is .Hl | .Hh { 1 } else { 0 }
+    let odd_y: u64 = if r != 0 && kind is .Lh | .Hh { 1 } else { 0 }
+    let stride = resolution.width()
+    let width = std.num.max<u64>(block.width(), 1)
+    let rows = values.len() / width
+    for j in 0..rows {
+        let v = step * (block.y0.to_u64() + j) + odd_y - resolution.y0.to_u64()
+        let u = step * block.x0.to_u64() + odd_x - resolution.x0.to_u64()
+        let base = v * stride + u
+        for i in 0..width { out[base + step * i] = values[j * width + i] }
+    }
+}
+
+/// Un bloque por decodificar: el hueco de su componente en el grupo y su índice.
+@derive(Copy) priv struct Job {
+    slot: u64
+    block: u64
+}
+
+/// La resolución `r` del componente `c`, con la anterior ya entrelazada.
+priv fn level(tile: Tile, params: TileParams, c: u64, r: u64, current: Values) -> Values {
+    let rect = tile.components[c].resolutions[r].rect
+    let next = zero_values(params.components[c].style.reversible, rect.area())
+    if r > 0 {
+        let low = tile.components[c].resolutions[r - 1].rect
+        if next.reversible && current.reversible {
+            interleave(mut next.ints.items.slice_mut(0, next.ints.len()), rect, current.ints, low)
+        } else if !next.reversible && !current.reversible {
+            interleave(mut next.floats.items.slice_mut(0, next.floats.len()), rect, current.floats, low)
+        }
+    }
+    next
+}
+
+/// Los bloques de la resolución `r` de `components` que caben en el trabajo que queda.
+priv fn blocks(tile: Tile, reduce: u32, components: Vec<u64>, r: u64, mut work: u64) -> Vec<Job> {
+    let jobs: Vec<Job> = []
+    for slot in 0..components.len() {
+        let c = components[slot]
+        if r >= tile.components[c].resolutions.len() || r > kept(tile.components[c], reduce) { continue }
+        for g in 0..tile.components[c].resolutions[r].groups.len() {
+            let first = tile.components[c].resolutions[r].groups[g].first
+            let count = tile.components[c].resolutions[r].groups[g].count
+            for index in first..first + count {
+                let used = used_segments(tile.blocks[index])
+                let passes: u32 = 0
+                for s in 0..used { passes = passes.wrapping_add(tile.blocks[index].segments[s].passes) }
+                let cost = tile.blocks[index].rect.area() * std.num.min<u32>(passes, 200).to_u64()
+                if cost > 0 && cost <= work {
+                    work -= cost
+                    jobs.push(Job { slot, block: index })
+                }
+            }
+        }
+    }
+    jobs
+}
+
+/// Los coeficientes del bloque `index`, con los parámetros de su componente.
+priv fn block_values(size: Size, tile: Tile, params: TileParams, index: u64, zero: [u8]) -> Values {
+    let c = tile.blocks[index].component
+    coefficients(tile, params.components[c], index, size.components[c].depth, zero)
+}
+
+/// Coloca los coeficientes de un bloque en su componente.
+priv fn put(tile: Tile, components: Vec<u64>, r: u64, job: Job, values: Values, mut out: Vec<Values>) {
+    let index = job.block
+    let target = components[job.slot]
+    let rect = tile.components[target].resolutions[r].rect
+    let kind = tile.components[target].resolutions[r].bands[tile.blocks[index].band].kind
+    let slot = job.slot
+    let block = tile.blocks[index].rect
+    let at = tile.blocks[index].resolution
+    if out[slot].reversible && values.reversible {
+        place(mut out[slot].ints.items.slice_mut(0, out[slot].ints.len()), rect, kind, at, block, values.ints)
+    } else if !out[slot].reversible && !values.reversible {
+        place(mut out[slot].floats.items.slice_mut(0, out[slot].floats.len()), rect, kind, at, block, values.floats)
+    }
+}
+
+/// Decodifica y coloca los bloques `jobs` de la resolución `r`: en paralelo, de `BATCH` en `BATCH`. Con un solo hilo
+/// cada bloque se coloca antes de decodificar el siguiente.
+priv fn fill(pool: par.Pool, size: Size, tile: Tile, params: TileParams, components: Vec<u64>, r: u64, jobs: Vec<Job>, mut out: Vec<Values>, zero: [u8])
+    needs { std.tasks.Tasks } {
+    if pool.threads() <= 1 {
+        for j in 0..jobs.len() {
+            let values = block_values(size, tile, params, jobs[j].block, zero)
+            put(tile, components, r, jobs[j], values, mut out)
+        }
+        return
+    }
+    let done: u64 = 0
+    while done < jobs.len() {
+        let from = done
+        let count = std.num.min(BATCH, jobs.len() - from)
+        let decoded = par.map(pool, count) { j => block_values(size, tile, params, jobs[from + j].block, zero) }
+        for j in 0..count { put(tile, components, r, jobs[from + j], decoded[j], mut out) }
+        done += count
+    }
+}
+
+/// La ondícula inversa de la resolución `r` de un componente.
+priv fn wavelet(tile: Tile, c: u64, r: u64, mut values: Values) {
+    let rect = tile.components[c].resolutions[r].rect
+    let width = rect.width()
+    let height = rect.height()
+    let x0 = rect.x0.to_u64()
+    let y0 = rect.y0.to_u64()
+    if values.reversible {
+        inverse_int(mut values.ints.items.slice_mut(0, values.ints.len()), width, height, x0, y0)
+    } else {
+        inverse_float(mut values.floats.items.slice_mut(0, values.floats.len()), width, height, x0, y0)
+    }
+}
+
+/// Reconstruye `components` a la vez, nivel a nivel.
+priv fn synthesize(pool: par.Pool, size: Size, tile: Tile, params: TileParams, reduce: u32, components: Vec<u64>, mut work: u64, zero: [u8]) -> Vec<Reconstructed>
+    needs { std.tasks.Tasks } {
+    let keep: Vec<u64> = []
+    let current: Vec<Values> = []
+    let top: u64 = 0
+    for c in components {
+        let k = kept(tile.components[c], reduce)
+        keep.push(k)
+        current.push(zero_values(true, 0))
+        if k > top { top = k }
+    }
+    for r in 0..=top {
+        for slot in 0..components.len() {
+            if r <= keep[slot] {
+                let next = level(tile, params, components[slot], r, current[slot])
+                current[slot] = move next
+            }
+        }
+        let jobs = blocks(tile, reduce, components, r, mut work)
+        fill(pool, size, tile, params, components, r, jobs, mut current, zero)
+        if r == 0 { continue }
+        // Un tramo de componentes por hilo.
+        let count = components.len()
+        let each = par.parts(count, std.num.max(std.num.min(pool.threads(), count), 1))
+        par.rows(pool, mut current.items.slice_mut(0, count), std.num.max(each, 1)) { i, mut chunk =>
+            for k in 0..chunk.len() {
+                let slot = i * each + k
+                if r <= keep[slot] { wavelet(tile, components[slot], r, mut chunk[k]) }
+            }
+        }
+    }
+    let out: Vec<Reconstructed> = []
+    for slot in 0..components.len() {
+        let values = std.mem.replace(mut current[slot], zero_values(true, 0))
+        out.push(finish(tile, reduce, components[slot], keep[slot], move values))
+    }
+    out
+}
+
+priv fn finish(tile: Tile, reduce: u32, c: u64, keep: u64, move values: Values) -> Reconstructed {
+    let rect = tile.components[c].resolutions[keep].rect
+    let full = Reconstructed {
+        origin_x: rect.x0.to_u64(),
+        origin_y: rect.y0.to_u64(),
+        width: rect.width(),
+        height: rect.height(),
+        values,
+    }
+    // Una tesela con menos niveles que la reducción: se submuestrea.
+    let levels = tile.components[c].resolutions.len().to_u32() - 1
+    if reduce <= levels {
+        full
+    } else {
+        subsample(full, tile.components[c].rect, reduce, reduce - levels)
+    }
+}
+
+priv fn pick(x: u64, low: u32, origin: u64, len: u64, extra: u32) -> u64 {
+    let at = (low.to_u64() + x) << std.num.min<u32>(extra, 20).to_u64()
+    let from = if at > origin { at - origin } else { 0 }
+    std.num.min<u64>(from, if len > 0 { len - 1 } else { 0 })
+}
+
+priv fn subsample(full: Reconstructed, whole: Rect, reduce: u32, extra: u32) -> Reconstructed {
+    let rect = whole.reduced(reduce)
+    let width = rect.width()
+    let count = if full.width * full.height == 0 { 0 } else { rect.area() }
+    let ints: Vec<i32> = []
+    let floats: Vec<f32> = []
+    for i in 0..count {
+        let sx = pick(i % width, rect.x0, full.origin_x, full.width, extra)
+        let sy = pick(i / width, rect.y0, full.origin_y, full.height, extra)
+        if full.values.reversible {
+            ints.push(full.values.ints[sy * full.width + sx])
+        } else {
+            floats.push(full.values.floats[sy * full.width + sx])
+        }
+    }
+    Reconstructed {
+        origin_x: rect.x0.to_u64(),
+        origin_y: rect.y0.to_u64(),
+        width,
+        height: rect.height(),
+        values: Values { reversible: full.values.reversible, ints, floats },
+    }
+}
+
+/// Reconstruye la tesela y pega cada componente en su plano en cuanto está.
+fn decode_samples(pool: par.Pool, size: Size, tile: Tile, params: TileParams, reduce: u32, mut work: u64, mut planes: Vec<Plane>, zero: [u8])
+    needs { std.tasks.Tasks } {
+    let count = tile.components.len()
+    let total: u64 = 0
+    for c in 0..count { total += tile.components[c].rect.area() }
+    // Los grupos que se reconstruyen a la vez: `[from, to)`.
+    let from: u64 = 0
+    while from < count || (from == 0 && count == 0) {
+        let to = if total <= TOGETHER {
+            count
+        } else if from == 0 && params.coding.transform && count >= 3 {
+            3
+        } else {
+            from + 1
+        }
+        let group: Vec<u64> = []
+        for c in from..to { group.push(c) }
+        let parts = synthesize(pool, size, tile, params, reduce, group, mut work, zero)
+        if params.coding.transform && from == 0 { color_transform(mut parts) }
+        paste_group(mut planes, group, move parts)
+        if to == from { break }
+        from = to
+    }
+}
+
+/// Pega y suelta un grupo. Se queda con `parts`: un `let` de un bucle dura hasta que la vuelta siguiente lo pisa, y
+/// los coeficientes de un grupo seguirían vivos mientras se reconstruye el otro.
+priv fn paste_group(mut planes: Vec<Plane>, group: Vec<u64>, move parts: Vec<Reconstructed>) {
+    for i in 0..parts.len() { paste(mut planes[group[i]], parts[i]) }
+}
+
+/// RCT o ICT sobre los tres primeros componentes, si miden lo mismo (G.2, G.3).
+priv fn color_transform(mut parts: Vec<Reconstructed>) {
+    if parts.len() < 3 { return }
+    for i in 1..3 {
+        if parts[0].width != parts[i].width || parts[0].height != parts[i].height { return }
+    }
+    let reversible = parts[0].values.reversible
+    if parts[1].values.reversible != reversible || parts[2].values.reversible != reversible { return }
+    if reversible {
+        for i in 0..parts[0].values.ints.len() {
+            let y0 = parts[0].values.ints[i]
+            let y1 = parts[1].values.ints[i]
+            let y2 = parts[2].values.ints[i]
+            let g = y0.wrapping_sub(y2.wrapping_add(y1) >> 2)
+            parts[0].values.ints[i] = y2.wrapping_add(g)
+            parts[1].values.ints[i] = g
+            parts[2].values.ints[i] = y1.wrapping_add(g)
+        }
+    } else {
+        for i in 0..parts[0].values.floats.len() {
+            let y = parts[0].values.floats[i]
+            let cb = parts[1].values.floats[i]
+            let cr = parts[2].values.floats[i]
+            parts[0].values.floats[i] = y + 1.402 * cr
+            parts[1].values.floats[i] = y - 0.34413 * cb - 0.71414 * cr
+            parts[2].values.floats[i] = y + 1.772 * cb
+        }
+    }
+}

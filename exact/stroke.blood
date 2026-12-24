@@ -1,0 +1,967 @@
+/// Trazo analítico de un trazado, con extremos, uniones y guiones. Portado de `src/render/exact/geometry/stroke.rs`.
+///
+/// Hay dos formas de una misma forma de trazo: `StrokeShape`, con `Vec` propios, es la que se construye; `StrokeRef`
+/// son los mismos datos como trozos, es `Copy` y es la que responde. `shape.view()` presta una sin copiar nada y
+/// `shape.keep(a)` la deja en la arena para que la compartan varios hilos (lo que en Rust es un `Arc`).
+namespace exact
+
+/// Puntos de control de una unión o extremo cuadrangular; el máximo es 4.
+@derive(Copy) pub struct Poly { points: [geom.Point; 4], len: u64 }
+
+/// Primitiva convexa del trazo sólido. `Sector` es un disco cortado por dos semiplanos que pasan por el centro:
+/// `dot(p - center, normal) >= 0` para los dos normales.
+@derive(Copy) pub enum Primitive {
+    Poly(Poly)
+    Circle(geom.Point, f64)
+    Sector(geom.Point, f64, geom.Point, geom.Point)
+}
+
+fn Poly.new(points: [geom.Point]) -> Option<Poly> {
+    let len = points.len()
+    if len < 3 || len > 4 { return .None }
+    let origin = points[0]
+    let area: f64 = 0.0
+    for i in 0..len {
+        let a = points[i]
+        let b = points[if i + 1 == len { 0 } else { i + 1 }]
+        let ax = a.x - origin.x
+        let ay = a.y - origin.y
+        let bx = b.x - origin.x
+        let by = b.y - origin.y
+        area += ax * by - ay * bx
+    }
+    if area == 0.0 || !area.is_finite() { return .None }
+    let zero = geom.Point.new(0.0, 0.0)
+    let out = [zero, zero, zero, zero]
+    if area > 0.0 {
+        for i in 0..len { out[i] = points[i] }
+    } else {
+        for i in 0..len { out[i] = points[len - 1 - i] }
+    }
+    .Some(Poly { points: out, len })
+}
+
+fn push_poly(mut primitives: Vec<Primitive>, points: [geom.Point]) {
+    if Poly.new(points) is .Some(poly) { primitives.push(Primitive.Poly(poly)) }
+}
+
+fn Primitive.bbox(p: Primitive) -> geom.Rect {
+    match p {
+        .Poly(poly) => {
+            let min_x = std.f64.INFINITY
+            let min_y = std.f64.INFINITY
+            let max_x = -std.f64.INFINITY
+            let max_y = -std.f64.INFINITY
+            for i in 0..poly.len {
+                let q = poly.points[i]
+                min_x = geom.min(min_x, q.x)
+                min_y = geom.min(min_y, q.y)
+                max_x = geom.max(max_x, q.x)
+                max_y = geom.max(max_y, q.y)
+            }
+            geom.Rect.new(min_x, min_y, max_x, max_y)
+        }
+        .Circle(center, radius) => geom.Rect.new(center.x - radius, center.y - radius, center.x + radius, center.y + radius)
+        .Sector(center, radius, _, _) => geom.Rect.new(center.x - radius, center.y - radius, center.x + radius, center.y + radius)
+    }
+}
+
+/// Intervalo de `t` en el que la recta cae dentro de la primitiva.
+@inline
+fn Primitive.clip(p: Primitive, ox: f64, oy: f64, dx: f64, dy: f64, t_min: f64, t_max: f64) -> Option<(f64, f64)> {
+    match p {
+        .Poly(poly) => clip_polygon(poly, ox, oy, dx, dy, t_min, t_max)
+        .Circle(center, radius) => clip_disk(center, radius, ox, oy, dx, dy, t_min, t_max)
+        .Sector(center, radius, normal1, normal2) => clip_sector(center, radius, normal1, normal2, ox, oy, dx, dy, t_min, t_max)
+    }
+}
+
+priv fn clip_sector(
+    center: geom.Point, radius: f64, normal1: geom.Point, normal2: geom.Point, ox: f64, oy: f64, dx: f64, dy: f64,
+    t_min: f64, t_max: f64,
+) -> Option<(f64, f64)> {
+    if clip_disk(center, radius, ox, oy, dx, dy, t_min, t_max) is .Some((first, last)) {
+        let lo = first
+        let hi = last
+        for k in 0..2u64 {
+            let normal = if k == 0 { normal1 } else { normal2 }
+            let rel_x = ox - center.x
+            let rel_y = oy - center.y
+            let c0 = rel_x * normal.x + rel_y * normal.y
+            let c1 = dx * normal.x + dy * normal.y
+            if c1 > 0.0 {
+                lo = geom.max(lo, -c0 / c1)
+            } else if c1 < 0.0 {
+                hi = geom.min(hi, -c0 / c1)
+            } else if c0 < 0.0 {
+                return .None
+            }
+            if lo > hi { return .None }
+        }
+        .Some((lo, hi))
+    } else {
+        .None
+    }
+}
+
+priv fn clip_disk(center: geom.Point, radius: f64, ox: f64, oy: f64, dx: f64, dy: f64, t_min: f64, t_max: f64) -> Option<(f64, f64)> {
+    let mx = ox - center.x
+    let my = oy - center.y
+    let a = dx * dx + dy * dy
+    if a == 0.0 {
+        if mx * mx + my * my <= radius * radius { return .Some((t_min, t_max)) }
+        return .None
+    }
+    let b = 2.0 * (mx * dx + my * dy)
+    let c = mx * mx + my * my - radius * radius
+    let disc = b * b - 4.0 * a * c
+    if disc < 0.0 { return .None }
+    let sqrt = disc.sqrt()
+    let t1: f64 = 0.0
+    let t2: f64 = 0.0
+    if sqrt == 0.0 {
+        t1 = -b / (2.0 * a)
+        t2 = t1
+    } else {
+        let q = -0.5 * (b + if b >= 0.0 { sqrt } else { -sqrt })
+        let r1 = q / a
+        let r2 = c / q
+        if r1 <= r2 {
+            t1 = r1
+            t2 = r2
+        } else {
+            t1 = r2
+            t2 = r1
+        }
+    }
+    let lo = geom.max(t1, t_min)
+    let hi = geom.min(t2, t_max)
+    if lo <= hi { .Some((lo, hi)) } else { .None }
+}
+
+fn clip_polygon(poly: Poly, ox: f64, oy: f64, dx: f64, dy: f64, t_min: f64, t_max: f64) -> Option<(f64, f64)> {
+    let lo = t_min
+    let hi = t_max
+    let n = poly.len
+    for i in 0..n {
+        let p = poly.points[i]
+        let q = poly.points[if i + 1 == n { 0 } else { i + 1 }]
+        let ex = q.x - p.x
+        let ey = q.y - p.y
+        let c0 = ex * (oy - p.y) - ey * (ox - p.x)
+        let c1 = ex * dy - ey * dx
+        if c1 > 0.0 {
+            let t = -c0 / c1
+            if t > lo { lo = t }
+        } else if c1 < 0.0 {
+            let t = -c0 / c1
+            if t < hi { hi = t }
+        } else if c0 < 0.0 {
+            return .None
+        }
+        if lo > hi { return .None }
+    }
+    .Some((lo, hi))
+}
+
+@derive(Copy) pub struct RawPiece { a: geom.Point, b: geom.Point, dir: geom.Point, len: f64, same_curve_next: bool }
+
+/// Sus tramos son `pieces[first..end]` de `Subpaths`.
+@derive(Copy) pub struct RawSubpath { start: geom.Point, first: u64, end: u64, closed: bool, drawn: bool }
+
+/// Los subtrazados de un trazado, con los tramos de todos seguidos.
+pub struct Subpaths { list: Vec<RawSubpath>, pieces: Vec<RawPiece> }
+
+fn Subpaths.new() -> Subpaths { Subpaths { list: Vec.new(), pieces: Vec.new() } }
+
+fn raw_piece(a: geom.Point, b: geom.Point, same_curve_next: bool) -> RawPiece needs { libm.Libm } {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = libm.Libm.hypot(dx, dy)
+    RawPiece { a, b, dir: geom.Point.new(dx / len, dy / len), len, same_curve_next }
+}
+
+/// El subtrazado que se está construyendo.
+priv struct Active { open: bool, start: geom.Point, current: geom.Point, first: u64, drawn: bool }
+
+priv fn Active.begin(mut a: Active, start: geom.Point, first: u64) {
+    a.open = true
+    a.start = start
+    a.current = start
+    a.first = first
+    a.drawn = false
+}
+
+priv fn Active.finish(mut a: Active, mut out: Subpaths) {
+    if a.open {
+        a.open = false
+        out.list.push(RawSubpath { start: a.start, first: a.first, end: out.pieces.len(), closed: false, drawn: a.drawn })
+    }
+}
+
+priv fn build_subpaths(segments: scene.Segments, tolerance: f64) -> Subpaths needs { libm.Libm } {
+    let out = Subpaths.new()
+    let zero = geom.Point.new(0.0, 0.0)
+    let active = Active { open: false, start: zero, current: zero, first: 0, drawn: false }
+    let has_pending = false
+    let pending = zero
+    let cubic_points: Vec<geom.Point> = Vec.new()
+    let it = segments
+    while it.next() is .Some(segment) {
+        match segment {
+            .Move(p) => {
+                active.finish(mut out)
+                has_pending = false
+                active.begin(p, out.pieces.len())
+            }
+            .Line(p) => {
+                if !active.open {
+                    let start = if has_pending { pending } else { p }
+                    has_pending = false
+                    active.begin(start, out.pieces.len())
+                }
+                active.drawn = true
+                if !same_point(p, active.current) {
+                    out.pieces.push(raw_piece(active.current, p, false))
+                    active.current = p
+                }
+            }
+            .Cubic(c1, c2, p) => {
+                if !active.open {
+                    let start = if has_pending { pending } else { p }
+                    has_pending = false
+                    active.begin(start, out.pieces.len())
+                }
+                active.drawn = true
+                cubic_points.truncate(0)
+                flatten_cubic_points(active.current, c1, c2, p, tolerance, mut cubic_points)
+                let first_piece = out.pieces.len()
+                for q in cubic_points {
+                    if !same_point(q, active.current) {
+                        out.pieces.push(raw_piece(active.current, q, true))
+                        active.current = q
+                    }
+                }
+                let count = out.pieces.len()
+                if count > first_piece {
+                    let last = out.pieces[count - 1]
+                    out.pieces[count - 1] = RawPiece { same_curve_next: false, ..last }
+                }
+            }
+            .Close => {
+                if active.open {
+                    active.open = false
+                    if !same_point(active.current, active.start) {
+                        out.pieces.push(raw_piece(active.current, active.start, false))
+                        active.current = active.start
+                    }
+                    // Cerrar sin tramos deja un subtrazado de un punto cerrado: ISO 32000, 8.5.3.2 lo pinta con extremo
+                    // redondo.
+                    out.list.push(RawSubpath { start: active.start, first: active.first, end: out.pieces.len(), closed: true, drawn: true })
+                    has_pending = true
+                    pending = active.start
+                }
+            }
+        }
+    }
+    active.finish(mut out)
+    out
+}
+
+priv fn add_segment_rect(mut primitives: Vec<Primitive>, a: geom.Point, b: geom.Point, dir: geom.Point, r: f64) {
+    let nx = -dir.y * r
+    let ny = dir.x * r
+    let p0 = geom.Point.new(a.x + nx, a.y + ny)
+    let p1 = geom.Point.new(b.x + nx, b.y + ny)
+    let p2 = geom.Point.new(b.x - nx, b.y - ny)
+    let p3 = geom.Point.new(a.x - nx, a.y - ny)
+    let pts = [p0, p1, p2, p3]
+    push_poly(mut primitives, pts[0..4])
+}
+
+fn add_cap(mut primitives: Vec<Primitive>, vertex: geom.Point, dir_out: geom.Point, r: f64, cap: scene.LineCap) {
+    match cap {
+        .Butt => {}
+        .Round => primitives.push(Primitive.Circle(vertex, r))
+        .Square => {
+            let nx = -dir_out.y * r
+            let ny = dir_out.x * r
+            let tip_x = vertex.x + dir_out.x * r
+            let tip_y = vertex.y + dir_out.y * r
+            let pts = [
+                geom.Point.new(vertex.x + nx, vertex.y + ny),
+                geom.Point.new(tip_x + nx, tip_y + ny),
+                geom.Point.new(tip_x - nx, tip_y - ny),
+                geom.Point.new(vertex.x - nx, vertex.y - ny),
+            ]
+            push_poly(mut primitives, pts[0..4])
+        }
+    }
+}
+
+fn zero_dot(point: geom.Point, r: f64, cap: scene.LineCap) -> Option<Primitive> {
+    match cap {
+        .Butt => .None
+        .Square => .None
+        .Round => .Some(Primitive.Circle(point, r))
+    }
+}
+
+fn add_join(
+    mut primitives: Vec<Primitive>, vertex: geom.Point, d1: geom.Point, d2: geom.Point, r: f64, join: scene.LineJoin,
+    miter_limit: f64,
+) {
+    let turn = cross(d1, d2)
+    let cos_turn = dot(d1, d2)
+    if turn == 0.0 {
+        if cos_turn > 0.0 { return }
+        // Giro de 180 grados: el redondo añade medio disco hacia el lado de `d1`; el bisel y el inglete no tienen zona
+        // exterior que rellenar.
+        if join == .Round { primitives.push(Primitive.Sector(vertex, r, d1, d1)) }
+        return
+    }
+    let n1 = geom.Point.new(-d1.y, d1.x)
+    let n2 = geom.Point.new(-d2.y, d2.x)
+    let side: f64 = if turn > 0.0 { -1.0 } else { 1.0 }
+    let outer1 = geom.Point.new(vertex.x + n1.x * r * side, vertex.y + n1.y * r * side)
+    let outer2 = geom.Point.new(vertex.x + n2.x * r * side, vertex.y + n2.y * r * side)
+    match join {
+        // Solo el sector exterior entre los dos bordes. El resto del disco ya lo cubren los rectángulos de los dos
+        // tramos cuando son largos, y no debe asomar por detrás de un extremo ni en un hueco de guion.
+        .Round => primitives.push(Primitive.Sector(vertex, r, d1, geom.Point.new(-d2.x, -d2.y)))
+        .Bevel => {
+            let pts = [vertex, outer1, outer2]
+            push_poly(mut primitives, pts[0..3])
+        }
+        .Miter => {
+            let cos_half = geom.max((1.0 + cos_turn) * 0.5, 0.0).sqrt()
+            let ratio = if cos_half > 0.0 { 1.0 / cos_half } else { std.f64.INFINITY }
+            let denom = 1.0 + cos_turn
+            let can_miter = cos_half > 0.0 && ratio <= miter_limit && denom > 0.0 && denom.is_finite()
+            if can_miter {
+                let sx = (outer1.x - vertex.x) + (outer2.x - vertex.x)
+                let sy = (outer1.y - vertex.y) + (outer2.y - vertex.y)
+                let tip = geom.Point.new(vertex.x + sx / denom, vertex.y + sy / denom)
+                if tip.x.is_finite() && tip.y.is_finite() {
+                    let pts = [vertex, outer1, tip, outer2]
+                    if Poly.new(pts[0..4]) is .Some(poly) {
+                        primitives.push(Primitive.Poly(poly))
+                        return
+                    }
+                }
+            }
+            let pts = [vertex, outer1, outer2]
+            push_poly(mut primitives, pts[0..3])
+        }
+    }
+}
+
+fn solid_primitives(subpaths: Subpaths, r: f64, cap: scene.LineCap, join: scene.LineJoin, miter_limit: f64) -> Vec<Primitive> {
+    let primitives: Vec<Primitive> = Vec.new()
+    let list = subpaths.list.view_of()
+    let all = subpaths.pieces.view_of()
+    for s in 0..list.len() {
+        let subpath = list[s]
+        if subpath.first == subpath.end {
+            if subpath.drawn {
+                if zero_dot(subpath.start, r, cap) is .Some(prim) { primitives.push(prim) }
+            }
+            continue
+        }
+        let pieces = all[subpath.first..subpath.end]
+        let count = pieces.len()
+        for i in 0..count {
+            let piece = pieces[i]
+            add_segment_rect(mut primitives, piece.a, piece.b, piece.dir, r)
+        }
+        for i in 1..count {
+            let prev = pieces[i - 1]
+            let cur = pieces[i]
+            let kind = if prev.same_curve_next { scene.LineJoin.Round } else { join }
+            add_join(mut primitives, cur.a, prev.dir, cur.dir, r, kind, miter_limit)
+        }
+        let first = pieces[0]
+        let last = pieces[count - 1]
+        if subpath.closed {
+            add_join(mut primitives, first.a, last.dir, first.dir, r, join, miter_limit)
+        } else {
+            add_cap(mut primitives, first.a, geom.Point.new(-first.dir.x, -first.dir.y), r, cap)
+            add_cap(mut primitives, last.b, last.dir, r, cap)
+        }
+    }
+    primitives
+}
+
+fn index_primitives(primitives: Vec<Primitive>) -> BoxIndex {
+    let boxes: Vec<geom.Rect> = Vec.with_capacity(primitives.len())
+    for i in 0..primitives.len() { boxes.push(primitives[i].bbox()) }
+    BoxIndex.new(boxes.view_of())
+}
+
+/// Rejilla de cajas de primitivas para consultar un punto sin recorrer el árbol.
+pub struct PointGrid {
+    x0: f64
+    x1: f64
+    y0: f64
+    y1: f64
+    inv_dx: f64
+    inv_dy: f64
+    nx: u64
+    ny: u64
+    boxes: Vec<geom.Rect>
+    occupied: Vec<u64>
+    offsets: Vec<u32>
+    entries: Vec<u32>
+}
+
+/// `PointGrid` como trozos.
+@derive(Copy) pub struct GridRef {
+    x0: f64
+    x1: f64
+    y0: f64
+    y1: f64
+    inv_dx: f64
+    inv_dy: f64
+    nx: u64
+    ny: u64
+    boxes: [geom.Rect]
+    occupied: [u64]
+    offsets: [u32]
+    entries: [u32]
+}
+
+priv fn PointGrid.none() -> PointGrid {
+    PointGrid {
+        x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0, inv_dx: 0.0, inv_dy: 0.0, nx: 0, ny: 0
+        boxes: Vec.new(), occupied: Vec.new(), offsets: Vec.new(), entries: Vec.new()
+    }
+}
+
+@inline
+priv fn PointGrid.view(g: PointGrid) -> GridRef {
+    GridRef {
+        x0: g.x0, x1: g.x1, y0: g.y0, y1: g.y1, inv_dx: g.inv_dx, inv_dy: g.inv_dy, nx: g.nx, ny: g.ny
+        boxes: g.boxes.view_of(), occupied: g.occupied.view_of(), offsets: g.offsets.view_of(), entries: g.entries.view_of()
+    }
+}
+
+priv fn cell_of(pos: f64, origin: f64, inv: f64, cells: u64) -> u64 {
+    if cells <= 1 { return 0 }
+    let scaled = ((pos - origin) * inv).floor()
+    if scaled <= 0.0 { 0 } else if scaled >= (cells - 1).to_f64() { cells - 1 } else { scaled.to_u64() }
+}
+
+/// `(valor.sqrt().round().clamp(1.0, 1024.0)) as usize`: un NaN pasa el `clamp` y da cero.
+priv fn grid_side(value: f64) -> u64 {
+    let s = value.sqrt().round()
+    let c = if s < 1.0 { 1.0 } else if s > 1024.0 { 1024.0 } else { s }
+    c.to_u64()
+}
+
+/// Celdas que toca una caja ensanchada en `pad`.
+@derive(Copy) priv struct Cells { ix0: u64, ix1: u64, iy0: u64, iy1: u64 }
+
+priv fn PointGrid.build(primitives: [Primitive]) -> Option<PointGrid> {
+    let count = primitives.len()
+    if count == 0 { return .None }
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = -std.f64.INFINITY
+    let y1 = -std.f64.INFINITY
+    let boxes: Vec<geom.Rect> = Vec.with_capacity(count)
+    for i in 0..count {
+        let rect = primitives[i].bbox()
+        x0 = geom.min(x0, rect.x0())
+        y0 = geom.min(y0, rect.y0())
+        x1 = geom.max(x1, rect.x1())
+        y1 = geom.max(y1, rect.y1())
+        boxes.push(rect)
+    }
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) { return .None }
+    let span = geom.max(geom.max(x1 - x0, y1 - y0), 1.0)
+    let pad = span * 1e-9
+    x0 -= pad
+    y0 -= pad
+    x1 += pad
+    y1 += pad
+    let width = x1 - x0
+    let height = y1 - y0
+    let wanted = count * 8
+    let target = (if wanted < 4096 { 4096 } else if wanted > 1048576 { 1048576 } else { wanted }).to_f64()
+    let nx = grid_side(target * width / height)
+    let ny = grid_side(target * height / width)
+    let inv_dx = nx.to_f64() / width
+    let inv_dy = ny.to_f64() / height
+    let total = nx * ny
+    let spans: Vec<Cells> = Vec.with_capacity(count)
+    for raw in 0..count {
+        let rect = boxes[raw]
+        let a = cell_of(rect.x0() - pad, x0, inv_dx, nx)
+        let b = cell_of(rect.x1() + pad, x0, inv_dx, nx)
+        let c = cell_of(rect.y0() - pad, y0, inv_dy, ny)
+        let d = cell_of(rect.y1() + pad, y0, inv_dy, ny)
+        spans.push(Cells { ix0: std.num.min(a, b), ix1: std.num.max(a, b), iy0: std.num.min(c, d), iy1: std.num.max(c, d) })
+    }
+    let counts: Vec<u32> = std.Vec.filled(total, 0u32)
+    for raw in 0..count {
+        let s = spans[raw]
+        for iy in s.iy0..s.iy1 + 1 {
+            let to = std.num.min(iy * nx + s.ix1 + 1, total)
+            for cell in iy * nx + s.ix0..to { counts[cell] = counts[cell].wrapping_add(1) }
+        }
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(total + 1)
+    let acc: u32 = 0
+    for cell in 0..total {
+        offsets.push(acc)
+        acc = acc.wrapping_add(counts[cell])
+    }
+    offsets.push(acc)
+    let cursor: Vec<u32> = Vec.with_capacity(total)
+    for cell in 0..total { cursor.push(offsets[cell]) }
+    let entries: Vec<u32> = std.Vec.filled(acc.to_u64(), 0u32)
+    for raw in 0..count {
+        let s = spans[raw]
+        for iy in s.iy0..s.iy1 + 1 {
+            let to = std.num.min(iy * nx + s.ix1 + 1, total)
+            for cell in iy * nx + s.ix0..to {
+                entries[cursor[cell].to_u64()] = raw.to_u32()
+                cursor[cell] = cursor[cell].wrapping_add(1)
+            }
+        }
+    }
+    let occupied: Vec<u64> = std.Vec.filled((total + 63) / 64, 0u64)
+    for cell in 0..total {
+        if offsets[cell + 1] > offsets[cell] { occupied[cell >> 6] |= 1u64 << (cell & 63) }
+    }
+    for i in 0..count {
+        let rect = boxes[i]
+        boxes[i] = geom.Rect.new(rect.x0() - pad, rect.y0() - pad, rect.x1() + pad, rect.y1() + pad)
+    }
+    .Some(PointGrid { x0, x1, y0, y1, inv_dx, inv_dy, nx, ny, boxes, occupied, offsets, entries })
+}
+
+@inline
+priv fn GridRef.contains_point(g: GridRef, px: f64, py: f64) -> bool { px >= g.x0 && px <= g.x1 && py >= g.y0 && py <= g.y1 }
+
+/// ¿Alguna primitiva de la celda cubre el punto?
+@inline
+priv fn GridRef.query_cell(g: GridRef, primitives: [Primitive], cell: u64, origin: geom.Point, dir: geom.Point, t: f64, px: f64, py: f64) -> bool {
+    if g.occupied[cell >> 6] & (1u64 << (cell & 63)) == 0 { return false }
+    let start = g.offsets[cell].to_u64()
+    let end = g.offsets[cell + 1].to_u64()
+    for k in start..end {
+        let raw = g.entries[k].to_u64()
+        let rect = g.boxes[raw]
+        if px < rect.x0() || px > rect.x1() || py < rect.y0() || py > rect.y1() { continue }
+        if primitives[raw].clip(origin.x, origin.y, dir.x, dir.y, t, t) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn GridRef.query_at(g: GridRef, primitives: [Primitive], origin: geom.Point, dir: geom.Point, t: f64, px: f64, py: f64) -> bool {
+    let ix = std.num.min(((px - g.x0) * g.inv_dx).to_u64(), g.nx.wrapping_sub(1))
+    let iy = std.num.min(((py - g.y0) * g.inv_dy).to_u64(), g.ny.wrapping_sub(1))
+    let cell = iy.wrapping_mul(g.nx).wrapping_add(ix)
+    g.query_cell(primitives, cell, origin, dir, t, px, py)
+}
+
+/// Trazo de un trazado, en el espacio del objeto (el grosor también está en ese espacio).
+pub struct StrokeShape {
+    priv dashed: bool
+    priv primitives: Vec<Primitive>
+    priv pattern: DashPattern
+    priv segments: Vec<DashSegment>
+    priv joins: Vec<ActivePrimitive>
+    priv dots: Vec<ActivePrimitive>
+    priv index: BoxIndex
+    priv half_width: f64
+    priv cap: scene.LineCap
+    priv has_grid: bool
+    priv grid: PointGrid
+}
+
+/// Una forma de trazo como trozos: la prestada por `StrokeShape.view` o la guardada en la arena.
+@derive(Copy) pub struct StrokeRef {
+    priv dashed: bool
+    priv primitives: [Primitive]
+    priv pattern: DashRef
+    priv segments: [DashSegment]
+    priv joins: [ActivePrimitive]
+    priv dots: [ActivePrimitive]
+    priv index: BoxView
+    priv half_width: f64
+    priv cap: scene.LineCap
+    priv has_grid: bool
+    priv grid: GridRef
+}
+
+/// La geometría de un trazo antes de tener rejilla: la sólida usa `primitives`; la de guiones, el resto.
+pub struct Geometry {
+    dashed: bool
+    primitives: Vec<Primitive>
+    pattern: DashPattern
+    segments: Vec<DashSegment>
+    joins: Vec<ActivePrimitive>
+    dots: Vec<ActivePrimitive>
+    index: BoxIndex
+}
+
+fn solid_geometry(move primitives: Vec<Primitive>) -> Geometry {
+    let index = index_primitives(primitives)
+    Geometry {
+        dashed: false, primitives, pattern: DashPattern.none(), segments: Vec.new(), joins: Vec.new(), dots: Vec.new(), index
+    }
+}
+
+/// Construye la forma del trazo.
+///
+/// Las cúbicas se aplanan en el espacio del trazado con el mismo límite de error que el relleno: `2e-6` veces la
+/// diagonal de la caja del trazado.
+pub fn StrokeShape.new(segments: scene.Segments, style: scene.StrokeStyle) -> Result<StrokeShape, error.Error> needs { libm.Libm } {
+    // El trazo necesita algo más de precisión que el relleno: la dirección de un tramo aplanado fija la orientación de
+    // extremos y uniones, y su error angular va como la raíz de la tolerancia, no como la tolerancia.
+    let tolerance = flatten_tolerance(path_bbox(segments)) * 0.04
+    StrokeShape.new_with_tolerance(segments, style, tolerance)
+}
+
+/// Como `new`, sin la rejilla de puntos: solo la leen `contains` y `bounds`, que el modo exacto no llama. Rust la
+/// construye igual, pero en un trazo enorme su lista de celdas pasa del 1 GiB que da un trozo de la arena.
+pub fn StrokeShape.new_for_cover(segments: scene.Segments, style: scene.StrokeStyle) -> Result<StrokeShape, error.Error> needs { libm.Libm } {
+    let tolerance = flatten_tolerance(path_bbox(segments)) * 0.04
+    if style.width == 0.0 { return .Err(error.Error.Unsupported("trazo de ancho cero")) }
+    build_shape(segments, style, tolerance, .None, MAX_CUT, false)
+}
+
+/// Construye la forma del trazo con una tolerancia de aplanado dada.
+pub fn StrokeShape.new_with_tolerance(segments: scene.Segments, style: scene.StrokeStyle, tolerance: f64) -> Result<StrokeShape, error.Error> needs { libm.Libm } {
+    if style.width == 0.0 { return .Err(error.Error.Unsupported("trazo de ancho cero")) }
+    build_shape(segments, style, tolerance, .None, MAX_CUT, true)
+}
+
+/// Trazo de ancho cero: un píxel de dispositivo en cualquier dirección (ISO 32000-1, 8.4.3.2). La forma queda en el
+/// espacio que resulta de aplicar `to_space` al del trazado, y allí mide un píxel; los guiones siguen medidos en el
+/// espacio del trazado. `to_space` es la parte lineal de la matriz del trazado al dispositivo. `max_cut` es el tope de
+/// guiones y puntos que se construyen.
+pub fn StrokeShape.new_hairline(segments: scene.Segments, style: scene.StrokeStyle, to_space: geom.Matrix, max_cut: u64) -> Result<StrokeShape, error.Error> needs { libm.Libm } {
+    if style.width != 0.0 { return .Err(error.Error.Invalid("new_hairline pide ancho cero")) }
+    let tolerance = flatten_tolerance(path_bbox(segments)) * 0.04
+    build_shape(segments, style, tolerance, .Some(to_space), max_cut, true)
+}
+
+priv fn build_shape(
+    segments: scene.Segments, style: scene.StrokeStyle, tolerance: f64, hairline: Option<geom.Matrix>, max_cut: u64,
+    with_grid: bool,
+) -> Result<StrokeShape, error.Error> needs { libm.Libm } {
+    try {
+        let pattern = build_pattern(style)?
+        let subpaths = build_subpaths(segments, tolerance)
+        let is_hairline = hairline is .Some(_)
+        let r: f64 = if is_hairline { 0.5 } else { style.width * 0.5 }
+        let space = hairline ?? geom.Matrix.identity()
+        let geometry = match move pattern {
+            .None => if is_hairline {
+                cut_solid(subpaths, r, style, space)
+            } else {
+                solid_geometry(move solid_primitives(subpaths, r, style.cap, style.join, style.miter_limit))
+            }
+            .Some(pattern) => if is_hairline || pattern.has_dots() {
+                cut_dashes(subpaths, pattern, r, style, space, max_cut)?
+            } else {
+                build_dashed(subpaths, r, style.cap, style.join, style.miter_limit, move pattern)
+            }
+        }
+        let Geometry { dashed, primitives, pattern: kept, segments: dash_segments, joins, dots, index } = move geometry
+        let has_grid = false
+        let grid = PointGrid.none()
+        if with_grid && !dashed {
+            if PointGrid.build(primitives.view_of()) is .Some(built) {
+                grid = built
+                has_grid = true
+            }
+        }
+        .Ok(StrokeShape {
+            dashed, primitives, pattern: kept, segments: dash_segments, joins, dots, index, half_width: r, cap: style.cap
+            has_grid, grid
+        })
+    } catch { e => .Err(e) }
+}
+
+/// La forma como trozos, prestada.
+@inline
+pub fn StrokeShape.view(s: StrokeShape) -> StrokeRef {
+    StrokeRef {
+        dashed: s.dashed, primitives: s.primitives.view_of(), pattern: s.pattern.view(), segments: s.segments.view_of()
+        joins: s.joins.view_of(), dots: s.dots.view_of(), index: s.index.view(), half_width: s.half_width, cap: s.cap
+        has_grid: s.has_grid, grid: s.grid.view()
+    }
+}
+
+/// Guarda la forma en la arena. Lo que sale es `Copy`, lo leen todos los hilos y vive lo que la arena.
+pub fn StrokeShape.keep(move s: StrokeShape, a: mem.Arena) -> StrokeRef from {} needs { mem.Mem } {
+    let StrokeShape { dashed, primitives, pattern, segments, joins, dots, index, half_width, cap, has_grid, grid } = move s
+    let DashPattern { period, offset, on, dots: _marks, starts, ends } = move pattern
+    let PointGrid { x0, x1, y0, y1, inv_dx, inv_dy, nx, ny, boxes, occupied, offsets, entries } = move grid
+    StrokeRef {
+        dashed, primitives: a.keep(move primitives)
+        pattern: DashRef { period, offset, on: a.keep(move on), starts: a.keep(move starts), ends: a.keep(move ends) }
+        segments: a.keep(move segments), joins: a.keep(move joins), dots: a.keep(move dots), index: index.keep(a)
+        half_width, cap, has_grid
+        grid: GridRef {
+            x0, x1, y0, y1, inv_dx, inv_dy, nx, ny, boxes: a.keep(move boxes), occupied: a.keep(move occupied)
+            offsets: a.keep(move offsets), entries: a.keep(move entries)
+        }
+    }
+}
+
+/// Primitivas que guarda la forma.
+pub fn StrokeRef.primitive_count(s: StrokeRef) -> u64 { if s.dashed { s.segments.len() } else { s.primitives.len() } }
+
+/// Caja que contiene todos los primitivos del trazo sólido.
+pub fn StrokeRef.bounds(s: StrokeRef) -> Option<geom.Rect> {
+    if s.dashed || !s.has_grid { return .None }
+    .Some(geom.Rect.new(s.grid.x0, s.grid.y0, s.grid.x1, s.grid.y1))
+}
+
+/// Escribe en `out` (vaciándolo antes) los tramos de índices de muestra que están dentro: ordenados, disjuntos y no
+/// vacíos.
+@inline
+pub fn StrokeRef.cover(s: StrokeRef, run: Run, mut scratch: Scratch, mut out: Vec<Span>) {
+    out.truncate(0)
+    if run.t.len() == 0 { return }
+    if s.dashed {
+        dashed_cover(s.pattern, s.segments, s.joins, s.dots, s.index, s.half_width, s.cap, run, mut scratch, mut out)
+    } else {
+        solid_cover(s.primitives, s.index, run, mut scratch.candidates, mut scratch.intervals, mut out)
+    }
+}
+
+/// Indica si la muestra única de `run` cae dentro del trazo.
+///
+/// Como en Rust, el trazo sólido sin rejilla (vacío o con caja no finita) no vacía `out` antes: lo que quede de la
+/// consulta anterior cuenta como cubierto. Es un defecto del original que se conserva para dar lo mismo.
+pub fn StrokeRef.point_covered(s: StrokeRef, run: Run, mut scratch: Scratch, mut out: Vec<Span>) -> bool {
+    if run.t.len() == 1 && !s.dashed {
+        let t = run.t[0]
+        if s.has_grid {
+            let px = run.origin.x + run.dir.x * t
+            let py = run.origin.y + run.dir.y * t
+            return s.grid.contains_point(px, py) && s.grid.query_at(s.primitives, run.origin, run.dir, t, px, py)
+        }
+        solid_cover(s.primitives, s.index, run, mut scratch.candidates, mut scratch.intervals, mut out)
+        return out.len() != 0
+    }
+    s.cover(run, mut scratch, mut out)
+    out.len() != 0
+}
+
+/// Como `point_covered` para un solo punto de cada carril activo de `mask`.
+pub fn StrokeRef.point_covered_many(
+    s: StrokeRef, points: [geom.Point], origins: [geom.Point], dir: geom.Point, xs: [f64], mask: [u64; 2],
+    mut scratch: Scratch, mut out: Vec<Span>,
+) -> [u64; 2] {
+    let result = [0u64, 0u64]
+    for word in 0..2u64 {
+        let m = mask[word]
+        while m != 0 {
+            let lane = word * 64 + m.trailing_zeros()
+            m &= m - 1
+            let origin = origins[lane]
+            let t = xs[lane]
+            let p = points[lane]
+            let hit = false
+            if !s.dashed && s.has_grid {
+                if s.grid.contains_point(p.x, p.y) { hit = s.grid.query_at(s.primitives, origin, dir, t, p.x, p.y) }
+            } else {
+                let local: [f64; 1] = [t]
+                hit = s.point_covered(Run { origin, dir, t: local[0..1] }, mut scratch, mut out)
+            }
+            if hit { result[lane >> 6] |= 1u64 << (lane & 63) }
+        }
+    }
+    result
+}
+
+/// Como `point_covered_many` para los primeros `points.len()` carriles contiguos.
+pub fn StrokeRef.point_covered_all(
+    s: StrokeRef, points: [geom.Point], origins: [geom.Point], dir: geom.Point, xs: [f64], mut scratch: Scratch,
+    mut out: Vec<Span>,
+) -> [u64; 2] {
+    let result = [0u64, 0u64]
+    let n = points.len()
+    if !s.dashed && s.has_grid {
+        let g = s.grid
+        let i: u64 = 0
+        while i < n {
+            let p0 = points[i]
+            let p1 = points[std.num.min(i + 1, n - 1)]
+            let cells = kernels.grid_cells2([(p0.x, p0.y), (p1.x, p1.y)], g.x0, g.x1, g.y0, g.y1, g.inv_dx, g.inv_dy, g.nx, g.ny, false)
+            let count: u64 = if i + 1 < n { 2 } else { 1 }
+            for k in 0..count {
+                let cell = cells[k]
+                if cell == std.u64.MAX { continue }
+                let lane = i + k
+                let p = points[lane]
+                if g.query_cell(s.primitives, cell, origins[lane], dir, xs[lane], p.x, p.y) {
+                    result[lane >> 6] |= 1u64 << (lane & 63)
+                }
+            }
+            i += 2
+        }
+        return result
+    }
+    for lane in 0..n {
+        let local: [f64; 1] = [xs[lane]]
+        if s.point_covered(Run { origin: origins[lane], dir, t: local[0..1] }, mut scratch, mut out) {
+            result[lane >> 6] |= 1u64 << (lane & 63)
+        }
+    }
+    result
+}
+
+/// Como `StrokeRef.primitive_count`.
+pub fn StrokeShape.primitive_count(s: StrokeShape) -> u64 { s.view().primitive_count() }
+
+/// Como `StrokeRef.bounds`.
+pub fn StrokeShape.bounds(s: StrokeShape) -> Option<geom.Rect> { s.view().bounds() }
+
+/// Como `StrokeRef.cover`.
+@inline
+pub fn StrokeShape.cover(s: StrokeShape, run: Run, mut scratch: Scratch, mut out: Vec<Span>) {
+    s.view().cover(run, mut scratch, mut out)
+}
+
+/// Como `StrokeRef.point_covered`.
+@inline
+pub fn StrokeShape.point_covered(s: StrokeShape, run: Run, mut scratch: Scratch, mut out: Vec<Span>) -> bool {
+    s.view().point_covered(run, mut scratch, mut out)
+}
+
+/// Como `StrokeRef.point_covered_many`.
+pub fn StrokeShape.point_covered_many(
+    s: StrokeShape, points: [geom.Point], origins: [geom.Point], dir: geom.Point, xs: [f64], mask: [u64; 2],
+    mut scratch: Scratch, mut out: Vec<Span>,
+) -> [u64; 2] {
+    s.view().point_covered_many(points, origins, dir, xs, mask, mut scratch, mut out)
+}
+
+/// Como `StrokeRef.point_covered_all`.
+pub fn StrokeShape.point_covered_all(
+    s: StrokeShape, points: [geom.Point], origins: [geom.Point], dir: geom.Point, xs: [f64], mut scratch: Scratch,
+    mut out: Vec<Span>,
+) -> [u64; 2] {
+    s.view().point_covered_all(points, origins, dir, xs, mut scratch, mut out)
+}
+
+/// La clave de `(a.0, a.1)` con `total_cmp`: los empates son bits iguales, así que cualquier ordenación da lo mismo.
+@inline
+priv fn interval_before(a: (f64, f64), b: (f64, f64)) -> bool {
+    let (a0, a1) = a
+    let (b0, b1) = b
+    let x = total_key(a0)
+    let y = total_key(b0)
+    x < y || (x == y && total_key(a1) < total_key(b1))
+}
+
+priv fn sort_intervals(mut v: [(f64, f64)]) {
+    let n = v.len()
+    if n > 20 {
+        // Cada clave se saca una vez por comparación.
+        std.slice.sort_unstable_by(mut v, { a, b =>
+            let (a0, a1) = a
+            let (b0, b1) = b
+            let x = total_key(a0)
+            let y = total_key(b0)
+            if x != y {
+                if x < y { std.Ordering.Less } else { std.Ordering.Greater }
+            } else {
+                let z = total_key(a1)
+                let w = total_key(b1)
+                if z < w { std.Ordering.Less } else if w < z { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        })
+        return
+    }
+    for i in 1..n {
+        let held = v[i]
+        let j = i
+        while j > 0 && interval_before(held, v[j - 1]) {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = held
+    }
+}
+
+/// `t.partition_point(|x| x < a)`.
+@inline
+fn count_less(t: [f64], a: f64) -> u64 {
+    let size = t.len()
+    if size == 0 { return 0 }
+    let base: u64 = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if t[mid] < a { base = mid }
+        size -= half
+    }
+    base + if t[base] < a { 1 } else { 0 }
+}
+
+priv fn solid_cover(
+    primitives: [Primitive], index: BoxView, run: Run, mut candidates: Vec<u32>, mut intervals: Vec<(f64, f64)>,
+    mut out: Vec<Span>,
+) {
+    let t = run.t
+    let n = t.len()
+    let t_first = t[0]
+    let t_last = t[n - 1]
+    let ox = run.origin.x
+    let oy = run.origin.y
+    let dx = run.dir.x
+    let dy = run.dir.y
+    intervals.truncate(0)
+    candidates.truncate(0)
+    index.query(run.origin, run.dir, t_first, t_last, mut candidates)
+    let found = candidates.len()
+    for k in 0..found {
+        if primitives[candidates[k].to_u64()].clip(ox, oy, dx, dy, t_first, t_last) is .Some(interval) {
+            intervals.push(interval)
+        }
+    }
+    let count = intervals.len()
+    let list = intervals.slice_mut(0, count)
+    sort_intervals(mut list)
+    let write: u64 = 0
+    for read in 0..count {
+        let (a, b) = list[read]
+        if write > 0 {
+            let (last_a, last_b) = list[write - 1]
+            if a <= last_b {
+                if b > last_b { list[write - 1] = (last_a, b) }
+                continue
+            }
+        }
+        list[write] = (a, b)
+        write += 1
+    }
+    for i in 0..write {
+        let (a, b) = list[i]
+        let start = count_less(t, a)
+        let end = first_greater(t, b)
+        if end > start { push_span(mut out, start, end) }
+    }
+}
+
+@inline
+fn push_span(mut out: Vec<Span>, start: u64, end: u64) {
+    let n = out.len()
+    if n > 0 {
+        let last = out[n - 1]
+        if last.end >= start {
+            if end > last.end { out[n - 1] = Span { start: last.start, end } }
+            return
+        }
+    }
+    out.push(Span { start, end })
+}

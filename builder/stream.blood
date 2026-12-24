@@ -1,0 +1,836 @@
+/// Contenido enorme en flujo (`raw_flate_contents` de `src/content/builder.rs` y `src/content/parallel/{stream,render}.rs`):
+/// se descomprime por trozos, se corta en bloques seguros y cada bloque se interpreta y se entrega en cuanto queda
+/// aceptado, sin guardar el flujo inflado ni, si no se pide, la escena.
+///
+/// Si algún bloque no se acepta a la primera, el llamador vuelve al camino general con el contenido completo: aquí no se
+/// rehace nada.
+///
+/// **Memoria.** Cada bloque se interpreta en una arena propia que se cierra con él (`Block.release`). Nada de lo que
+/// sigue vivo la señala: el estado que pasa al bloque siguiente solo lleva de ella los guiones, que se copian; las
+/// fuentes, los espacios de color y los `q` guardados de un bloque aceptado no los lee ningún otro, porque uno que use lo
+/// heredado sin que valga lo predicho, o que cierre un `q` ajeno, no se acepta.
+namespace builder
+
+/// Contenido comprimido a partir del que se puede ir en flujo.
+priv const STREAM_MIN_COMPRESSED: u64 = 8388608
+/// Tamaño de bloque del contenido ya inflado entero.
+priv const SLICE_BLOCK: u64 = 1048576
+/// Tope de contenido comprimido para inflarlo entero antes de empezar.
+priv const INFLATED_LIMIT: u64 = 16777216
+/// Tope duro de un bloque si no aparece un corte seguro.
+priv const MAX_BLOCK: u64 = 67108864
+/// Trozo de salida inflada que se pide cada vez al descompresor: pequeño, para que el resto que pasa al bloque
+/// siguiente tras un corte sea corto.
+const PIECE: u64 = 65536
+/// Tamaño del prefijo para predecir el estado inicial.
+priv const PREDICT_PREFIX: u64 = 65536
+/// Comprimido a partir del que un flujo se infla en paralelo, y los hilos que hacen falta: por debajo no compensa la CPU
+/// de la decodificación en dos pasadas.
+priv const PARALLEL_STREAM: u64 = 16777216
+priv const PARALLEL_THREADS: u64 = 4
+
+/// Los flujos en bruto si todo el contenido son FlateDecode sin predictor y suficientemente grandes para ir en flujo.
+pub fn raw_flate_contents(c: Context, page: pages.PageInfo) -> Option<[[u8]]> from {} needs { Io } {
+    if page.contents.len() == 0 || gstate.is_declared(c.d, c.a) { return .None }
+    try {
+        let raws: mem.List<[u8]> = mem.List.new()
+        let total: u64 = 0
+        for reference in page.contents {
+            let .Stream(found) = c.d.resolve(c.a, reference)? else { return .None }
+            let stream = found[0]
+            if stream.dict.get(b"DecodeParms") is .Some(parms) {
+                if !(c.d.deref(c.a, parms)? is .Null) { return .None }
+            }
+            let .Some(filter) = stream.dict.get(b"Filter") else { return .None }
+            let flate = match c.d.deref(c.a, filter)? {
+                .Name(name) => name == b"FlateDecode"
+                .Array(items) => items.len() == 1 && items[0] is .Name(_) && items[0].as_name() is .Some(n) && n == b"FlateDecode"
+                _ => false
+            }
+            if !flate { return .None }
+            let raw = c.d.raw_stream(c.a, stream)?
+            total += raw.len()
+            raws.push(c.a, raw)
+        }
+        if total < STREAM_MIN_COMPRESSED { return .None }
+        return .Some(raws.view(c.a))
+    } catch { _ => return .None }
+}
+
+/// El principio del contenido inflado, para predecir el estado inicial.
+priv fn decode_prefix(raws: [[u8]]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(PREDICT_PREFIX + 1024)
+    let buf: Vec<u8> = std.Vec.filled(PREDICT_PREFIX, 0u8)
+    try {
+        for raw in raws {
+            if out.len() >= PREDICT_PREFIX { break }
+            let decoder = flate.Decoder.new(raw)?
+            while out.len() < PREDICT_PREFIX {
+                let n = decoder.read(mut buf.slice_mut(0, PREDICT_PREFIX))?
+                if n == 0 { break }
+                let take = std.num.min(PREDICT_PREFIX - out.len(), n)
+                out.push_bytes(buf.view_of()[0..take])
+                if take < n { return .Some(out) }
+            }
+        }
+    } catch { _ => return .None }
+    .Some(out)
+}
+
+@inline
+priv fn clip_delimiter(b: u8) -> bool { b == 32 || b == 9 || b == 13 || b == 10 || b == 12 || b == 0 || b == 93 || b == 41 || b == 62 }
+
+/// Comprueba rápido si el prefijo del contenido contiene un operador de recorte (`W` o `W*`) antes de arrancar.
+pub fn prefix_has_clip(raws: [[u8]]) -> bool {
+    let .Some(prefix) = decode_prefix(raws) else { return false }
+    let n = prefix.len()
+    if n < 3 { return false }
+    for i in 0..n - 2 {
+        if prefix[i + 1] == 87 && clip_delimiter(prefix[i]) && (clip_delimiter(prefix[i + 2]) || prefix[i + 2] == 42) { return true }
+    }
+    false
+}
+
+/// Corta en bloques seguros lo que se va inflando.
+struct Chunker {
+    target: u64
+    /// Si el corte sigue la sintaxis; si no, `find_likely_operator`.
+    checked: bool
+    current: Vec<u8>
+    cutter: Cutter
+    /// Los bloques cortados y sin tomar.
+    ready: std.VecDeque<Vec<u8>>
+    /// Búferes para reutilizar.
+    spare: Vec<Vec<u8>>
+}
+
+fn Chunker.new(target: u64, checked: bool) -> Chunker {
+    Chunker { target, checked, current: Vec.with_capacity(target + 2 * PIECE), cutter: Cutter.new(), ready: std.VecDeque.new(), spare: [] }
+}
+
+priv fn Chunker.find_cut(mut k: Chunker) -> CutAt {
+    if k.checked { return k.cutter.cut(k.current.view_of(), k.target) }
+    if find_likely_operator(k.current.view_of(), k.target) is .Some(cut) { .At(cut) } else { .More }
+}
+
+/// Añade inflado y corta un bloque si ya hay bastante; `false` si no aparece un corte seguro.
+fn Chunker.feed(mut k: Chunker, piece: [u8]) -> bool {
+    k.current.push_bytes(piece)
+    // Con bloques más pequeños que una pieza, salen varios por pieza.
+    while k.current.len() >= k.target {
+        match k.find_cut() {
+            .At(cut) => {
+                let next = k.spare.try_pop() ?? []
+                next.truncate(0)
+                next.reserve_u8(k.target + 2 * PIECE)
+                next.push_bytes(k.current.view_of()[cut..])
+                k.current.truncate(cut)
+                k.ready.push_back(std.mem.replace(mut k.current, move next))
+            }
+            .More => return k.current.len() < MAX_BLOCK
+            .Uncuttable => return false
+        }
+    }
+    true
+}
+
+/// Separa un flujo del siguiente como el lector general, para el que la frontera acaba cualquier pieza y cualquier
+/// comentario; `false` si quedaba una cadena abierta, que él rechaza.
+fn Chunker.end_stream(mut k: Chunker) -> bool {
+    if !k.cutter.closes(k.current.view_of()) { return false }
+    k.current.push(10u8)
+    true
+}
+
+fn Chunker.finish(mut k: Chunker) {
+    if k.current.len() == 0 { return }
+    let block = std.mem.replace(mut k.current, [])
+    // Un comentario que llega al final del contenido no es un mal corte.
+    block.push(10u8)
+    k.ready.push_back(move block)
+}
+
+/// Infla los flujos y los corta en bloques seguros. Si un flujo sale del archivo, se lee por ventanas con `read_at` en vez
+/// de por el mapeo, para que el contenido comprimido no quede en memoria residente.
+struct Producer {
+    /// El siguiente flujo por abrir.
+    next: u64
+    /// Descompresor del flujo en curso: uno de los dos, o ninguno entre flujos.
+    plain: Vec<flate.Decoder>
+    window: Vec<flate.WindowDecoder>
+    /// Dónde empieza en el archivo el flujo leído por ventanas.
+    offset: u64
+    buf: Vec<u8>
+    chunker: Chunker
+    /// El contenido ya inflado, si es pequeño (ninguno o uno), y lo que se ha cortado de él.
+    whole: Vec<Vec<u8>>
+    pos: u64
+    finished: bool
+}
+
+fn Producer.new(target: u64, checked: bool, move whole: Vec<Vec<u8>>) -> Producer {
+    Producer { next: 0, plain: [], window: [], offset: 0, buf: std.Vec.filled(PIECE, 0u8), chunker: Chunker.new(target, checked), whole: move whole, pos: 0, finished: false }
+}
+
+fn Producer.reading(p: Producer) -> bool { p.plain.len() + p.window.len() != 0 }
+
+/// Pasa al flujo siguiente. `false` si el anterior dejó algo abierto.
+fn Producer.advance(mut p: Producer) -> bool {
+    p.next += 1
+    p.next == 1 || p.chunker.end_stream()
+}
+
+/// Abre un flujo.
+priv fn Producer.open(mut p: Producer, c: Context, raw: [u8]) -> bool needs { Io } {
+    try {
+        let src = c.d.source()
+        if src.offset_of(raw) is .Some(offset) {
+            p.offset = offset
+            let decoder = flate.WindowDecoder.new(raw.len(), { at, mut out => try src.read_at(offset + at, mut out) })?
+            p.window = [move decoder]
+        } else {
+            let decoder = flate.Decoder.new(raw)?
+            p.plain = [move decoder]
+        }
+    } catch { _ => return false }
+    true
+}
+
+/// El trozo siguiente del flujo en curso, en `buf`. Los campos sueltos: pasar `p` entero junto a un préstamo suyo no
+/// compila.
+priv fn read_piece(mut plain: Vec<flate.Decoder>, mut window: Vec<flate.WindowDecoder>, src: source.Source, offset: u64, mut buf: Vec<u8>) -> u64
+    needs { Io } fails { error.Error }
+{
+    if window.len() != 0 {
+        return window[0].read(mut buf.slice_mut(0, PIECE), { at, mut out => try src.read_at(offset + at, mut out) })?
+    }
+    plain[0].read(mut buf.slice_mut(0, PIECE))?
+}
+
+priv fn feed_from(mut k: Chunker, buf: Vec<u8>, n: u64) -> bool { k.feed(buf.view_of()[0..n]) }
+
+/// Un paso más: abre un flujo, infla un trozo o acaba. `false` si algo falla. Lo cortado queda en `chunker.ready`.
+fn Producer.step(mut p: Producer, c: Context, raws: [[u8]]) -> bool needs { Io } {
+    if p.whole.len() != 0 { return p.slice() }
+    if !p.reading() {
+        if p.next == raws.len() {
+            p.chunker.finish()
+            p.finished = true
+            return true
+        }
+        let raw = raws[p.next]
+        return p.advance() && p.open(c, raw)
+    }
+    let n: u64 = 0
+    try {
+        n = read_piece(mut p.plain, mut p.window, c.d.source(), p.offset, mut p.buf)?
+    } catch { _ => return false }
+    if n == 0 {
+        p.plain.truncate(0)
+        p.window.truncate(0)
+        return true
+    }
+    feed_from(mut p.chunker, p.buf, n)
+}
+
+/// El bloque siguiente de un contenido ya inflado, de unos `SLICE_BLOCK` bytes, o de lo que midan los bloques si las pruebas los bajan de `STREAM_LIMITS`.
+priv fn Producer.slice(mut p: Producer) -> bool {
+    let len = p.whole[0].len()
+    let left = len - p.pos
+    let cut = left
+    let size = if p.chunker.target < STREAM_LIMITS.target_block { p.chunker.target } else { SLICE_BLOCK }
+    if left > size {
+        match p.chunker.cutter.cut(p.whole[0].view_of()[p.pos..], size) {
+            .At(at) => { cut = at }
+            // Sin operador seguro hasta el final: el resto va en un bloque, con el mismo tope que al inflar.
+            .More => if left >= MAX_BLOCK { return false }
+            .Uncuttable => return false
+        }
+    }
+    if cut != 0 { p.chunker.ready.push_back(p.whole[0].view_of()[p.pos..p.pos + cut].to_vec()) }
+    p.pos += cut
+    p.finished = p.pos == len
+    true
+}
+
+/// Infla los flujos de un contenido pequeño; ninguno si no toca o si algún flujo no se deja inflar.
+priv fn inflate_raws(c: Context, raws: [[u8]]) -> Vec<Vec<u8>> needs { Io } {
+    let total: u64 = 0
+    for raw in raws { total += raw.len() }
+    if total > INFLATED_LIMIT { return [] }
+    let data: Vec<u8> = []
+    for i in 0..raws.len() {
+        // Como `Chunker.end_stream`.
+        if i > 0 {
+            if !Cutter.new().closes(data.view_of()) { return [] }
+            data.push(10u8)
+        }
+        try {
+            let part = c.d.flate().inflate(raws[i], .Some(raws[i].len() * 4))?
+            data.push_bytes(part.view_of())
+        } catch { _ => return [] }
+    }
+    [move data]
+}
+
+/// Escenas vacías reutilizables entre bloques, con la memoria de las tablas grandes. Las comparten los intérpretes, que
+/// las toman, y quien acaba con un bloque, que las devuelve. Vive más que la lectura.
+pub linear struct ScenePool { priv cells: Vec<std.sync.Mutex<Vec<Tables>>>, priv peak: Vec<std.sync.Atomic<u64>> }
+
+/// Las que guarda el depósito.
+priv const POOLED_SCENES: u64 = 4
+
+pub fn ScenePool.new() -> ScenePool {
+    let none: Vec<Tables> = []
+    let cells: Vec<std.sync.Mutex<Vec<Tables>>> = Vec.new_linear()
+    cells.push_linear(std.sync.Mutex.new(move none))
+    ScenePool { cells, peak: std.Vec.zeroed_atomic_u64(1) }
+}
+
+/// Suelta las guardadas y dice cuántas llegó a haber.
+pub fn ScenePool.close(move p: ScenePool) -> u64 {
+    let ScenePool { cells, peak } = move p
+    for m in move cells { let _ = std.sync.Mutex.into_inner(move m) }
+    let most = peak.view_of()
+    most[0].load(.Relaxed)
+}
+
+/// El depósito como lo ven los hilos.
+@derive(Copy) pub struct Recycler { priv cell: [std.sync.Mutex<Vec<Tables>>], priv peak: [std.sync.Atomic<u64>] }
+
+pub fn ScenePool.recycler(p: ScenePool) -> Recycler from { p } { Recycler { cell: p.cells.view_of(), peak: p.peak.view_of() } }
+
+/// El mismo depósito para guardarlo donde lo vean otros hilos: quien llama responde de que dure.
+pub fn Recycler.kept_in(r: Recycler, a: mem.Arena) -> Recycler from {} needs { mem.Mem } { Recycler { cell: lasting(a, r.cell), peak: lasting(a, r.peak) } }
+
+priv fn Recycler.take(r: Recycler) -> Tables {
+    let slot: Vec<Tables> = []
+    r.cell[0].with { mut v => if v.try_pop() is .Some(t) { slot.push(t) } }
+    slot.try_pop() ?? Tables.new()
+}
+
+/// Vacía las tablas y las guarda. Las que crecieron demasiado sueltan su memoria.
+priv fn Recycler.give(r: Recycler, move used: Tables) {
+    let t = move used
+    t.empty()
+    let slot: Vec<Tables> = [move t]
+    let held = r.cell[0].with { mut v => keep_scene(mut v, mut slot) }
+    // Solo lo miran las pruebas: que dos hilos se crucen aquí da igual.
+    if held > r.peak[0].load(.Relaxed) { r.peak[0].store(held, .Relaxed) }
+}
+priv fn keep_scene(mut v: Vec<Tables>, mut slot: Vec<Tables>) -> u64 {
+    if v.len() < POOLED_SCENES { if slot.try_pop() is .Some(t) { v.push(move t) } }
+    v.len()
+}
+
+priv fn Tables.empty(mut t: Tables) {
+    t.root = scene.NodeId.of(0)
+    t.nodes = [scene.NodeBuf.new()]
+    t.paths.verbs.truncate(0)
+    t.paths.points.truncate(0)
+    t.paths.spans.truncate(0)
+    // Las listas son de la arena del bloque, que se cierra.
+    t.states = mem.List.new()
+    t.shadings = mem.List.new()
+    t.images = mem.List.new()
+    t.strokes = mem.List.new()
+    t.clips.truncate(0)
+    t.matrices.truncate(0)
+    t.matrices.push(geom.Matrix.identity())
+    t.paints.truncate(0)
+    t.tilings.truncate(0)
+    t.runs.truncate(0)
+    t.glyphs.truncate(0)
+    t.alpha_is_shape = false
+    t.lost_text = scene.LostText.new()
+    t.skipped = 0
+    if t.paths.verbs.cap() > 1048576 || t.paths.points.cap() > 65536 { t.paths = scene.PathStoreBuf.new() }
+    if t.glyphs.cap() > 1048576 { t.glyphs = [] }
+    if t.runs.cap() > 65536 { t.runs = [] }
+}
+
+/// Un bloque aceptado, con lo heredado ya puesto, y todo lo suyo. Quien lo tiene lo mira con `view` o `scene` y lo acaba
+/// con `release`.
+pub struct Block {
+    priv spec: SpecChunk
+    priv arena: mem.Arena
+    /// Recortes y trazados de la página antes del bloque.
+    priv clip_base: u64
+    priv path_base: u64
+    /// El primer trazado, entero, si seguía uno abierto antes: ninguno o uno.
+    priv joined: Vec<scene.PathBuilder>
+}
+
+/// La arena del bloque: lo que se guarde en ella dura hasta `release`.
+pub fn Block.arena(k: Block) -> mem.Arena { k.arena }
+
+/// Suelta el bloque. Lo que dieron `view` y `scene` deja de valer.
+pub fn Block.release(move k: Block, scenes: Recycler) needs { mem.Mem } {
+    let Block { spec, arena, .. } = move k
+    let SpecChunk { scene: made, .. } = move spec
+    scenes.give(move made)
+    arena.close()
+}
+
+/// Lo que se ve de un bloque aceptado. Los trazados, las matrices, los estados y las pinturas son suyos (las operaciones
+/// los nombran desde cero); los recortes, sus padres y sus trazados ya llevan los números de la página.
+@derive(Copy) pub struct Accepted {
+    /// Un solo nodo sin caja ni grupo, y sin imágenes, sombreados, textos, mosaicos ni trazos.
+    pub plain: bool
+    pub ops: [scene.Op]
+    pub clips: [scene.Clip]
+    pub states: [scene.State]
+    pub paints: [scene.Paint]
+    pub matrices: [geom.Matrix]
+    pub paths: scene.PathStore
+    /// El primer trazado del bloque, entero, si seguía uno abierto antes: su número y sus verbos y puntos.
+    pub joined: Option<scene.PathId>
+    pub joined_path: scene.PathRef
+    /// Recortes y trazados de la página antes del bloque.
+    pub clip_base: u64
+    pub path_base: u64
+}
+
+pub fn Block.view(k: Block) -> Accepted from { k } needs { mem.Mem } {
+    let plain = k.spec.scene.nodes.len() == 1 && k.spec.scene.nodes[0].bbox is .None && k.spec.scene.nodes[0].group is .None
+        && k.spec.scene.images.len() == 0 && k.spec.scene.shadings.len() == 0 && k.spec.scene.runs.len() == 0 && k.spec.scene.tilings.len() == 0
+        && k.spec.scene.strokes.len() == 0
+    let whole = k.joined.len() != 0
+    Accepted {
+        plain, ops: k.spec.ops.view_of(), clips: k.spec.scene.clips.view_of(), states: k.spec.scene.states.view(k.arena), paints: k.spec.scene.paints.view_of()
+        matrices: k.spec.scene.matrices.view_of()
+        paths: scene.PathStore { verbs: k.spec.scene.paths.verbs.view_of(), points: k.spec.scene.paths.points.view_of(), spans: k.spec.scene.paths.spans.view_of() }
+        joined: if whole { k.spec.spec.first_path } else { .None }
+        joined_path: if whole { k.joined[0].path_ref() } else { scene.PathRef { verbs: k.spec.scene.paths.verbs.view_of()[0..0], points: k.spec.scene.paths.points.view_of()[0..0] } }
+        clip_base: k.clip_base, path_base: k.path_base
+    }
+}
+
+/// Lo que un bloque deja en `Block.shared`: su escena y sus operaciones, legibles desde cualquier hilo hasta `release`.
+@derive(Copy) pub struct Shared { pub scene: scene.Scene, pub ops: [scene.Op], pub joined: Option<scene.PathId>, pub joined_path: scene.PathRef }
+
+/// El bloque como una escena, con las operaciones aparte. Vale hasta `release`, aunque el `Block` cambie de sitio: sus
+/// tablas no se mueven.
+pub fn Block.shared(k: Block) -> mem.Held<Shared> needs { mem.Mem } {
+    let a = k.arena
+    let seen = k.view()
+    let nodes: Vec<scene.Node> = Vec.with_capacity(k.spec.scene.nodes.len())
+    for i in 0..k.spec.scene.nodes.len() {
+        nodes.push(scene.Node { bbox: k.spec.scene.nodes[i].bbox, group: k.spec.scene.nodes[i].group, ops: k.spec.scene.nodes[i].ops.view_of() })
+    }
+    a.hold(a.one(Shared {
+        scene: scene.Scene {
+            root: k.spec.scene.root, nodes: a.keep(move nodes), paths: seen.paths, states: seen.states, clips: seen.clips
+            shadings: k.spec.scene.shadings.view(a), images: k.spec.scene.images.view(a), strokes: k.spec.scene.strokes.view(a)
+            matrices: seen.matrices, paints: seen.paints, tilings: k.spec.scene.tilings.view_of(), runs: k.spec.scene.runs.view_of()
+            glyphs: k.spec.scene.glyphs.view_of(), alpha_is_shape: k.spec.scene.alpha_is_shape, skipped: k.spec.scene.skipped, lost: a.keep(Vec.new())
+        }
+        ops: seen.ops, joined: seen.joined, joined_path: seen.joined_path
+    }))
+}
+
+/// Trazado abierto de la sesión justo después de aceptar un bloque. Quien dibuja puede quitar del principio subtrazados
+/// completos ya leídos, para no guardar entero un trazado enorme que cruza muchos bloques.
+pub struct OpenPath {
+    pub builder: scene.PathBuilder
+    /// Matriz con la que se construyó el trazado abierto.
+    pub ctm: geom.Matrix
+    pub open: bool
+    /// El trazado abierto antes del bloque acabó en él, pintado o descartado.
+    pub reset: bool
+}
+
+pub fn OpenPath.new() -> OpenPath { OpenPath { builder: scene.PathBuilder.new(), ctm: geom.Matrix.identity(), open: false, reset: false } }
+
+/// El hilo que las pruebas hacen acabar en un trap: el que infla al entregar un bloque, un intérprete, o uno de bandas.
+@derive(Copy, Eq) pub enum Fault { None, Producer, Interpreter, Bands }
+
+/// Retrasos y fallos para las pruebas; los retrasos, en microsegundos por bloque: del que infla y del intérprete de índice 1.
+@derive(Copy) pub struct Delays { pub producer: u64, pub interpreter: u64, pub fault: Fault }
+pub fn Delays.none() -> Delays { Delays { producer: 0, interpreter: 0, fault: .None } }
+
+@cold
+priv fn delay(us: u64) needs { par.Threads } { let _ = par.Threads.usleep(us.to_u32()) }
+
+/// Lo que comparten quien lee y sus hilos.
+@derive(Copy) priv struct StreamCtx {
+    c: Context
+    resources: syntax.Dict
+    raws: [[u8]]
+    target: u64
+    predicted: mem.Held<gstate.GraphicsState>
+    scenes: Recycler
+    /// La tubería y los resultados, cada uno en su hueco (ninguno si el bloque no se pudo interpretar), si hay hilos.
+    pipe: Pipe
+    out: [std.sync.Mutex<Vec<Block>>]
+    /// El contenido ya inflado, para el que produce: ninguno o uno.
+    preloaded: [std.sync.Mutex<Vec<Vec<u8>>>]
+    delays: Delays
+}
+
+/// Interpreta el bloque de `text`, que se queda para reutilizar, en una arena propia; en `out`, ninguno o uno.
+priv fn run_block(x: StreamCtx, text: [Vec<u8>], mut out: Vec<Block>) needs { Io } {
+    let arena = mem.Arena.open_shards(1)
+    let got = run_chunk_in(Context { a: arena, ..x.c }, x.resources, text, 0, text[0].len(), x.predicted, x.scenes.take())
+    if got.try_pop() is .Some(found) {
+        let spec = found
+        // Las letras ya son trazados o números de la incluida: nadie vuelve a mirar las fuentes del bloque.
+        spec.loader.get()[0].release()
+        out.push(Block { spec, arena, clip_base: 0, path_base: 0, joined: [] })
+        return
+    }
+    arena.close()
+}
+
+/// Trabaja un bloque de la tubería.
+priv fn work_block(x: StreamCtx, index: u64, mut text: Vec<Vec<u8>>) needs { Io } {
+    let out: Vec<Block> = []
+    run_block(x, text.view_of(), mut out)
+    x.pipe.recycle(mut text)
+    x.out[x.pipe.slot_of(index)].with { mut v => if out.try_pop() is .Some(one) { v.push(one) } }
+    x.pipe.put_result(index)
+}
+
+/// Entrega un bloque a la tubería. Con la cola llena, en vez de dormir hasta que haya sitio, el que produce interpreta él
+/// mismo un bloque; solo duerme si no hay ninguno que pueda tomar. `false` si la tubería se abortó.
+priv fn push_block(x: StreamCtx, mut slot: Vec<Vec<u8>>) -> bool needs { Io } {
+    if x.delays.producer != 0 { delay(x.delays.producer) }
+    assert x.delays.fault != .Producer
+    loop {
+        let taken: Vec<Vec<u8>> = []
+        match x.pipe.make_room(mut taken) {
+            .Room => { break }
+            .Stopped => return false
+            .Help(index) => work_block(x, index, mut taken)
+        }
+    }
+    x.pipe.push(mut slot)
+    !x.pipe.aborted()
+}
+
+/// Pasa a la tubería lo que haya cortado, y toma búferes para lo siguiente.
+priv fn drain_ready(x: StreamCtx, mut k: Chunker) -> bool needs { Io } {
+    loop {
+        let .Some(block) = k.ready.pop_front() else { return true }
+        let slot: Vec<Vec<u8>> = [move block]
+        if !push_block(x, mut slot) { return false }
+        if k.spare.len() == 0 { x.pipe.take_spare(mut k.spare) }
+    }
+    true
+}
+
+/// Un paso del lector en orden: 0 falla, 1 sigue, 2 se acabó el flujo. Sin copia intermedia: el lector presta sus trozos.
+priv fn ordered_step(mut r: inflate.OrderedReader, mut k: Chunker) -> u8 needs { Io } {
+    try {
+        let piece = r.next_slice(PIECE)?
+        if piece.len() == 0 { return 2 }
+        return if k.feed(piece) { 1 } else { 0 }
+    } catch { _ => return 0 }
+}
+
+/// Un flujo grande entero, inflado en paralelo.
+priv fn pump_ordered(x: StreamCtx, raw: [u8], mut k: Chunker) -> bool needs { Io } {
+    let r = x.c.d.flate().ordered(raw)
+    let step: u8 = 1
+    while step == 1 {
+        step = ordered_step(mut r, mut k)
+        if step != 0 && !drain_ready(x, mut k) { step = 0 }
+    }
+    r.close()
+    step == 2
+}
+
+/// Infla y corta todo el contenido; `false` si algo falla o la tubería se abortó.
+priv fn produce(x: StreamCtx) -> bool needs { Io } {
+    let whole: Vec<Vec<u8>> = []
+    x.preloaded[0].with { mut v => if v.try_pop() is .Some(data) { whole.push(data) } }
+    let p = Producer.new(x.target, true, move whole)
+    while !p.finished {
+        let next = p.next
+        let big = p.whole.len() == 0 && !p.reading() && next < x.raws.len() && x.raws[next].len() >= PARALLEL_STREAM && x.c.pool.threads() >= PARALLEL_THREADS
+        let ok = if big { p.advance() && pump_ordered(x, x.raws[next], mut p.chunker) } else { p.step(x.c, x.raws) }
+        if !ok || !drain_ready(x, mut p.chunker) { return false }
+    }
+    true
+}
+
+/// Hilo intérprete: toma bloques hasta que no quedan.
+priv fn interpret(x: StreamCtx, lag: u64) needs { Io } {
+    loop {
+        let taken: Vec<Vec<u8>> = []
+        let .Some(index) = x.pipe.pop_block(mut taken) else { return }
+        if lag != 0 { delay(lag) }
+        assert x.delays.fault != .Interpreter
+        work_block(x, index, mut taken)
+    }
+}
+
+/// Llama al cuerpo por su dirección: en una biblioteca, un trap lo hace volver con 0, y aquí se aborta la tubería para que
+/// las demás etapas acaben en vez de esperar un bloque que no llegará. Cuenta como un contenido que no se puede leer en
+/// flujo, a propósito: la página se rehace entera por el camino general, que si el fallo es del contenido lo repetirá en el
+/// hilo de quien llama. Abortar al esperar a los hilos dejaría colgados a los que dibujan.
+@c_fn("builder_stream_worker") pub fn stream_worker(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { par.Threads, par.Indirect, mem.Sys, Jobs } {
+        if par.Indirect.call(Jobs.stream_body().raw(), arg) == 0 {
+            par.Task.of(arg).context<mem.Held<StreamCtx>>().get()[0].pipe.fail()
+        }
+    } }
+    1
+}
+
+/// El hilo 0 infla, corta y avisa del final o del fallo; los demás interpretan.
+@c_fn("builder_stream_body") pub fn stream_body(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, Jobs } {
+            let t = par.Task.of(arg)
+            let shared = t.context<mem.Held<StreamCtx>>().get()[0]
+            let x = StreamCtx { c: Context { a: shared.c.a.on(t.worker), ..shared.c }, ..shared }
+            if t.index != 0 { interpret(x, if t.index == 1 { x.delays.interpreter } else { 0 }) }
+            else if produce(x) && !x.pipe.aborted() { x.pipe.finish() }
+            else { x.pipe.fail() }
+        }
+    }
+    1
+}
+
+/// Predice el estado inicial de los bloques con el prefijo del contenido; ninguno si no se deja inflar.
+priv fn predict_only(c: Context, page: pages.PageInfo, raws: [[u8]]) -> Option<mem.Held<gstate.GraphicsState>> needs { Io } {
+    let .Some(prefix) = decode_prefix(raws) else { return .None }
+    let total = prefix.len() + 1
+    let chunks: Vec<Vec<u8>> = [move prefix, [32u8]]
+    .Some(predict(c, page.resources, chunks.view_of(), total))
+}
+
+/// Cómo leer un contenido en flujo.
+@derive(Copy) pub struct StreamOptions {
+    /// Hilos que interpretan, además del que infla; 0: todo en el hilo que llama.
+    pub interpreters: u64
+    /// Inflar antes el contenido entero, si es pequeño. Sin ello se puede abandonar pronto una página que no encaja.
+    pub preload: bool
+    pub delays: Delays
+    /// Bytes de cada bloque; 0, los de siempre. Solo lo bajan las pruebas.
+    pub block: u64
+}
+
+/// Lectura de un contenido en flujo: un hilo infla, otros interpretan y quien llama toma con `next` los bloques ya
+/// aceptados, en orden. Con `interpreters: 0` va todo en este hilo; los bloques son los mismos, así que el resultado no
+/// depende de los hilos.
+///
+/// ```
+/// let r = builder.BlockReader.open(c, page, raws, scenes.recycler(), options)
+/// let open = builder.OpenPath.new()
+/// let going = true
+/// while going {
+///     let slot: Vec<builder.Block> = []
+///     going = r.next(mut slot, mut open)
+///     if slot.try_pop() is .Some(block) { ..; block.release(scenes.recycler()) }
+/// }
+/// let whole = r.close()        // `false`: no llegó al final, y lo leído no vale
+/// ```
+pub linear struct BlockReader {
+    priv b: Builder
+    priv s: Session
+    priv x: mem.Held<StreamCtx>
+    priv cell: Vec<std.sync.Mutex<Vec<PipeState>>>
+    priv out: Vec<std.sync.Mutex<Vec<Block>>>
+    priv preloaded: Vec<std.sync.Mutex<Vec<Vec<u8>>>>
+    priv abort: Vec<std.sync.Atomic<u64>>
+    priv running: Vec<par.Region<mem.Held<StreamCtx>>>
+    /// El que infla si no hay hilos: ninguno o uno.
+    priv producer: Vec<Producer>
+    /// El bloque siguiente.
+    priv expected: u64
+    /// Si acabó y si leyó todo.
+    priv over: bool
+    priv whole: bool
+}
+
+/// Abre la lectura. En la arena de `c` queda muy poco por bloque; conviene que sea de usar y tirar, y tiene que durar
+/// más que el lector. `scenes`, también.
+pub fn BlockReader.open(c: Context, page: pages.PageInfo, raws: [[u8]], scenes: Recycler, o: StreamOptions) -> BlockReader from {} needs { Io } {
+    let limits = if o.block == 0 { STREAM_LIMITS } else { PipeLimits { target_block: o.block, max_queue_bytes: 6 * o.block, ..STREAM_LIMITS } }
+    BlockReader.open_with(c, page, raws, scenes, o, limits)
+}
+
+/// Bits que se ven igual desde cualquier hilo: quien llama responde de que duren.
+priv fn lasting<T: ?Discard>(a: mem.Arena, xs: [T]) -> [T] from {} needs { mem.Mem } { a.hold(xs).get() }
+
+priv fn BlockReader.open_with(c: Context, page: pages.PageInfo, raws: [[u8]], scenes: Recycler, o: StreamOptions, limits: PipeLimits) -> BlockReader from {} needs { Io } {
+    let threaded = o.interpreters != 0
+    let cell: Vec<std.sync.Mutex<Vec<PipeState>>> = Vec.new_linear()
+    let states: Vec<PipeState> = [PipeState.new(limits)]
+    cell.push_linear(std.sync.Mutex.new(move states))
+    let out: Vec<std.sync.Mutex<Vec<Block>>> = Vec.new_linear()
+    for _ in 0..limits.max_ahead {
+        let none: Vec<Block> = []
+        out.push_linear(std.sync.Mutex.new(move none))
+    }
+    let guess = predict_only(c, page, raws)
+    let whole: Vec<Vec<u8>> = if o.preload && guess is .Some(_) { inflate_raws(c, raws) } else { [] }
+    let mine: Vec<Vec<u8>> = []
+    if !threaded { std.mem.swap(mut whole, mut mine) }
+    let preloaded: Vec<std.sync.Mutex<Vec<Vec<u8>>>> = Vec.new_linear()
+    preloaded.push_linear(std.sync.Mutex.new(move whole))
+    let abort = std.Vec.zeroed_atomic_u64(1)
+    let pool = c.pool
+    let pipe = Pipe { cell: lasting(c.a, cell.view_of()), abort: lasting(c.a, abort.view_of()), work: pool.signal(), space: pool.signal(), results: pool.signal(), limits }
+    let start = gstate.GraphicsState.new(c.a)
+    let x = c.a.hold(c.a.one(StreamCtx {
+        c, resources: page.resources, raws, target: limits.target_block, predicted: guess ?? boxed(c.a, start)
+        scenes: scenes.kept_in(c.a)
+        pipe, out: lasting(c.a, out.view_of()), preloaded: lasting(c.a, preloaded.view_of()), delays: o.delays
+    }))
+    let running: Vec<par.Region<mem.Held<StreamCtx>>> = Vec.new_linear()
+    let producer: Vec<Producer> = []
+    if guess is .Some(_) {
+        if threaded { running.push_linear(pool.start(o.interpreters + 1, .Run, Jobs.stream(), x)) }
+        else { producer = [Producer.new(limits.target_block, true, move mine)] }
+    }
+    BlockReader {
+        b: Builder.new(c), s: new_session(c), x, cell: move cell, out: move out, preloaded: move preloaded, abort: move abort, running: move running
+        producer: move producer, expected: 0, over: guess is .None, whole: false
+    }
+}
+
+priv fn new_session(c: Context) -> Session needs { mem.Mem } {
+    Session {
+        state: boxed(c.a, gstate.GraphicsState.new(c.a)), path: PathState.new(), bx_depth: 0, ops: [], pending: [], clips: 0, paths: 0
+        loaders: mem.List.new(), stats: ParallelStats.new(), fresh: true, streaming: true
+    }
+}
+
+/// Deja en `slot` el resultado siguiente: ninguno si el bloque no se pudo interpretar. `false` si no hay más.
+priv fn BlockReader.take_threaded(mut r: BlockReader, x: StreamCtx, mut slot: Vec<Block>) -> bool needs { Io } {
+    // El anterior ya está del todo consumido.
+    if r.expected != 0 { x.pipe.mark_consumed(r.expected) }
+    let got = x.pipe.take_next(r.expected)
+    if got != .Result {
+        r.whole = got == .Done
+        return false
+    }
+    x.out[x.pipe.slot_of(r.expected)].with { mut v => if v.try_pop() is .Some(one) { slot.push(one) } }
+    true
+}
+
+priv fn BlockReader.take_serial(mut r: BlockReader, x: StreamCtx, mut slot: Vec<Block>) -> bool needs { Io } {
+    while r.producer[0].chunker.ready.is_empty() {
+        if r.producer[0].finished {
+            r.whole = true
+            return false
+        }
+        if !r.producer[0].step(x.c, x.raws) { return false }
+    }
+    let .Some(block) = r.producer[0].chunker.ready.pop_front() else { return false }
+    let text: Vec<Vec<u8>> = [move block]
+    run_block(x, text.view_of(), mut slot)
+    if text.try_pop() is .Some(used) { r.producer[0].chunker.spare = [move used] }
+    true
+}
+
+/// Deja en `slot` el bloque siguiente, ya aceptado, y en `open` el trazado que queda abierto tras él. `false` si no hay
+/// más, porque se acabó el contenido o porque la lectura no puede seguir: lo dice `close`. `open` se pasa siempre el
+/// mismo, y lo que se le quite no vuelve.
+pub fn BlockReader.next(mut r: BlockReader, mut slot: Vec<Block>, mut open: OpenPath) -> bool needs { Io } {
+    if r.over { return false }
+    let x = r.x.get()[0]
+    if r.expected != 0 { r.s.path.builder = std.mem.replace(mut open.builder, scene.PathBuilder.new()) }
+    let more = if r.producer.len() == 0 { r.take_threaded(x, mut slot) } else { r.take_serial(x, mut slot) }
+    if !more || slot.len() == 0 || !accept_block(mut r.b, mut r.s, mut slot, x, mut open) {
+        r.over = true
+        return false
+    }
+    r.expected += 1
+    true
+}
+
+/// Acepta el bloque de `slot`; si no vale, lo suelta.
+priv fn accept_block(mut b: Builder, mut s: Session, mut slot: Vec<Block>, x: StreamCtx, mut open: OpenPath) -> bool needs { Io } {
+    slot[0].clip_base = s.clips
+    slot[0].path_base = s.paths
+    if !b.accept(mut s, mut slot[0].spec, x.predicted) {
+        if slot.try_pop() is .Some(bad) { bad.release(x.scenes) }
+        return false
+    }
+    let whole = std.mem.replace(mut slot[0].spec.joined, .None)
+    if move whole is .Some(path) { slot[0].joined.push(move path) }
+    open.builder = std.mem.replace(mut s.path.builder, scene.PathBuilder.new())
+    open.ctm = s.path.ctm.clone()
+    open.open = s.path.has_path
+    open.reset = slot[0].spec.spec.resets > 0
+    true
+}
+
+/// Para a los hilos, los espera y suelta lo que nadie tomó. `true` si se leyó y aceptó todo el contenido.
+pub fn BlockReader.close(move r: BlockReader) -> bool needs { Io } {
+    // Por su nombre: lo que cae en `..` se libera aquí mismo, y los hilos aún miran `abort`.
+    let BlockReader { b, x, cell, out, preloaded, abort, running, whole, .. } = move r
+    let shared = x.get()[0]
+    if !whole { shared.pipe.fail() }
+    for g in move running { g.join() }
+    shared.pipe.close()
+    for m in move out {
+        let left = std.sync.Mutex.into_inner(move m)
+        if left.try_pop() is .Some(one) { one.release(shared.scenes) }
+    }
+    for m in move cell { let _ = std.sync.Mutex.into_inner(move m) }
+    for m in move preloaded { let _ = std.sync.Mutex.into_inner(move m) }
+    let flag = abort.view_of()
+    let _ = flag[0].load(.Relaxed)
+    b.loader.get()[0].release()
+    whole
+}
+
+/// Une un bloque a las tablas de la página, que viven en `a`.
+priv fn merge_block(mut t: Tables, a: mem.Arena, mut k: Block, mut ops: Vec<scene.Op>) needs { mem.Mem } {
+    if k.joined.try_pop() is .Some(path) { k.spec.joined = .Some(path) }
+    let from = t.strokes.len()
+    t.append(a, mut k.spec, mut ops)
+    // Los guiones siguen en la arena del bloque.
+    for i in from..t.strokes.len() {
+        let style = t.strokes.get(i)
+        if style.dash.len() == 0 { continue }
+        style.dash = a.dup(style.dash)
+        t.strokes.set(i, style)
+    }
+}
+
+/// Construye en `b` la escena de un contenido Flate enorme sin guardarlo inflado (`build_scene_streaming`). `false`, con
+/// `b` como estaba, si conviene seguir por el camino general (un hilo, un error o un bloque que no se puede aceptar a la
+/// primera).
+fn Builder.build_streaming(mut b: Builder, page: pages.PageInfo, raws: [[u8]]) -> bool needs { Io } {
+    let c = context(b.held)
+    let threads = c.pool.threads()
+    if threads <= 1 { return false }
+    b.build_streaming_with(page, raws, StreamOptions { interpreters: std.num.min(threads, SCENE_LIMITS.max_ahead), preload: false, delays: Delays.none(), block: 0 }, SCENE_LIMITS)
+}
+
+/// `build_streaming` con los hilos y los tamaños dados. Las pruebas los bajan para que haya muchos bloques.
+fn Builder.build_streaming_with(mut b: Builder, page: pages.PageInfo, raws: [[u8]], options: StreamOptions, limits: PipeLimits) -> bool needs { Io } {
+    let c = context(b.held)
+    // Lo que solo hace falta mientras se lee.
+    let own = mem.Arena.open()
+    defer own.close()
+    let scenes = ScenePool.new()
+    let made = Tables.new()
+    let ops: Vec<scene.Op> = []
+    let r = BlockReader.open_with(Context { a: own, ..c }, page, raws, scenes.recycler(), options, limits)
+    let open = OpenPath.new()
+    let going = true
+    while going {
+        let slot: Vec<Block> = []
+        going = r.next(mut slot, mut open)
+        if slot.try_pop() is .Some(found) {
+            let block = found
+            merge_block(mut made, c.a, mut block, mut ops)
+            block.release(scenes.recycler())
+        }
+    }
+    let whole = r.close()
+    let peak = scenes.close()
+    assert peak <= POOLED_SCENES
+    if !whole { return false }
+    made.nodes[0].ops = ops
+    made.nodes[0].group = page.group
+    b.scene = made
+    true
+}

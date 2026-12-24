@@ -1,0 +1,725 @@
+/// La tabla de referencias cruzadas: tablas clásicas, flujos xref, `/Prev` y `/XRefStm`. Portada de `src/document.rs`.
+namespace document
+
+/// Mantiene viva la tabla densa solo si no supera este tamaño de entradas.
+const MAX_DENSE_XREF: u64 = 16000000
+/// Flujo xref comprimido a partir del cual se infla por trozos, directamente sobre la tabla: descomprimido entero son
+/// decenas de megas.
+const STREAMED_XREF_BYTES: u64 = 4194304
+/// Avance en la entrada comprimida entre dos sueltas de páginas.
+const XREF_RELEASE_BYTES: u64 = 2097152
+/// Tope de bytes inflados por delante al leer la xref en flujo.
+priv const XREF_AHEAD_BYTES: u64 = 12582912
+/// Entradas por trozo al leer una xref en flujo por trozos.
+const XREF_CHUNK: u64 = 65536
+
+const MAX_PACKED_OFFSET: u64 = 70368744177663
+const MAX_PACKED_INDEX: u64 = 1073741823
+
+/// Entrada de la tabla xref empaquetada en 8 bytes: un millón de páginas son cuatro millones de entradas.
+///
+/// Los dos bits bajos son la etiqueta: 0 ausente, 1 en uso, 2 comprimido, 3 libre. En uso siguen la generación
+/// (16 bits) y la posición (46); comprimido, el object stream (32) y el índice (30). Lo que no cabe se satura: una
+/// posición así cae fuera del archivo y un índice así, fuera del object stream.
+@derive(Copy, Eq) struct XrefEntry { bits: u64 }
+
+fn XrefEntry.absent() -> XrefEntry { XrefEntry { bits: 0 } }
+fn XrefEntry.free() -> XrefEntry { XrefEntry { bits: 3 } }
+
+fn XrefEntry.in_use(offset: u64, generation: u16) -> XrefEntry {
+    XrefEntry { bits: (std.num.min(offset, MAX_PACKED_OFFSET) << 18) | (generation.to_u64() << 2) | 1 }
+}
+
+fn XrefEntry.compressed(stream: u32, index: u32) -> XrefEntry {
+    let index = std.num.min(index.to_u64(), MAX_PACKED_INDEX)
+    XrefEntry { bits: (index << 34) | (stream.to_u64() << 2) | 2 }
+}
+
+@inline fn XrefEntry.tag(e: XrefEntry) -> u64 { e.bits & 3 }
+@inline fn XrefEntry.offset(e: XrefEntry) -> u64 { e.bits >> 18 }
+@inline fn XrefEntry.generation(e: XrefEntry) -> u16 { ((e.bits >> 2) & 0xFFFF).to_u16() }
+@inline fn XrefEntry.stream(e: XrefEntry) -> u32 { ((e.bits >> 2) & 0xFFFFFFFF).to_u32() }
+@inline fn XrefEntry.index(e: XrefEntry) -> u32 { (e.bits >> 34).to_u32() }
+
+const COMPACT_STREAM_BITS: u32 = 15
+const COMPACT_STREAM_LIMIT: u64 = 32768
+const COMPACT_INDEX_LIMIT: u64 = 32768
+const COMPACT_OFFSET_LIMIT: u64 = 1073741824
+const COMPACT_OVERFLOW_LIMIT: u64 = 1073741823
+const COMPACT_EMPTY_SLOT: u16 = 65535
+
+/// Tabla xref densa desde 0 empaquetada en 4 bytes por entrada.
+///
+/// Etiqueta en los dos bits bajos: 0 ausente, 1 en uso (generación 0 y desplazamiento < 1 GiB), 2 comprimido (índice
+/// de `streams` en 15 bits e índice en el object stream en 15 bits), 3 libre si el valor es 3 o índice en `overflow`
+/// (más 1) en otro caso.
+@derive(Copy) struct CompactXref { entries: [u32], streams: [u32], overflow: [XrefEntry] }
+
+fn CompactXref.get(c: CompactXref, num: u32) -> XrefEntry {
+    if num.to_u64() >= c.entries.len() { return XrefEntry.absent() }
+    let raw = c.entries[num.to_u64()]
+    let tag = raw & 3
+    if tag == 0 { return XrefEntry.absent() }
+    if tag == 1 { return XrefEntry.in_use((raw >> 2).to_u64(), 0) }
+    if tag == 2 {
+        let slot = ((raw >> 2) & 32767).to_u64()
+        let index = raw >> 17
+        return XrefEntry.compressed(c.streams[slot], index)
+    }
+    if raw == 3 { return XrefEntry.free() }
+    c.overflow[(raw >> 2).to_u64() - 1]
+}
+
+@derive(Copy) struct TableSlot { key: u32, slot: u16 }
+
+/// Constructor en flujo de `CompactXref` con tabla abierta pequeña para asignar ranuras a los object streams.
+struct CompactBuilder {
+    streams: Vec<u32>
+    table: Vec<TableSlot>
+    overflow: Vec<XrefEntry>
+    count: u64
+}
+
+fn CompactBuilder.new() -> CompactBuilder {
+    let table: Vec<TableSlot> = std.Vec.filled(4096, TableSlot { key: 0, slot: COMPACT_EMPTY_SLOT })
+    CompactBuilder { streams: Vec.new(), table, overflow: Vec.new(), count: 0 }
+}
+
+/// La ranura de `stream`, o `.None` si ya no caben más.
+fn CompactBuilder.stream_slot(mut b: CompactBuilder, stream: u32) -> Option<u16> {
+    let mask = b.table.len() - 1
+    let pos = stream.wrapping_mul(0x9E3779B1).to_u64() & mask
+    loop {
+        let entry = b.table[pos]
+        if entry.slot == COMPACT_EMPTY_SLOT { break }
+        if entry.key == stream { return .Some(entry.slot) }
+        pos = (pos + 1) & mask
+    }
+    if b.streams.len() >= COMPACT_STREAM_LIMIT { return .None }
+    let slot = b.streams.len().to_u16()
+    b.streams.push(stream)
+    b.table[pos] = TableSlot { key: stream, slot }
+    if b.streams.len() * 2 >= b.table.len() && b.table.len() < COMPACT_STREAM_LIMIT * 2 { b.grow_table() }
+    .Some(slot)
+}
+
+fn CompactBuilder.grow_table(mut b: CompactBuilder) {
+    let new_len = b.table.len() * 2
+    let mask = new_len - 1
+    let next: Vec<TableSlot> = std.Vec.filled(new_len, TableSlot { key: 0, slot: COMPACT_EMPTY_SLOT })
+    for i in 0..b.table.len() {
+        let entry = b.table[i]
+        if entry.slot == COMPACT_EMPTY_SLOT { continue }
+        let pos = entry.key.wrapping_mul(0x9E3779B1).to_u64() & mask
+        while next[pos].slot != COMPACT_EMPTY_SLOT { pos = (pos + 1) & mask }
+        next[pos] = entry
+    }
+    b.table = next
+}
+
+fn CompactBuilder.push_overflow(mut b: CompactBuilder, entry: XrefEntry) -> u32 fails { error.Error } {
+    if b.overflow.len() >= COMPACT_OVERFLOW_LIMIT { fail .Invalid("demasiadas entradas xref") }
+    b.overflow.push(entry)
+    (b.overflow.len().to_u32() << 2) | 3
+}
+
+/// Lee las entradas enteras de `bytes` sobre `out[from..]` y dice cuántas.
+fn CompactBuilder.parse_entries(mut b: CompactBuilder, bytes: [u8], widths: [u64; 3], mut out: [u32], from: u64) -> u64 fails { error.Error } {
+    let size = widths[0] + widths[1] + widths[2]
+    let n = std.num.min(bytes.len() / size, out.len() - from)
+    for i in 0..n {
+        let at = i * size
+        let ty = read_field(bytes, at, widths[0], 1)
+        let f2 = read_field(bytes, at + widths[0], widths[1], 0)
+        let f3 = read_field(bytes, at + widths[0] + widths[1], widths[2], 0)
+        let value: u32 = if ty == 0 {
+            b.count += 1
+            3
+        } else if ty == 1 {
+            if f3 > 65535 { fail .Invalid("generación xref fuera de rango") }
+            b.count += 1
+            if f3 == 0 && f2 < COMPACT_OFFSET_LIMIT {
+                (f2.to_u32() << 2) | 1
+            } else {
+                b.push_overflow(XrefEntry.in_use(f2, f3.to_u16()))?
+            }
+        } else if ty == 2 {
+            if f2 > 0xFFFFFFFF { fail .Invalid("object stream fuera de rango") }
+            if f3 > 0xFFFFFFFF { fail .Invalid("índice de object stream fuera de rango") }
+            let stream = f2.to_u32()
+            b.count += 1
+            let slot: Option<u16> = if f3 < COMPACT_INDEX_LIMIT { b.stream_slot(stream) } else { .None }
+            if slot is .Some(sid) {
+                (f3.to_u32() << 17) | (sid.to_u32() << 2) | 2
+            } else {
+                b.push_overflow(XrefEntry.compressed(stream, f3.to_u32()))?
+            }
+        } else {
+            0
+        }
+        out[from + i] = value
+    }
+    n
+}
+
+@inline
+fn read_field(bytes: [u8], at: u64, width: u64, default: u64) -> u64 {
+    if width == 0 { return default }
+    let value: u64 = 0
+    for b in bytes[at..at + width] { value = (value << 8) | b.to_u64() }
+    value
+}
+
+@derive(Copy) struct SparseEntry { num: u32, entry: XrefEntry }
+
+@derive(Copy) enum Storage {
+    Compact(CompactXref)
+    Dense([XrefEntry])
+    Sparse([SparseEntry])
+}
+
+/// Tabla xref compacta: densa por número de objeto o dispersa ordenada.
+@derive(Copy) struct XrefTable { storage: Storage, count: u64, max_num: u32 }
+
+fn XrefTable.get(t: XrefTable, num: u32) -> XrefEntry {
+    match t.storage {
+        .Compact(compact) => compact.get(num)
+        .Dense(entries) => if num.to_u64() < entries.len() { entries[num.to_u64()] } else { XrefEntry.absent() }
+        .Sparse(entries) => {
+            let low: u64 = 0
+            let high = entries.len()
+            while low < high {
+                let mid = low + (high - low) / 2
+                if entries[mid].num < num { low = mid + 1 } else { high = mid }
+            }
+            if low < entries.len() && entries[low].num == num { entries[low].entry } else { XrefEntry.absent() }
+        }
+    }
+}
+
+/// Números de object stream distintos citados por entradas comprimidas, de menor a mayor. Rust reparte la tabla densa
+/// entre hilos; la lista que sale es la misma.
+fn XrefTable.compressed_streams(t: XrefTable, pool: Option<par.Pool>) -> Vec<u32> needs { Io } {
+    let out: Vec<u32> = []
+    match t.storage {
+        .Compact(compact) => {
+            for s in compact.streams { out.push(s) }
+            for e in compact.overflow { if e.tag() == 2 { out.push(e.stream()) } }
+        }
+        .Dense(entries) => {
+            // Un mapa de bits para los que caben en la tabla; con millones de entradas ordenarlas todas costaría más, y la
+            // lectura se reparte entre hilos.
+            let max_num = t.max_num.to_u64()
+            let bits = std.Vec.zeroed_atomic_u64(max_num / 64 + 1)
+            let extra: Vec<std.sync.Mutex<Vec<u32>>> = Vec.new_linear()
+            extra.push_linear(std.sync.Mutex.new([]))
+            let job = StreamScan { entries, bits: bits.view_of(), extra: extra.view_of(), max_num }
+            let chunks = (entries.len() + XREF_CHUNK - 1) / XREF_CHUNK
+            let shared = pool is .Some(p) && p.threads() > 1 && chunks > 1
+            if shared {
+                if pool is .Some(p) { p.each(chunks, Heap.streams_job(), job) }
+            } else {
+                job.scan(0, entries.len())
+            }
+            for m in move extra { out = std.sync.Mutex.into_inner(move m) }
+            for w in 0..max_num / 64 + 1 {
+                let word = word_of(bits.view_of(), w)
+                if word == 0 { continue }
+                for bit in 0u64..64 { if word & (1u64 << bit) != 0 { out.push((w * 64 + bit).to_u32()) } }
+            }
+        }
+        .Sparse(entries) => for s in entries { if s.entry.tag() == 2 { out.push(s.entry.stream()) } }
+    }
+    sorted_unique(move out)
+}
+
+/// Los object streams que cita una tabla densa: `bits` para los que caben en ella y `extra` para los demás. Cada palabra
+/// se escribe solo la primera vez que aparece su flujo, así que los hilos casi no compiten.
+@derive(Copy) struct StreamScan { entries: [XrefEntry], bits: [std.sync.Atomic<u64>], extra: [std.sync.Mutex<Vec<u32>>], max_num: u64 }
+
+@c_fn("document_streams") pub fn streams_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let job = t.context<StreamScan>()
+        while t.next() is .Some(i) { job.scan(i * XREF_CHUNK, std.num.min<u64>((i + 1) * XREF_CHUNK, job.entries.len())) }
+    }
+    1
+}
+
+priv fn append(mut to: Vec<u32>, from: [u32]) { for x in from { to.push(x) } }
+
+priv fn word_of(bits: [std.sync.Atomic<u64>], i: u64) -> u64 { bits[i].load(.Relaxed) }
+
+priv fn StreamScan.scan(j: StreamScan, from: u64, to: u64) {
+    let beyond: Vec<u32> = []
+    let bits = j.bits
+    for e in j.entries[from..to] {
+        if e.tag() != 2 { continue }
+        let stream = e.stream().to_u64()
+        if stream > j.max_num { beyond.push(e.stream()); continue }
+        let bit = 1u64 << (stream % 64)
+        if bits[stream / 64].load(.Relaxed) & bit == 0 { let _ = bits[stream / 64].fetch_or(bit, .Relaxed) }
+    }
+    if beyond.len() != 0 { j.extra[0].with { mut v => append(mut v, beyond) } }
+}
+
+priv fn sorted_unique(move xs: Vec<u32>) -> Vec<u32> {
+    xs.sort_unstable()
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { if i == 0 || xs[i] != xs[i - 1] { out.push(xs[i]) } }
+    out
+}
+
+/// Tramo contiguo de entradas xref: `len` entradas desde `from` en `Gathered.entries`, para los números desde `first`.
+@derive(Copy) struct Run { first: u32, from: u64, len: u64 }
+
+/// Lo leído de todas las secciones: los tramos en el orden en que mandan (el primero visto gana).
+struct Gathered {
+    entries: Vec<XrefEntry>
+    runs: Vec<Run>
+    /// Secciones leídas.
+    sections: u64
+    /// La xref compacta de la última sección que la dio. Solo cuenta si es la única sección, como en Rust.
+    compact: Option<CompactOwned>
+}
+
+fn Gathered.new() -> Gathered { Gathered { entries: Vec.new(), runs: Vec.new(), sections: 0, compact: .None } }
+
+struct CompactOwned { entries: Vec<u32>, streams: Vec<u32>, overflow: Vec<XrefEntry>, count: u64 }
+
+/// Lo que queda de una sección fuera de `Gathered`.
+@derive(Copy) struct Section { trailer: syntax.Dict, prev: Option<u64>, xref_stm: Option<u64> }
+
+fn bad_syntax(offset: u64, what: str) -> error.Error { error.Error.Syntax { offset, what: what.clone() } }
+
+/// La última aparición de `startxref` en los últimos 65536 bytes, y el número que la sigue.
+fn find_startxref(data: [u8]) -> u64 fails { error.Error } {
+    let n = data.len()
+    let tail_start = n - std.num.min(n, 65536)
+    let needle = b"startxref"
+    let found: Option<u64> = .None
+    if n - tail_start >= needle.len() {
+        let at = n - needle.len() + 1
+        while at > tail_start {
+            at -= 1
+            if data[at] == 's' && data[at..at + needle.len()] == needle {
+                found = .Some(at)
+                break
+            }
+        }
+    }
+    let .Some(at) = found else { fail .Missing("startxref") }
+    let pos = at + needle.len()
+    while pos < n && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n' || data[pos] == 12 || data[pos] == 0) {
+        pos += 1
+    }
+    let digits_start = pos
+    let value: u64 = 0
+    while pos < n && data[pos] >= '0' && data[pos] <= '9' {
+        let digit = (data[pos] - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 { fail bad_syntax(pos, "offset de startxref fuera de rango") }
+        value = value * 10 + digit
+        pos += 1
+    }
+    if pos == digits_start { fail bad_syntax(pos, "falta el offset de startxref") }
+    value
+}
+
+priv fn parse_optional_offset(dict: syntax.Dict, key: [u8]) -> Option<u64> fails { error.Error } {
+    let .Some(value) = dict.get(key) else { return .None }
+    match value {
+        .Null => .None
+        .Int(n) if n >= 0 => .Some(n.to_u64())
+        _ => {
+            let shown = std.text.from_utf8_lossy(key)
+            fail .Invalid("/$shown no es un entero no negativo")
+        }
+    }
+}
+
+/// Lee la sección que empieza en `offset` y añade sus entradas a `found`.
+fn parse_section(a: mem.Arena, fl: inflate.Flate, src: source.Source, offset: u64, mut found: Gathered) -> Section from {} needs { Io } fails { error.Error } {
+    let data = src.bytes
+    if offset >= data.len() { fail bad_syntax(offset, "offset de xref fuera del archivo") }
+    let lex = syntax.Lexer.new(a, data, offset)
+    found.sections += 1
+    match lex.next()? {
+        .Keyword(word) => {
+            if word != b"xref" { fail bad_syntax(offset, "tabla xref no reconocida") }
+            parse_classic(mut lex, mut found)?
+        }
+        .Int(num) => parse_xref_stream(a, fl, src, mut lex, num, mut found)?
+        .Eof => fail bad_syntax(offset, "falta la tabla xref")
+        _ => fail bad_syntax(offset, "tabla xref no reconocida")
+    }
+}
+
+priv fn parse_classic(mut lex: syntax.Lexer, mut found: Gathered) -> Section from {} needs { Io } fails { error.Error } {
+    loop {
+        match lex.next()? {
+            .Keyword(word) => {
+                if word != b"trailer" { fail bad_syntax(lex.pos(), "subsección xref no válida") }
+                let obj = lex.parse_object()?
+                let .Dict(dict) = obj else { fail bad_syntax(lex.pos(), "trailer no es diccionario") }
+                let prev = parse_optional_offset(dict, b"Prev")?
+                let xref_stm = parse_optional_offset(dict, b"XRefStm")?
+                return Section { trailer: dict, prev, xref_stm }
+            }
+            .Int(start) => {
+                if start < 0 || start > 0xFFFFFFFF { fail bad_syntax(lex.pos(), "número de objeto xref no válido") }
+                let count: i64 = match lex.next()? {
+                    .Int(n) if n >= 0 => n
+                    _ => fail bad_syntax(lex.pos(), "cabecera de subsección xref no válida")
+                }
+                let from = found.entries.len()
+                let i: i64 = 0
+                while i < count {
+                    let offset: u64 = match lex.next()? {
+                        .Int(n) if n >= 0 => n.to_u64()
+                        _ => fail bad_syntax(lex.pos(), "offset xref no válido")
+                    }
+                    let generation: u16 = match lex.next()? {
+                        .Int(n) if n >= 0 && n <= 65535 => n.to_u16()
+                        _ => fail bad_syntax(lex.pos(), "generación xref no válida")
+                    }
+                    let flag: [u8] = match lex.next()? {
+                        .Keyword(word) => word
+                        _ => fail bad_syntax(lex.pos(), "entrada xref no válida")
+                    }
+                    if start.to_u64() + i.to_u64() > 0xFFFFFFFF { fail bad_syntax(lex.pos(), "número de objeto xref fuera de rango") }
+                    if flag == b"n" {
+                        found.entries.push(XrefEntry.in_use(offset, generation))
+                    } else if flag == b"f" {
+                        found.entries.push(XrefEntry.free())
+                    } else {
+                        fail bad_syntax(lex.pos(), "tipo de entrada xref no válido")
+                    }
+                    i += 1
+                }
+                let len = found.entries.len() - from
+                if len != 0 { found.runs.push(Run { first: start.to_u32(), from, len }) }
+            }
+            .Eof => fail bad_syntax(lex.pos(), "tabla xref incompleta")
+            _ => fail bad_syntax(lex.pos(), "subsección xref no válida")
+        }
+    }
+}
+
+fn stream_eol(data: [u8], pos: u64) -> u64 fails { error.Error } {
+    if pos < data.len() {
+        if data[pos] == '\r' {
+            return if pos + 1 < data.len() && data[pos + 1] == '\n' { pos + 2 } else { pos + 1 }
+        }
+        if data[pos] == '\n' { return pos + 1 }
+    }
+    fail bad_syntax(pos, "falta fin de línea tras stream")
+}
+
+fn validate_stream_tail(a: mem.Arena, data: [u8], end: u64) needs { mem.Mem } fails { error.Error } {
+    if end > data.len() { fail bad_syntax(end, "flujo fuera del archivo") }
+    let lex = syntax.Lexer.new(a, data, end)
+    let closes = match lex.next()? { .Keyword(word) => word == b"endstream", _ => false }
+    if !closes { fail bad_syntax(end, "falta endstream") }
+    let ends = match lex.next()? { .Keyword(word) => word == b"endobj", _ => false }
+    if !ends { fail bad_syntax(lex.pos(), "falta endobj") }
+}
+
+/// Las referencias no se admiten en el diccionario de una xref en flujo: aún no hay tabla con que seguirlas.
+priv fn reject_ref(a: mem.Arena, o: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } fails { error.Error } {
+    if o is .Ref(_) { fail .Invalid("referencia en diccionario de xref en flujo") }
+    same_obj(a, o)
+}
+
+/// El mismo objeto sin el préstamo de quien lo trae: sus trozos viven en la arena o en el archivo.
+fn same_obj(a: mem.Arena, o: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } {
+    match o {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Real(r) => .Real(r)
+        .Str(s) => .Str(a.hold(s).get())
+        .Name(n) => .Name(a.hold(n).get())
+        .Array(items) => .Array(a.hold(items).get())
+        .Dict(d) => .Dict(syntax.Dict { entries: a.hold(d.entries).get() })
+        .Stream(s) => .Stream(a.hold(s).get())
+        .Ref(r) => .Ref(r)
+    }
+}
+
+/// Lee un tramo entero en `found.entries`. Rust lo reparte entre hilos; el primer error es el mismo.
+priv fn parse_run(bytes: [u8], widths: [u64; 3], mut found: Gathered) fails { error.Error } {
+    let size = widths[0] + widths[1] + widths[2]
+    let n = bytes.len() / size
+    found.entries.reserve(n)
+    for i in 0..n {
+        let at = i * size
+        let ty = read_field(bytes, at, widths[0], 1)
+        let f2 = read_field(bytes, at + widths[0], widths[1], 0)
+        let f3 = read_field(bytes, at + widths[0] + widths[1], widths[2], 0)
+        let entry = if ty == 0 {
+            XrefEntry.free()
+        } else if ty == 1 {
+            if f3 > 65535 { fail .Invalid("generación xref fuera de rango") }
+            XrefEntry.in_use(f2, f3.to_u16())
+        } else if ty == 2 {
+            if f2 > 0xFFFFFFFF { fail .Invalid("object stream fuera de rango") }
+            if f3 > 0xFFFFFFFF { fail .Invalid("índice de object stream fuera de rango") }
+            XrefEntry.compressed(f2.to_u32(), f3.to_u32())
+        } else {
+            XrefEntry.absent()
+        }
+        found.entries.push(entry)
+    }
+}
+
+/// Reparte los bytes descomprimidos entre los tramos de `/Index`.
+priv fn xref_runs(decoded: [u8], widths: [u64; 3], index: [(u64, u64)], mut found: Gathered) fails { error.Error } {
+    let size = widths[0] + widths[1] + widths[2]
+    let pos: u64 = 0
+    let total = decoded.len()
+    for pair in index {
+        let (first, count) = pair
+        if count == 0 { continue }
+        if count > std.u64.MAX / size { fail bad_syntax(total, "entradas xref en flujo incompletas") }
+        let needed = count * size
+        if needed > total - pos { fail bad_syntax(total, "entradas xref en flujo incompletas") }
+        if first > std.u64.MAX - (count - 1) { fail .Invalid("número de objeto xref desbordado") }
+        let last = first + (count - 1)
+        if first > 0xFFFFFFFF || last > 0xFFFFFFFF { fail .Invalid("número de objeto xref fuera de rango") }
+        let from = found.entries.len()
+        parse_run(decoded[pos..pos + needed], widths, mut found)?
+        pos += needed
+        found.runs.push(Run { first: first.to_u32(), from, len: found.entries.len() - from })
+    }
+}
+
+/// Lee las entradas de un trozo, con la que quedó a medias delante, y dice cuántas van.
+priv fn CompactBuilder.feed(mut b: CompactBuilder, bytes: [u8], widths: [u64; 3], mut carry: Vec<u8>, mut entries: Vec<u32>, done: u64) -> u64 fails { error.Error } {
+    let size = widths[0] + widths[1] + widths[2]
+    let at: u64 = 0
+    let count = done
+    if !carry.is_empty() {
+        let missing = std.num.min(size - carry.len(), bytes.len())
+        carry.push_bytes(bytes[0..missing])
+        at = missing
+        if carry.len() < size { return count }
+        count += b.parse_entries(carry[0..size], widths, mut entries, count)?
+        carry.clear()
+    }
+    let whole = (bytes.len() - at) / size * size
+    count += b.parse_entries(bytes[at..at + whole], widths, mut entries, count)?
+    carry.push_bytes(bytes[at + whole..bytes.len()])
+    count
+}
+
+/// Infla la xref de un tramo de `count` entradas en formato compacto de 4 bytes por entrada, sin guardar su salida.
+///
+/// La entrada ya consumida se suelta según avanza.
+fn streamed_xref_run(fl: inflate.Flate, src: source.Source, data_start: u64, data_end: u64, widths: [u64; 3], count: u64) -> CompactOwned needs { Io } fails { error.Error } {
+    let entries: Vec<u32> = std.Vec.filled(count, 0)
+    let builder = CompactBuilder.new()
+    let reader = fl.ordered_ahead(src.bytes[data_start..data_end], XREF_AHEAD_BYTES)
+    let read = try read_xref_entries(mut reader, src, data_start, data_end, widths, mut entries, mut builder)
+    reader.close()
+    // Libera los búferes de inflado antes de construir el índice de páginas.
+    fl.clear_pools()
+    if move read is .Err(e) { fail e }
+    let CompactBuilder { streams, overflow, count: used, .. } = move builder
+    CompactOwned { entries, streams, overflow, count: used }
+}
+
+/// Rellena `entries` según llegan los bytes, y lee el flujo hasta el final para que se compruebe entero.
+priv fn read_xref_entries(mut reader: inflate.OrderedReader, src: source.Source, data_start: u64, data_end: u64, widths: [u64; 3], mut entries: Vec<u32>, mut builder: CompactBuilder) needs { Io } fails { error.Error } {
+    let raw_len = data_end - data_start
+    let count = entries.len()
+    let size = widths[0] + widths[1] + widths[2]
+    let done: u64 = 0
+    // Entrada a medias entre dos trozos.
+    let carry: Vec<u8> = Vec.with_capacity(size)
+    let released: u64 = 0
+    loop {
+        // A ojo por la fracción de entradas leídas: soltar de más solo cuesta volver a traer la página.
+        let consumed = done * raw_len / std.num.max(count, 1)
+        if consumed >= released + XREF_RELEASE_BYTES {
+            let upto = consumed - XREF_RELEASE_BYTES / 2
+            src.release(data_start, data_start + upto)
+            released = consumed
+        }
+        let bytes = reader.next_slice(XREF_CHUNK)?
+        if bytes.len() == 0 { break }
+        done = builder.feed(bytes, widths, mut carry, mut entries, done)?
+    }
+    if done < count { fail bad_syntax(done * size, "entradas xref en flujo incompletas") }
+}
+
+priv fn parse_xref_stream(a: mem.Arena, fl: inflate.Flate, src: source.Source, mut lex: syntax.Lexer, first_num: i64, mut found: Gathered) -> Section from {} needs { Io } fails { error.Error } {
+    let data = src.bytes
+    if first_num < 0 || first_num > 0xFFFFFFFF { fail bad_syntax(lex.pos(), "número de objeto xref no válido") }
+    let generation_ok = match lex.next()? { .Int(g) => g >= 0 && g <= 65535, _ => false }
+    if !generation_ok { fail bad_syntax(lex.pos(), "generación xref no válida") }
+    let has_obj = match lex.next()? { .Keyword(word) => word == b"obj", _ => false }
+    if !has_obj { fail bad_syntax(lex.pos(), "falta obj en xref en flujo") }
+    let dict_obj = lex.parse_object()?
+    let .Dict(dict) = dict_obj else { fail bad_syntax(lex.pos(), "diccionario xref en flujo no válido") }
+    let is_xref = dict.get(b"Type") is .Some(.Name(n)) && n == b"XRef"
+    if !is_xref { fail .Invalid("xref en flujo sin /Type /XRef") }
+    let has_stream = match lex.next()? { .Keyword(word) => word == b"stream", _ => false }
+    if !has_stream { fail bad_syntax(lex.pos(), "falta stream en xref en flujo") }
+    let data_start = stream_eol(data, lex.pos())?
+    let length: u64 = match dict.get(b"Length") {
+        .Some(.Int(n)) if n >= 0 => n.to_u64()
+        .Some(.Ref(_)) => fail .Invalid("xref en flujo con /Length indirecto")
+        _ => fail .Missing("Length")
+    }
+    if length > std.u64.MAX - data_start { fail bad_syntax(data_start, "longitud xref en flujo desbordada") }
+    let data_end = data_start + length
+    validate_stream_tail(a, data, data_end)?
+
+    let .Some(w_obj) = dict.get(b"W") else { fail .Missing("/W en xref en flujo") }
+    let widths: [u64; 3] = [0; 3]
+    match reject_ref(a, w_obj)? {
+        .Array(items) if items.len() == 3 => {
+            for i in 0..3 {
+                let n: i64 = items[i].as_i64() ?? -1
+                if n < 0 || n > 8 { fail .Invalid("/W no válido") }
+                widths[i] = n.to_u64()
+            }
+        }
+        _ => fail .Invalid("/W no válido")
+    }
+    if widths[0] + widths[1] + widths[2] == 0 { fail .Invalid("/W con ancho total cero") }
+    let .Some(size_obj) = dict.get(b"Size") else { fail .Missing("/Size en xref en flujo") }
+    let size: u64 = match reject_ref(a, size_obj)? {
+        .Int(n) if n >= 0 => n.to_u64()
+        _ => fail .Invalid("/Size en xref en flujo no válido")
+    }
+    let index: Vec<(u64, u64)> = []
+    let explicit: syntax.Obj = dict.get(b"Index") ?? .Null
+    match explicit {
+        .Null => index.push((0, size))
+        _ => {
+            let obj = reject_ref(a, explicit.clone())?
+            let .Array(items) = obj else { fail .Invalid("/Index no es array") }
+            if items.len() % 2 != 0 { fail .Invalid("/Index con longitud impar") }
+            for i in 0..items.len() / 2 {
+                let first: i64 = items[2 * i].as_i64() ?? -1
+                if first < 0 { fail .Invalid("/Index no válido") }
+                let count: i64 = items[2 * i + 1].as_i64() ?? -1
+                if count < 0 { fail .Invalid("/Index no válido") }
+                index.push((first.to_u64(), count.to_u64()))
+            }
+        }
+    }
+
+    let raw = data[data_start..data_end]
+    let prev = parse_optional_offset(dict, b"Prev")?
+    let single_from_zero = prev is .None && index.len() == 1 && index[0].0 == 0 && index[0].1 <= 0xFFFFFFFF
+    let flate_name = dict.get(b"Filter") is .Some(.Name(n)) && n == b"FlateDecode"
+    let plain = match dict.get(b"DecodeParms") { .None => true, .Some(p) => p is .Null }
+    if single_from_zero && flate_name && plain && raw.len() >= STREAMED_XREF_BYTES && index[0].1 <= MAX_DENSE_XREF {
+        let compact = streamed_xref_run(fl, src, data_start, data_end, widths, index[0].1)?
+        found.compact = .Some(compact)
+    } else {
+        let chain = filters.parse(a, dict) { x => reject_ref(a, x)? }?
+        let decoded = filters.decode_on(fl, chain, raw, filters.Cap.strict(filters.STREAM_LIMIT))?
+        xref_runs(decoded[0..decoded.len()], widths, index[0..index.len()], mut found)?
+    }
+    // El flujo comprimido ya no hace falta: fuera antes de montar la tabla.
+    src.release(data_start, data_end)
+    Section { trailer: dict, prev, xref_stm: .None }
+}
+
+/// La tabla definitiva, en la arena `a`.
+fn build_xref(a: mem.Arena, move found: Gathered) -> XrefTable from {} needs { mem.Mem } {
+    let Gathered { entries, runs, sections, compact } = move found
+    if sections == 1 {
+        if move compact is .Some(only) {
+            let CompactOwned { entries: packed, streams, overflow, count } = move only
+            let max_num: u32 = 0
+            let i = packed.len()
+            while i > 0 {
+                i -= 1
+                if packed[i] != 0 { max_num = i.to_u32(); break }
+            }
+            let entries = a.keep(move packed)
+            let streams = a.keep(move streams)
+            let overflow = a.keep(move overflow)
+            return XrefTable { storage: .Compact(CompactXref { entries, streams, overflow }), count, max_num }
+        }
+        // Atajo para una xref de una sola sección con tramos contiguos desde 0: la tabla es ese vector.
+        if single_dense(runs[0..runs.len()], entries[0..entries.len()]) {
+            let count: u64 = 0
+            for i in 0..entries.len() { if entries[i].tag() != 0 { count += 1 } }
+            let max_num = (entries.len() - 1).to_u32()
+            let table = a.keep(move entries)
+            return XrefTable { storage: .Dense(table), count, max_num }
+        }
+    }
+    let max_num: u32 = 0
+    let slots: u64 = 0
+    for k in 0..runs.len() {
+        let run = runs[k]
+        slots = std.u64.saturating_add(slots, run.len)
+        for i in 0..run.len {
+            if entries[run.from + i].tag() == 0 { continue }
+            let num = run.first.to_u64() + i
+            if num > 0xFFFFFFFF { continue }
+            if num.to_u32() > max_num { max_num = num.to_u32() }
+        }
+    }
+    let dense_limit = max_num.to_u64() + 1
+    let dense = dense_limit <= MAX_DENSE_XREF && dense_limit <= std.u64.saturating_mul(std.num.max(slots, 1), 8)
+        && dense_limit <= 67108864
+    if dense {
+        let table: Vec<XrefEntry> = std.Vec.filled(dense_limit, XrefEntry.absent())
+        let count: u64 = 0
+        for k in 0..runs.len() {
+            let run = runs[k]
+            for i in 0..run.len {
+                let entry = entries[run.from + i]
+                if entry.tag() == 0 { continue }
+                let num = run.first.to_u64() + i
+                if table[num].tag() == 0 {
+                    table[num] = entry
+                    count += 1
+                }
+            }
+        }
+        let table = a.keep(move table)
+        return XrefTable { storage: .Dense(table), count, max_num }
+    }
+    let all: Vec<SparseEntry> = []
+    for k in 0..runs.len() {
+        let run = runs[k]
+        for i in 0..run.len {
+            let entry = entries[run.from + i]
+            if entry.tag() == 0 { continue }
+            let num = run.first.to_u64() + i
+            if num <= 0xFFFFFFFF { all.push(SparseEntry { num: num.to_u32(), entry }) }
+        }
+    }
+    // Orden estable por número: la clave lleva detrás la posición.
+    let order: Vec<u64> = Vec.with_capacity(all.len())
+    for i in 0..all.len() { order.push((all[i].num.to_u64() << 32) | i) }
+    order.sort_unstable()
+    let unique: Vec<SparseEntry> = Vec.with_capacity(all.len())
+    for k in 0..order.len() {
+        let item = all[order[k] & 0xFFFFFFFF]
+        if unique.len() == 0 || unique[unique.len() - 1].num != item.num { unique.push(item) }
+    }
+    let count = unique.len()
+    let table = a.keep(move unique)
+    XrefTable { storage: .Sparse(table), count, max_num }
+}
+
+priv fn single_dense(runs: [Run], entries: [XrefEntry]) -> bool {
+    if runs.len() == 0 || runs[0].first != 0 || runs[0].len == 0 { return false }
+    let total: u64 = 0
+    for run in runs {
+        if run.first.to_u64() != total || run.len == 0 { return false }
+        total += run.len
+    }
+    if total == 0 || total > 0x100000000 { return false }
+    if entries[total - 1].tag() == 0 { return false }
+    total <= MAX_DENSE_XREF && total <= 67108864
+}

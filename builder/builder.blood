@@ -1,0 +1,542 @@
+/// Construcción de la `Scene`, deduplicación de nodos y estado, y caché de recursos. Portado de
+/// `src/content/builder.rs`.
+///
+/// El orden en que se guardan las entradas y las cachés que solo recuerdan la última deciden qué hay en las tablas: son
+/// parte de la salida.
+namespace builder
+
+const MAX_DEPTH: u64 = 300
+priv const NO_ID: u32 = 0xffffffff
+
+/// La última matriz guardada: solo se compara con ella.
+@derive(Copy) struct LastMatrix { matrix: geom.Matrix, id: u32 }
+@derive(Copy) struct LastState { state: scene.State, id: u32 }
+
+/// Lo que se va montando de una página. Lo que hay en listas `mem.List` son datos de la arena que se leen sin prestar el
+/// constructor.
+struct Builder {
+    held: mem.Held<Context>
+    scene: Tables
+    loader: mem.Held<pdffonts.Loader>
+    /// Capas ocultas, leídas la primera vez que hacen falta: ninguna o una.
+    layers: mem.List<gstate.OptionalContent>
+    scopes: std.Map<values.ResourceScopeId, u64>
+    scope_dicts: mem.List<syntax.Dict>
+    /// Posición de cada recurso con nombre en la lista de su clase, o su identificador.
+    names: Index<NameKey>
+    form_nodes: Index<FormKey>
+    pattern_nodes: std.Map<PatternKey, scene.NodeId>
+    state_cache: Index<gstate.StateKey>
+    last_matrix: LastMatrix
+    last_paint: Option<(scene.Paint, scene.PaintId)>
+    last_tiling: Option<(scene.Tiling, scene.TilingId)>
+    /// El último estado guardado y su identificador: ninguno o uno.
+    last_state: mem.List<LastState>
+    clip_cache: std.Map<gstate.ClipKey, scene.ClipId>
+    stroke_cache: Index<gstate.StrokeKey>
+    transfers: gstate.TransferTables
+    active: Vec<syntax.ObjRef>
+    forms: std.Map<syntax.ObjRef, u64>
+    form_list: mem.List<FormDef>
+    fonts: mem.List<FontDef>
+    font_refs: std.Map<syntax.ObjRef, gstate.FontDefId>
+    extgstates: mem.List<ExtGStateDef>
+    patterns: mem.List<PatternInfo>
+    spaces: mem.List<gstate.ColorSpace>
+    xobjects: mem.List<syntax.Obj>
+    shading_refs: std.Map<syntax.ObjRef, scene.ShadingId>
+    image_refs: std.Map<syntax.ObjRef, scene.ImageId>
+    /// Las plantillas pendientes ya puestas en la escena, por objeto y color.
+    stencil_refs: std.Map<StencilKey, scene.ImageId>
+    /// Si lo de ahora son anotaciones, los bytes de imagen que han leído.
+    annotation_bytes: Option<u64>
+    /// Bytes de contenido descomprimido que se están ejecutando.
+    live_content: u64
+    /// Vértices de retícula que la página lleva.
+    meshes: gstate.MeshBudget
+    /// Texto pintado glifo a glifo: trazados, recorte y topes.
+    text: OutlineText
+    /// Los estados de `q` de todos los flujos en curso, uno detrás de otro: cada `Exec` sabe dónde empiezan los suyos.
+    saved: mem.List<gstate.GraphicsState>
+    /// Lo de un trozo especulativo; apagado en los demás.
+    spec: SpecControl
+    /// Lo que se leyó por adelantado en varios hilos.
+    read_shadings: ReadShadings
+    read_patterns: ReadPatterns
+}
+
+/// Un constructor con la escena vacía. Quien lo abre llama a `loader.release()` cuando acaba con él.
+fn Builder.new(c: Context) -> Builder needs { mem.Mem } {
+    let a = c.a
+    Builder {
+        held: a.hold(a.one(c))
+        scene: Tables.new()
+        loader: boxed(a, pdffonts.Loader.new(a, c.d, c.fonts.pdf))
+        layers: mem.List.new()
+        scopes: std.Map.new()
+        scope_dicts: mem.List.new()
+        names: Index.new()
+        form_nodes: Index.new()
+        pattern_nodes: std.Map.new()
+        state_cache: Index.new()
+        last_matrix: LastMatrix { matrix: geom.Matrix.identity(), id: 0 }
+        last_paint: .None
+        last_tiling: .None
+        last_state: mem.List.new()
+        clip_cache: std.Map.new()
+        stroke_cache: Index.new()
+        transfers: gstate.TransferTables.new()
+        active: Vec.new()
+        forms: std.Map.new()
+        form_list: mem.List.new()
+        fonts: mem.List.new()
+        font_refs: std.Map.new()
+        extgstates: mem.List.new()
+        patterns: mem.List.new()
+        spaces: mem.List.new()
+        xobjects: mem.List.new()
+        shading_refs: std.Map.new()
+        image_refs: std.Map.new()
+        stencil_refs: std.Map.new()
+        annotation_bytes: .None
+        live_content: 0
+        meshes: gstate.MeshBudget.new()
+        text: OutlineText.new()
+        saved: mem.List.new()
+        spec: SpecControl.new(false)
+        read_shadings: ReadShadings.new()
+        read_patterns: ReadPatterns.new()
+    }
+}
+
+fn fresh_loader(c: Context) -> mem.Held<pdffonts.Loader> needs { pdffonts.Io } {
+    boxed(c.a, pdffonts.Loader.new(c.a, c.d, c.fonts.pdf))
+}
+
+/// Olvida todo lo leído y conserva la escena: hace de constructor nuevo sobre ella (en Rust, otro `Builder`).
+fn Builder.reset(mut b: Builder) needs { pdffonts.Io } {
+    b.loader.get()[0].release()
+    b.loader = fresh_loader(context(b.held))
+    b.layers = mem.List.new()
+    b.scopes = std.Map.new()
+    b.scope_dicts = mem.List.new()
+    b.names = Index.new()
+    b.form_nodes = Index.new()
+    b.pattern_nodes = std.Map.new()
+    b.state_cache = Index.new()
+    b.last_matrix = LastMatrix { matrix: geom.Matrix.identity(), id: 0 }
+    b.last_paint = .None
+    b.last_tiling = .None
+    b.last_state = mem.List.new()
+    b.clip_cache = std.Map.new()
+    b.stroke_cache = Index.new()
+    b.transfers = gstate.TransferTables.new()
+    b.active = Vec.new()
+    b.forms = std.Map.new()
+    b.form_list = mem.List.new()
+    b.fonts = mem.List.new()
+    b.font_refs = std.Map.new()
+    b.extgstates = mem.List.new()
+    b.patterns = mem.List.new()
+    b.spaces = mem.List.new()
+    b.xobjects = mem.List.new()
+    b.shading_refs = std.Map.new()
+    b.image_refs = std.Map.new()
+    b.stencil_refs = std.Map.new()
+    b.annotation_bytes = .None
+    b.live_content = 0
+    b.meshes = gstate.MeshBudget.new()
+    b.text = OutlineText.new()
+    b.saved = mem.List.new()
+    b.spec = SpecControl.new(false)
+    b.read_shadings = ReadShadings.new()
+    b.read_patterns = ReadPatterns.new()
+}
+
+fn Builder.ensure_scope(mut b: Builder, scope: values.ResourceScopeId, dict: syntax.Dict) needs { mem.Mem } {
+    if b.scopes.contains(scope) { return }
+    b.scopes.insert(scope, b.scope_dicts.len())
+    b.scope_dicts.push(context(b.held).a, dict)
+}
+
+priv const NO_SCOPE: u64 = 0xffffffffffffffff
+
+/// Posición de los recursos del ámbito en `scope_dicts`.
+fn Builder.scope_at(b: Builder, scope: values.ResourceScopeId) -> u64 { b.scopes.lookup(scope) ?? NO_SCOPE }
+
+/// El diccionario de una clase de recursos del ámbito `at`, si lo tiene.
+///
+/// Recibe las listas y no el constructor: para el compilador, lo que devuelve una llamada presta todos sus argumentos, y
+/// después no se podría cambiar nada de él. Por lo mismo, las búsquedas `*_at` dan una posición de su lista.
+fn category_dict(held: mem.Held<Context>, dicts: mem.List<syntax.Dict>, at: u64, category: [u8]) -> Option<syntax.Dict> from {} needs { document.Io } fails { error.Error } {
+    if at == NO_SCOPE { fail .Invalid("ámbito de recursos ausente") }
+    let .Some(raw) = dicts.get(at).get(category) else { return .None }
+    let c = context(held)
+    match c.d.deref(c.a, raw)? {
+        .Null => .None
+        .Dict(found) => .Some(found)
+        _ => {
+            let text = std.text.from_utf8_lossy(category)
+            fail .Invalid("recurso /$text no es diccionario")
+        }
+    }
+}
+
+/// El valor sin resolver del recurso `name`. Si falta, el error lo llama `what`.
+fn named(held: mem.Held<Context>, dicts: mem.List<syntax.Dict>, at: u64, category: [u8], name: [u8], what: str) -> syntax.Obj from {} needs { document.Io } fails { error.Error } {
+    if category_dict(held, dicts, at, category)? is .Some(dict) {
+        if dict.get(name) is .Some(raw) { return raw }
+    }
+    let text = std.text.from_utf8_lossy(name)
+    fail .Invalid("recurso $what /$text no encontrado")
+}
+
+priv fn Builder.known(b: Builder, scope: values.ResourceScopeId, category: Category, name: [u8]) -> Option<u32> needs { mem.Mem } {
+    b.names.lookup(NameKey { scope, category, name })
+}
+
+priv fn Builder.remember(mut b: Builder, scope: values.ResourceScopeId, category: Category, name: [u8], at: u64) needs { mem.Mem } {
+    let a = context(b.held).a
+    b.names.insert(a, NameKey { scope, category, name: a.dup(name) }, at.to_u32())
+}
+
+fn Builder.intern_matrix(mut b: Builder, matrix: geom.Matrix) -> scene.MatrixId {
+    if b.last_matrix.matrix == matrix { return scene.MatrixId.of(b.last_matrix.id) }
+    let id = b.scene.add_matrix(matrix)
+    b.last_matrix = LastMatrix { matrix, id: id.id }
+    id
+}
+
+fn Builder.intern_paint(mut b: Builder, paint: scene.Paint) -> scene.PaintId {
+    if b.last_paint is .Some(last) { if last.0 == paint { return last.1 } }
+    let id = b.scene.add_paint(paint)
+    b.last_paint = .Some((paint, id))
+    id
+}
+
+fn Builder.intern_tiling(mut b: Builder, tiling: scene.Tiling) -> scene.TilingId {
+    if b.last_tiling is .Some(last) { if last.0 == tiling { return last.1 } }
+    let id = b.scene.add_tiling(tiling)
+    b.last_tiling = .Some((tiling, id))
+    id
+}
+
+fn Builder.intern_state(mut b: Builder, state: scene.State) -> scene.StateId needs { mem.Mem } {
+    if b.last_state.len() != 0 {
+        let last = b.last_state.get(0)
+        if last.state == state { return scene.StateId.of(last.id) }
+    }
+    let a = context(b.held).a
+    let key = gstate.state_key(state)
+    let id = NO_ID
+    if b.state_cache.lookup(key) is .Some(known) { id = known }
+    else {
+        id = b.scene.add_state(a, state).id
+        b.state_cache.insert(a, key, id)
+    }
+    b.last_state.clear()
+    b.last_state.push(a, LastState { state, id })
+    scene.StateId.of(id)
+}
+
+fn Builder.intern_clip(mut b: Builder, parent: Option<scene.ClipId>, path: scene.PathId, to_node: geom.Matrix, rule: scene.FillRule) -> scene.ClipId {
+    let clip = scene.Clip { parent, path, to_node, rule }
+    let key = gstate.clip_key(clip)
+    if b.clip_cache.lookup(key) is .Some(id) { return id }
+    let id = b.scene.add_clip(clip)
+    b.clip_cache.insert(key, id)
+    id
+}
+
+fn Builder.intern_stroke(mut b: Builder, style: scene.StrokeStyle) -> scene.StrokeId needs { mem.Mem } {
+    let key = gstate.stroke_key(style)
+    if b.stroke_cache.lookup(key) is .Some(id) { return scene.StrokeId.of(id) }
+    let a = context(b.held).a
+    let id = b.scene.add_stroke(a, style)
+    b.stroke_cache.insert(a, key, id.id)
+    id
+}
+
+fn Builder.get_font(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -> gstate.FontDefId needs { Io } fails { error.Error } {
+    if b.known(scope, .Font, name) is .Some(id) { return gstate.FontDefId { id } }
+    let raw = named(b.held, b.scope_dicts, b.scope_at(scope), b"Font", name, "de fuente")?
+    let id = if raw is .Ref(r) { b.get_font_ref(r)? } else { b.read_font(raw)? }
+    b.remember(scope, .Font, name, id.id.to_u64())
+    id
+}
+
+fn Builder.get_font_ref(mut b: Builder, reference: syntax.ObjRef) -> gstate.FontDefId needs { Io } fails { error.Error } {
+    if b.font_refs.lookup(reference) is .Some(id) { return id }
+    let id = b.read_font(.Ref(reference))?
+    b.font_refs.insert(reference, id)
+    id
+}
+
+/// Las `read_*` toman el contexto como parámetro y dan un `mem.Held`: así lo leído no queda prestado de un local de quien lo guarda.
+fn read_font(c: Context, loader: mem.Held<pdffonts.Loader>, raw: mem.Held<syntax.Obj>, id: u64) -> mem.Held<FontDef> needs { Io } fails { error.Error } {
+    boxed(c.a, parse_font(c.d, c.a, loader.get()[0], raw.get()[0], id)?)
+}
+
+priv fn Builder.read_font(mut b: Builder, raw: syntax.Obj) -> gstate.FontDefId needs { Io } fails { error.Error } {
+    let c = context(b.held)
+    let at = b.fonts.len()
+    // La identidad no puede ser 0, que es la de la fuente incluida.
+    let parsed = read_font(context(b.held), b.loader, boxed(c.a, raw), at + 1)?
+    b.fonts.push(c.a, parsed.get()[0])
+    gstate.FontDefId { id: at.to_u32() }
+}
+
+priv fn read_extgstate(c: Context, raw: mem.Held<syntax.Obj>, mut tables: gstate.TransferTables) -> mem.Held<ExtGStateDef> needs { Io } fails { error.Error } {
+    boxed(c.a, parse_extgstate(c.d, c.a, raw.get()[0], mut tables)?)
+}
+
+fn Builder.extgstate_at(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -> u64 needs { Io } fails { error.Error } {
+    if b.known(scope, .ExtGState, name) is .Some(at) { return at.to_u64() }
+    let raw = named(b.held, b.scope_dicts, b.scope_at(scope), b"ExtGState", name, "ExtGState")?
+    let c = context(b.held)
+    let at = b.extgstates.len()
+    let held = boxed(c.a, raw)
+    let parsed = read_extgstate(context(b.held), held, mut b.transfers)?
+    b.extgstates.push(c.a, parsed.get()[0])
+    b.remember(scope, .ExtGState, name, at)
+    at
+}
+
+/// `/OC`: indica si ese grupo o pertenencia está oculto.
+fn Builder.is_hidden(mut b: Builder, object: syntax.Obj) -> bool needs { document.Io } {
+    let c = context(b.held).clone()
+    if b.layers.len() == 0 { b.layers.push(c.a, boxed(c.a, gstate.OptionalContent.load(c.d, c.a)).get()[0]) }
+    b.layers.get(0).is_hidden(c.d, c.a, object)
+}
+
+/// `BDC /OC /nombre`: el nombre se busca en `/Properties`. Si falta, se ve.
+fn Builder.hidden_properties(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -> bool needs { document.Io } fails { error.Error } {
+    let .Some(dict) = category_dict(b.held, b.scope_dicts, b.scope_at(scope), b"Properties")? else { return false }
+    let .Some(object) = dict.get(name) else { return false }
+    b.is_hidden(boxed(context(b.held).a, object).get()[0])
+}
+
+// Un `enum` con trozos que devuelve una llamada con datos locales no compila: va por la arena.
+fn held_space(d: document.Document, a: mem.Arena, raw: syntax.Obj) -> mem.Held<gstate.ColorSpace> needs { document.Io } fails { error.Error } { boxed(a, parse_color_space_obj(d, a, raw)?) }
+priv fn held_pattern(d: document.Document, a: mem.Arena, raw: syntax.Obj) -> mem.Held<ParsedPattern> needs { document.Io } fails { error.Error } { boxed(a, parse_pattern_header(d, a, raw)?) }
+
+/// Posición en `spaces`. Un nombre sin `/ColorSpace` donde buscarlo se guarda igual: da siempre lo mismo.
+fn Builder.colorspace_at(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -> u64 needs { document.Io } fails { error.Error } {
+    if b.known(scope, .ColorSpace, name) is .Some(at) { return at.to_u64() }
+    let c = context(b.held)
+    let at = b.spaces.len()
+    let own: mem.List<syntax.Obj> = mem.List.new()
+    if category_dict(b.held, b.scope_dicts, b.scope_at(scope), b"ColorSpace")? is .Some(dict) {
+        if dict.get(name) is .Some(raw) { own.push(c.a, raw) }
+    }
+    if own.len() == 1 {
+        b.spaces.push(c.a, held_space(c.d, c.a, own.get(0))?.get()[0])
+    }
+    else { b.spaces.push(c.a, parse_color_space_name(name)?) }
+    b.remember(scope, .ColorSpace, name, at)
+    at
+}
+
+fn Builder.get_shading(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -> scene.ShadingId needs { document.Io, libm.Libm } fails { error.Error } {
+    if b.known(scope, .Shading, name) is .Some(id) { return scene.ShadingId.of(id) }
+    let id = b.get_shading_from_obj(named(b.held, b.scope_dicts, b.scope_at(scope), b"Shading", name, "Shading")?)?
+    b.remember(scope, .Shading, name, id.index())
+    id
+}
+
+fn Builder.get_shading_from_obj(mut b: Builder, raw: syntax.Obj) -> scene.ShadingId needs { document.Io, libm.Libm } fails { error.Error } {
+    if raw is .Ref(r) { if b.shading_refs.lookup(r) is .Some(id) { return id } }
+    let c = context(b.held)
+    let early: Option<u64> = if raw is .Ref(r) { b.read_shadings.at.lookup(r) } else { .None }
+    let read = b.meshes.take(c.d, c.a, boxed(c.a, raw).get()[0], read_shading(early, b.read_shadings.all))?
+    let id = b.scene.add_shading(c.a, read)
+    if raw is .Ref(r) { b.shading_refs.insert(r, id) }
+    id
+}
+
+fn Builder.xobject_at(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -> u64 needs { document.Io } fails { error.Error } {
+    if b.known(scope, .XObject, name) is .Some(at) { return at.to_u64() }
+    let at = b.xobjects.len()
+    let raw = named(b.held, b.scope_dicts, b.scope_at(scope), b"XObject", name, "XObject")?
+    let a = context(b.held).a
+    b.xobjects.push(a, boxed(a, raw).get()[0])
+    b.remember(scope, .XObject, name, at)
+    at
+}
+
+fn Builder.form_at(mut b: Builder, reference: syntax.ObjRef) -> u64 needs { document.Io } fails { error.Error } {
+    if b.forms.lookup(reference) is .Some(at) { return at }
+    let c = context(b.held)
+    let .Stream(stream) = c.d.resolve(c.a, reference)? else { fail .Invalid("XObject Form no es un flujo") }
+    let at = b.form_list.len()
+    b.form_list.push(c.a, boxed(c.a, parse_form_def(c.d, c.a, reference, stream[0])?).get()[0])
+    let def = b.form_list.get(at)
+    if def.resources is .Own { scope, dict } { b.ensure_scope(scope, dict) }
+    b.forms.insert(reference, at)
+    at
+}
+
+priv fn read_image(c: image.Ctx, reference: syntax.ObjRef, mut eager: Option<u64>) -> mem.Held<scene.ImageSource> needs { Io } fails { error.Error } {
+    let .Stream(stream) = c.d.resolve(c.a, reference)? else { fail .Invalid("XObject Image no es un flujo") }
+    boxed(c.a, image_placeholder(c, reference, stream[0], mut eager)?)
+}
+
+fn Builder.get_image_id(mut b: Builder, reference: syntax.ObjRef) -> scene.ImageId needs { Io } fails { error.Error } {
+    if b.image_refs.lookup(reference) is .Some(id) { return id }
+    let source = read_image(context(b.held).images(), reference, mut b.annotation_bytes)?
+    let id = b.scene.add_image(context(b.held).a, source.get()[0])
+    b.image_refs.insert(reference, id)
+    id
+}
+
+fn Builder.get_pattern_def(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -> gstate.PatternDefId needs { Io } fails { error.Error } {
+    if b.known(scope, .Pattern, name) is .Some(id) { return gstate.PatternDefId { id } }
+    let raw = named(b.held, b.scope_dicts, b.scope_at(scope), b"Pattern", name, "Pattern")?
+    let c = context(b.held)
+    let early: Option<u64> = if raw is .Ref(r) { b.read_patterns.at.lookup(r) } else { .None }
+    let parsed = if early is .Some(at) { boxed<ParsedPattern>(c.a, .Tiling(c.a.one(b.read_patterns.headers.get(at)))) } else { held_pattern(c.d, c.a, raw)? }
+    match parsed.get()[0] {
+        .Tiling(header) => {
+            let own: values.ResourceScopeId = if header[0].resources is .Own { scope: found, dict } {
+                b.ensure_scope(found, dict)
+                found
+            } else { scope }
+            b.patterns.push(c.a, .Tiling(c.a.one(TilingInfo { header: header[0], scope: own })))
+        }
+        .Shading { shading, matrix, ext_gstate } => {
+            let id = b.get_shading_from_obj(shading)?
+            if ext_gstate is .Some(obj) { b.push_shading_with(boxed(c.a, obj), id, matrix)? }
+            else { b.patterns.push(c.a, .Shading { ext_gstate: .None, shading: id, matrix }) }
+        }
+    }
+    let at = b.patterns.len() - 1
+    b.remember(scope, .Pattern, name, at)
+    gstate.PatternDefId { id: at.to_u32() }
+}
+
+priv fn Builder.push_shading_with(mut b: Builder, raw: mem.Held<syntax.Obj>, shading: scene.ShadingId, matrix: geom.Matrix) needs { Io } fails { error.Error } {
+    let at = b.push_extgstate(raw)?
+    let a = context(b.held).a
+    b.patterns.push(a, .Shading { ext_gstate: .Some(a.one(b.extgstates.get(at))), shading, matrix })
+}
+
+/// Lee un `/ExtGState` y da su posición.
+priv fn Builder.push_extgstate(mut b: Builder, raw: mem.Held<syntax.Obj>) -> u64 needs { Io } fails { error.Error } {
+    let parsed = read_extgstate(context(b.held), raw, mut b.transfers)?
+    b.extgstates.push(context(b.held).a, parsed.get()[0])
+    b.extgstates.len() - 1
+}
+
+/// Estado inicial de un formulario: el de quien lo pinta, en el espacio del formulario y sin su recorte.
+priv fn form_state(def: FormDef, parent: gstate.GraphicsState, placement: geom.Matrix) -> gstate.GraphicsState {
+    let s = parent
+    s.ctm = geom.Matrix.identity()
+    s.text_matrix = geom.Matrix.identity()
+    s.text_line_matrix = geom.Matrix.identity()
+    s.clip = .None
+    if def.group is .Some(_) {
+        s.blend = .Normal
+        s.fill_alpha = 1.0f32
+        s.stroke_alpha = 1.0f32
+        s.soft_mask = .None
+    } else if parent.soft_mask is .Some(mask) {
+        s.soft_mask = if placement.invert() is .Some(inverse) {
+            .Some(scene.SoftMask { node: mask.node, to_node: mask.to_node.then(inverse), params: mask.params })
+        } else { .None }
+    }
+    s
+}
+
+/// El anidamiento y los ciclos, antes de ejecutar `object`.
+priv fn Builder.check_nesting(b: Builder, object: syntax.ObjRef, depth: u64) fails { error.Error } {
+    if depth > MAX_DEPTH { fail .Invalid("más de $MAX_DEPTH niveles de anidamiento") }
+    for seen in b.active { if seen == object { fail .Invalid("ciclo en formularios, patrones o máscaras") } }
+}
+
+fn Builder.build_form_node(mut b: Builder, def: FormDef, caller_scope: values.ResourceScopeId, parent: gstate.GraphicsState, placement: geom.Matrix, depth: u64) -> scene.NodeId
+    needs { Io } fails { error.Error }
+{
+    let scope: values.ResourceScopeId = if def.resources is .Own { scope: found, dict } {
+        b.ensure_scope(found, dict)
+        found
+    } else { caller_scope }
+    let initial = form_state(def, parent, placement)
+    let key = form_key(def.object, scope, initial)
+    if b.form_nodes.lookup(key) is .Some(id) { return scene.NodeId.of(id) }
+    b.check_nesting(def.object, depth)?
+    let id = b.scene.add_node(scene.NodeBuf { bbox: def.bbox, group: def.group, ops: [] })
+    let exec = Exec.new(scope, initial, depth)
+    b.run_node(id, def.object, def.stream, .None, mut exec)?
+    b.form_nodes.insert(context(b.held).a, key, id.id)
+    id
+}
+
+/// Ejecuta el contenido de `stream` (`ready`, si ya se leyó) y deja sus operaciones en el nodo `id`.
+priv fn Builder.run_node(mut b: Builder, id: scene.NodeId, object: syntax.ObjRef, stream: syntax.Stream, move ready: Option<Vec<u8>>, mut exec: Exec) needs { Io } fails { error.Error } {
+    b.active.push(object)
+    let bytes = match move ready { .Some(found) => found, .None => b.load_content(stream)? }
+    let len = bytes.len()
+    let chunks: Vec<Vec<u8>> = [move bytes]
+    b.execute(mut exec, chunks.view_of())?
+    b.live_content = std.u64.saturating_sub(b.live_content, len)
+    let _ = b.active.try_pop()
+    b.scene.nodes[id.index()].ops = exec.take_ops()
+}
+
+priv fn Builder.run_cell(mut b: Builder, id: scene.NodeId, object: syntax.ObjRef, stream: mem.Held<syntax.Stream>, scope: values.ResourceScopeId, initial: mem.Held<gstate.GraphicsState>, depth: u64)
+    needs { Io } fails { error.Error }
+{
+    let exec = Exec.new(scope, initial.get()[0], depth)
+    let ready = b.read_patterns.take(object)
+    b.run_node(id, object, stream.get()[0], move ready, mut exec)?
+}
+
+fn Builder.build_pattern_cell(mut b: Builder, def: gstate.PatternDefId, chosen: Option<gstate.PatternColor>, depth: u64) -> scene.NodeId needs { Io } fails { error.Error } {
+    let .Tiling(info) = b.patterns.get(def.id.to_u64()) else { fail .Invalid("un patrón de sombreado no tiene celda") }
+    let header = info[0].header
+    let uncolored = header.paint_type == .Uncolored
+    if uncolored && chosen is .None { fail .Invalid("patrón sin coloración sin color") }
+    let color: Option<gstate.PatternColorKey> = .None
+    let a = context(b.held).a
+    let initial = gstate.GraphicsState.new(a)
+    if uncolored {
+        if chosen is .Some(c) {
+            color = .Some(c.key())
+            initial.fill_space = .Device(c.space)
+            initial.fill_color = .Rgb(c.rgb)
+            initial.stroke_space = .Device(c.space)
+            initial.stroke_color = .Rgb(c.rgb)
+        }
+    }
+    let key = PatternKey { object: header.object, resources: info[0].scope, color }
+    if b.pattern_nodes.lookup(key) is .Some(id) { return id }
+    b.check_nesting(header.object, depth)?
+    let id = b.scene.add_node(scene.NodeBuf { bbox: .Some(header.bbox), group: .None, ops: [] })
+    let (stream, held) = (boxed(a, header.stream), boxed(a, initial))
+    b.run_cell(id, header.object, stream, info[0].scope, held, depth)?
+    b.pattern_nodes.insert(key, id)
+    id
+}
+
+/// Descomprime un flujo de contenido. Junto con los que aún se están ejecutando no puede pasar de `STREAM_LIMIT`, que
+/// acota la memoria.
+fn Builder.load_content(mut b: Builder, stream: syntax.Stream) -> Vec<u8> needs { document.Io } fails { error.Error } {
+    let c = context(b.held)
+    let left = std.u64.saturating_sub(filters.STREAM_LIMIT, b.live_content)
+    let data = c.d.stream_data_capped(c.a, stream, filters.Cap.strict(left))?
+    b.live_content += data.len()
+    data
+}
+
+fn Builder.apply_soft_mask(mut b: Builder, mut state: gstate.GraphicsState, scope: values.ResourceScopeId, action: gstate.SoftMaskAction, ctm: geom.Matrix, depth: u64) needs { Io } fails { error.Error } {
+    // PENDIENTE(recuperacion): Rust pone una máscara en blanco (`content/builder.rs`, `blank_mask`).
+    if action is .Broken { fail .Invalid("máscara suave dañada") }
+    let .Mask { form, params } = action else {
+        state.soft_mask = .None
+        return
+    }
+    let def = b.form_list.get(b.form_at(form)?)
+    let placement = def.matrix.then(ctm)
+    let node = b.build_form_node(def, scope, state, placement, depth)?
+    state.soft_mask = .Some(scene.SoftMask { node, to_node: placement, params })
+}

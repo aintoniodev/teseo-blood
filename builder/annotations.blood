@@ -1,0 +1,315 @@
+/// Anotaciones de la página (ISO 32000, 12.5): se dibuja su apariencia normal (`/AP /N`) por encima del contenido. Sin
+/// apariencia no se dibuja nada. Portado de `src/content/annotations.rs` y `annotations/rewind.rs`.
+///
+/// A diferencia del contenido de la página, una anotación que no se sabe dibujar (`Unsupported`) o está mal formada se
+/// salta ella sola: la página sale con el resto, y de la que falla no queda nada en la escena.
+///
+/// `NoZoom` (12.5.3) no se aplica: la anotación escala con la página.
+namespace builder
+
+/// Entradas de `/Annots` que se examinan; las siguientes no se miran.
+priv const MAX_ANNOTATIONS: u64 = 65536
+
+priv const FLAG_INVISIBLE: i64 = 1
+priv const FLAG_HIDDEN: i64 = 2
+priv const FLAG_NO_ROTATE: i64 = 16
+priv const FLAG_NO_VIEW: i64 = 32
+
+/// Tipos de la norma: `Invisible` solo oculta los que no están aquí.
+priv fn is_standard_subtype(name: [u8]) -> bool {
+    for known in [
+        "Text", "Link", "FreeText", "Line", "Square", "Circle", "Polygon", "PolyLine", "Highlight", "Underline", "Squiggly", "StrikeOut"
+        "Stamp", "Caret", "Ink", "FileAttachment", "Sound", "Movie", "Widget", "Screen", "PrinterMark", "TrapNet", "Watermark", "3D"
+        "Redact", "Projection", "RichMedia"
+    ] {
+        let text: [u8] = known
+        if text == name { return true }
+    }
+    false
+}
+
+/// Una apariencia que hay que pintar.
+@derive(Copy) priv struct Appearance {
+    form: syntax.ObjRef
+    /// Del espacio del Form al de la página.
+    placement: geom.Matrix
+    /// `/BM` de la anotación (PDF 2.0).
+    blend: scene.Blend
+}
+
+/// Lo que de un Form hace falta para colocarlo.
+@derive(Copy) priv struct FormBox { bbox: geom.Rect, matrix: geom.Matrix }
+
+/// Lo leído que comparten las anotaciones de una página.
+priv struct Reader {
+    layers: mem.List<gstate.OptionalContent>
+    /// Cada apariencia se mira una vez, aunque se repita o se rechace.
+    forms: std.Map<syntax.ObjRef, Option<FormBox>>
+}
+
+priv fn Reader.hidden(mut r: Reader, c: Context, object: syntax.Obj) -> bool needs { Io } {
+    if r.layers.len() == 0 { r.layers.push(c.a, gstate.OptionalContent.load(c.d, c.a)) }
+    r.layers.get(0).is_hidden(c.d, c.a, object)
+}
+
+priv fn Reader.form_box(mut r: Reader, c: Context, form: syntax.ObjRef) -> Option<FormBox> needs { Io } fails { error.Error } {
+    if r.forms.lookup(form) is .Some(known) { return known }
+    let read: Option<FormBox> = .None
+    let got = try r.read_form(c, form)
+    match got {
+        .Ok(found) => { read = found }
+        .Err(e) => skip_or_fail(move e)?
+    }
+    r.forms.insert(form, read)
+    read
+}
+
+priv fn Reader.read_form(mut r: Reader, c: Context, form: syntax.ObjRef) -> Option<FormBox> needs { Io } fails { error.Error } {
+    let .Stream(stream) = c.d.resolve(c.a, form)? else { return .None }
+    let dict = stream[0].dict
+    if values.get_optional(c.d, c.a, dict, b"Subtype")? is .Some(subtype) {
+        let .Name(name) = subtype else { return .None }
+        if name != b"Form" { return .None }
+    }
+    if dict.get(b"OC") is .Some(oc) { if r.hidden(c, oc) { return .None } }
+    let def = parse_form_def(c.d, c.a, form, stream[0])?
+    let .Some(bbox) = def.bbox else { return .None }
+    .Some(FormBox { bbox, matrix: def.matrix })
+}
+
+/// Lo que no se sabe leer o dibujar se salta; un fallo de lectura, no.
+priv fn skip_or_fail(move e: error.Error) fails { error.Error } { if e is .Io(_) { fail e } }
+
+/// Las apariencias que se ven en pantalla, en el orden de `/Annots`. No ejecuta ningún contenido.
+priv fn drawable(c: Context, page: pages.PageInfo) -> Vec<Appearance> needs { Io } fails { error.Error } {
+    let found: Vec<Appearance> = []
+    let .Some(raw) = page.annots else { return found }
+    let list: mem.List<[syntax.Obj]> = mem.List.new()
+    let got = try c.d.deref(c.a, raw)
+    match got {
+        .Ok(value) => if value is .Array(items) { list.push(c.a, items) }
+        .Err(e) => skip_or_fail(move e)?
+    }
+    if list.len() == 0 { return found }
+    let items = list.get(0)
+    let reader = Reader { layers: mem.List.new(), forms: std.Map.new() }
+    for i in 0..std.num.min(items.len(), MAX_ANNOTATIONS) {
+        let got = try appearance(c, page, mut reader, items[i])
+        match got {
+            .Ok(.Some(one)) => found.push(one)
+            .Ok(.None) => {}
+            .Err(e) => skip_or_fail(e.clone())?
+        }
+    }
+    found
+}
+
+/// La apariencia de una anotación; `.None` si no hay que dibujarla.
+priv fn appearance(c: Context, page: pages.PageInfo, mut reader: Reader, item: syntax.Obj) -> Option<Appearance> needs { Io } fails { error.Error } {
+    let .Dict(dict) = c.d.deref(c.a, item)? else { return .None }
+    let .Some(flags) = visible_flags(c, dict)? else { return .None }
+    if dict.get(b"OC") is .Some(oc) { if reader.hidden(c, oc) { return .None } }
+    let .Some(form) = normal_appearance(c, dict)? else { return .None }
+    let .Some(shape) = reader.form_box(c, form)? else { return .None }
+    let .Some(raw) = values.get_optional(c.d, c.a, dict, b"Rect")? else { return .None }
+    let numbers = values.parse_number_array(c.d, c.a, raw, "Rect")?
+    let rect = values.parse_rect_array(numbers.view_of(), "Rect")?
+    let .Some(placement) = fit_box(shape, rect) else { return .None }
+    if flags & FLAG_NO_ROTATE != 0 { placement = placement.then(keep_upright(page.rotate, geom.Point.new(rect.x0(), rect.y1()))) }
+    let blend = blend_mode(c, dict)?
+    .Some(Appearance { form, placement, blend })
+}
+
+/// `/F` de una anotación que se ve en pantalla (12.5.3); `.None` si no se ve.
+priv fn visible_flags(c: Context, dict: syntax.Dict) -> Option<i64> needs { Io } fails { error.Error } {
+    let .Some(raw) = values.get_optional(c.d, c.a, dict, b"Subtype")? else { return .None }
+    let .Name(subtype) = raw else { return .None }
+    // La ventana emergente la enseña el visor al abrir su anotación.
+    if subtype == b"Popup" { return .None }
+    let flags: i64 = 0
+    if values.get_optional(c.d, c.a, dict, b"F")? is .Some(value) {
+        let .Int(n) = value else { return .None }
+        flags = n
+    }
+    if flags & (FLAG_HIDDEN | FLAG_NO_VIEW) != 0 { return .None }
+    if flags & FLAG_INVISIBLE != 0 && !is_standard_subtype(subtype) { return .None }
+    // Las notas de texto nunca giran con la página (12.5.6.4).
+    .Some(if subtype == b"Text" { flags | FLAG_NO_ROTATE } else { flags })
+}
+
+/// El Form de `/AP /N`: directo, o el estado que elige `/AS`.
+priv fn normal_appearance(c: Context, dict: syntax.Dict) -> Option<syntax.ObjRef> needs { Io } fails { error.Error } {
+    let .Some(raw_ap) = values.get_optional(c.d, c.a, dict, b"AP")? else { return .None }
+    let .Dict(ap) = raw_ap else { return .None }
+    let .Some(raw) = ap.get(b"N") else { return .None }
+    match c.d.deref(c.a, raw)? {
+        .Stream(_) => raw.as_ref()
+        .Dict(states) => {
+            let .Some(state) = values.get_optional(c.d, c.a, dict, b"AS")? else { return .None }
+            let .Name(name) = state else { return .None }
+            let .Some(chosen) = states.get(name) else { return .None }
+            chosen.as_ref()
+        }
+        _ => .None
+    }
+}
+
+/// Algoritmo de 12.5.5: la caja de `/BBox` transformado por `/Matrix` se lleva a `/Rect`. `.None` si alguna es degenerada.
+priv fn fit_box(shape: FormBox, rect: geom.Rect) -> Option<geom.Matrix> {
+    let b = shape.bbox
+    let inf = std.f64.from_bits(0x7ff0000000000000)
+    let x0 = inf
+    let y0 = inf
+    let x1 = -inf
+    let y1 = -inf
+    for corner in [geom.Point.new(b.x0(), b.y0()), geom.Point.new(b.x1(), b.y0()), geom.Point.new(b.x1(), b.y1()), geom.Point.new(b.x0(), b.y1())] {
+        let p = shape.matrix.apply(corner)
+        x0 = geom.min(x0, p.x)
+        y0 = geom.min(y0, p.y)
+        x1 = geom.max(x1, p.x)
+        y1 = geom.max(y1, p.y)
+    }
+    let sx = rect.width() / (x1 - x0)
+    let sy = rect.height() / (y1 - y0)
+    if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) { return .None }
+    let placement = shape.matrix.then(geom.Matrix.new(sx, 0.0, 0.0, sy, rect.x0() - sx * x0, rect.y0() - sy * y0))
+    if placement.invert() is .None { .None } else { .Some(placement) }
+}
+
+/// `NoRotate`: deshace `/Rotate` girando alrededor de la esquina superior izquierda del `/Rect`, que no se mueve.
+priv fn keep_upright(rotate: pages.Rotate, corner: geom.Point) -> geom.Matrix {
+    let turn: (f64, f64) = match rotate {
+        .Deg0 => return geom.Matrix.identity()
+        .Deg90 => (0.0, 1.0)
+        .Deg180 => (-1.0, 0.0)
+        .Deg270 => (0.0, -1.0)
+    }
+    let (cos, sin) = turn
+    geom.Matrix.translate(-corner.x, -corner.y).then(geom.Matrix.new(cos, sin, -sin, cos, 0.0, 0.0)).then(geom.Matrix.translate(corner.x, corner.y))
+}
+
+priv fn blend_mode(c: Context, dict: syntax.Dict) -> scene.Blend needs { Io } fails { error.Error } {
+    let .Some(mode) = values.get_optional(c.d, c.a, dict, b"BM")? else { return .Normal }
+    if mode is .Name(name) { if gstate.parse_blend_name(name) is .Some(blend) { return blend } }
+    fail .Unsupported("anotación con /BM desconocido")
+}
+
+/// Si al dibujar la página hay que poner alguna anotación: las rutas que no construyen la escena renuncian entonces.
+pub fn adds_ink(c: Context, page: pages.PageInfo) -> bool needs { Io } fails { error.Error } {
+    let b = Builder.new(c)
+    let done = try b.append_annotations(page)
+    b.loader.get()[0].release()
+    done?
+    b.scene.nodes[b.scene.root.index()].ops.len() != 0
+}
+
+/// Pinta las anotaciones de la página encima de la escena de su contenido.
+fn Builder.append_annotations(mut b: Builder, page: pages.PageInfo) needs { Io } fails { error.Error } {
+    let found = drawable(context(b.held), page)?
+    if found.len() == 0 { return }
+    let ops: Vec<scene.Op> = Vec.with_capacity(found.len())
+    b.start_annotations(page)
+    b.paint_annotations(page, found.view_of(), mut ops)?
+    if ops.len() == 0 { return }
+    isolate_page_group(mut b.scene, context(b.held).a)
+    let root = b.scene.root.index()
+    for op in ops { b.scene.nodes[root].ops.push(op) }
+}
+
+/// Lo que leyó el contenido no vale para las anotaciones: `Page` es el único ámbito que comparten.
+priv fn Builder.start_annotations(mut b: Builder, page: pages.PageInfo) needs { Io } {
+    b.reset()
+    b.ensure_scope(.Page, page.resources)
+    b.annotation_bytes = .Some(0)
+}
+
+/// Cada apariencia es un Form con el estado gráfico por defecto. La que falla o no pinta nada se deshace: se recorta la
+/// escena y se olvidan las cachés.
+priv fn Builder.paint_annotations(mut b: Builder, page: pages.PageInfo, found: [Appearance], mut ops: Vec<scene.Op>) needs { Io } fails { error.Error } {
+    // El nodo de cada Form no depende de dónde se ponga.
+    let nodes: std.Map<syntax.ObjRef, Option<scene.NodeId>> = std.Map.new()
+    for one in found {
+        let node: Option<scene.NodeId> = .None
+        if nodes.lookup(one.form) is .Some(known) { node = known }
+        else {
+            let mark = Mark.of(b.scene)
+            let got = try form_node(mut b, one)
+            match got {
+                .Ok(built) => { node = built }
+                .Err(e) => skip_or_fail(move e)?
+            }
+            if node is .None {
+                mark.rewind(mut b.scene)
+                b.start_annotations(page)
+            }
+            nodes.insert(one.form, node)
+        }
+        if node is .Some(id) { ops.push(annotation_child(mut b, id, one)) }
+    }
+}
+
+/// El nodo del Form; `.None` si no tiene ninguna operación.
+priv fn form_node(mut b: Builder, one: Appearance) -> Option<scene.NodeId> needs { Io } fails { error.Error } {
+    let def = b.form_list.get(b.form_at(one.form)?)
+    let node = b.build_form_node(def, .Page, gstate.GraphicsState.new(context(b.held).a), one.placement, 1)?
+    if b.scene.nodes[node.index()].ops.len() == 0 { .None } else { .Some(node) }
+}
+
+/// La operación que pone el nodo en la página. Para mezclar, el nodo necesita grupo: a un Form sin él se le da uno no
+/// aislado (12.5.5).
+priv fn annotation_child(mut b: Builder, form: scene.NodeId, one: Appearance) -> scene.Op needs { mem.Mem } {
+    let node = form
+    if one.blend != .Normal && b.scene.nodes[form.index()].group is .None {
+        let to_node = b.intern_matrix(geom.Matrix.identity())
+        let state = b.intern_state(scene.State.new())
+        node = b.scene.add_node(scene.NodeBuf {
+            bbox: b.scene.nodes[form.index()].bbox
+            group: .Some(scene.Group { isolated: false, knockout: false })
+            ops: [.Child { node: form, to_node, state }]
+        })
+    }
+    let to_node = b.intern_matrix(one.placement)
+    .Child { node, to_node, state: b.intern_state(scene.State { blend: one.blend, ..scene.State.new() }) }
+}
+
+/// El grupo de la página compone su contenido, no las anotaciones: pasa a un nodo hijo para que ellas queden fuera.
+priv fn isolate_page_group(mut s: Tables, a: mem.Arena) needs { mem.Mem } {
+    let root = s.root.index()
+    if s.nodes[root].group is .None { return }
+    let group = s.nodes[root].group
+    s.nodes[root].group = .None
+    let ops = std.mem.replace(mut s.nodes[root].ops, [])
+    let node = s.add_node(scene.NodeBuf { bbox: .None, group, ops: move ops })
+    let state = s.add_state(a, scene.State.new())
+    let to_node = s.add_matrix(geom.Matrix.identity())
+    s.nodes[root].ops.push(.Child { node, to_node, state })
+}
+
+/// Hasta dónde llegaba cada tabla de la escena: todas solo crecen, así que deshacer es recortarlas.
+@derive(Copy) priv struct Mark { at: [u64; 14] }
+
+priv fn Mark.of(s: Tables) -> Mark {
+    Mark {
+        at: [
+            s.nodes.len(), s.paths.spans.len(), s.paths.verbs.len(), s.paths.points.len(), s.states.len(), s.clips.len(), s.shadings.len()
+            s.images.len(), s.strokes.len(), s.matrices.len(), s.paints.len(), s.tilings.len(), s.runs.len(), s.glyphs.len()
+        ]
+    }
+}
+
+priv fn Mark.rewind(m: Mark, mut s: Tables) {
+    s.nodes.truncate(m.at[0])
+    s.paths.spans.truncate(m.at[1])
+    s.paths.verbs.truncate(m.at[2])
+    s.paths.points.truncate(m.at[3])
+    s.states.truncate(m.at[4])
+    s.clips.truncate(m.at[5])
+    s.shadings.truncate(m.at[6])
+    s.images.truncate(m.at[7])
+    s.strokes.truncate(m.at[8])
+    s.matrices.truncate(m.at[9])
+    s.paints.truncate(m.at[10])
+    s.tilings.truncate(m.at[11])
+    s.runs.truncate(m.at[12])
+    s.glyphs.truncate(m.at[13])
+}

@@ -1,0 +1,481 @@
+/// Árbol de páginas y herencia de atributos de página. Portado de `src/pages.rs`.
+///
+/// `PageTree.open(d, keep)` deja la tabla de páginas en `keep`; `tree.page(d, a, n)` escribe en `a` lo que lea de la
+/// página. El `PageInfo` vale mientras vivan `keep`, `a` y el documento.
+namespace pages
+
+/// Secuencias de objetos distintas que `open` resuelve una a una antes de construir un índice en paralelo.
+priv const INDEX_STREAM_THRESHOLD: u64 = 128
+/// Páginas a partir de las que `open` construye el índice en paralelo sin intentar antes el recorrido de una en una.
+priv const SERIAL_WALK_PAGES: u32 = 4096
+
+/// Giro de la página en sentido horario.
+@derive(Copy, Eq, Show) pub enum Rotate {
+    Deg0
+    Deg90
+    Deg180
+    Deg270
+}
+
+/// Grados en sentido horario: 0, 90, 180 o 270.
+pub fn Rotate.degrees(r: Rotate) -> u16 {
+    match r { .Deg0 => 0, .Deg90 => 90, .Deg180 => 180, .Deg270 => 270 }
+}
+
+/// Una página, con la herencia ya resuelta.
+@derive(Copy) pub struct PageInfo {
+    pub media_box: geom.Rect
+    /// Región visible: `/CropBox` recortada con la MediaBox, o la MediaBox.
+    pub crop_box: geom.Rect
+    pub rotate: Rotate
+    pub user_unit: f64
+    pub resources: syntax.Dict
+    pub contents: [syntax.ObjRef]
+    pub group: Option<scene.Group>
+    /// `/Annots` sin resolver: solo se lee al dibujar la página.
+    pub annots: Option<syntax.Obj>
+}
+
+/// Lo que `open` deja listo para llegar a una página sin bajar por el árbol.
+@derive(Copy) priv enum Lookup {
+    Chain(ChainIndex)
+    Table(PageTable)
+}
+
+/// Árbol de páginas de un documento. Es `Copy`: varios hilos pueden pedirle páginas a la vez.
+@derive(Copy) pub struct PageTree {
+    priv root: syntax.ObjRef
+    priv count: u32
+    priv lookup: Lookup
+    priv strategy: Strategy
+}
+
+/// Con qué ha dejado `open` listas las páginas.
+@derive(Copy, Eq, Show) pub enum Strategy {
+    /// La tabla, resolviendo los nodos uno a uno.
+    Serial
+    /// El índice de cadena.
+    Chain
+    /// La tabla, con el índice de los object streams.
+    Indexed
+    /// La tabla sin límite, porque el índice no se pudo construir.
+    Unindexed
+}
+
+priv fn build_lookup(d: document.Document, keep: mem.Arena, pool: par.Pool, root: syntax.ObjRef, count: u32) -> (Lookup, Strategy) from {} needs { Open } {
+    if count <= SERIAL_WALK_PAGES {
+        if PageTable.build(d, keep, root, count, .None, .Some(INDEX_STREAM_THRESHOLD)) is .Some(table) {
+            return (.Table(table), .Serial)
+        }
+    }
+    if ChainIndex.build(d, keep, pool, root, count) is .Some(chain) { return (.Chain(chain), .Chain) }
+    // El índice solo sirve para construir la tabla.
+    let tmp = mem.Arena.open()
+    defer tmp.close()
+    let index = PageIndex.build(d, keep, tmp, pool)
+    let how: Strategy = if index is .Some(_) { .Indexed } else { .Unindexed }
+    let table = PageTable.build(d, keep, root, count, index, .None)
+    // Sin límite no se pide el índice.
+    match table {
+        .Some(complete) => (.Table(complete), how)
+        .None => (.Chain(ChainIndex.empty(keep)), how)
+    }
+}
+
+priv fn indexed_lookup(index: Option<PageIndex>, reference: syntax.ObjRef) -> Option<Indexed> from {} needs { mem.Mem } {
+    let .Some(i) = index else { return .None }
+    if reference.gen != 0 { return .None }
+    i.lookup(reference.num)
+}
+
+priv fn parse_rect(d: document.Document, a: mem.Arena, value: syntax.Obj) -> geom.Rect needs { document.Io } fails { error.Error } {
+    let obj = d.deref(a, value)?
+    let .Array(items) = obj else { fail .Invalid("MediaBox no es array") }
+    if items.len() != 4 { fail .Invalid("MediaBox con longitud distinta de 4") }
+    let values: [f64; 4] = [0.0; 4]
+    for i in 0..4 {
+        let n = d.deref(a, items[i])?
+        let v: f64 = match n { .Int(x) => x.to_f64(), .Real(x) => x, _ => fail .Invalid("MediaBox con valor no numérico") }
+        if !v.is_finite() { fail .Invalid("MediaBox no finito") }
+        values[i] = v
+    }
+    geom.Rect.new(values[0], values[1], values[2], values[3])
+}
+
+priv fn parse_rotate(d: document.Document, a: mem.Arena, value: syntax.Obj) -> Rotate needs { document.Io } fails { error.Error } {
+    let obj = d.deref(a, value)?
+    let .Int(n) = obj else { fail .Invalid("Rotate no es entero") }
+    if n % 90 != 0 { fail .Invalid("Rotate no es múltiplo de 90") }
+    let turn = (n % 360 + 360) % 360
+    if turn == 0 { return .Deg0 }
+    if turn == 90 { return .Deg90 }
+    if turn == 180 { return .Deg180 }
+    if turn == 270 { return .Deg270 }
+    fail .Invalid("Rotate no válido")
+}
+
+fn parse_resources(d: document.Document, a: mem.Arena, value: syntax.Obj) -> syntax.Dict from {} needs { document.Io } fails { error.Error } {
+    let obj = d.deref(a, value)?
+    let .Dict(dict) = obj else { fail .Invalid("Resources no es diccionario") }
+    syntax.Dict { entries: a.hold(dict.entries).get() }
+}
+
+priv fn group_optional(d: document.Document, a: mem.Arena, dict: syntax.Dict, key: [u8]) -> Option<syntax.Obj> from {} needs { document.Io } fails { error.Error } {
+    let .Some(raw) = dict.get(key) else { return .None }
+    let resolved = d.deref(a, raw)?
+    if resolved is .Null { return .None }
+    .Some(copy_obj(a, resolved.clone()))
+}
+
+/// Analiza un `/Group` de transparencia. Un valor nulo o ausente no es grupo.
+pub fn parse_group_value(d: document.Document, a: mem.Arena, value: Option<syntax.Obj>) -> Option<scene.Group> needs { document.Io } fails { error.Error } {
+    let .Some(raw) = value else { return .None }
+    let resolved = d.deref(a, raw)?
+    if resolved is .Null { return .None }
+    let .Dict(dict) = resolved else { fail .Invalid("Group no es diccionario") }
+    let .Some(s) = group_optional(d, a, dict, b"S")? else { fail .Missing("Group /S") }
+    let .Name(name) = s else { fail .Invalid("Group /S no es nombre") }
+    if name != b"Transparency" {
+        let shown = std.text.from_utf8_lossy(name)
+        fail .Unsupported("Group /S /$shown")
+    }
+    let isolated = match group_optional(d, a, dict, b"I")? {
+        .None => false
+        .Some(v) => match v { .Bool(b) => b, _ => fail .Invalid("Group /I no es booleano") }
+    }
+    let knockout = match group_optional(d, a, dict, b"K")? {
+        .None => false
+        .Some(v) => match v { .Bool(b) => b, _ => fail .Invalid("Group /K no es booleano") }
+    }
+    .Some(scene.Group { isolated, knockout })
+}
+
+priv fn parse_user_unit(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> f64 needs { document.Io } fails { error.Error } {
+    let .Some(value) = dict.get(b"UserUnit") else { return 1.0 }
+    let obj = d.deref(a, value)?
+    if obj is .Null { return 1.0 }
+    let n: f64 = match obj { .Int(x) => x.to_f64(), .Real(x) => x, _ => fail .Invalid("UserUnit no es numérico") }
+    if !n.is_finite() || n <= 0.0 { fail .Invalid("UserUnit no positivo") }
+    n
+}
+
+/// Con más contenidos que estos, se miran en una arena de paso: la de la página se quedaría con todos sus diccionarios.
+priv const CONTENTS_IN_PLACE: u64 = 512
+priv const CONTENTS_SCRATCH: u64 = 8388608
+
+priv fn collect_contents(d: document.Document, a: mem.Arena, items: [syntax.Obj], mut out: mem.List<syntax.ObjRef>) needs { document.Io } fails { error.Error } {
+    if items.len() <= CONTENTS_IN_PLACE {
+        for item in items { out.push(a, check_content(d, a, item)?) }
+        return
+    }
+    let scratch = mem.Arena.open()
+    for item in items {
+        if scratch.used() > CONTENTS_SCRATCH {
+            scratch.close()
+            scratch = mem.Arena.open()
+        }
+        try { out.push(a, check_content(d, scratch, item)?) } catch { e => { scratch.close(); fail e } }
+    }
+    scratch.close()
+}
+
+/// Cada elemento de `/Contents` es una referencia que se puede resolver.
+priv fn check_content(d: document.Document, a: mem.Arena, item: syntax.Obj) -> syntax.ObjRef needs { document.Io } fails { error.Error } {
+    let .Ref(r) = item else { fail .Invalid("elemento de Contents no es referencia") }
+    let _ = d.resolve(a, r)?
+    r
+}
+
+priv fn parse_contents(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> [syntax.ObjRef] from {} needs { document.Io } fails { error.Error } {
+    let out: mem.List<syntax.ObjRef> = mem.List.new()
+    let value: syntax.Obj = dict.get(b"Contents") ?? .Null
+    match value {
+        .Null => {}
+        .Ref(r) => {
+            let target = d.resolve(a, r)?
+            match target {
+                .Stream(_) => out.push(a, r)
+                .Array(items) => collect_contents(d, a, items, mut out)?
+                .Null => {}
+                _ => fail .Invalid("Contents no es flujo ni array")
+            }
+        }
+        .Array(items) => collect_contents(d, a, items, mut out)?
+        _ => fail .Invalid("Contents no válido")
+    }
+    out.drain(a, 0)
+}
+
+/// Abre el árbol de páginas y deja listo en `keep` el índice de todas ellas. `pool` reparte los índices entre hilos.
+pub fn PageTree.open(d: document.Document, keep: mem.Arena, pool: par.Pool) -> PageTree from {} needs { Open } fails { error.Error } {
+    let trailer = d.trailer()
+    let .Some(root_value) = trailer.get(b"Root") else { fail .Missing("Root") }
+    let .Ref(root_ref) = root_value else { fail .Invalid("Root no es referencia") }
+    let scratch = mem.Arena.open()
+    defer scratch.close()
+    let catalog = d.resolve(scratch, root_ref)?
+    let .Some(catalog_dict) = catalog.clone().as_dict() else { fail .Invalid("catálogo no es diccionario") }
+    let .Some(pages_value) = catalog_dict.get(b"Pages") else { fail .Missing("Pages") }
+    let .Ref(root) = pages_value else { fail .Invalid("Pages no es referencia") }
+    let root_obj = d.resolve(scratch, root)?
+    let .Some(root_dict) = root_obj.clone().as_dict() else { fail .Invalid("nodo raíz de páginas no es diccionario") }
+    let .Some(count_obj) = root_dict.get(b"Count") else { fail .Missing("Count") }
+    let count = count_of(d, scratch, count_obj)?
+    let (lookup, strategy) = build_lookup(d, keep, pool, root, count)
+    PageTree { root, count, lookup, strategy }
+}
+
+/// La estrategia que eligió `open`.
+pub fn PageTree.strategy(t: PageTree) -> Strategy { t.strategy }
+
+/// Construye de nuevo el índice de cadena, sin guardarlo, y devuelve el reparto de su tiempo; `.None` si el árbol no es
+/// una cadena. Solo para medir: `open` ya lo construye cuando hace falta.
+pub fn PageTree.chain_profile(t: PageTree, d: document.Document, keep: mem.Arena, pool: par.Pool) -> Option<ChainProfile> from {} needs { Open } {
+    let tmp = mem.Arena.open()
+    defer tmp.close()
+    let probe = Probe.new(tmp, pool.threads())
+    // El índice se suelta: solo interesan las cuentas.
+    if ChainIndex.build_probed(d, tmp, pool, t.root, t.count, .Some(probe)) is .None { return .None }
+    .Some(probe.finish(keep))
+}
+
+priv fn count_of(d: document.Document, a: mem.Arena, value: syntax.Obj) -> u32 needs { document.Io } fails { error.Error } {
+    let resolved = d.deref(a, value)?
+    let n: i64 = resolved.as_i64() ?? -1
+    if n < 0 || n > 4294967295 { fail .Invalid("Count no válido") }
+    n.to_u32()
+}
+
+/// Número de páginas del documento.
+pub fn PageTree.len(t: PageTree) -> u32 { t.count }
+
+/// Indica si el documento no tiene páginas.
+pub fn PageTree.is_empty(t: PageTree) -> bool { t.count == 0 }
+
+/// Devuelve la página número `number`, empezando en 1.
+pub fn PageTree.page(t: PageTree, d: document.Document, a: mem.Arena, number: u32) -> PageInfo from {} needs { document.Io } fails { error.Error } {
+    if number == 0 || number > t.count {
+        let count = t.count
+        fail .Invalid("página $number fuera de rango (1..=$count)")
+    }
+    match t.lookup {
+        .Chain(chain) => chain.page_info(d, a, number)?
+        .Table(table) => match table.get(number) {
+            .Some(found) => {
+                let (page, inherited) = found
+                table_page(d, a, page, inherited)?
+            }
+            .None => t.page_plain(d, a, number)?
+        }
+    }
+}
+
+/// Baja desde la raíz hasta la página `number` sin ningún índice.
+///
+/// Los hijos que se miran por el camino pueden ser un millón: se resuelven en una arena de paso y lo que queda de la
+/// página se copia a `a`.
+fn PageTree.page_plain(t: PageTree, d: document.Document, a: mem.Arena, number: u32) -> PageInfo from {} needs { document.Io } fails { error.Error } {
+    let scratch = mem.Arena.open()
+    defer scratch.close()
+    let found = t.walk_down(d, scratch, number)?
+    keep_page(a, found.clone())
+}
+
+priv fn PageTree.walk_down(t: PageTree, d: document.Document, a: mem.Arena, number: u32) -> PageInfo from {} needs { document.Io } fails { error.Error } {
+    let limit = std.num.max(d.object_count(), 1)
+    let steps: u64 = 0
+    // En listas de la arena, que son bits: así el recorrido no arrastra préstamos de un nodo al siguiente.
+    let at = Position { reference: t.root, remaining: number, resolved: mem.List.new(), inherited: mem.List.new() }
+    at.inherited.push(a, NodeAttrs.new())
+    loop {
+        steps += 1
+        if steps > limit { fail .Invalid("ciclo en el árbol de páginas") }
+        if step_down(d, a, mut at)? is .Some(page) { return page }
+    }
+}
+
+/// Dónde va el recorrido: el nodo en el que se entra (ya resuelto si lo miró su padre), la página que falta entre las
+/// suyas y lo que hereda.
+priv struct Position { reference: syntax.ObjRef, remaining: u32, resolved: mem.List<syntax.Obj>, inherited: mem.List<NodeAttrs> }
+
+/// Baja un nivel. Devuelve la página al llegar a la hoja.
+priv fn step_down(d: document.Document, a: mem.Arena, mut at: Position) -> Option<PageInfo> from {} needs { document.Io } fails { error.Error } {
+    let node_obj: syntax.Obj = if at.resolved.len() > 0 { at.resolved.get(0) } else { d.resolve(a, at.reference)? }
+    at.resolved.clear()
+    let dict = node_dict(a, node_obj.clone())?
+    let own = node_attrs(d, a, dict)?
+    let inherited = merged(a, at.inherited.get(0), own)
+    at.inherited.set(0, inherited.clone())
+    let kids = kids_of(d, a, dict)?
+    let .Some(items) = kids else {
+        if at.remaining != 1 { fail .Invalid("Count no coincide con el árbol") }
+        return .Some(leaf_page(d, a, dict, inherited)?)
+    }
+    // El hijo que contiene la página `remaining` de las de su padre.
+    let remaining = at.remaining
+    for kid in items {
+        let .Ref(kid_ref) = kid else { fail .Invalid("kid no es referencia") }
+        let kid_obj = d.resolve(a, kid_ref)?
+        let count = kid_count_normal(d, a, kid_obj)?
+        if remaining > count {
+            remaining -= count
+            continue
+        }
+        at.reference = kid_ref
+        at.remaining = remaining
+        at.resolved.push(a, kid_obj)
+        return .None
+    }
+    fail .Invalid("Count no coincide con el árbol")
+}
+
+/// Lo heredado, sustituido por lo que defina `own`.
+fn merged(a: mem.Arena, inherited: NodeAttrs, own: NodeAttrs) -> NodeAttrs from {} needs { mem.Mem } {
+    let chosen: Option<syntax.Dict> = if own.resources is .Some(_) { own.resources } else { inherited.resources }
+    let resources: Option<syntax.Dict> = if chosen is .Some(r) { .Some(syntax.Dict { entries: a.hold(r.entries).get() }) } else { .None }
+    NodeAttrs {
+        media: if own.media is .Some(_) { own.media } else { inherited.media }
+        crop: if own.crop is .Some(_) { own.crop } else { inherited.crop }
+        rotate: if own.rotate is .Some(_) { own.rotate } else { inherited.rotate }
+        resources
+    }
+}
+
+fn NodeAttrs.any(n: NodeAttrs) -> bool {
+    n.media is .Some(_) || n.crop is .Some(_) || n.rotate is .Some(_) || n.resources is .Some(_)
+}
+
+/// Los atributos heredables que define `dict`.
+fn node_attrs(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> NodeAttrs from {} needs { document.Io } fails { error.Error } {
+    let media: Option<geom.Rect> = .None
+    let crop: Option<geom.Rect> = .None
+    let rotate: Option<Rotate> = .None
+    let resources: Option<syntax.Dict> = .None
+    if dict.get(b"MediaBox") is .Some(v) {
+        if !(d.deref(a, v)? is .Null) { media = .Some(parse_rect(d, a, v)?) }
+    }
+    if dict.get(b"CropBox") is .Some(v) { crop = parse_crop_box(d, a, v) }
+    if dict.get(b"Rotate") is .Some(v) {
+        if !(d.deref(a, v)? is .Null) { rotate = .Some(parse_rotate(d, a, v)?) }
+    }
+    if dict.get(b"Resources") is .Some(v) {
+        if !(d.deref(a, v)? is .Null) { resources = .Some(parse_resources(d, a, v)?) }
+    }
+    NodeAttrs { media, crop, rotate, resources }
+}
+
+/// `/Kids` del nodo; `.None` si es una hoja.
+fn kids_of(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> Option<[syntax.Obj]> from {} needs { document.Io } fails { error.Error } {
+    let .Some(value) = dict.get(b"Kids") else { return .None }
+    let resolved = d.deref(a, value)?
+    match resolved {
+        .Null => .None
+        .Array(kids) => .Some(a.hold(kids).get())
+        _ => fail .Invalid("Kids no es array")
+    }
+}
+
+fn kid_count_normal(d: document.Document, a: mem.Arena, kid: syntax.Obj) -> u32 needs { document.Io } fails { error.Error } {
+    let .Some(dict) = kid.as_dict() else { fail .Invalid("kid no es diccionario") }
+    if dict.get(b"Kids") is .Some(kids) {
+        if !(d.deref(a, kids)? is .Null) {
+            let .Some(count_obj) = dict.get(b"Count") else { fail .Missing("Count") }
+            return count_of(d, a, count_obj)?
+        }
+    }
+    1
+}
+
+priv fn node_dict(a: mem.Arena, obj: syntax.Obj) -> syntax.Dict from {} needs { mem.Mem } fails { error.Error } {
+    let .Some(dict) = obj.as_dict() else { fail .Invalid("nodo del árbol de páginas no es diccionario") }
+    syntax.Dict { entries: a.hold(dict.entries).get() }
+}
+
+/// Completa la página de `dict` con lo que hereda, ya aplicado lo suyo.
+fn leaf_page(d: document.Document, a: mem.Arena, dict: syntax.Dict, inherited: NodeAttrs) -> PageInfo from {} needs { document.Io } fails { error.Error } {
+    let .Some(media_box) = inherited.media else { fail .Missing("MediaBox") }
+    let rotate: Rotate = inherited.rotate ?? .Deg0
+    let resources: syntax.Dict = inherited.resources ?? syntax.Dict { entries: a.keep([]) }
+    let user_unit = parse_user_unit(d, a, dict)?
+    let contents = parse_contents(d, a, dict)?
+    let group = parse_group_value(d, a, dict.get(b"Group"))?
+    let annots: Option<syntax.Obj> = if dict.get(b"Annots") is .Some(v) { .Some(copy_obj(a, v.clone())) } else { .None }
+    PageInfo {
+        media_box
+        crop_box: visible_box(media_box, inherited.crop)
+        rotate
+        user_unit
+        resources: syntax.Dict { entries: a.hold(resources.entries).get() }
+        contents
+        group
+        annots
+    }
+}
+
+/// La hoja `page` de la tabla, con lo que hereda de sus nodos.
+priv fn table_page(d: document.Document, a: mem.Arena, page: syntax.ObjRef, inherited: NodeAttrs) -> PageInfo from {} needs { document.Io } fails { error.Error } {
+    let obj = d.resolve(a, page)?
+    let dict = node_dict(a, obj.clone())?
+    let own = node_attrs(d, a, dict)?
+    let attrs = merged(a, inherited, own)
+    leaf_page(d, a, dict, attrs)?
+}
+
+/// El mismo objeto sin el préstamo de quien lo trae: sus trozos ya viven en la arena o en el archivo.
+priv fn copy_obj(a: mem.Arena, o: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } {
+    match o {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Real(r) => .Real(r)
+        .Str(s) => .Str(a.hold(s).get())
+        .Name(n) => .Name(a.hold(n).get())
+        .Array(items) => .Array(a.hold(items).get())
+        .Dict(d) => .Dict(syntax.Dict { entries: a.hold(d.entries).get() })
+        .Stream(s) => .Stream(a.hold(s).get())
+        .Ref(r) => .Ref(r)
+    }
+}
+
+/// Copia `o` entero a `a`, para que viva aunque se cierre la arena donde estaba. La hondura la acota el analizador.
+fn keep_obj(a: mem.Arena, o: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem } {
+    match o {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Real(r) => .Real(r)
+        .Str(s) => .Str(a.dup(s))
+        .Name(n) => .Name(a.dup(n))
+        .Array(items) => {
+            let out: mem.List<syntax.Obj> = mem.List.new()
+            for item in items { out.push(a, keep_obj(a, item)) }
+            .Array(out.drain(a, 0))
+        }
+        .Dict(d) => .Dict(keep_dict(a, d))
+        .Stream(s) => {
+            let one = s[0]
+            .Stream(a.one(syntax.Stream { id: one.id, dict: keep_dict(a, one.dict), start: one.start, end: one.end }))
+        }
+        .Ref(r) => .Ref(r)
+    }
+}
+
+fn keep_dict(a: mem.Arena, d: syntax.Dict) -> syntax.Dict from {} needs { mem.Mem } {
+    let out: mem.List<syntax.Entry> = mem.List.new()
+    for e in d.entries { out.push(a, syntax.Entry { key: a.dup(e.key), value: keep_obj(a, e.value) }) }
+    syntax.Dict { entries: out.drain(a, 0) }
+}
+
+priv fn keep_page(a: mem.Arena, p: PageInfo) -> PageInfo from {} needs { mem.Mem } {
+    let annots: Option<syntax.Obj> = if p.annots is .Some(v) { .Some(keep_obj(a, v)) } else { .None }
+    PageInfo {
+        media_box: p.media_box
+        crop_box: p.crop_box
+        rotate: p.rotate
+        user_unit: p.user_unit
+        resources: keep_dict(a, p.resources)
+        contents: a.dup(p.contents)
+        group: p.group
+        annots
+    }
+}

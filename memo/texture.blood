@@ -1,0 +1,183 @@
+/// Texturas de muestras puntuales de los nodos bajos del árbol (`memo/texture.rs`).
+namespace memo
+
+/// Una textura en marcha: cada pieza es una fila.
+@derive(Copy) pub struct TextureJob {
+    a: mem.Arena
+    view: View
+    batches: [Option<batch.BatchFunction>]
+    node: u64
+    xs: [f64]
+    y0: f64
+    dy: f64
+    out: std.ffi.MutPtr<[f32; 4]>
+}
+
+/// Las funciones de los sombreados, preparadas para evaluar muchos puntos a la vez.
+priv fn shade_batches(a: mem.Arena, s: scene.Scene) -> [Option<batch.BatchFunction>] from {} needs { mem.Mem, libm.Libm } {
+    let out: mem.List<Option<batch.BatchFunction>> = mem.List.new()
+    for sh in s.shadings {
+        match sh.kind {
+            .FunctionBased { function, .. } => out.push(a, .Some(batch.BatchFunction.new(a, function[0])))
+            .Axial { function, .. } => out.push(a, .Some(batch.BatchFunction.new(a, function[0])))
+            .Radial { function, .. } => out.push(a, .Some(batch.BatchFunction.new(a, function[0])))
+            .LatticeMesh { .. } => out.push(a, .None)
+        }
+    }
+    out.view(a)
+}
+
+/// Construye todas las texturas pedidas por el plan, de hijos a padres. Los nodos sin textura quedan sin datos.
+pub fn build_textures(crew: Crew, a: mem.Arena, s: scene.Scene, plan: NodesPlan) -> [Texture] from {} needs { Render } {
+    let batches = shade_batches(a, s)
+    let built: mem.List<Texture> = mem.List.new()
+    for node in plan.nodes { built.push(a, Texture { bbox: node.bbox, width: 0, height: 0, dx: 0.0, dy: 0.0, data: [] }) }
+    for at in 0..plan.nodes.len() {
+        let node = plan.nodes[at]
+        let .Some(spec) = node.texture else { continue }
+        let width = std.num.max(spec.width, 1)
+        let height = std.num.max(spec.height, 1)
+        let dx = node.bbox.width() / width.to_f64()
+        let dy = node.bbox.height() / height.to_f64()
+        let xs: Vec<f64> = Vec.with_capacity(width.to_u64())
+        for i in 0..width { xs.push(node.bbox.x0() + (i.to_f64() + 0.5) * dx) }
+        let data = a.zeroed<[f32; 4]>(width.to_u64() * height.to_u64())
+        let job = TextureJob {
+            a, view: View { scene: s, plan, built: built.view(a) }, batches, node: at, xs: a.keep(move xs), y0: node.bbox.y0(), dy
+            out: std.ffi.MutPtr.from_raw<[f32; 4]>(mem.address(a, data))
+        }
+        crew.each(height.to_u64(), .Texture(job))
+        built.set(at, Texture { bbox: node.bbox, width, height, dx, dy, data })
+    }
+    built.view(a)
+}
+
+/// Construye filas de la textura mientras queden.
+pub fn TextureJob.work(j: TextureJob, t: par.Task) needs { std.Unsafe, mem.Sys, libm.Libm } {
+    let x = Scratch.new()
+    let row = RowScratch { canvas: Vec.new(), clips: Vec.new(), next: Vec.new(), shape: Vec.new(), points: Vec.new(), indices: Vec.new(), colors: Vec.new() }
+    let w = j.xs.len()
+    while t.next() is .Some(r) {
+        j.build_row(r, mut x, mut row)
+        for i in 0..w { j.out.write_at(r * w + i, row.canvas[i]) }
+    }
+}
+
+/// Lo que se reutiliza de una fila a otra.
+priv struct RowScratch {
+    canvas: Vec<[f32; 4]>
+    clips: Vec<exact.Span>
+    next: Vec<exact.Span>
+    shape: Vec<exact.Span>
+    points: Vec<geom.Point>
+    indices: Vec<u64>
+    colors: Vec<Option<[f32; 3]>>
+}
+
+priv fn intersect_ranges(p: [exact.Span], q: [exact.Span], mut out: Vec<exact.Span>) {
+    out.truncate(0)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < p.len() && j < q.len() {
+        let start = std.num.max(p[i].start, q[j].start)
+        let end = std.num.min(p[i].end, q[j].end)
+        if start < end { out.push(exact.Span { start, end }) }
+        if p[i].end < q[j].end { i += 1 } else { j += 1 }
+    }
+}
+
+priv fn TextureJob.build_row(j: TextureJob, r: u64, mut x: Scratch, mut row: RowScratch) needs { mem.Mem, libm.Libm } {
+    let y = j.y0 + (r.to_f64() + 0.5) * j.dy
+    row.canvas.truncate(0)
+    for _i in 0..j.xs.len() { row.canvas.push([0.0f32; 4]) }
+    let run = exact.Run { origin: geom.Point.new(0.0, y), dir: geom.Point.new(1.0, 0.0), t: j.xs }
+    let ops = j.view.plan.nodes[j.node].ops
+    for i in 0..ops.len() { j.apply_row(ops[i], run, y, mut x, mut row) }
+}
+
+/// Deja en `row.clips` los tramos de la fila que caen dentro de todos los recortes.
+priv fn clip_ranges(clips: [ClipData], run: exact.Run, mut g: exact.Scratch, mut row: RowScratch) {
+    row.clips.truncate(0)
+    row.clips.push(exact.Span { start: 0, end: run.t.len() })
+    for clip in clips {
+        if clip.shape.len() == 0 {
+            row.clips.truncate(0)
+            return
+        }
+        clip.shape[0].cover(run.transform(clip.inv), clip.rule, mut g, mut row.shape)
+        intersect_ranges(row.clips.view_of(), row.shape.view_of(), mut row.next)
+        std.mem.swap(mut row.clips, mut row.next)
+        if row.clips.is_empty() { return }
+    }
+}
+
+priv fn TextureJob.apply_row(j: TextureJob, op: CompiledOp, run: exact.Run, y: f64, mut x: Scratch, mut row: RowScratch) needs { mem.Mem, libm.Libm } {
+    clip_ranges(op.state.clips, run, mut x.geom, mut row)
+    if row.clips.is_empty() { return }
+    match op.kind {
+        .Child { child, inv, placed } => {
+            for k in 0..row.clips.len() {
+                let range = row.clips[k]
+                for i in range.start..range.end {
+                    let p = geom.Point.new(j.xs[i], y)
+                    if !rect_contains(placed, p) { continue }
+                    let sample = j.view.eval_node(child, inv.apply(p), mut x)
+                    if sample[3] <= 0.0f32 { continue }
+                    let alpha = sample[3] * op.state.alpha * j.view.mask_at(op.state, p, mut x)
+                    if alpha > 0.0f32 { row.canvas[i] = composite(row.canvas[i], [sample[0], sample[1], sample[2]], alpha, op.state.blend) }
+                }
+            }
+        }
+        .Fill { shape, inv, rule, color } => {
+            shape[0].cover(run.transform(inv), rule, mut x.geom, mut row.shape)
+            j.apply_solid(op.state, color, y, mut x, mut row)
+        }
+        .Stroke { shape, inv, color } => {
+            shape[0].cover(run.transform(inv), mut x.geom, mut row.shape)
+            j.apply_solid(op.state, color, y, mut x, mut row)
+        }
+        .Shade(eval) => j.apply_shade(op.state, eval, y, mut x, mut row)
+    }
+}
+
+/// Color liso en los tramos comunes a `row.clips` y `row.shape`.
+priv fn TextureJob.apply_solid(j: TextureJob, state: CompiledState, color: [f32; 3], y: f64, mut x: Scratch, mut row: RowScratch) needs { libm.Libm } {
+    intersect_ranges(row.clips.view_of(), row.shape.view_of(), mut row.next)
+    for k in 0..row.next.len() {
+        let range = row.next[k]
+        for i in range.start..range.end {
+            let alpha = state.alpha * j.view.mask_at(state, geom.Point.new(j.xs[i], y), mut x)
+            if alpha > 0.0f32 { row.canvas[i] = composite(row.canvas[i], color, alpha, state.blend) }
+        }
+    }
+}
+
+priv fn TextureJob.apply_shade(j: TextureJob, state: CompiledState, eval: ShadeEval, y: f64, mut x: Scratch, mut row: RowScratch)
+    needs { mem.Mem, libm.Libm }
+{
+    row.points.truncate(0)
+    row.indices.truncate(0)
+    for k in 0..row.clips.len() {
+        let range = row.clips[k]
+        for i in range.start..range.end {
+            let p = geom.Point.new(j.xs[i], y)
+            if eval.bbox is .Some(bbox) {
+                if !bbox.contains(eval.to_shade.apply(p)) { continue }
+            }
+            row.points.push(eval.to_domain.apply(p))
+            row.indices.push(i)
+        }
+    }
+    let n = row.points.len()
+    let .Some(b) = j.batches[eval.shading] else { return }
+    if n == 0 { return }
+    row.colors.truncate(0)
+    for _i in 0..n { row.colors.push(.None) }
+    j.view.scene.shadings[eval.shading].colors_at(b, row.points.view_of(), mut row.colors.slice_mut(0, n))
+    for k in 0..n {
+        let .Some(color) = row.colors[k] else { continue }
+        let i = row.indices[k]
+        let alpha = state.alpha * j.view.mask_at(state, geom.Point.new(j.xs[i], y), mut x)
+        if alpha > 0.0f32 { row.canvas[i] = composite(row.canvas[i], color, alpha, state.blend) }
+    }
+}

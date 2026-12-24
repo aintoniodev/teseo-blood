@@ -1,0 +1,170 @@
+/// Recorte que solo se va estrechando (`W n` seguidos). Portado de `src/render/fast/shrink.rs`.
+///
+/// Vale para cualquier página hecha de rellenos de color liso y recortes. Cada banda lleva el recorte vigente como
+/// intervalos por subfila: lo que un recorte nuevo deja fuera ya tiene su color final y se acumula en el píxel, así que
+/// el coste sigue a lo que todavía se ve y no a la cadena de recortes.
+///
+/// La raíz da lo que pide `shrink.Render`:
+///
+///     provide { std.Unsafe } { provide { libm.Libm, par.Threads, par.Indirect, shrink.Jobs } {
+///         let pool = par.Pool.open()
+///         if shrink.recognize(pool, scene, view) is .Some(found) { let image = found.render(pool) .. }
+///         pool.close()
+///     } }
+namespace shrink
+
+/// Recortes a partir de los que compensa este camino.
+pub const MIN_CLIPS: u64 = 256
+
+/// Los trabajos que se reparten.
+pub shareable extern service Jobs {
+    @c_symbol("shrink_shapes") fn shapes() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("shrink_bands") fn bands() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Lo que necesitan `recognize` y `render`.
+pub bundle Render = { par.Par, libm.Libm, Jobs }
+
+/// Página ya convertida en instrucciones de recorte y relleno.
+pub struct Shrink {
+    paths: scene.PathStore
+    program: Program
+    width: u32
+    height: u32
+}
+
+/// Reconoce una página de rellenos lisos con muchos recortes.
+pub fn recognize(pool: par.Pool, s: scene.Scene, view: surface.View) -> Option<Shrink> needs { Render } {
+    recognize_with(pool, s, view, MIN_CLIPS)
+}
+
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz.
+pub fn recognize_ops(pool: par.Pool, s: scene.Scene, ops: [scene.Op], view: surface.View) -> Option<Shrink> needs { Render } {
+    recognize_in(pool, s, ops, view, MIN_CLIPS)
+}
+
+/// Como `recognize`, con el mínimo de recortes dado.
+pub fn recognize_with(pool: par.Pool, s: scene.Scene, view: surface.View, min_clips: u64) -> Option<Shrink> needs { Render } {
+    let root = s.root.index()
+    if root >= s.nodes.len() { return .None }
+    recognize_in(pool, s, s.nodes[root].ops, view, min_clips)
+}
+
+priv fn recognize_in(pool: par.Pool, s: scene.Scene, ops: [scene.Op], view: surface.View, min_clips: u64) -> Option<Shrink> needs { Render } {
+    if s.clips.len() < min_clips { return .None }
+    let .Some(program) = build_program(pool, s, ops, view, s.clips.len() >= MIN_CLIPS) else { return .None }
+    .Some(Shrink { paths: s.paths, program, width: view.width, height: view.height })
+}
+
+/// Dibuja la página. `.None` si la memoria de tramos se pasaría del tope y hay que seguir por el camino general.
+pub fn Shrink.render(s: Shrink, pool: par.Pool) -> Option<surface.Image> needs { Render } {
+    let none: Vec<u8> = []
+    render_program(pool, s.paths, s.program, s.width, s.height, none.view_of())
+}
+
+/// Lo mismo sobre un dibujo ya hecho, del mismo tamaño. Cada banda lleva su papel: el color del dibujo si es liso en
+/// ella; si no, se dibuja sobre blanco y sobre negro y se compone con la opacidad que sale de ambos.
+pub fn Shrink.render_over(s: Shrink, pool: par.Pool, under: surface.Image) -> Option<surface.Image> needs { Render } {
+    render_program(pool, s.paths, s.program, s.width, s.height, under.rgb.view_of())
+}
+
+/// Color liso de una banda del dibujo de debajo, si lo tiene.
+priv fn uniform_color(rows: [u8]) -> Option<[u8; 3]> {
+    if rows.len() < 3 { return .None }
+    let first: [u8; 3] = [rows[0], rows[1], rows[2]]
+    let n = rows.len() / 3
+    for i in 1..n {
+        if rows[3 * i] != first[0] || rows[3 * i + 1] != first[1] || rows[3 * i + 2] != first[2] { return .None }
+    }
+    .Some(first)
+}
+
+/// Dibuja una banda sobre lo que haya en `under`.
+priv fn draw_over(d: Drawing, top: u64, width: u64, mut out: [u8], under: [u8]) -> bool needs { libm.Libm } {
+    if uniform_color(under) is .Some(color) {
+        return draw(d, top, width, mut out, [color[0].to_f32() / 255.0, color[1].to_f32() / 255.0, color[2].to_f32() / 255.0])
+    }
+    let black: Vec<u8> = std.Vec.filled(out.len(), 0u8)
+    if !draw(d, top, width, mut out, [1.0; 3]) { return false }
+    let n = black.len()
+    if !draw(d, top, width, mut black.slice_mut(0, n), [0.0; 3]) { return false }
+    for i in 0..std.num.min(out.len(), under.len()) {
+        let own = black[i].to_f32()
+        let value = own + under[i].to_f32() * (out[i].to_f32() - own) / 255.0
+        out[i] = value.round().to_u8()
+    }
+    true
+}
+
+@derive(Copy) priv struct BandJob {
+    drawing: Drawing
+    width: u64
+    height: u64
+    under: [u8]
+    overflow: [std.sync.Atomic<u64>]
+    out: [std.sync.Mutex<Vec<Vec<u8>>>]
+}
+
+/// Las filas de una banda, o nada si se pasa del tope.
+priv fn band_pixels(job: BandJob, index: u64) -> Vec<u8> needs { libm.Libm } {
+    let top = index * BAND_ROWS
+    let rows = std.num.min(BAND_ROWS, job.height - top)
+    let size = job.width * rows * 3
+    let out: Vec<u8> = std.Vec.filled(size, 255u8)
+    let drawn = if job.under.len() == 0 {
+        draw(job.drawing, top, job.width, mut out.slice_mut(0, size), [1.0; 3])
+    } else {
+        let start = top * job.width * 3
+        draw_over(job.drawing, top, job.width, mut out.slice_mut(0, size), job.under[start..start + size])
+    }
+    if !drawn { job.overflow[0].store(1, .Relaxed) }
+    out
+}
+
+@c_fn("shrink_bands") pub fn bands_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { libm.Libm } {
+        let t = par.Task.of(arg)
+        let job = t.context<BandJob>()
+        while t.next() is .Some(index) {
+            if job.overflow[0].load(.Relaxed) != 0 { continue }
+            let rows = band_pixels(job, index)
+            let held: Vec<Vec<u8>> = []
+            held.push(move rows)
+            job.out[index].with { mut slot => std.mem.swap(mut slot, mut held) }
+        }
+    } }
+    1
+}
+
+fn render_program(pool: par.Pool, paths: scene.PathStore, program: Program, width: u32, height: u32, under: [u8]) -> Option<surface.Image> needs { Render } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h * 3
+    let rgb: Vec<u8> = Vec.with_capacity(total)
+    if total != 0 {
+        let bands = par.parts(h, BAND_ROWS)
+        let overflow: Vec<std.sync.Atomic<u64>> = Vec.new()
+        overflow.push(std.sync.Atomic.new(0u64))
+        let cells: Vec<std.sync.Mutex<Vec<Vec<u8>>>> = Vec.new_linear()
+        for _ in 0..bands {
+            let none: Vec<Vec<u8>> = []
+            cells.push_linear(std.sync.Mutex.new(move none))
+        }
+        let drawing = Drawing { paths, steps: program.steps.view_of(), shapes: program.shapes.view_of(), edges: program.edges.view_of() }
+        pool.each(bands, Jobs.bands(), BandJob { drawing, width: w, height: h, under, overflow: overflow.view_of(), out: cells.view_of() })
+        for m in move cells {
+            let slot = std.sync.Mutex.into_inner(move m)
+            if slot.try_pop() is .Some(rows) { rgb.push_bytes(rows.view_of()) }
+        }
+        let flag = overflow.view_of()
+        if flag[0].load(.Relaxed) != 0 { return .None }
+    }
+    image_of(width, height, move rgb)
+}
+
+priv fn image_of(width: u32, height: u32, move rgb: Vec<u8>) -> Option<surface.Image> {
+    try {
+        let image = surface.Image.new(width, height, move rgb)?
+        .Some(image)
+    } catch { _ => .None }
+}

@@ -1,0 +1,339 @@
+/// Ejecución del bucle de Mandelbrot con trampas reconocido en `trap_match.blood` (`src/function/batch/trap.rs`).
+///
+/// La órbita `(zx, zy)` es determinista: si se repite bit a bit (Brent, sin tolerancia), se repiten también las trampas ya
+/// comprobadas y solo queda el resto de la división por el periodo.
+namespace batch
+
+/// Carriles que avanzan a la vez.
+priv const LANES: u64 = 8
+/// Pasos por carril entre dos comprobaciones de disco y ciclo.
+priv const PASS_STEPS: u32 = 32
+
+/// Estado de entrada o de salida de un punto.
+@derive(Copy) pub struct State { pub cx: f64, pub cy: f64, pub n: i32, pub zx: f64, pub zy: f64 }
+
+/// Un punto y su estado.
+@derive(Copy) pub struct Item { pub point: u64, pub s: State }
+
+/// Distancia a la media vuelta entera más cercana. Sumar y quitar 1,5·2^52 redondea al par; donde no redondea (ángulos
+/// enormes) `safe_turns` es cero y da igual.
+@inline(always)
+priv fn off_turn(turns: f64) -> f64 { (turns - ((turns + 6755399441055744.0) - 6755399441055744.0)).abs() }
+
+@inline(always)
+priv fn Trap.may_fire(t: Trap, zx: f64, zy: f64) -> bool {
+    off_turn(zx * t.unit_x) >= t.safe_turns && off_turn(zy * t.unit_y) >= t.safe_turns
+}
+
+/// La misma cuenta que el camino general, bit a bit.
+priv fn Trap.fires(t: Trap, zx: f64, zy: f64) -> bool needs { libm.Libm } {
+    let sx = libm.Libm.sin((zx * t.factor_x) * 0.017453292519943295)
+    let sy = libm.Libm.sin((zy * t.factor_y) * 0.017453292519943295)
+    t.threshold < sx * sy
+}
+
+/// Carriles en estructura de vectores: el bloque de pasos se autovectoriza.
+priv struct TrapLanes {
+    zx: [f64; 8] = [0.0; 8]
+    zy: [f64; 8] = [0.0; 8]
+    cx: [f64; 8] = [0.0; 8]
+    cy: [f64; 8] = [0.0; 8]
+    /// Estado guardado para Brent y pasos dados desde que se guardó.
+    saved_x: [f64; 8] = [std.f64.NAN; 8]
+    saved_y: [f64; 8] = [std.f64.NAN; 8]
+    since: [u32; 8] = [0; 8]
+    power: [u32; 8] = [1; 8]
+    left: [u32; 8] = [0; 8]
+    n: [i32; 8] = [0; 8]
+    /// Ciclo atractor certificado, si se ha encontrado, y bloques que lleva el carril desde que se cargó.
+    cycle: [Option<Cycle>; 8]
+    blocks: [u32; 8] = [0; 8]
+    point: [u64; 8] = [0; 8]
+    /// Todo unos en los carriles con punto y ceros en los vacíos.
+    live: [u64; 8] = [0; 8]
+}
+
+/// Cómo sigue un punto tras un bloque.
+@derive(Copy, Eq) priv enum After {
+    Running
+    /// Acabó el tramo puro y le falta el tramo con trampa.
+    Trapping
+    Finished
+}
+
+/// Pasos dados por cada carril en un bloque y carriles cuyo estado final repite el guardado.
+@derive(Copy) priv struct Steps { done: [u64; 8], repeat: [bool; 8] }
+
+/// `trapping`: el punto viene de la primera pasada y empieza el tramo con trampa.
+priv fn TrapLanes.load(mut t: TrapLanes, l: u64, item: Item, plan: TrapPlan, trapping: bool) {
+    t.point[l] = item.point
+    t.live[l] = std.u64.MAX
+    t.cx[l] = item.s.cx
+    t.cy[l] = item.s.cy
+    t.n[l] = item.s.n
+    t.zx[l] = item.s.zx
+    t.zy[l] = item.s.zy
+    t.cycle[l] = .None
+    t.blocks[l] = 0
+    t.left[l] = if trapping { plan.trapped } else { plan.plain }
+    t.saved_x[l] = item.s.zx
+    t.saved_y[l] = item.s.zy
+    t.since[l] = 0
+    t.power[l] = 1
+}
+
+priv fn TrapLanes.item(t: TrapLanes, l: u64) -> Item {
+    Item { point: t.point[l], s: State { cx: t.cx[l], cy: t.cy[l], n: t.n[l], zx: t.zx[l], zy: t.zy[l] } }
+}
+
+@inline(always) @overflow(wrap)
+priv fn all_ones(c: bool) -> u64 {
+    let bit: u64 = if c { 1 } else { 0 }
+    0 - bit
+}
+
+/// `then` donde la máscara es todo unos y `otherwise` donde es cero: así el bucle se vectoriza con una selección por bits.
+@inline(always)
+priv fn pick(mask: u64, then: f64, otherwise: f64) -> f64 {
+    std.f64.from_bits((then.to_bits() & mask) | (otherwise.to_bits() & (mask ^ 0xffff_ffff_ffff_ffff)))
+}
+
+/// `steps` pasos por carril vivo. Un carril que escapa o cae en la trampa queda quieto.
+///
+/// Contadores y máscaras van en 64 bits, como el estado, para que el bucle se autovectorice.
+@inline(always) @overflow(wrap)
+priv fn TrapLanes.advance(mut t: TrapLanes, trap: Trap, steps: u32, trapping: bool) -> Steps needs { libm.Libm } {
+    let zx = t.zx
+    let zy = t.zy
+    let cx = t.cx
+    let cy = t.cy
+    let alive = t.live
+    let done: [u64; 8] = [0; 8]
+    for _step in 0..steps {
+        if trapping {
+            let suspect: [u64; 8] = [0; 8]
+            let any: u64 = 0
+            for l in 0..8u64 {
+                suspect[l] = alive[l] & all_ones(trap.may_fire(zx[l], zy[l]))
+                any = any | suspect[l]
+            }
+            if any != 0 {
+                for l in 0..8u64 {
+                    // Con `zx = r` el paso siguiente ya no itera.
+                    if suspect[l] != 0 { if trap.fires(zx[l], zy[l]) { zx[l] = trap.target } }
+                }
+            }
+        }
+        for l in 0..8u64 {
+            let x2 = zx[l] * zx[l]
+            let y2 = zy[l] * zy[l]
+            let next_x = (x2 - y2) + cx[l]
+            let next_y = (zx[l] * zy[l]) * 2.0 + cy[l]
+            let go = alive[l] & all_ones(x2 + y2 < 4.0)
+            zx[l] = pick(go, next_x, zx[l])
+            zy[l] = pick(go, next_y, zy[l])
+            // `go` vale todo unos (-1) en cada paso dado.
+            done[l] = done[l] - go
+            alive[l] = go
+        }
+    }
+    t.zx = zx
+    t.zy = zy
+    let repeat: [bool; 8] = [false; 8]
+    for l in 0..8u64 {
+        repeat[l] = t.live[l] != 0 && zx[l].to_bits() == t.saved_x[l].to_bits() && zy[l].to_bits() == t.saved_y[l].to_bits()
+    }
+    Steps { done, repeat }
+}
+
+/// El tramo puro no paga la trampa.
+@inline(never)
+priv fn TrapLanes.advance_plain(mut t: TrapLanes, trap: Trap, steps: u32) -> Steps needs { libm.Libm } { t.advance(trap, steps, false) }
+@inline(never)
+priv fn TrapLanes.advance_trapped(mut t: TrapLanes, trap: Trap, steps: u32) -> Steps needs { libm.Libm } { t.advance(trap, steps, true) }
+
+/// Cierra un bloque del carril `l` y dice cómo sigue su punto.
+@overflow(wrap)
+priv fn TrapLanes.settle(mut t: TrapLanes, l: u64, done: u32, steps: u32, repeat: bool, plan: TrapPlan, trapping: bool) -> After
+    needs { libm.Libm }
+{
+    // Paró antes de lo que podía: escapó o cayó en la trampa.
+    let stopped = done < steps
+    t.n[l] += done.to_i32()
+    t.left[l] -= done
+    if !stopped {
+        if t.enter_cycle(l, plan, trapping) { return .Finished }
+        t.search_cycle(l, done, repeat)
+        if t.left[l] != 0 { return .Running }
+    }
+    // Escapada o agotado el tramo: el estado queda quieto en lo que resta.
+    if trapping { .Finished } else { .Trapping }
+}
+
+/// Tras cargar un punto: si el punto fijo atractor ya lo decide, lo cierra sin dar ningún paso y devuelve cierto.
+priv fn TrapLanes.finish_at_start(mut t: TrapLanes, l: u64, plan: TrapPlan, trapping: bool) -> bool needs { libm.Libm } {
+    t.certify(l, plan)
+    let .Some(cycle) = t.cycle[l] else { return false }
+    if trapping { return t.finish_inside(l, cycle, plan, true) }
+    if !t.will_enter(l, cycle) { return false }
+    t.finish_plain(l, cycle, plan)
+    true
+}
+
+/// Calendario de los intentos de certificar el ciclo del carril: el punto fijo al llegar y, si no sirve, los ciclos de más
+/// periodo cuando la órbita ya se ha acercado a ellos.
+priv fn TrapLanes.certify(mut t: TrapLanes, l: u64, plan: TrapPlan) {
+    if !plan.certifiable() { return }
+    let blocks = t.blocks[l]
+    if blocks == 0 {
+        t.cycle[l] = fixed_point_cycle(plan.trap, t.cx[l], t.cy[l])
+    } else if blocks == 4 || blocks == 10 || blocks == 24 {
+        if t.cycle[l] is .None { t.cycle[l] = find_cycle(plan.trap, t.cx[l], t.cy[l], (t.zx[l], t.zy[l])) }
+    }
+}
+
+/// Si la órbita del carril, que está en el tramo puro, acabará dentro del disco del punto fijo cuando termine el tramo.
+priv fn TrapLanes.will_enter(t: TrapLanes, l: u64, cycle: Cycle) -> bool {
+    let dx = t.zx[l] - cycle.x[0]
+    let dy = t.zy[l] - cycle.y[0]
+    cycle.reaches_disk((dx * dx + dy * dy).sqrt(), t.left[l])
+}
+
+/// Cierra un punto cuya órbita llegará al disco al acabar el tramo puro: ahí la trampa salta en el primer paso o no salta
+/// nunca.
+@overflow(wrap)
+priv fn TrapLanes.finish_plain(mut t: TrapLanes, l: u64, cycle: Cycle, plan: TrapPlan) {
+    t.n[l] += t.left[l].to_i32()
+    t.left[l] = 0
+    if cycle.steps_to_fire(0) is .None { t.n[l] += plan.trapped.to_i32() }
+    t.zx[l] = cycle.x[0]
+    t.zy[l] = cycle.y[0]
+}
+
+/// Si el carril ha entrado en el sistema de discos de su ciclo, cierra su punto: la trampa salta en una fase conocida o no
+/// salta nunca.
+@overflow(wrap)
+priv fn TrapLanes.enter_cycle(mut t: TrapLanes, l: u64, plan: TrapPlan, trapping: bool) -> bool {
+    t.blocks[l] += 1
+    t.certify(l, plan)
+    let .Some(cycle) = t.cycle[l] else { return false }
+    if !trapping && t.will_enter(l, cycle) {
+        t.finish_plain(l, cycle, plan)
+        return true
+    }
+    t.finish_inside(l, cycle, plan, trapping)
+}
+
+/// Cierra el punto si el carril está ya dentro del sistema de discos.
+@overflow(wrap)
+priv fn TrapLanes.finish_inside(mut t: TrapLanes, l: u64, cycle: Cycle, plan: TrapPlan, trapping: bool) -> bool {
+    let .Some(inside) = cycle.locate(t.zx[l], t.zy[l]) else { return false }
+    let left = t.left[l]
+    let phase = inside
+    let span = left
+    if !trapping {
+        t.n[l] += left.to_i32()
+        phase = (inside + left.to_u64() % cycle.period) % cycle.period
+        span = plan.trapped
+    }
+    let taken = span
+    if cycle.steps_to_fire(phase) is .Some(k) { if k < span.to_u64() { taken = k.to_u32() } }
+    t.n[l] += taken.to_i32()
+    t.left[l] = 0
+    t.zx[l] = cycle.x[phase]
+    t.zy[l] = cycle.y[phase]
+    true
+}
+
+/// Brent: si el estado repite bit a bit el guardado, los pasos dados desde entonces son múltiplo del periodo y ya están
+/// comprobados; solo queda el resto de la división.
+@overflow(wrap)
+priv fn TrapLanes.search_cycle(mut t: TrapLanes, l: u64, done: u32, repeat: bool) {
+    t.since[l] += done
+    if repeat {
+        let skipped = t.left[l] - t.left[l] % t.since[l]
+        t.n[l] += skipped.to_i32()
+        t.left[l] -= skipped
+        t.saved_x[l] = std.f64.NAN
+        t.saved_y[l] = std.f64.NAN
+        t.power[l] = std.u32.MAX
+    } else if t.since[l] >= t.power[l] {
+        t.saved_x[l] = t.zx[l]
+        t.saved_y[l] = t.zy[l]
+        t.power[l] = if t.power[l] >= 0x8000_0000 { std.u32.MAX } else { t.power[l] * 2 }
+        t.since[l] = 0
+    }
+}
+
+/// Puntos que entran en una pasada y los que salen de ella.
+priv struct Flow { queue: Vec<Item>, next: u64, waiting: Vec<Item>, done: Vec<Item> }
+
+priv fn Flow.put(mut f: Flow, item: Item, how: After) {
+    if how == After.Trapping { f.waiting.push(item) } else { f.done.push(item) }
+}
+
+/// Carga en el carril `l` el siguiente punto que no se cierre nada más cargarlo. Sin más puntos, el carril queda vacío y no
+/// vuelve a avanzar.
+priv fn TrapLanes.refill(mut t: TrapLanes, l: u64, plan: TrapPlan, trapping: bool, mut flow: Flow) needs { libm.Libm } {
+    while flow.next < flow.queue.len() {
+        let item = flow.queue[flow.next]
+        flow.next += 1
+        t.load(l, item, plan, trapping)
+        if !t.finish_at_start(l, plan, trapping) { return }
+        flow.put(t.item(l), .Finished)
+    }
+    t.left[l] = 0
+    t.live[l] = 0
+}
+
+/// Lleva por uno de los dos tramos todos los puntos de la cola. Los dos van en pasadas separadas para que el puro no pague la
+/// trampa.
+priv fn run_pass(plan: TrapPlan, trapping: bool, mut flow: Flow) needs { libm.Libm } {
+    let t = TrapLanes { cycle: [.None; 8] }
+    for l in 0..LANES { t.refill(l, plan, trapping, mut flow) }
+    while true {
+        // Pasos del próximo bloque: los de los carriles vivos con menos por dar, sin pasar de `PASS_STEPS`. Así ningún carril
+        // necesita máscara de límite en el bucle de pasos.
+        let steps = PASS_STEPS
+        let any = false
+        for l in 0..LANES {
+            if t.live[l] != 0 {
+                any = true
+                steps = std.num.min<u32>(steps, t.left[l])
+            }
+        }
+        if !any { return }
+        let r = if trapping { t.advance_trapped(plan.trap, steps) } else { t.advance_plain(plan.trap, steps) }
+        for l in 0..LANES {
+            if t.live[l] == 0 { continue }
+            let how = t.settle(l, r.done[l].to_u32(), steps, r.repeat[l], plan, trapping)
+            if how == After.Running { continue }
+            flow.put(t.item(l), how)
+            t.refill(l, plan, trapping, mut flow)
+        }
+    }
+}
+
+/// Calcula el estado final de cada punto. Las entradas deben ser finitas y el contador caber con todos los pasos
+/// (`accepts`).
+fn TrapPlan.run(plan: TrapPlan, move queue: Vec<Item>) -> Vec<Item> needs { libm.Libm } {
+    let flow = Flow { queue: move queue, next: 0, waiting: [], done: [] }
+    if plan.plain != 0 {
+        run_pass(plan, false, mut flow)
+        flow.queue = std.mem.take(mut flow.waiting)
+        flow.next = 0
+    }
+    run_pass(plan, true, mut flow)
+    std.mem.take(mut flow.done)
+}
+
+/// Si se pueden certificar ciclos: la salida final no se ve y los ángulos son moderados.
+priv fn TrapPlan.certifiable(p: TrapPlan) -> bool {
+    p.state_dead && geom.max(p.trap.factor_x.abs(), p.trap.factor_y.abs()) < ANGLE_LIMIT
+}
+
+/// Si el punto admite el bucle propio: estado finito y contador sin desbordar.
+fn TrapPlan.accepts(p: TrapPlan, s: State) -> bool {
+    for v in [s.cx, s.cy, s.zx, s.zy] { if !(v.abs() <= 0.25 * STATE_LIMIT) { return false } }
+    s.n.to_i64() + p.plain.to_i64() + p.trapped.to_i64() <= 2147483647
+}

@@ -1,0 +1,383 @@
+/// CMap de una fuente compuesta (ISO 32000, 9.7.5): de códigos de uno a cuatro bytes a CID. Portado de
+/// `src/fonts/cmap.rs`.
+///
+/// ```
+/// let map = pdffonts.CMap.parse(a, data)?
+/// let code = map.next(shared, b"\x00\x41")
+/// ```
+namespace pdffonts
+
+priv const MAX_RANGES: u64 = 65536
+
+@derive(Copy) pub struct CodeSpace { pub len: u64, pub low: [u8; 4], pub high: [u8; 4] }
+
+@derive(Copy) pub struct CidRange {
+    /// Bytes del código: `<41>` y `<0041>` son códigos distintos.
+    pub len: u64
+    pub low: u32
+    pub high: u32
+    pub cid: u32
+}
+
+/// Un código suelto.
+@derive(Copy) pub struct Single { pub len: u64, pub code: u32, pub cid: u32 }
+
+@derive(Copy) pub struct CMap {
+    priv spaces: [CodeSpace]
+    /// Rangos de varios códigos, ordenados por longitud y principio.
+    priv ranges: [CidRange]
+    /// Códigos sueltos, ordenados por longitud y código; mandan sobre un rango que los contenga.
+    priv singles: [Single]
+    /// Los códigos sin rango propio valen como CID (`Identity`).
+    priv identity: bool
+    /// CMap predefinido del que parte, si lo hay.
+    priv predefined: Option<Predefined>
+    pub vertical: bool
+}
+
+/// Lo que da `CMap.next`: el código, los bytes que ocupa y su CID.
+@derive(Copy, Eq, Show) pub struct Code { pub code: u32, pub len: u64, pub cid: u32 }
+
+priv const ITEM_CODE: u8 = 0
+priv const ITEM_NUMBER: u8 = 1
+priv const ITEM_NAME: u8 = 2
+
+/// Un operando del CMap. Un código lleva sus bytes; un nombre, su tramo de los datos.
+@derive(Copy) priv struct Item { kind: u8, number: i64, code: [u8; 4], len: u64, from: u64, to: u64 }
+
+priv fn item(kind: u8) -> Item { Item { kind, number: 0, code: [0; 4], len: 0, from: 0, to: 0 } }
+
+/// El CMap mientras se lee.
+priv struct Building {
+    spaces: Vec<CodeSpace>
+    ranges: Vec<CidRange>
+    singles: Vec<Single>
+    /// De código suelto (longitud y valor) a su sitio en `singles`.
+    seen: std.BTreeMap<u64, u64>
+    identity: bool
+    predefined: Option<Predefined>
+    vertical: bool
+}
+
+priv fn Building.new() -> Building {
+    Building { spaces: Vec.new(), ranges: Vec.new(), singles: Vec.new(), seen: std.BTreeMap.new(), identity: false,
+        predefined: .None, vertical: false }
+}
+
+priv fn identity_space() -> CodeSpace { CodeSpace { len: 2, low: [0; 4], high: [0xff; 4] } }
+
+priv fn whole(a: mem.Arena, identity: bool, predefined: Option<Predefined>, vertical: bool, space: bool) -> CMap from {}
+    needs { mem.Mem }
+{
+    let spaces: Vec<CodeSpace> = Vec.new()
+    if space { spaces.push(identity_space()) }
+    CMap { spaces: a.keep(move spaces), ranges: a.keep(Vec<CidRange>.new()), singles: a.keep(Vec<Single>.new()), identity,
+        predefined, vertical }
+}
+
+pub fn CMap.identity(a: mem.Arena, vertical: bool) -> CMap from {} needs { mem.Mem } {
+    whole(a, true, .None, vertical, true)
+}
+
+/// Un CMap predefinido que no es `Identity`.
+pub fn CMap.predefined(a: mem.Arena, name: [u8]) -> Option<CMap> from {} needs { mem.Mem } {
+    let .Some(found) = Predefined.by_name(name) else { return .None }
+    .Some(whole(a, false, .Some(found.map), found.vertical, false))
+}
+
+pub fn CMap.is_predefined(m: CMap) -> bool { m.predefined is .Some(_) }
+
+pub fn CMap.has_japan1_cids(m: CMap) -> bool {
+    let .Some(p) = m.predefined else { return false }
+    p.is_japanese()
+}
+
+/// El carácter que el CMap predefinido da al código.
+pub fn CMap.predefined_unicode(m: CMap, shared: Shared, code: [u8]) -> Option<u32> needs { mem.Mem } {
+    let .Some(p) = m.predefined else { return .None }
+    p.unicode(shared.tables, code)
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0 || b == 12 }
+
+priv fn is_delimiter(b: u8) -> bool {
+    is_space(b) || b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/'
+        || b == '%'
+}
+
+@derive(Copy) priv struct Word { from: u64, to: u64, next: u64 }
+
+/// Siguiente palabra PostScript desde `pos`. Las cadenas hexadecimales salen con su `<` y sin `>`.
+priv fn next_word(data: [u8], pos: u64) -> Option<Word> {
+    let n = data.len()
+    let at = pos
+    loop {
+        while at < n && (is_space(data[at]) || data[at] == '>') { at += 1 }
+        if at >= n || data[at] != '%' { break }
+        while at < n && data[at] != '\n' && data[at] != '\r' { at += 1 }
+    }
+    let start = at
+    if start >= n { return .None }
+    let first = data[start]
+    at += 1
+    if first == '<' && at < n && data[at] == '<' {
+        at += 1
+    } else if first == '<' {
+        while at < n && data[at] != '>' { at += 1 }
+    } else if first == '(' {
+        while at < n && data[at] != ')' { at += 1 }
+        at += 1
+    } else if !(first == '[' || first == ']' || first == '{' || first == '}' || first == ')') {
+        while at < n && !is_delimiter(data[at]) { at += 1 }
+    }
+    .Some(Word { from: start, to: std.num.min<u64>(at, n), next: at })
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// Hasta ocho cifras hexadecimales; una cifra suelta vale por la alta.
+priv fn hex_item(hex: [u8]) -> Item {
+    let digits: [u8; 8] = [0; 8]
+    let n: u64 = 0
+    for b in hex {
+        if n == 8 { break }
+        let .Some(v) = hex_value(b) else { continue }
+        digits[n] = v
+        n += 1
+    }
+    let out = item(ITEM_CODE)
+    let i: u64 = 0
+    while i < n {
+        out.code[out.len] = digits[i] * 16 + (if i + 1 < n { digits[i + 1] } else { 0u8 })
+        out.len += 1
+        i += 2
+    }
+    out
+}
+
+priv fn code_value(code: [u8; 4], len: u64) -> u32 {
+    let acc: u32 = 0
+    for i in 0..len { acc = (acc << 8) | code[i].to_u32() }
+    acc
+}
+
+priv fn bytes_value(bytes: [u8]) -> u32 {
+    let acc: u32 = 0
+    for i in 0..std.num.min<u64>(bytes.len(), 4) { acc = (acc << 8) | bytes[i].to_u32() }
+    acc
+}
+
+/// Como `str::parse::<i64>` de Rust: un signo opcional y cifras, sin desbordarse.
+priv fn parse_integer(text: [u8]) -> Option<i64> {
+    let n = text.len()
+    let at: u64 = 0
+    let negative = false
+    if n > 0 && (text[0] == '+' || text[0] == '-') {
+        negative = text[0] == '-'
+        at = 1
+    }
+    if at >= n { return .None }
+    let value: i64 = 0
+    while at < n {
+        let b = text[at]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_i64()
+        // Se acumula en negativo, que llega una cifra más lejos.
+        if value < (std.i64.MIN + d) / 10 { return .None }
+        value = value * 10 - d
+        at += 1
+    }
+    if negative { return .Some(value) }
+    if value == std.i64.MIN { return .None }
+    .Some(-value)
+}
+
+priv fn Building.define(mut m: Building, data: [u8], mut items: Vec<Item>) {
+    let n = items.len()
+    if n >= 2 && items[n - 2].kind == ITEM_NAME && items[n - 1].kind == ITEM_NUMBER
+        && data[items[n - 2].from..items[n - 2].to] == b"WMode"
+    {
+        m.vertical = items[n - 1].number == 1
+    }
+    items.truncate(0)
+}
+
+priv fn Building.use_cmap(mut m: Building, data: [u8], mut items: Vec<Item>) fails { error.Error } {
+    if items.len() == 0 { fail .Invalid("usecmap sin nombre") }
+    let last = items[items.len() - 1]
+    items.truncate(items.len() - 1)
+    if last.kind != ITEM_NAME { fail .Invalid("usecmap sin nombre") }
+    let name = data[last.from..last.to]
+    if name == b"Identity-H" || name == b"Identity-V" {
+        m.identity = true
+        m.vertical = name[name.len() - 1] == 'V'
+        m.spaces.push(identity_space())
+    } else if Predefined.by_name(name) is .Some(found) {
+        m.predefined = .Some(found.map)
+        m.vertical = found.vertical
+    } else {
+        let shown = std.text.from_utf8_lossy(name)
+        fail .Unsupported("usecmap /$shown")
+    }
+    items.truncate(0)
+}
+
+priv fn Building.add_spaces(mut m: Building, mut items: Vec<Item>) fails { error.Error } {
+    for i in 0..items.len() / 2 {
+        let low = items[2 * i]
+        let high = items[2 * i + 1]
+        if low.kind != ITEM_CODE || high.kind != ITEM_CODE { fail .Invalid("codespacerange mal formado") }
+        if low.len != high.len || low.len < 1 || low.len > 4 { fail .Invalid("codespacerange mal formado") }
+        if m.spaces.len() >= 256 { fail .Invalid("demasiados codespacerange") }
+        m.spaces.push(CodeSpace { len: low.len, low: low.code, high: high.code })
+    }
+    items.truncate(0)
+}
+
+/// Grupos de `code code cid` (rango) o `code cid` (suelto).
+priv fn Building.add_ranges(mut m: Building, mut items: Vec<Item>, width: u64) fails { error.Error } {
+    for g in 0..items.len() / width {
+        let at = g * width
+        let low = items[at]
+        let high = if width == 3 { items[at + 1] } else { low }
+        let number = items[at + width - 1]
+        if low.kind != ITEM_CODE || high.kind != ITEM_CODE || number.kind != ITEM_NUMBER {
+            fail .Invalid("rango de CMap mal formado")
+        }
+        if m.ranges.len() + m.singles.len() >= MAX_RANGES { fail .Invalid("CMap demasiado grande") }
+        if number.number < 0 || number.number > 0xffff_ffff { fail .Invalid("CID negativo") }
+        let cid = number.number.to_u32()
+        let len = low.len
+        let first = code_value(low.code, low.len)
+        let last = code_value(high.code, high.len)
+        if first == last {
+            let key = (len << 32) | first.to_u64()
+            if m.seen.get_cloned(key) is .Some(index) {
+                m.singles[index] = Single { len, code: first, cid }
+            } else {
+                m.seen.insert(key, m.singles.len())
+                m.singles.push(Single { len, code: first, cid })
+            }
+        } else {
+            m.ranges.push(CidRange { len, low: first, high: last, cid })
+        }
+    }
+    items.truncate(0)
+}
+
+priv fn Building.read(mut map: Building, data: [u8]) fails { error.Error } {
+    let items: Vec<Item> = Vec.new()
+    let pos: u64 = 0
+    while next_word(data, pos) is .Some(w) {
+        pos = w.next
+        let word = data[w.from..w.to]
+        if word.len() > 0 && word[0] == '<' && !(word.len() > 1 && word[1] == '<') {
+            items.push(hex_item(word[1..]))
+        } else if word.len() > 0 && word[0] == '/' {
+            items.push(Item { from: w.from + 1, to: w.to, ..item(ITEM_NAME) })
+        } else if word == b"endcodespacerange" {
+            map.add_spaces(mut items)?
+        } else if word == b"endcidrange" {
+            map.add_ranges(mut items, 3)?
+        } else if word == b"endcidchar" {
+            map.add_ranges(mut items, 2)?
+        } else if word == b"usecmap" {
+            map.use_cmap(data, mut items)?
+        } else if word == b"begincodespacerange" || word == b"begincidrange" || word == b"begincidchar" {
+            items.truncate(0)
+        } else if word == b"def" {
+            map.define(data, mut items)
+        } else if parse_integer(word) is .Some(n) {
+            items.push(Item { number: n, ..item(ITEM_NUMBER) })
+        }
+        if items.len() > 4 * MAX_RANGES { fail .Invalid("CMap demasiado grande") }
+    }
+}
+
+pub fn CMap.parse(a: mem.Arena, data: [u8]) -> CMap from {} needs { mem.Mem } fails { error.Error } {
+    let map = Building.new()
+    map.read(data)?
+    let Building { spaces, ranges, singles, seen, identity, predefined, vertical } = move map
+    if spaces.len() == 0 && predefined is .None { spaces.push(identity_space()) }
+    // Ordenados para buscar en tiempo logarítmico.
+    ranges.sort_by_key({ r => (r.len, r.low) })
+    singles.sort_by_key({ s => (s.len, s.code) })
+    CMap { spaces: a.keep(move spaces), ranges: a.keep(move ranges), singles: a.keep(move singles), identity, predefined,
+        vertical }
+}
+
+priv fn fits(s: CodeSpace, bytes: [u8]) -> bool {
+    if bytes.len() < s.len { return false }
+    for i in 0..s.len { if bytes[i] < s.low[i] || bytes[i] > s.high[i] { return false } }
+    true
+}
+
+priv fn CMap.listed(m: CMap, len: u64, code: u32) -> Option<u32> {
+    let singles = m.singles
+    let low: u64 = 0
+    let high = singles.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if singles[mid].len < len || singles[mid].len == len && singles[mid].code < code { low = mid + 1 } else { high = mid }
+    }
+    if low < singles.len() && singles[low].len == len && singles[low].code == code { .Some(singles[low].cid) } else { .None }
+}
+
+priv fn CMap.in_range(m: CMap, len: u64, code: u32) -> Option<u32> {
+    let ranges = m.ranges
+    let low: u64 = 0
+    let high = ranges.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if ranges[mid].len < len || ranges[mid].len == len && ranges[mid].low <= code { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return .None }
+    let range = ranges[low - 1]
+    if !(range.len == len && code <= range.high) { return .None }
+    let cid = range.cid.to_u64() + (code - range.low).to_u64()
+    .Some(if cid > 0xffff_ffff { std.u32.MAX } else { cid.to_u32() })
+}
+
+/// Lee el siguiente código de la cadena: su valor, su longitud y su CID. `bytes` no puede estar vacío.
+pub fn CMap.next(m: CMap, shared: Shared, bytes: [u8]) -> Code needs { mem.Mem } {
+    let own: u64 = 0
+    let shortest: u64 = 0
+    let found = false
+    for s in m.spaces {
+        if fits(s, bytes) {
+            own = s.len
+            found = true
+            break
+        }
+    }
+    let len = own
+    if !found {
+        // Un código fuera de todo espacio consume lo que el más corto, o lo que diga el CMap predefinido.
+        for s in m.spaces { if shortest == 0 || s.len < shortest { shortest = s.len } }
+        if shortest == 0 { shortest = 1 }
+        len = match m.predefined {
+            .Some(p) => p.len(bytes)
+            .None => shortest
+        }
+    }
+    len = std.num.min<u64>(len, bytes.len())
+    let part = bytes[0..len]
+    let code = bytes_value(part)
+    let cid: u32 = 0
+    if m.listed(len, code) is .Some(c) {
+        cid = c
+    } else if m.in_range(len, code) is .Some(c) {
+        cid = c
+    } else if m.predefined is .Some(map) {
+        // `u32.MAX`: CID sin calcular, que toma la anchura por defecto.
+        cid = map.cid(shared.tables, part).unwrap_or(std.u32.MAX)
+    } else if m.identity {
+        cid = code
+    }
+    Code { code, len, cid }
+}

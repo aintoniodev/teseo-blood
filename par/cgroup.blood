@@ -1,0 +1,347 @@
+/// Los núcleos que puede usar el proceso: `std::thread::available_parallelism` de Rust 1.100, que es lo que Teseo usa sin
+/// `TESEO_THREADS`. En macOS, los núcleos en línea. En Linux, la máscara de afinidad (o los núcleos en línea si no se
+/// puede leer) recortada por la cuota de CPU del grupo de control, v1 o v2, mirada en toda su jerarquía.
+///
+/// Las rutas se tratan como `std::path`: por componentes, sin barras repetidas ni `.` intermedios.
+namespace par
+
+/// Un archivo de mentira: `kind` 0 es un archivo, 1 un directorio y 2 uno que existe y no se deja leer.
+@derive(Copy) pub struct FakeFile { pub path: [u8], pub kind: u64, pub data: [u8] }
+
+/// De dónde se leen los archivos: del sistema o, en las pruebas, de una lista.
+@derive(Copy) pub struct Files { pub real: bool, pub fake: [FakeFile] }
+
+priv const SC_ONLINE_MACOS: i32 = 58
+priv const SC_ONLINE_LINUX: i32 = 84
+/// Un `cpu_set_t`: 1024 bits.
+priv const CPU_SET_WORDS: u64 = 16
+
+/// `available_parallelism` del proceso, o 1 si el sistema no lo dice.
+pub fn machine_threads() -> u64 needs { Threads, std.Unsafe } {
+    if std.os.target() is .Linux {
+        let none: Vec<FakeFile> = []
+        let quota = std.num.max(cgroup_quota(Files { real: true, fake: none.view_of() }), 1)
+        let mask = Threads.calloc(CPU_SET_WORDS, 8)
+        assert mask != 0
+        let allowed: Option<u64> = .None
+        if Threads.affinity(0, CPU_SET_WORDS * 8, mask) == 0 {
+            let count: u64 = 0
+            for i in 0..CPU_SET_WORDS { count += std.ffi.Ptr.from_raw<u64>(mask + i * 8).read().popcount() }
+            allowed = .Some(count)
+        }
+        Threads.free(mask)
+        parallelism(quota, allowed, Threads.sysconf(SC_ONLINE_LINUX))
+    } else {
+        parallelism(std.u64.MAX, .None, Threads.sysconf(SC_ONLINE_MACOS))
+    }
+}
+
+/// La cuenta final: lo que permite la afinidad o, si no se sabe (o sale vacía), los núcleos en línea; en los dos casos
+/// sin pasar de la cuota.
+pub fn parallelism(quota: u64, affinity: Option<u64>, online: i64) -> u64 {
+    if affinity is .Some(allowed) {
+        let count = std.num.min(allowed, quota)
+        if count > 0 { return count }
+    }
+    if online <= 0 { return 1 }
+    std.num.min(online.to_u64(), quota)
+}
+
+// Rutas.
+
+/// La ruta por componentes: sin barras de sobra ni `.`, salvo el `.` con el que empiece una relativa.
+priv fn normalize(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let absolute = path.len() > 0 && path[0] == '/'
+    if absolute { out.push('/') }
+    let from: u64 = 0
+    let first = true
+    for i in 0..path.len() + 1 {
+        if i < path.len() && path[i] != '/' { continue }
+        let part = path[from..i]
+        let start = from
+        from = i + 1
+        if part.len() == 0 { continue }
+        if part == b"." && (absolute || start != 0) { continue }
+        if !first { out.push('/') }
+        first = false
+        for b in part { out.push(b) }
+    }
+    out
+}
+
+/// `PathBuf::push`: una ruta absoluta sustituye a lo que hubiera.
+priv fn join(base: [u8], next: [u8]) -> Vec<u8> {
+    if base.len() == 0 || next.len() > 0 && next[0] == '/' { return normalize(next) }
+    let all: Vec<u8> = []
+    for b in base { all.push(b) }
+    all.push('/')
+    for b in next { all.push(b) }
+    normalize(all.view_of())
+}
+
+/// `PathBuf::pop`: quita el último componente; `false` si no hay qué quitar.
+priv fn parent(path: [u8]) -> Option<Vec<u8>> {
+    if path.len() == 0 || path == b"/" { return .None }
+    let at = path.len()
+    while at > 0 && path[at - 1] != '/' { at -= 1 }
+    // `at` es la posición tras la última barra: 0 sin barras, 1 si es la de la raíz.
+    let keep = if at == 0 { 0 } else if at == 1 { 1 } else { at - 1 }
+    let out: Vec<u8> = []
+    for b in path[0..keep] { out.push(b) }
+    .Some(out)
+}
+
+/// `Path::starts_with`: por componentes. La ruta vacía es el principio de cualquiera.
+priv fn under(path: [u8], base: [u8]) -> bool {
+    if base.len() == 0 { return true }
+    if path.len() < base.len() || path[0..base.len()] != base { return false }
+    path.len() == base.len() || base[base.len() - 1] == '/' || path[base.len()] == '/'
+}
+
+// Lectura.
+
+priv fn terminated(path: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(path.len() + 1)
+    for b in path {
+        if b == 0 { return .None }
+        out.push(b)
+    }
+    out.push(0)
+    .Some(out)
+}
+
+/// El contenido entero de un archivo, o `.None` si no se puede abrir o leer.
+priv fn read_file(files: Files, path: [u8]) -> Option<Vec<u8>> needs { Threads } {
+    if !files.real {
+        for f in files.fake {
+            let name = normalize(f.path)
+            if name.view_of() == path {
+                if f.kind != 0 { return .None }
+                let out: Vec<u8> = []
+                for b in f.data { out.push(b) }
+                return .Some(out)
+            }
+        }
+        return .None
+    }
+    let .Some(name) = terminated(path) else { return .None }
+    let fd = Threads.open(name.view_of(), 0)
+    if fd < 0 { return .None }
+    let out: Vec<u8> = []
+    let chunk: Vec<u8> = std.Vec.filled(4096, 0)
+    loop {
+        let n = Threads.read(fd, mut chunk)
+        if n < 0 {
+            let _ = Threads.close(fd)
+            return .None
+        }
+        if n == 0 { break }
+        for i in 0..n.to_u64() { out.push(chunk[i]) }
+    }
+    let _ = Threads.close(fd)
+    .Some(out)
+}
+
+/// `std::fs::exists` con éxito.
+priv fn exists(files: Files, path: [u8]) -> bool needs { Threads } {
+    if !files.real {
+        for f in files.fake {
+            let name = normalize(f.path)
+            if name.view_of() == path { return true }
+            // Un directorio existe si algo cuelga de él.
+            if path.len() > 0 && under(name.view_of(), path) { return true }
+        }
+        return false
+    }
+    let .Some(name) = terminated(path) else { return false }
+    Threads.access(name.view_of(), 0) == 0
+}
+
+priv fn is_utf8(data: [u8]) -> bool {
+    let ok = true
+    try { let _ = std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => ok = false }
+    ok
+}
+
+/// `read_to_string`.
+priv fn read_text(files: Files, path: [u8]) -> Option<Vec<u8>> needs { Threads } {
+    let .Some(data) = read_file(files, path) else { return .None }
+    if !is_utf8(data.view_of()) { return .None }
+    .Some(data)
+}
+
+// La cuota.
+
+/// Si `word` es uno de los elementos de una lista separada por comas.
+priv fn lists(list: [u8], word: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..list.len() + 1 {
+        if i < list.len() && list[i] != ',' { continue }
+        if list[from..i] == word { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// La primera posición de `b` desde `from`, o el largo.
+priv fn find(s: [u8], from: u64, b: u8) -> u64 {
+    let i = from
+    while i < s.len() && s[i] != b { i += 1 }
+    i
+}
+
+/// La cuota de CPU del grupo del proceso, en núcleos enteros hacia abajo, o el mayor `u64` si no la hay.
+pub fn cgroup_quota(files: Files) -> u64 needs { Threads } {
+    let .Some(buf) = read_file(files, b"/proc/self/cgroup") else { return std.u64.MAX }
+    let all = buf.view_of()
+    // El sitio del proceso en la jerarquía: la última línea que vale, y una de v1 (que nombra `cpu`) gana a la de v2.
+    let found = false
+    let v1 = false
+    let path_from: u64 = 0
+    let path_to: u64 = 0
+    let start: u64 = 0
+    for end in 0..all.len() + 1 {
+        if end < all.len() && all[end] != '\n' { continue }
+        let line = all[start..end]
+        let line_at = start
+        start = end + 1
+        let a = find(line, 0, ':')
+        if a == line.len() { continue }
+        let b = find(line, a + 1, ':')
+        let controllers = line[a + 1..b]
+        let is_v1 = false
+        if controllers.len() != 0 {
+            if !is_utf8(controllers) || !lists(controllers, b"cpu") { continue }
+            is_v1 = true
+        }
+        if found && !is_v1 { continue }
+        // Sin tercer campo, Rust olvida también lo que llevaba.
+        if b == line.len() {
+            found = false
+            continue
+        }
+        found = true
+        v1 = is_v1
+        path_from = line_at + b + 1
+        path_to = line_at + line.len()
+    }
+    if !found { return std.u64.MAX }
+    // Se salta la barra inicial. Con la ruta vacía Rust entra en pánico, y aquí hay un trap.
+    let path = all[path_from..path_to]
+    let group = path[1..]
+    if v1 { quota_v1(files, group) } else { quota_v2(files, group) }
+}
+
+priv fn quota_v2(files: Files, group: [u8]) -> u64 needs { Threads } {
+    let quota = std.u64.MAX
+    let mount = b"/sys/fs/cgroup"
+    let path = join(mount, group)
+    let probe = join(path.view_of(), b"cgroup.controllers")
+    // Si no es un cgroup2, nada.
+    if !exists(files, probe.view_of()) { return quota }
+    let .Some(dir) = parent(probe.view_of()) else { return quota }
+    path = dir
+    while under(path.view_of(), mount) {
+        let name = join(path.view_of(), b"cpu.max")
+        if read_text(files, name.view_of()) is .Some(text) {
+            let t = text.view_of()
+            // Un archivo vacío o sin periodo corta la subida.
+            if t.len() == 0 { break }
+            let end = find(t, 0, '\n')
+            if end < t.len() && end > 0 && t[end - 1] == '\r' { end -= 1 }
+            let line = t[0..end]
+            let first = find(line, 0, ' ')
+            if first == line.len() { break }
+            let second = find(line, first + 1, ' ')
+            if parse_usize(line[0..first]) is .Some(limit) {
+                if parse_usize(line[first + 1..second]) is .Some(period) {
+                    if period > 0 { quota = std.num.min(quota, limit / period) }
+                }
+            }
+        }
+        let .Some(up) = parent(path.view_of()) else { break }
+        path = up
+    }
+    quota
+}
+
+/// El número de un archivo de `dir`, o `.None`.
+priv fn number_in(files: Files, dir: [u8], name: [u8]) -> Option<u64> needs { Threads } {
+    let path = join(dir, name)
+    let .Some(text) = read_text(files, path.view_of()) else { return .None }
+    let t = text.view_of()
+    let (from, to) = trim_bounds(t)
+    parse_usize(t[from..to])
+}
+
+priv fn quota_v1(files: Files, group: [u8]) -> u64 needs { Threads } {
+    let quota = std.u64.MAX
+    // Los dos sitios corrientes y, si no, lo que diga `mountinfo`.
+    for k in 0..3u64 {
+        let mount: Vec<u8> = []
+        let rest: Vec<u8> = []
+        if k == 2 {
+            if !find_mountpoint(files, group, mut mount, mut rest) { continue }
+        } else {
+            let known: [u8] = if k == 0 { b"/sys/fs/cgroup/cpu"[..] } else { b"/sys/fs/cgroup/cpu,cpuacct"[..] }
+            mount = normalize(known)
+            for b in group { rest.push(b) }
+        }
+        let path = join(mount.view_of(), rest.view_of())
+        // Si se adivinó mal el montaje, al siguiente.
+        if !exists(files, path.view_of()) { continue }
+        while under(path.view_of(), mount.view_of()) {
+            let limit = number_in(files, path.view_of(), b"cpu.cfs_quota_us")
+            let period = number_in(files, path.view_of(), b"cpu.cfs_period_us")
+            if limit is .Some(l) {
+                if period is .Some(p) {
+                    if p > 0 { quota = std.num.min(quota, l / p) }
+                }
+            }
+            // Con el montaje en `/` o vacío no queda qué quitar: Rust da vueltas sin fin y aquí se corta.
+            let .Some(up) = parent(path.view_of()) else { break }
+            path = up
+        }
+        break
+    }
+    quota
+}
+
+/// Busca en `mountinfo` un montaje de cgroup v1 con el controlador `cpu` que contenga a `group`; deja el punto de
+/// montaje y lo que queda de `group` por debajo.
+priv fn find_mountpoint(files: Files, group: [u8], mut mount: Vec<u8>, mut rest: Vec<u8>) -> bool needs { Threads } {
+    let .Some(data) = read_file(files, b"/proc/self/mountinfo") else { return false }
+    let all = data.view_of()
+    let group_path = normalize(group)
+    let start: u64 = 0
+    while start < all.len() {
+        let end = find(all, start, '\n')
+        let raw = all[start..std.num.min(end + 1, all.len())]
+        start = end + 1
+        if !is_utf8(raw) { return false }
+        let (from, to) = trim_bounds(raw)
+        let line = raw[from..to]
+        // Los campos, separados por un espacio: dónde empieza cada uno.
+        let starts: Vec<u64> = [0]
+        for i in 0..line.len() { if line[i] == ' ' { starts.push(i + 1) } }
+        let n = starts.len()
+        // Faltando campos, Rust abandona la búsqueda entera.
+        if n < 8 { return false }
+        let sub = line[starts[3]..starts[4] - 1]
+        let point = line[starts[4]..starts[5] - 1]
+        let options = line[starts[n - 1]..line.len()]
+        let kind = line[starts[n - 3]..starts[n - 2] - 1]
+        if kind != b"cgroup" || !lists(options, b"cpu") { continue }
+        if sub.len() == 0 || sub[0] != '/' { return false }
+        let full = normalize(sub)
+        let prefix = full[1..full.len()]
+        let whole = group_path.view_of()
+        if !under(whole, prefix) { continue }
+        let cut = if prefix.len() == 0 { 0 } else { std.num.min(prefix.len() + 1, whole.len()) }
+        mount = normalize(point)
+        for b in whole[cut..] { rest.push(b) }
+        return true
+    }
+    false
+}

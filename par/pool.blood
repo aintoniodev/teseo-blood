@@ -1,0 +1,677 @@
+/// Pool de hilos persistentes para el trabajo que reserva en la arena (`pool.rs` y `sys::threads`).
+///
+/// Un trabajo es una función `@c_fn` de la pieza que lo lanza, `fn(u64) -> u64`, que devuelve 1. Como raíz provee lo
+/// que necesite (`mem.Sys`, `std.Unsafe`, `par.Threads`…) y lee su tarea con `par.Task.of(arg)`. En una biblioteca
+/// estática un trap dentro de ella la hace volver con 0: la región lo anota y quien la espera aborta a su vez, como
+/// el pánico que `scoped` propaga en Rust. En un ejecutable un trap acaba el proceso con 101.
+///
+/// Las tareas de una región pueden esperarse entre sí y las regiones pueden anidarse: cada región toma tantos hilos
+/// libres como tareas tiene (creando los que falten) y da una a cada uno, así que ninguna espera a que otra termine
+/// para empezar.
+///
+/// Un hilo libre gira antes de dormir si despertar es caro (`tune.blood`), y entonces repartirle una tarea no cuesta
+/// ninguna llamada al sistema. **Ningún aviso se pierde:** la tarea, la orden de girar y la de parar se escriben con
+/// el cerrojo del hilo cogido, el mismo con el que este las mira antes de dormir y que `pthread_cond_wait` suelta
+/// durmiéndose a la vez. O el hilo las ve, o quien las escribe lo ve dormido y le avisa. Igual con el fin de una
+/// región y quien la espera, con el cerrojo de la región. Lo que se gira fuera de un cerrojo es solo una pista y
+/// tiene plazo: al acabar se vuelve a mirar con el cerrojo.
+namespace par
+
+/// Pila de cada hilo. El modo exacto admite 300 niveles de nodos anidados.
+pub const STACK_BYTES: u64 = 67108864
+
+// Palabras del pool.
+priv const P_MUTEX: u64 = 0
+/// La pila de hilos libres, enlazados por `T_IDLE`.
+priv const P_IDLE: u64 = 1
+priv const P_IDLE_LEN: u64 = 2
+/// Todos los hilos, enlazados por `T_LINK`.
+priv const P_THREADS: u64 = 3
+priv const P_SPARE: u64 = 4
+priv const P_SPAWNED: u64 = 5
+priv const P_WIDTH: u64 = 6
+priv const P_REGIONS: u64 = 7
+priv const P_TASKS: u64 = 8
+priv const P_WAKE_NS: u64 = 9
+priv const P_WAKE_MAX_NS: u64 = 10
+const P_WAITS: u64 = 11
+const P_WAIT_NS: u64 = 12
+/// La dirección del `Tuning`.
+priv const P_TUNE: u64 = 13
+/// Las pausas de prueba, o 0.
+const P_PAUSES: u64 = 14
+/// Las tres palabras de `Pool.kept`.
+priv const P_KEPT: u64 = 15
+priv const P_LEN: u64 = 18
+
+// Palabras de una región.
+priv const R_ENTRY: u64 = 0
+priv const R_CTX: u64 = 1
+priv const R_COUNT: u64 = 2
+priv const R_LEFT: u64 = 3
+priv const R_FAILED: u64 = 4
+priv const R_NEXT: u64 = 5
+priv const R_MUTEX: u64 = 6
+priv const R_DONE: u64 = 7
+/// Ya no quedan tareas: quien espera la región gira sobre esto antes de dormir.
+priv const R_FINISHED: u64 = 8
+priv const R_CURSOR: u64 = 9
+priv const R_ITEMS: u64 = 10
+priv const R_FIRST: u64 = 11
+priv const R_BORN: u64 = 12
+priv const R_CALLER: u64 = 13
+/// Los hilos a los que se repartió (un `block`) y cuántos caben en él.
+priv const R_SLOTS: u64 = 14
+priv const R_CAP: u64 = 15
+priv const R_LEN: u64 = 16
+
+// Palabras de una tarea (y de un hilo del pool). Las cinco primeras son las que lee `Task.of`.
+priv const T_CTX: u64 = 0
+priv const T_INDEX: u64 = 1
+priv const T_REGION: u64 = 2
+priv const T_POOL: u64 = 3
+priv const T_WORKER: u64 = 4
+priv const T_ID: u64 = 5
+priv const T_LINK: u64 = 6
+priv const T_IDLE: u64 = 7
+priv const T_MUTEX: u64 = 8
+priv const T_WAKE: u64 = 9
+/// Hay una tarea repartida y sin coger, y cuál.
+priv const T_HAS: u64 = 10
+priv const T_NEXT_REGION: u64 = 11
+priv const T_NEXT_INDEX: u64 = 12
+/// Duerme en `T_WAKE`: quien reparte debe avisarle. Solo cambia con el cerrojo cogido.
+priv const T_ASLEEP: u64 = 13
+/// Orden de volver a girar aunque no haya tarea (`rouse`).
+priv const T_ROUSE: u64 = 14
+priv const T_STOP: u64 = 15
+/// Cuándo se avisó al hilo dormido, para aprender lo que tarda en volver (0: no).
+priv const T_NOTIFIED: u64 = 16
+/// Hay algo esperando. Los hilos que giran miran solo esto, sin cerrojo ni llamadas al sistema.
+priv const T_PENDING: u64 = 17
+/// Espejo de `T_ASLEEP` para elegir a quién repartir antes; es una pista, no sincroniza nada.
+priv const T_HINT: u64 = 18
+priv const T_LEN: u64 = 19
+
+/// Cuánto se espera como mucho en `rouse_and_wait`.
+priv const ROUSE_LIMIT_NS: u64 = 20000000
+
+/// El pool de un proceso: bits corrientes, se copia a donde haga falta.
+@derive(Copy) pub struct Pool { priv at: u64, priv width: u64 }
+
+/// Qué pasa con las tareas sin empezar cuando quien lanzó la región va a esperarla.
+@derive(Copy, Eq) pub enum Latecomers {
+    /// Se esperan: las tareas se necesitan entre sí o hacen cada una lo suyo.
+    Run
+    /// Se retiran: todas sacan trabajo de la misma cola, que ya está agotada.
+    Revoke
+}
+
+/// Los hilos que usa este pool, contando el que llama (`TESEO_THREADS`).
+@inline
+pub fn Pool.threads(pool: Pool) -> u64 { pool.width }
+
+/// Un pool con los hilos de `TESEO_THREADS` o, sin él, los de la máquina.
+pub fn Pool.open() -> Pool needs { Threads, std.Unsafe } { Pool.with_threads(thread_count()) }
+
+/// Un pool de `width` hilos. No crea ninguno todavía, ni sabe lo que cuesta despertarlos.
+pub fn Pool.with_threads(width: u64) -> Pool needs { Threads, std.Unsafe } {
+    let at = block(P_LEN)
+    let p = words(at)
+    set(p, P_MUTEX, new_mutex())
+    set(p, P_WIDTH, std.num.max(width, 1))
+    set(p, P_TUNE, Tuning.new(machine_threads()).at)
+    Pool { at, width: std.num.max(width, 1) }
+}
+
+/// Tres palabras que duran lo que el pool y empiezan en cero, para lo que en Rust es un contador `static` del proceso.
+pub fn Pool.kept(pool: Pool) -> [Atomic<u64>] from {} needs { std.Unsafe } { kept_words(words(pool.at)) }
+
+priv fn kept_words(w: [Atomic<u64>]) -> [Atomic<u64>] from { w } { w[P_KEPT..P_KEPT + 3] }
+
+/// El ajuste del despertar de este pool.
+pub fn Pool.tuning(pool: Pool) -> Tuning needs { std.Unsafe } { Tuning { at: get(words(pool.at), P_TUNE) } }
+
+/// Mide el despertar y crea de antemano los hilos, fuera de cualquier reloj.
+pub fn Pool.warm_up(pool: Pool) needs { Threads, std.Unsafe } {
+    if pool.width <= 1 { return }
+    // Antes de crear hilos: lo que cueste despertar decide si el pool gira. Con un solo hilo nadie espera a nadie.
+    pool.calibrate_wake()
+    pool.reserve(pool.width)
+}
+
+/// Crea hilos hasta tener `count` libres.
+fn Pool.reserve(pool: Pool, count: u64) needs { Threads, std.Unsafe } {
+    let p = words(pool.at)
+    lock(get(p, P_MUTEX))
+    while get(p, P_IDLE_LEN) < count { spawn(pool.at) }
+    unlock(get(p, P_MUTEX))
+}
+
+/// Los hilos creados hasta ahora.
+pub fn Pool.spawned(pool: Pool) -> u64 needs { std.Unsafe } { get(words(pool.at), P_SPAWNED) }
+
+/// Los hilos libres, para mirarlos sin tener el cerrojo del pool: solo `close` los libera.
+priv fn idle_threads(pool_at: u64) -> Vec<u64> needs { Threads, std.Unsafe } {
+    let p = words(pool_at)
+    lock(get(p, P_MUTEX))
+    let out: Vec<u64> = Vec.with_capacity(get(p, P_IDLE_LEN))
+    let t = get(p, P_IDLE)
+    while t != 0 {
+        out.push(t)
+        t = get(words(t), T_IDLE)
+    }
+    unlock(get(p, P_MUTEX))
+    out
+}
+
+/// Pide a los hilos dormidos del pool que giren de nuevo, para que la región que viene no espere a que despierte
+/// nadie. Llámese al empezar una fase larga en serie. Sin efecto con un solo hilo o si despertar es barato.
+pub fn Pool.rouse(pool: Pool) needs { Threads, std.Unsafe } {
+    if pool.width <= 1 { return }
+    let tu = pool.tuning()
+    if tu.spin_budget() == 0 { return }
+    tu.set_roused(std.perf.now_ns())
+    for slot in idle_threads(pool.at) {
+        let w = words(slot)
+        if get(w, T_HINT) == 0 { continue }
+        lock(get(w, T_MUTEX))
+        // Con la orden ya dada no se repite el aviso: el hilo aún está despertando.
+        let notify = get(w, T_ASLEEP) != 0 && get(w, T_ROUSE) == 0
+        if notify {
+            set(w, T_ROUSE, 1)
+            if get(w, T_NOTIFIED) == 0 { set(w, T_NOTIFIED, std.perf.now_ns()) }
+        }
+        unlock(get(w, T_MUTEX))
+        if notify { let _ = Threads.signal(get(w, T_WAKE)) }
+    }
+}
+
+/// `rouse` y, además, espera a que los hilos libres estén girando (20 ms como mucho). Para los puntos donde esperar no
+/// cuesta o cuesta menos que encontrarse a los hilos dormidos en la primera región: al acabar el calentamiento y al
+/// acabar de abrir un documento. Devuelve si todos giran.
+pub fn Pool.rouse_and_wait(pool: Pool) -> bool needs { Threads, std.Unsafe } {
+    if pool.width <= 1 { return true }
+    let tu = pool.tuning()
+    if tu.spin_budget() == 0 { return true }
+    let p = words(pool.at)
+    // Con más hilos libres que cupo de giro, los que sobran vuelven a dormirse enseguida: esperarlos sería
+    // despertarlos una y otra vez hasta agotar el plazo.
+    if get(p, P_IDLE_LEN) > tu.cap() {
+        pool.rouse()
+        return false
+    }
+    let deadline = std.perf.now_ns() + ROUSE_LIMIT_NS
+    loop {
+        pool.rouse()
+        let asleep = false
+        for slot in idle_threads(pool.at) {
+            if get(words(slot), T_HINT) != 0 { asleep = true }
+        }
+        if !asleep {
+            // Presupuesto de giro entero desde ahora.
+            tu.set_roused(std.perf.now_ns())
+            return true
+        }
+        // Con el giro apagado los hilos vuelven a dormir enseguida: esperarlos no sirve.
+        let now = std.perf.now_ns()
+        if tu.congested(now) || now >= deadline { return false }
+        let _ = Threads.sched_yield()
+    }
+    false
+}
+
+/// Para y espera a los hilos y libera el pool. No puede quedar ninguna región abierta.
+pub fn Pool.close(pool: Pool) needs { Threads, std.Unsafe } {
+    let p = words(pool.at)
+    let m = get(p, P_MUTEX)
+    lock(m)
+    let first = get(p, P_THREADS)
+    unlock(m)
+    let t = first
+    while t != 0 {
+        let w = words(t)
+        lock(get(w, T_MUTEX))
+        set(w, T_STOP, 1)
+        // Saca del giro a quien gira; a quien duerme le avisa la señal.
+        w[T_PENDING].store(1, .Release)
+        if get(w, T_ASLEEP) != 0 { let _ = Threads.signal(get(w, T_WAKE)) }
+        unlock(get(w, T_MUTEX))
+        t = get(w, T_LINK)
+    }
+    t = first
+    while t != 0 {
+        let w = words(t)
+        let _ = Threads.join(get(w, T_ID), 0)
+        let next = get(w, T_LINK)
+        free_sync(get(w, T_MUTEX), get(w, T_WAKE))
+        Threads.free(t)
+        t = next
+    }
+    let r = get(p, P_SPARE)
+    while r != 0 {
+        let w = words(r)
+        let next = get(w, R_NEXT)
+        free_sync(get(w, R_MUTEX), get(w, R_DONE))
+        if get(w, R_SLOTS) != 0 { Threads.free(get(w, R_SLOTS)) }
+        Threads.free(get(w, R_CALLER))
+        Threads.free(r)
+        r = next
+    }
+    pool.tuning().close()
+    if get(p, P_PAUSES) != 0 { Threads.free(get(p, P_PAUSES)) }
+    let _ = Threads.mutex_destroy(m)
+    Threads.free(m)
+    Threads.free(pool.at)
+}
+
+priv fn free_sync(m: u64, c: u64) needs { Threads } {
+    let _ = Threads.cond_destroy(c)
+    Threads.free(c)
+    let _ = Threads.mutex_destroy(m)
+    Threads.free(m)
+}
+
+/// Un hilo libre más, con el cerrojo del pool cogido.
+priv fn spawn(pool_at: u64) needs { Threads, std.Unsafe } {
+    let p = words(pool_at)
+    let t = block(T_LEN)
+    let w = words(t)
+    add(p, P_SPAWNED, 1)
+    set(w, T_POOL, pool_at)
+    set(w, T_WORKER, get(p, P_SPAWNED))
+    set(w, T_MUTEX, new_mutex())
+    set(w, T_WAKE, new_cond())
+    let attr = Threads.calloc(32, 8)
+    assert attr != 0 && Threads.attr_init(attr) == 0 && Threads.attr_stack(attr, STACK_BYTES) == 0
+    let id: u64 = 0
+    let rc = Threads.create(mut id, attr, Threads.worker(), t)
+    let _ = Threads.attr_destroy(attr)
+    Threads.free(attr)
+    // Sin el hilo, una tarea que otra espera no empezaría nunca.
+    assert rc == 0
+    set(w, T_ID, id)
+    set(w, T_LINK, get(p, P_THREADS))
+    set(p, P_THREADS, t)
+    push_idle(p, t)
+}
+
+/// Con el cerrojo del pool cogido.
+priv fn push_idle(p: [Atomic<u64>], t: u64) needs { std.Unsafe } {
+    set(words(t), T_IDLE, get(p, P_IDLE))
+    set(p, P_IDLE, t)
+    add(p, P_IDLE_LEN, 1)
+}
+
+/// Saca `count` hilos libres a `slots`, primero los que giran: reciben la tarea sin que nadie llame al sistema. Con el
+/// cerrojo del pool cogido y al menos `count` libres.
+priv fn take_idle(p: [Atomic<u64>], slots: [Atomic<u64>], count: u64) needs { std.Unsafe } {
+    let got: u64 = 0
+    let prev: u64 = 0
+    let t = get(p, P_IDLE)
+    while t != 0 && got < count {
+        let w = words(t)
+        let next = get(w, T_IDLE)
+        if get(w, T_HINT) == 0 {
+            if prev == 0 { set(p, P_IDLE, next) } else { set(words(prev), T_IDLE, next) }
+            set(slots, got, t)
+            got += 1
+        } else {
+            prev = t
+        }
+        t = next
+    }
+    while got < count {
+        let head = get(p, P_IDLE)
+        set(p, P_IDLE, get(words(head), T_IDLE))
+        set(slots, got, head)
+        got += 1
+    }
+    sub(p, P_IDLE_LEN, count)
+}
+
+// Regiones.
+
+/// Una región en marcha. Hay que acabarla con `join`; `ctx` queda prestado hasta entonces.
+pub linear struct Region<C> { priv pool: Pool, priv at: u64, priv ctx_at: u64, priv late: Latecomers, priv ctx: C }
+
+/// Reparte `count` tareas (índices `0..count`) que ejecutan `entry` con `ctx` en hilos del pool, y vuelve sin
+/// esperarlas: quien llama hace su parte y luego `join`.
+pub fn Pool.start<C: std.Copy>(pool: Pool, count: u64, late: Latecomers, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> Region<C> needs { Threads, std.Unsafe } {
+    open_region(pool, count, 0, 0, late, entry.raw(), ctx)
+}
+
+priv fn open_region<C: std.Copy>(pool: Pool, count: u64, first: u64, items: u64, late: Latecomers, entry: u64, ctx: C) -> Region<C> needs { Threads, std.Unsafe } {
+    let ctx_at = Threads.calloc(1, std.mem.size_of<C>() + 8)
+    assert ctx_at != 0
+    std.ffi.MutPtr.from_raw<C>(ctx_at).write(ctx.clone())
+    Region { pool, at: submit(pool.at, count, first, items, entry, ctx_at), ctx_at, late, ctx }
+}
+
+priv fn submit(pool_at: u64, count: u64, first: u64, items: u64, entry: u64, ctx_at: u64) -> u64 needs { Threads, std.Unsafe } {
+    let p = words(pool_at)
+    let m = get(p, P_MUTEX)
+    lock(m)
+    let at = get(p, P_SPARE)
+    if at != 0 {
+        set(p, P_SPARE, get(words(at), R_NEXT))
+    } else {
+        at = block(R_LEN)
+        let w = words(at)
+        set(w, R_MUTEX, new_mutex())
+        set(w, R_DONE, new_cond())
+        set(w, R_CALLER, block(T_LEN))
+    }
+    let r = words(at)
+    set(r, R_ENTRY, entry)
+    set(r, R_CTX, ctx_at)
+    set(r, R_COUNT, count)
+    set(r, R_LEFT, count)
+    set(r, R_FAILED, 0)
+    set(r, R_FINISHED, if count == 0 { 1 } else { 0 })
+    set(r, R_CURSOR, 0)
+    set(r, R_ITEMS, items)
+    set(r, R_FIRST, first)
+    if count > get(r, R_CAP) {
+        if get(r, R_SLOTS) != 0 { Threads.free(get(r, R_SLOTS)) }
+        set(r, R_SLOTS, block(count))
+        set(r, R_CAP, count)
+    }
+    if count != 0 {
+        while get(p, P_IDLE_LEN) < count { spawn(pool_at) }
+        take_idle(p, words(get(r, R_SLOTS)), count)
+    }
+    unlock(m)
+    if count != 0 {
+        add(p, P_REGIONS, 1)
+        set(r, R_BORN, std.perf.now_ns())
+        let slots = words(get(r, R_SLOTS))
+        for index in 0..count { deliver(pool_at, get(slots, index), at, index) }
+    }
+    at
+}
+
+/// Da la tarea a un hilo. Si gira no hay ninguna llamada al sistema: solo se avisa al que duerme.
+priv fn deliver(pool_at: u64, slot: u64, region_at: u64, index: u64) needs { Threads, std.Unsafe } {
+    pause_at(pool_at, .Shared)
+    let w = words(slot)
+    lock(get(w, T_MUTEX))
+    set(w, T_NEXT_REGION, region_at)
+    set(w, T_NEXT_INDEX, index)
+    set(w, T_HAS, 1)
+    // Release: el hilo que gira ve la tarea ya escrita.
+    w[T_PENDING].store(1, .Release)
+    let notify = get(w, T_ASLEEP) != 0
+    if notify && get(w, T_NOTIFIED) == 0 { set(w, T_NOTIFIED, std.perf.now_ns()) }
+    unlock(get(w, T_MUTEX))
+    if notify {
+        pause_at(pool_at, .Shared)
+        let _ = Threads.signal(get(w, T_WAKE))
+    }
+}
+
+/// Retira las tareas que ningún hilo ha empezado todavía.
+priv fn revoke(pool_at: u64, at: u64) needs { Threads, std.Unsafe } {
+    let p = words(pool_at)
+    let r = words(at)
+    for i in 0..get(r, R_COUNT) {
+        let slot = get(words(get(r, R_SLOTS)), i)
+        let w = words(slot)
+        lock(get(w, T_MUTEX))
+        // El hilo pudo acabar su tarea y tener ya la de otra región.
+        let taken = get(w, T_HAS) != 0 && get(w, T_NEXT_REGION) == at
+        if taken {
+            set(w, T_HAS, 0)
+            w[T_PENDING].store(0, .Relaxed)
+        }
+        unlock(get(w, T_MUTEX))
+        if taken {
+            lock(get(p, P_MUTEX))
+            push_idle(p, slot)
+            unlock(get(p, P_MUTEX))
+            lock(get(r, R_MUTEX))
+            finish_one(pool_at, r)
+            unlock(get(r, R_MUTEX))
+        }
+    }
+}
+
+/// Descuenta una tarea con el cerrojo de la región cogido.
+priv fn finish_one(pool_at: u64, r: [Atomic<u64>]) needs { Threads, std.Unsafe } {
+    sub(r, R_LEFT, 1)
+    if get(r, R_LEFT) == 0 {
+        pause_at(pool_at, .Shared)
+        // Release: quien gira y lo ve ya ve lo que hicieron las tareas.
+        r[R_FINISHED].store(1, .Release)
+        let _ = Threads.signal(get(r, R_DONE))
+    }
+}
+
+/// Espera a las tareas de la región. Si alguna acabó en un trap, aborta aquí también.
+pub fn Region.join<C>(move r: Region<C>) needs { Threads, std.Unsafe } {
+    let Region { pool, at, ctx_at, late, .. } = move r
+    let failed = finish(pool.at, at, late)
+    Threads.free(ctx_at)
+    assert !failed
+}
+
+priv fn finish(pool_at: u64, at: u64, late: Latecomers) -> bool needs { Threads, std.Unsafe } {
+    let p = words(pool_at)
+    let r = words(at)
+    if late == .Revoke { revoke(pool_at, at) }
+    // Los rezagados suelen acabar enseguida: se les espera girando.
+    let _ = Tuning { at: get(p, P_TUNE) }.spin_wait(r, R_FINISHED)
+    lock(get(r, R_MUTEX))
+    while get(r, R_LEFT) != 0 { counted_wait(pool_at, get(r, R_DONE), get(r, R_MUTEX)) }
+    let failed = get(r, R_FAILED) != 0
+    unlock(get(r, R_MUTEX))
+    lock(get(p, P_MUTEX))
+    set(r, R_NEXT, get(p, P_SPARE))
+    set(p, P_SPARE, at)
+    unlock(get(p, P_MUTEX))
+    failed
+}
+
+/// `count` tareas en hilos del pool, y espera a que acaben. Quien llama no hace ninguna.
+pub fn Pool.run<C: std.Copy>(pool: Pool, count: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) needs { Threads, std.Unsafe } {
+    pool.start(count, .Run, entry, ctx).join()
+}
+
+/// `run_workers`: corre `entry` en hasta `threads` hilos, contando este, que es el índice 0. `entry` saca su trabajo
+/// de una cola común: cuando este hilo la agota, los que aún no han empezado ya no lo hacen.
+pub fn Pool.share<C: std.Copy>(pool: Pool, threads: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) needs { Par } {
+    let r = open_region(pool, std.num.max(threads, 1) - 1, 1, 0, .Revoke, entry.raw(), ctx)
+    let ok = here(pool.at, r.at, entry.raw(), r.ctx_at)
+    r.join()
+    assert ok
+}
+
+/// `parallel_chunks`: las piezas `0..items` entre los hilos del pool y este. Cada tarea pide la siguiente con
+/// `task.next()` hasta que no quedan. Los resultados van a huecos por índice (`mem.Cache`, átomos).
+pub fn Pool.each<C: std.Copy>(pool: Pool, items: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) needs { Par } {
+    if items == 0 { return }
+    let r = open_region(pool, std.num.min(pool.width, items) - 1, 1, items, .Revoke, entry.raw(), ctx)
+    let ok = here(pool.at, r.at, entry.raw(), r.ctx_at)
+    r.join()
+    assert ok
+}
+
+/// El cortafuegos: corre `entry` en este hilo y devuelve `false` si acabó en un trap, suyo o de sus regiones. Solo
+/// contiene traps en una biblioteca estática o dinámica; en un ejecutable el proceso acaba con 101.
+pub fn Pool.guard<C: std.Copy>(pool: Pool, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> bool needs { Par } {
+    let r = open_region(pool, 0, 0, 0, .Run, entry.raw(), ctx)
+    let ok = here(pool.at, r.at, entry.raw(), r.ctx_at)
+    r.join()
+    ok
+}
+
+/// La tarea 0 de una región, en el hilo que la lanzó.
+priv fn here(pool_at: u64, at: u64, entry: u64, ctx_at: u64) -> bool needs { Par } {
+    let t = get(words(at), R_CALLER)
+    let w = words(t)
+    set(w, T_CTX, ctx_at)
+    set(w, T_INDEX, 0)
+    set(w, T_REGION, at)
+    set(w, T_POOL, pool_at)
+    set(w, T_WORKER, 0)
+    Indirect.call(entry, t) != 0
+}
+
+// Los hilos.
+
+@c_fn("par_worker") pub fn worker_entry(t: u64) -> u64 {
+    provide { std.Unsafe } { provide { Threads, Indirect } { serve(t) } }
+    0
+}
+
+priv fn serve(t: u64) needs { Par } {
+    let me = words(t)
+    let pool_at = get(me, T_POOL)
+    let p = words(pool_at)
+    let tu = Tuning { at: get(p, P_TUNE) }
+    while next_task(pool_at, tu, me) {
+        let at = get(me, T_REGION)
+        let r = words(at)
+        set(me, T_CTX, get(r, R_CTX))
+        set(me, T_INDEX, get(r, R_FIRST) + get(me, T_INDEX))
+        started(p, get(r, R_BORN))
+        pause_at(pool_at, .Start)
+        let ok = Indirect.call(get(r, R_ENTRY), t) != 0
+        // Libre antes de avisar: la región siguiente ya lo encuentra.
+        lock(get(p, P_MUTEX))
+        push_idle(p, t)
+        unlock(get(p, P_MUTEX))
+        lock(get(r, R_MUTEX))
+        if !ok { set(r, R_FAILED, 1) }
+        finish_one(pool_at, r)
+        unlock(get(r, R_MUTEX))
+    }
+}
+
+/// Espera la siguiente tarea, primero girando y luego dormido, y deja su región y su índice en el hilo. `false` cuando
+/// se cierra el pool.
+priv fn next_task(pool_at: u64, tu: Tuning, me: [Atomic<u64>]) -> bool needs { Threads, std.Unsafe } {
+    loop {
+        set(me, T_HINT, 0)
+        // Acquire: empareja con el Release de quien reparte.
+        let _ = tu.spin_until(tu.spin_budget(), true, me, T_PENDING)
+        let m = get(me, T_MUTEX)
+        lock(m)
+        loop {
+            if get(me, T_HAS) != 0 {
+                set(me, T_REGION, get(me, T_NEXT_REGION))
+                set(me, T_INDEX, get(me, T_NEXT_INDEX))
+                set(me, T_HAS, 0)
+                me[T_PENDING].store(0, .Relaxed)
+                unlock(m)
+                return true
+            }
+            if get(me, T_STOP) != 0 {
+                unlock(m)
+                return false
+            }
+            if get(me, T_ROUSE) != 0 {
+                set(me, T_ROUSE, 0)
+                break
+            }
+            pause_at(pool_at, .Shared)
+            set(me, T_ASLEEP, 1)
+            set(me, T_NOTIFIED, 0)
+            set(me, T_HINT, 1)
+            // Un despertar sin aviso vuelve a mirarlo todo.
+            let _ = Threads.wait(get(me, T_WAKE), m)
+            // Solo ahora ha despertado de verdad: `rouse_and_wait` mira la pista para saber cuándo puede seguir.
+            set(me, T_ASLEEP, 0)
+            set(me, T_HINT, 0)
+            let at = get(me, T_NOTIFIED)
+            if at != 0 {
+                set(me, T_NOTIFIED, 0)
+                tu.learn_wake(std.perf.now_ns().saturating_sub(at))
+            }
+        }
+        unlock(m)
+    }
+    false
+}
+
+/// Apunta lo que tardó en arrancar una tarea repartida en `born`.
+priv fn started(p: [Atomic<u64>], born: u64) {
+    let ns = std.perf.now_ns().saturating_sub(born)
+    add(p, P_TASKS, 1)
+    add(p, P_WAKE_NS, ns)
+    let max = get(p, P_WAKE_MAX_NS)
+    if ns > max { let _ = p[P_WAKE_MAX_NS].compare_exchange(max, ns, .Relaxed, .Relaxed) }
+}
+
+// Lo que ve una tarea.
+
+/// La tarea en curso: qué índice es, en qué hilo y de qué pool.
+@derive(Copy) pub struct Task {
+    pub pool: Pool
+    /// El índice en la región: `0..count` en `start` y `run`; en `share` y `each`, 0 para quien llamó.
+    pub index: u64
+    /// Número del hilo del pool, desde 1; 0 en el hilo que llamó. Sirve para `arena.on(worker)`.
+    pub worker: u64
+    priv reg: u64
+    priv ctx: u64
+}
+
+/// La tarea de una función de trabajo, a partir de su argumento.
+pub fn Task.of(arg: u64) -> Task needs { std.Unsafe } {
+    let w = words(arg)
+    let pool_at = get(w, T_POOL)
+    Task {
+        pool: Pool { at: pool_at, width: get(words(pool_at), P_WIDTH) }
+        index: get(w, T_INDEX)
+        worker: get(w, T_WORKER)
+        reg: get(w, T_REGION)
+        ctx: get(w, T_CTX)
+    }
+}
+
+/// El contexto de la región. `C` tiene que ser el mismo tipo que se pasó al lanzarla: nadie lo comprueba.
+pub fn Task.context<C: std.Copy>(t: Task) -> C from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<C>(t.ctx).read() }
+
+/// La siguiente pieza de una región `each`, o `.None` si no quedan.
+pub fn Task.next(t: Task) -> Option<u64> needs { std.Unsafe } {
+    let r = words(t.reg)
+    let i = r[R_CURSOR].fetch_add(1, .Relaxed)
+    if i < get(r, R_ITEMS) { .Some(i) } else { .None }
+}
+
+// Cuentas.
+
+/// Lo que han hecho los hilos desde la última lectura.
+@derive(Copy) pub struct Stats {
+    /// Regiones repartidas a hilos del pool.
+    pub regions: u64
+    /// Tareas que arrancó un hilo del pool.
+    pub tasks: u64
+    /// Suma de lo que tardó cada tarea en arrancar.
+    pub wake_ns: u64
+    /// La que más tardó.
+    pub wake_max_ns: u64
+    /// Veces que un hilo durmió esperando a otro.
+    pub waits: u64
+    /// Tiempo dormido en esas esperas.
+    pub wait_ns: u64
+}
+
+/// Lee los contadores y los pone a cero.
+pub fn Pool.take_stats(pool: Pool) -> Stats needs { std.Unsafe } {
+    let p = words(pool.at)
+    Stats {
+        regions: p[P_REGIONS].swap(0, .Relaxed)
+        tasks: p[P_TASKS].swap(0, .Relaxed)
+        wake_ns: p[P_WAKE_NS].swap(0, .Relaxed)
+        wake_max_ns: p[P_WAKE_MAX_NS].swap(0, .Relaxed)
+        waits: p[P_WAITS].swap(0, .Relaxed)
+        wait_ns: p[P_WAIT_NS].swap(0, .Relaxed)
+    }
+}
+
+/// Lo que midió la calibración inicial, en microsegundos.
+pub fn Pool.measured_wake_us(pool: Pool) -> u64 needs { std.Unsafe } { pool.tuning().measured_ns() / 1000 }
+
+/// Lo que cuesta ahora despertar a un hilo dormido, en microsegundos.
+pub fn Pool.wake_cost_us(pool: Pool) -> u64 needs { std.Unsafe } { pool.tuning().wake_cost_ns() / 1000 }

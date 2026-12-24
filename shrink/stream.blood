@@ -1,0 +1,133 @@
+/// Construcción en flujo del programa de `shrink` para evitar materializar una escena con cientos de miles de trazados
+/// (`src/render/fast/shrink/stream.rs`).
+///
+/// Aquí solo se juntan los bloques ya aceptados; quien los lee y los interpreta es `shrinkstream`.
+namespace shrink
+
+/// El primer trazado de un bloque, entero, cuando seguía uno abierto antes.
+@derive(Copy) pub struct Joined { pub path: scene.PathId, pub data: scene.PathRef }
+
+/// Lo que aporta un bloque aceptado. Los trazados, las matrices, los estados y las pinturas son suyos; los recortes (y
+/// sus trazados en `clips`) ya llevan los números de la página.
+@derive(Copy) pub struct Block {
+    /// Un solo nodo sin caja ni grupo, y sin imágenes, sombreados, textos, mosaicos ni trazos.
+    pub plain: bool
+    pub ops: [scene.Op]
+    pub clips: [scene.Clip]
+    pub states: [scene.State]
+    pub paints: [scene.Paint]
+    pub matrices: [geom.Matrix]
+    pub paths: scene.PathStore
+    pub joined: Option<Joined>
+    /// Recortes y trazados de la página antes del bloque.
+    pub clip_base: u64
+    pub path_base: u64
+}
+
+pub struct Collector {
+    parents: Vec<Option<scene.ClipId>>
+    clip_shapes: Vec<u32>
+    fills: Vec<Fill>
+    shapes: Vec<Shape>
+    /// Lados de los polígonos y memorias para prepararlos.
+    outlines: Outlines
+    /// Lados de toda la página.
+    used: Vec<std.sync.Atomic<u64>>
+    view: surface.View
+    blocks: u64
+    ok: bool
+    /// Un relleno sin recorte que no cubre la página: obliga a seguir el recorte fila a fila en todas las bandas, y se
+    /// compone mejor por capas.
+    partial_root: bool
+}
+
+pub fn Collector.new(view: surface.View) -> Collector {
+    let used: Vec<std.sync.Atomic<u64>> = Vec.new()
+    used.push(std.sync.Atomic.new(0u64))
+    Collector {
+        parents: [], clip_shapes: [], fills: [], shapes: [], outlines: Outlines.new(view.width, view.height), used, view
+        blocks: 0, ok: true, partial_root: false
+    }
+}
+
+priv fn Collector.push_shape(mut c: Collector, shape: Shape) -> Option<u32> {
+    // Un trazado sin polígono necesitaría la escena, que aquí no se guarda.
+    if shape is .Path { .. } { return .None }
+    let n = c.shapes.len()
+    if n > std.u32.MAX.to_u64() { return .None }
+    c.shapes.push(shape)
+    .Some(n.to_u32())
+}
+
+priv fn Collector.shape(mut c: Collector, b: Block, path: scene.PathId, to_device: geom.Matrix, rule: scene.FillRule) -> Shape
+    needs { libm.Libm }
+{
+    let used = c.used.view_of()
+    if b.joined is .Some(joined) {
+        if joined.path == path { return shape_of(joined.data, path, to_device, rule, mut c.outlines, used) }
+    }
+    shape_in(b.paths, path, to_device, rule, mut c.outlines, used)
+}
+
+priv fn Collector.take(mut c: Collector, b: Block) -> bool needs { libm.Libm } {
+    if !b.plain { return false }
+    // Si el primer bloque no trae recortes, no es una página de recortes encadenados: abortamos antes de inflar el resto
+    // del flujo.
+    if c.blocks == 0 && b.clips.len() == 0 { return false }
+    c.blocks += 1
+    if b.clip_base != c.parents.len() { return false }
+    if b.path_base > std.u32.MAX.to_u64() { return false }
+    let base = b.path_base.to_u32()
+    for clip in b.clips {
+        if clip.path.id < base { return false }
+        let local = scene.PathId.of(clip.path.id - base)
+        let to_device = clip.to_node.then(c.view.page_to_pixel)
+        let shape = c.shape(b, local, to_device, clip.rule)
+        let .Some(id) = c.push_shape(shape) else { return false }
+        c.parents.push(clip.parent)
+        c.clip_shapes.push(id)
+    }
+    for op in b.ops {
+        let .Fill { path, to_node, paint, state, rule } = op else { return false }
+        if state.index() >= b.states.len() { return false }
+        let st = b.states[state.index()]
+        if st.blend != .Normal || st.soft_mask is .Some(_) { return false }
+        if paint.index() >= b.paints.len() { return false }
+        let .Rgb(color) = b.paints[paint.index()] else { return false }
+        if to_node.index() >= b.matrices.len() { return false }
+        let to_device = b.matrices[to_node.index()].then(c.view.page_to_pixel)
+        let shape = c.shape(b, path, to_device, rule)
+        let .Some(id) = c.push_shape(shape) else { return false }
+        if st.clip is .None && !covers_page(c.shapes[id.to_u64()], c.view) { c.partial_root = true }
+        c.fills.push(Fill { color, alpha: unit(st.fill_alpha), clip: st.clip, shape: id })
+    }
+    true
+}
+
+/// Junta un bloque. `false` si la página no es de recortes y rellenos lisos: ya no hace falta leer más.
+pub fn Collector.absorb(mut c: Collector, b: Block) -> bool needs { libm.Libm } {
+    let accepted = c.take(b)
+    if !accepted { c.ok = false }
+    accepted
+}
+
+/// El programa de todo lo leído.
+fn Collector.finish(move c: Collector) -> Option<Program> {
+    if !c.ok || c.partial_root || c.parents.len() < MIN_CLIPS { return .None }
+    let .Some(chain) = follow_clips(c.parents.view_of(), c.fills.view_of()) else { return .None }
+    let steps = chain_steps(chain, c.fills.view_of(), c.clip_shapes.view_of(), 0)
+    let Collector { shapes, outlines, .. } = move c
+    let Outlines { edges, .. } = move outlines
+    .Some(Program { steps, shapes, edges })
+}
+
+/// Dibuja lo leído. `.None` si no vale, y hay que seguir por el camino general.
+pub fn Collector.render(move c: Collector, pool: par.Pool) -> Option<surface.Image> needs { Render } {
+    let width = c.view.width
+    let height = c.view.height
+    let .Some(program) = c.finish() else { return .None }
+    let paths = scene.PathStoreBuf.new()
+    let spans = paths.spans.view_of()
+    let none = paths.verbs.view_of()
+    render_program(pool, scene.PathStore { verbs: none, points: paths.points.view_of(), spans }, program, width, height, none)
+}

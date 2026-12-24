@@ -1,0 +1,182 @@
+/// `Do`, `BI` y las plantillas (`ImageMask`) vistas desde el intérprete. Portado de `src/content/interp.rs` y
+/// `src/content/images.rs`.
+namespace builder
+
+/// El operador `Do`: salvo que lo oculte la secuencia marcada o su propio `/OC`.
+fn Builder.draw_xobject(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>]) needs { Io } fails { error.Error } {
+    exec.operands.require(1, "Do")?
+    let raw = exec.operands.name(0, "Do")?
+    let scratch: Vec<u8> = []
+    let name = content.decode_name(raw.bytes(chunks), mut scratch)?
+    if exec.hidden() { return }
+    let at = b.xobject_at(exec.scope, name)?
+    let resolved = open_xobject(b.held, b.xobjects, at)?
+    if resolved.get()[0] is .Stream(s) { if s[0].dict.get(b"OC") is .Some(layer) { if b.is_hidden(layer) { return } } }
+    b.draw_resolved(mut exec, at, resolved)?
+}
+
+priv fn open_xobject(held: mem.Held<Context>, xobjects: mem.List<syntax.Obj>, at: u64) -> mem.Held<syntax.Obj> needs { Io } fails { error.Error } {
+    let c = context(held)
+    boxed(c.a, c.d.deref(c.a, xobjects.get(at))?)
+}
+
+/// `at` es el recurso tal como lo nombra la página y `resolved` lo que hay detrás.
+priv fn Builder.draw_resolved(mut b: Builder, mut exec: Exec, at: u64, resolved: mem.Held<syntax.Obj>) needs { Io } fails { error.Error } {
+    let .Stream(stream) = resolved.get()[0] else { fail .Invalid("XObject no es un flujo") }
+    let .Some(kind) = stream[0].dict.get(b"Subtype") else { fail .Invalid("XObject sin Subtype") }
+    let c = context(b.held)
+    let .Name(subtype) = c.d.deref(c.a, kind)? else { fail .Invalid("XObject Subtype no es nombre") }
+    if subtype == b"Form" {
+        let .Ref(reference) = b.xobjects.get(at) else { fail .Invalid("Form sin referencia indirecta") }
+        b.draw_form(mut exec, reference)?
+    } else if subtype == b"Image" {
+        if is_mask(b.held, stream[0].dict)? {
+            b.stencil_xobject(mut exec, at, resolved)?
+            return
+        }
+        let .Ref(reference) = b.xobjects.get(at) else { fail .Invalid("Image sin referencia indirecta") }
+        let id = b.get_image_id(reference)?
+        b.paint_image(mut exec, id)
+    }
+    // Los XObject PostScript y los de subtipo desconocido no se pintan (ISO 32000-1, 8.10.1): la página sigue.
+}
+
+priv fn is_mask(held: mem.Held<Context>, dict: syntax.Dict) -> bool needs { Io } fails { error.Error } { image.is_stencil(context(held).images(), dict)? }
+
+priv fn Builder.draw_form(mut b: Builder, mut exec: Exec, reference: syntax.ObjRef) needs { Io } fails { error.Error } {
+    let def = b.form_list.get(b.form_at(reference)?)
+    let placement = def.matrix.then(exec.state.ctm)
+    if placement.invert() is .None { return }
+    let node = b.build_form_node(def, exec.scope, exec.state, placement, exec.depth + 1)?
+    let plain = scene.State { clip: exec.state.clip, ..scene.State.new() }
+    // Un grupo se mezcla entero con el estado de quien lo pinta; sin él, ya lo han heredado sus operaciones.
+    let state = if def.group is .Some(_) { b.intern_state(scene.State { stroke_alpha: 1.0f32, ..exec.state.scene_state() }) } else { b.intern_state(plain) }
+    exec.ops.push(.Child { node, to_node: b.intern_matrix(placement), state })
+}
+
+/// Pinta la imagen con el estado actual. Una `/SMask` propia sustituye a la máscara del estado (ISO 32000-1, tabla 89).
+priv fn Builder.paint_image(mut b: Builder, mut exec: Exec, id: scene.ImageId) needs { mem.Mem } {
+    let own = match b.scene.images.get(id.index()).data {
+        .Pending(pending) => pending[0].soft
+        .Masked { rgb: _, alpha } => alpha.replaces_soft_mask
+        _ => false
+    }
+    let current = exec.state.scene_state()
+    if own { current.soft_mask = .None }
+    let state = b.intern_state(current)
+    let to_node = b.intern_matrix(exec.state.ctm)
+    exec.ops.push(.Image { image: id, to_node, state })
+}
+
+/// `BI`: lee la imagen de detrás del operador y la pinta.
+fn Builder.inline_image(mut b: Builder, mut exec: Exec, mut lex: content.Lexer, chunks: [Vec<u8>]) needs { Io } fails { error.Error } {
+    let rest = lex.rest(chunks)
+    let c = context(b.held)
+    let scope = exec.scope
+    let read = content.read(c.a, rest, { dict => b.resolve_inline_space(scope, dict)? })?
+    lex.advance(chunks, read.end)
+    if exec.hidden() { return }
+    let data = rest[read.data_start..read.data_end]
+    let held = boxed(c.a, read.dict)
+    b.place_inline(mut exec, held, data)?
+}
+
+priv fn Builder.place_inline(mut b: Builder, mut exec: Exec, held: mem.Held<syntax.Dict>, data: [u8]) needs { Io } fails { error.Error } {
+    if is_mask(b.held, held.get()[0])? {
+        b.inline_stencil(mut exec, held, data)?
+        return
+    }
+    let images = context(b.held).images()
+    let id = b.scene.add_image(images.a, pending_image(images, .None, inline_input(images, held.get()[0], data), b.annotation_bytes is .Some(_))?)
+    b.paint_image(mut exec, id)
+}
+
+/// Los datos de una imagen incrustada duran lo que la escena; el contenido, no.
+priv fn inline_input(c: image.Ctx, dict: syntax.Dict, data: [u8]) -> scene.PendingInput from {} needs { image.Io } {
+    let copy: Vec<u8> = Vec.with_capacity(data.len())
+    copy.push_bytes(data)
+    .Inline { dict: c.a.hold(c.a.one(dict)).get()[0], data: c.store.keep(move copy) }
+}
+
+/// `/CS` puede nombrar un recurso de la página. Da el espacio que lo sustituye y las componentes, si se saben, para medir
+/// los datos sin filtro.
+priv fn Builder.resolve_inline_space(b: Builder, scope: values.ResourceScopeId, dict: syntax.Dict) -> content.InlineSpace from {} needs { document.Io } fails { error.Error } {
+    let .Some(raw) = dict.get(b"ColorSpace") else { return content.InlineSpace { space: .None, components: .None } }
+    let c = context(b.held)
+    let found: mem.List<syntax.Obj> = mem.List.new()
+    if raw is .Name(name) {
+        if name.len() < 6 || name[0..6] != b"Device" {
+            if category_dict(b.held, b.scope_dicts, b.scope_at(scope), b"ColorSpace")? is .Some(spaces) {
+                if spaces.get(name) is .Some(space) { found.push(c.a, c.d.deref(c.a, space)?) }
+            }
+        }
+    }
+    let named = false
+    let components: Option<u64> = .None
+    if found.len() == 0 { found.push(c.a, boxed(c.a, raw).get()[0]) } else { named = true }
+    if (try components_of(c.d, c.a, found.get(0))) is .Ok(n) { components = .Some(n) }
+    content.InlineSpace { space: if named { .Some(found.get(0)) } else { .None }, components }
+}
+
+priv fn components_of(d: document.Document, a: mem.Arena, raw: syntax.Obj) -> u64 needs { document.Io } fails { error.Error } { color.Space.parse(d, a, raw)?.components() }
+
+priv fn stencil_source(c: image.Ctx, reference: Option<syntax.ObjRef>, resolved: mem.Held<syntax.Obj>, rgb: [f32; 3], optional: bool) -> mem.Held<scene.ImageSource>
+    needs { Io } fails { error.Error }
+{
+    let .Stream(stream) = resolved.get()[0] else { fail .Invalid("XObject no es un flujo") }
+    boxed(c.a, stencil_placeholder(c, reference, .Stream(stream), rgb, optional)?)
+}
+
+/// Un XObject `ImageMask`. Con color liso queda pendiente hasta tener la escena; un patrón o un degradado se rellenan ya,
+/// por rectángulos.
+priv fn Builder.stencil_xobject(mut b: Builder, mut exec: Exec, at: u64, resolved: mem.Held<syntax.Obj>) needs { Io } fails { error.Error } {
+    if !exec.shows_fill() { return }
+    let own: Option<syntax.ObjRef> = if b.xobjects.get(at) is .Ref(r) { .Some(r) } else { .None }
+    let .Stream(found) = resolved.get()[0] else { return }
+    let stream = found[0]
+    let images = context(b.held).images()
+    let a = images.a
+    let .Rgb(rgb) = exec.state.fill_color else {
+        let samples = image.stream_samples(images, stream)?
+        let held_dict = boxed(a, stream.dict)
+        b.fill_stencil(mut exec, held_dict, samples.view_of())?
+        return
+    }
+    let optional = b.annotation_bytes is .Some(_)
+    let .Some(reference) = own else {
+        let source = stencil_source(images, .None, resolved, rgb, optional)?
+        let id = b.scene.add_image(a, source.get()[0])
+        b.paint_image(mut exec, id)
+        return
+    }
+    let key = StencilKey { object: reference, color: [rgb[0].to_bits(), rgb[1].to_bits(), rgb[2].to_bits()] }
+    if b.stencil_refs.lookup(key) is .Some(id) {
+        b.paint_image(mut exec, id)
+        return
+    }
+    let source = stencil_source(images, .Some(reference), resolved, rgb, optional)?
+    let id = b.scene.add_image(a, source.get()[0])
+    b.stencil_refs.insert(key, id)
+    b.paint_image(mut exec, id)
+}
+
+priv fn Builder.inline_stencil(mut b: Builder, mut exec: Exec, held: mem.Held<syntax.Dict>, data: [u8]) needs { Io } fails { error.Error } {
+    if !exec.shows_fill() { return }
+    let dict = held.get()[0]
+    let images = context(b.held).images()
+    let .Rgb(rgb) = exec.state.fill_color else {
+        let samples = image.inline_samples(images, dict, data)?
+        b.fill_stencil(mut exec, held, samples.view_of())?
+        return
+    }
+    let id = b.scene.add_image(images.a, stencil_placeholder(images, .None, inline_input(images, dict, data), rgb, b.annotation_bytes is .Some(_))?)
+    b.paint_image(mut exec, id)
+}
+
+/// Rellena con la pintura actual los píxeles que la plantilla deja pintar. No toca el trazado en curso.
+priv fn Builder.fill_stencil(mut b: Builder, mut exec: Exec, held: mem.Held<syntax.Dict>, samples: [u8]) needs { Io } fails { error.Error } {
+    let path = image.stencil_path(context(b.held).images(), held.get()[0], samples)?
+    if path.verbs.len() == 0 { return }
+    let id = b.scene.paths.add_slice(path.verbs.view_of(), path.points.view_of())
+    b.paint_path(mut exec, id, exec.state.ctm, true, false, .NonZero)?
+}

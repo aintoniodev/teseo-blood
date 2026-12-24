@@ -1,0 +1,693 @@
+/// Cobertura por acumulación de áreas con signo, para rellenos corrientes.
+///
+/// Cada tramo deposita en una rejilla la parte de área que cubre en cada píxel; la suma acumulada por fila da la
+/// cobertura. Es exacta para figuras cuyos bordes no se cruzan dentro de un mismo píxel y cuesta unos nanosegundos por
+/// píxel de borde, sin recorrer el interior. Una máscara de bits por fila marca las celdas tocadas, de modo que los
+/// tramos llenos se emiten de una vez. Lo que no cabe en la rejilla vuelve al rasterizador exacto de `strips.blood`.
+///
+/// El `ExactStrip` de Rust es un `dyn FnMut`: aquí `fill` recibe la memoria del rasterizador exacto (`Work` y la
+/// cobertura de una franja) y llama a `fill_strip`, el mismo código que `Rasterizer.fill_rows`.
+namespace raster
+
+/// Tope de celdas de la rejilla (16 MB de `f32`).
+priv const MAX_CELLS: u64 = 4194304
+
+/// Margen de ruido de la suma acumulada en `f32`: cerca de 0 o de 1 se ajusta.
+priv const SNAP: f32 = 1.0e-4f32
+
+/// Tiradas por celda que se resuelven sueltas como máximo.
+priv const MAX_RUNS: u64 = 4
+
+/// Celdas sueltas por figura como máximo; más y no compensa.
+priv const MAX_ENTRIES: u64 = 2048
+
+/// Marca en `last`: la celda tiene una entrada (el resto es su índice).
+priv const ENTRY: u32 = 2147483648
+
+/// Marca en `last`: el último tramo cerró la cadena sobre el primero; en `first` queda el último tramo de la tirada
+/// anterior.
+priv const CLOSED: u32 = 1073741824
+
+/// Más tiradas de filas sucias que esto: no compensa, todo al exacto.
+priv const MAX_DIRTY_RUNS: u64 = 64
+
+/// Sin tramo.
+priv const NO_LINE: u32 = 4294967295
+
+/// Tramos que se resuelven en una celda como máximo (`cell.blood`).
+priv const MAX_LINES: u64 = 16
+
+/// Por celda, primer y último tramo que la tocó (`NO_LINE` si ninguno). Juntos para que se lean en un solo acceso.
+@derive(Copy) priv struct Owner { first: u32, last: u32 }
+
+/// Celda con tramos de varias tiradas: sus tiradas, para resolverla sola.
+@derive(Copy) priv struct AccumEntry {
+    runs: [CellRun; 4]
+    runs_n: u8
+    lines: u8
+    /// Demasiados tramos o tiradas: su fila va al rasterizador exacto.
+    dead: bool
+}
+
+/// Lo que se apunta mientras se depositan los tramos, además de la rejilla.
+priv struct Marks {
+    /// Por tramo: si es el último de una cadena cerrada, índice de su primero.
+    closes: Vec<u32>
+    /// Tramo que se está depositando y sus datos de cadena.
+    current: u32
+    current_linked: bool
+    current_closes: u32
+    /// Filas con alguna celda que recibió tramos que no forman una sola tirada: se dibujan con el rasterizador exacto.
+    dirty: Vec<bool>
+    dirty_rows: u64
+    /// Celdas tocadas por más de una tirada de tramos, resueltas sueltas.
+    entries: Vec<AccumEntry>
+    /// Tope de celdas sueltas superado: la figura va entera al exacto.
+    too_many: bool
+    /// Celdas resueltas sueltas.
+    resolved: u64
+}
+
+/// Rejilla reutilizable entre figuras.
+struct Accum {
+    priv cells: Vec<f32>
+    priv touched: Vec<u64>
+    priv stride: u64
+    priv words: u64
+    priv height: u64
+    priv owner: Vec<Owner>
+    /// Por tramo: continúa al anterior (comparten extremo).
+    priv linked: Vec<bool>
+    priv marks: Marks
+    /// Tramos que tocan una franja de filas sucias, para el exacto.
+    priv strip: Vec<Line>
+    /// Figuras resueltas por acumulación y figuras rechazadas.
+    priv accepted: u64
+    priv rejected: u64
+    /// Filas que acabaron en el exacto.
+    priv exact_rows: u64
+}
+
+/// Lo que ha hecho la acumulación, para las pruebas y la comparación.
+@derive(Copy, Eq, Show) pub struct AccumCounters {
+    /// Figuras resueltas por acumulación.
+    pub accepted: u64
+    /// Figuras rechazadas a mitad.
+    pub rejected: u64
+    /// Celdas resueltas sueltas.
+    pub resolved: u64
+    /// Filas que acabaron en el rasterizador exacto.
+    pub exact_rows: u64
+}
+
+fn Accum.new() -> Accum {
+    Accum {
+        cells: Vec.new()
+        touched: Vec.new()
+        stride: 0
+        words: 0
+        height: 0
+        owner: Vec.new()
+        linked: Vec.new()
+        marks: Marks {
+            closes: Vec.new()
+            current: 0u32
+            current_linked: false
+            current_closes: 0u32
+            dirty: Vec.new()
+            dirty_rows: 0
+            entries: Vec.new()
+            too_many: false
+            resolved: 0
+        }
+        strip: Vec.new()
+        accepted: 0
+        rejected: 0
+        exact_rows: 0
+    }
+}
+
+fn Accum.counters(a: Accum) -> AccumCounters {
+    AccumCounters { accepted: a.accepted, rejected: a.rejected, resolved: a.marks.resolved, exact_rows: a.exact_rows }
+}
+
+/// `f32::min` de Rust: ignora los NaN y da -0.0 antes que 0.0.
+@inline(always)
+priv fn min32(a: f32, b: f32) -> f32 {
+    if a < b { a } else if b < a { b } else if a == b { std.f32.from_bits(a.to_bits() | b.to_bits()) } else if a.is_nan() { b } else { a }
+}
+
+/// `f32::max` de Rust.
+@inline(always)
+priv fn max32(a: f32, b: f32) -> f32 {
+    if a > b { a } else if b > a { b } else if a == b { std.f32.from_bits(a.to_bits() & b.to_bits()) } else if a.is_nan() { b } else { a }
+}
+
+/// `f32::clamp` de Rust: un NaN y el cero con signo pasan tal cual.
+@inline(always)
+priv fn clamp32(x: f32, low: f32, high: f32) -> f32 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+/// Marca como tocadas las celdas `lo..=hi` de una fila.
+@inline(always) @overflow(wrap)
+priv fn mark_cells(mut words: [u64], lo: u64, hi: u64) {
+    let w0 = lo >> 6
+    let w1 = hi >> 6
+    let first = std.u64.MAX << (lo & 63)
+    let last = std.u64.MAX >> (63 - (hi & 63))
+    if w0 == w1 {
+        words[w0] = words[w0] | (first & last)
+    } else {
+        words[w0] = words[w0] | first
+        for word in w0 + 1..w1 { words[word] = std.u64.MAX }
+        words[w1] = words[w1] | last
+    }
+}
+
+/// Apunta que el tramo actual toca las celdas `lo..=hi` de una fila y comprueba que cada celda solo la toque una tirada
+/// de tramos consecutivos de una misma cadena. Entonces la cadena la parte en dos caras con índices de giro k y k±1, y
+/// el promedio es la cobertura; con otra disposición (contornos que se cruzan o se solapan dentro del píxel) puede
+/// haber tres valores y el promedio ya no lo es.
+@inline(always) @overflow(wrap)
+priv fn own_cells(mut owners: [Owner], mut m: Marks, row: u64, lo: u64, hi: u64) {
+    let k = m.current
+    let linked = m.current_linked
+    for i in lo..hi + 1 {
+        let l = owners[i].last
+        if l == k { continue }
+        if l == NO_LINE {
+            owners[i] = Owner { first: k, last: k }
+        } else if l.wrapping_add(1) == k && linked {
+            owners[i] = Owner { first: owners[i].first, last: k }
+        } else {
+            conflict(mut owners, mut m, row, i, k)
+        }
+    }
+}
+
+/// El tramo `k` toca una celda que ya tenía otros que no lo preceden.
+@inline(never) @overflow(wrap)
+priv fn conflict(mut owners: [Owner], mut m: Marks, row: u64, i: u64, k: u32) {
+    let l = owners[i].last
+    if l & ENTRY != 0 {
+        push_run(mut m, (l & ~ENTRY).to_u64(), row, k)
+    } else if l & CLOSED != 0 {
+        if (l & ~CLOSED) != k { open_entry(mut owners, mut m, row, i, k) }
+    } else if m.current_closes != NO_LINE && owners[i].first == m.current_closes {
+        // Cierre de la cadena: el último tramo enlaza con el primero.
+        owners[i] = Owner { first: l, last: k | CLOSED }
+    } else {
+        open_entry(mut owners, mut m, row, i, k)
+    }
+}
+
+/// Abre la entrada de una celda con las tiradas que ya tenía y la nueva.
+@overflow(wrap)
+priv fn open_entry(mut owners: [Owner], mut m: Marks, row: u64, i: u64, k: u32) {
+    let l = owners[i].last
+    let zero = CellRun { a: 0u32, b: 0u32 }
+    let runs: [CellRun; 4] = [zero; 4]
+    let n: u64 = 0
+    if l & CLOSED != 0 {
+        let end = l & ~CLOSED
+        runs[0] = CellRun { a: m.closes[end.to_u64()], b: owners[i].first }
+        runs[1] = CellRun { a: end, b: end }
+        n = 2
+    } else {
+        runs[0] = CellRun { a: owners[i].first, b: l }
+        n = 1
+    }
+    runs[n] = CellRun { a: k, b: k }
+    n += 1
+    let lines: u32 = 0
+    for r in 0..n { lines += runs[r].b - runs[r].a + 1 }
+    if m.entries.len() >= MAX_ENTRIES {
+        m.too_many = true
+        return
+    }
+    owners[i] = Owner { first: owners[i].first, last: ENTRY | m.entries.len().to_u32() }
+    let held: u8 = if lines < 255 { lines.to_u8() } else { 255u8 }
+    m.entries.push(AccumEntry { runs, runs_n: n.to_u8(), lines: held, dead: false })
+    if lines.to_u64() > MAX_LINES { kill(mut m, row, m.entries.len() - 1) }
+}
+
+/// Añade el tramo `k` a la entrada `id`.
+@overflow(wrap)
+priv fn push_run(mut m: Marks, id: u64, row: u64, k: u32) {
+    let linked = m.current_linked
+    let entry = m.entries[id]
+    if entry.dead { return }
+    let n = entry.runs_n.to_u64()
+    if entry.runs[n - 1].b == k { return }
+    if entry.runs[n - 1].b + 1 == k && linked {
+        entry.runs[n - 1] = CellRun { a: entry.runs[n - 1].a, b: k }
+    } else if n == MAX_RUNS {
+        kill(mut m, row, id)
+        return
+    } else {
+        entry.runs[n] = CellRun { a: k, b: k }
+        entry.runs_n += 1
+    }
+    if entry.lines != 255u8 { entry.lines += 1 }
+    m.entries[id] = entry
+    if entry.lines.to_u64() > MAX_LINES { kill(mut m, row, id) }
+}
+
+/// La celda no se resuelve suelta: su fila va al rasterizador exacto.
+priv fn kill(mut m: Marks, row: u64, id: u64) {
+    let entry = m.entries[id]
+    entry.dead = true
+    m.entries[id] = entry
+    if !m.dirty[row] {
+        m.dirty[row] = true
+        m.dirty_rows += 1
+    }
+}
+
+/// Reparte el área de un trozo de tramo dentro de una fila.
+@inline(always) @overflow(wrap)
+priv fn row_span(mut cells: [f32], mut owners: [Owner], mut words: [u64], mut m: Marks, row: u64, x: f32, xn: f32, d: f32) {
+    let max_col = (cells.len() - 2).to_f32()
+    let a0x = if x < xn { x } else { xn }
+    let b0x = if x < xn { xn } else { x }
+    let a = clamp32(a0x, 0.0f32, max_col)
+    let b = clamp32(b0x, 0.0f32, max_col)
+    let a_floor = a.floor()
+    let ai = a_floor.to_u64()
+    let bi = b.ceil().to_u64()
+    // Celdas cuyo interior atraviesa el tramo; una vertical sobre el borde entre dos celdas no parte ninguna.
+    if bi > ai { own_cells(mut owners, mut m, row, ai, bi - 1) }
+    if bi <= ai + 1 {
+        let mid = 0.5f32 * (a + b) - a_floor
+        cells[ai] = cells[ai] + (d - d * mid)
+        cells[ai + 1] = cells[ai + 1] + d * mid
+        mark_cells(mut words, ai, ai + 1)
+        return
+    }
+    let s = 1.0f32 / (b - a)
+    let af = a - a_floor
+    let a0 = 0.5f32 * s * (1.0f32 - af) * (1.0f32 - af)
+    let bf = b - bi.to_f32() + 1.0f32
+    let am = 0.5f32 * s * bf * bf
+    cells[ai] = cells[ai] + d * a0
+    if bi == ai + 2 {
+        cells[ai + 1] = cells[ai + 1] + d * (1.0f32 - a0 - am)
+    } else {
+        let a1 = s * (1.5f32 - af)
+        cells[ai + 1] = cells[ai + 1] + d * (a1 - a0)
+        let step = d * s
+        for cell in ai + 2..bi - 1 { cells[cell] = cells[cell] + step }
+        let a2 = a1 + (bi - ai - 3).to_f32() * s
+        cells[bi - 1] = cells[bi - 1] + d * (1.0f32 - a2 - am)
+    }
+    cells[bi] = cells[bi] + d * am
+    mark_cells(mut words, ai, bi)
+}
+
+/// Deposita un tramo, con coordenadas relativas a la esquina de la rejilla.
+@overflow(wrap)
+priv fn deposit_line(mut cells: [f32], mut owners: [Owner], mut touched: [u64], mut m: Marks, stride: u64, words: u64, height: u64, line: Line, dx: f32, dy: f32) {
+    if line.y0 == line.y1 {
+        // Tramo horizontal: no deposita área, pero parte las celdas que cruza.
+        let y = line.y0 - dy
+        if y - y.trunc() != 0.0f32 && y >= 0.0f32 && y.to_u64() < height {
+            let max_col = (stride - 2).to_f32()
+            let a = clamp32(min32(line.x0, line.x1) - dx, 0.0f32, max_col)
+            let b = clamp32(max32(line.x0, line.x1) - dx, 0.0f32, max_col)
+            let lo = a.to_u64()
+            let up = b.ceil().to_u64()
+            let below = if up > 0 { up - 1 } else { 0 }
+            let hi = if below > lo { below } else { lo }
+            let row = y.to_u64()
+            let base = row * stride
+            own_cells(mut owners[base..base + stride], mut m, row, lo, hi)
+            mark_cells(mut touched[row * words..(row + 1) * words], lo, hi)
+        }
+        return
+    }
+    let down = line.y0 < line.y1
+    let dir: f32 = if down { 1.0f32 } else { -1.0f32 }
+    let p0x = (if down { line.x0 } else { line.x1 }) - dx
+    let p0y = (if down { line.y0 } else { line.y1 }) - dy
+    let p1x = (if down { line.x1 } else { line.x0 }) - dx
+    let p1y = (if down { line.y1 } else { line.y0 }) - dy
+    // El x de cada fila sale del inicio del tramo en f64, sin acumular el redondeo de f32 fila a fila.
+    let dxdy = (p1x.to_f64() - p0x.to_f64()) / (p1y.to_f64() - p0y.to_f64())
+    let first = max32(p0y, 0.0f32).to_u64()
+    let end = p1y.ceil().to_u64()
+    let last = if end < height { end } else { height }
+    for row in first..last {
+        let top = row.to_f32()
+        let y_in = max32(p0y, top)
+        let y_out = min32(top + 1.0f32, p1y)
+        if y_out - y_in <= 0.0f32 { continue }
+        let x_in = (p0x.to_f64() + dxdy * (y_in.to_f64() - p0y.to_f64())).to_f32()
+        let x_out = (p0x.to_f64() + dxdy * (y_out.to_f64() - p0y.to_f64())).to_f32()
+        let base = row * stride
+        row_span(mut cells[base..base + stride], mut owners[base..base + stride], mut touched[row * words..(row + 1) * words], mut m, row, x_in, x_out, (y_out - y_in) * dir)
+    }
+}
+
+/// Deja a cero las celdas marcadas desde la palabra `from` de una fila; `bits` es lo que queda de esa palabra.
+@overflow(wrap)
+priv fn reset_cells(mut cells: [f32], mut owners: [Owner], mut words: [u64], from: u64, bits: u64) {
+    let left = bits
+    for w in from..words.len() {
+        if w > from {
+            left = words[w]
+            words[w] = 0
+        }
+        while left != 0 {
+            let col = (w << 6) + left.trailing_zeros()
+            left &= left - 1
+            cells[col] = 0.0f32
+            owners[col] = Owner { first: NO_LINE, last: NO_LINE }
+        }
+    }
+}
+
+/// Limpia una fila entera sin emitir nada.
+priv fn reset_row(mut cells: [f32], mut owners: [Owner], mut words: [u64]) {
+    if words.len() == 0 { return }
+    let bits = words[0]
+    words[0] = 0
+    reset_cells(mut cells, mut owners, mut words, 0, bits)
+}
+
+@inline(always)
+priv fn alpha_from_sum(sum: f32, even_odd: bool) -> u16 {
+    let t = sum.abs()
+    if even_odd {
+        let f = t - 2.0f32 * (t * 0.5f32).floor()
+        snap(if f > 1.0f32 { 2.0f32 - f } else { f })
+    } else {
+        snap(min32(t, 1.0f32))
+    }
+}
+
+/// Cobertura en `0..=1` a la escala de 16 bits, ajustando el ruido.
+@inline(always)
+priv fn snap(c: f32) -> u16 {
+    if c >= 1.0f32 - SNAP {
+        FULL_ALPHA
+    } else if c <= SNAP {
+        0u16
+    } else {
+        (c * 65535.0f32 + 0.5f32).to_u16()
+    }
+}
+
+/// Los dos segmentos tienen algún punto común (con los extremos incluidos).
+priv fn segments_meet(a: Line, b: Line) -> bool {
+    let d1 = side(a, b.x0, b.y0)
+    let d2 = side(a, b.x1, b.y1)
+    let d3 = side(b, a.x0, a.y0)
+    let d4 = side(b, a.x1, a.y1)
+    d1 * d2 <= 0.0f32 && d3 * d4 <= 0.0f32
+}
+priv fn side(l: Line, x: f32, y: f32) -> f32 { (l.x1 - l.x0) * (y - l.y0) - (l.y1 - l.y0) * (x - l.x0) }
+
+/// Si la tirada de tramos de una celda con esquina `(cx, cy)` no la parte en dos caras: un vértice de la cadena fuera
+/// de la celda deja dos trozos sueltos (que pueden dar tres valores del número de vueltas), y dos tramos no
+/// consecutivos que se tocan o se cruzan también. Las tiradas van en el orden de la cadena (en una cadena cerrada, el
+/// último tramo va antes que el primero). `.None` si son demasiados tramos para resolver la celda suelta.
+@overflow(wrap)
+priv fn run_needs_solving(lines: [Line], runs: [CellRun], cx: u32, cy: u32) -> Option<bool> {
+    let idx: [u32; 16] = [0u32; 16]
+    let n: u64 = 0
+    for run in runs {
+        let count = (run.b - run.a + 1).to_u64()
+        if n + count > MAX_LINES { return .None }
+        for k in run.a.to_u64()..run.b.to_u64() + 1 {
+            idx[n] = k.to_u32()
+            n += 1
+        }
+    }
+    let x0 = cx.to_f32()
+    let y0 = cy.to_f32()
+    let inner = if n > 0 { n - 1 } else { 0 }
+    for i in 0..inner {
+        let l = lines[idx[i].to_u64()]
+        if l.x1 < x0 || l.x1 > x0 + 1.0f32 || l.y1 < y0 || l.y1 > y0 + 1.0f32 { return .Some(true) }
+    }
+    for i in 0..n {
+        for j in i + 2..n {
+            if segments_meet(lines[idx[i].to_u64()], lines[idx[j].to_u64()]) { return .Some(true) }
+        }
+    }
+    .Some(false)
+}
+
+/// Cobertura de una celda tocada, con `sum` el promedio de vueltas. `owner` es lo que anotó `own_cells`. Una celda con
+/// una sola tirada de varios tramos solo es exacta si esos tramos no se cruzan entre sí: si se cruzan se resuelve como
+/// una celda suelta. `.None`: la fila va al rasterizador exacto.
+@inline @overflow(wrap)
+priv fn cell_alpha(mut m: Marks, lines: [Line], even_odd: bool, owner: Owner, cx: u32, cy: u32, sum: f32) -> Option<u16> {
+    let last = owner.last
+    if last == NO_LINE { return .Some(alpha_from_sum(sum, even_odd)) }
+    if last & ENTRY != 0 {
+        let entry = m.entries[(last & ~ENTRY).to_u64()]
+        let runs: [CellRun; 4] = entry.runs
+        return resolve_runs(mut m, lines, even_odd, runs[0..entry.runs_n.to_u64()], cx, cy, sum)
+    }
+    let runs: [CellRun; 2] = [CellRun { a: owner.first, b: last }, CellRun { a: 0u32, b: 0u32 }]
+    let n: u64 = 1
+    if last & CLOSED != 0 {
+        let end = last & ~CLOSED
+        runs[0] = CellRun { a: end, b: end }
+        runs[1] = CellRun { a: m.closes[end.to_u64()], b: owner.first }
+        n = 2
+    }
+    match run_needs_solving(lines, runs[0..n], cx, cy) {
+        .None => .None
+        .Some(needed) => if !needed { .Some(alpha_from_sum(sum, even_odd)) } else { resolve_runs(mut m, lines, even_odd, runs[0..n], cx, cy, sum) }
+    }
+}
+
+/// Cobertura de una celda suelta, con `sum` el promedio de vueltas.
+priv fn resolve_runs(mut m: Marks, lines: [Line], even_odd: bool, runs: [CellRun], cx: u32, cy: u32, sum: f32) -> Option<u16> {
+    match cell_coverage(lines, runs, cx.to_f64(), cy.to_f64(), sum, even_odd) {
+        .None => .None
+        .Some(covered) => {
+            m.resolved += 1
+            .Some(snap(covered))
+        }
+    }
+}
+
+/// Emite una fila. Devuelve `false` si una celda suelta no se pudo resolver: la fila queda sin emitir y debe ir al
+/// rasterizador exacto.
+@overflow(wrap)
+priv fn emit_row(mut cells: [f32], mut owners: [Owner], mut words: [u64], mut m: Marks, lines: [Line], even_odd: bool, right: u32, x0: u32, y: u32, mut out: Coverage) -> bool {
+    let mark = out.mark()
+    let sum: f32 = 0.0f32
+    let prev: u64 = 0
+    for w in 0..words.len() {
+        let bits = words[w]
+        words[w] = 0
+        while bits != 0 {
+            let col = (w << 6) + bits.trailing_zeros()
+            bits &= bits - 1
+            let owner = owners[col]
+            owners[col] = Owner { first: NO_LINE, last: NO_LINE }
+            let at_x = x0 + col.to_u32()
+            if at_x >= right {
+                cells[col] = 0.0f32
+                continue
+            }
+            if col > prev {
+                let a = alpha_from_sum(sum, even_odd)
+                out.push_alpha_repeat(y, x0 + prev.to_u32(), (col - prev).to_u32(), a)
+            }
+            sum += cells[col]
+            cells[col] = 0.0f32
+            match cell_alpha(mut m, lines, even_odd, owner, at_x, y, sum) {
+                .None => {
+                    reset_cells(mut cells, mut owners, mut words, w, bits)
+                    out.rewind(mark)
+                    return false
+                }
+                .Some(a) => out.push_alpha(y, at_x, a)
+            }
+            prev = col + 1
+        }
+    }
+    // Los tramos a la derecha de la región se descartaron: lo que quede dentro llega hasta su borde.
+    let tail = alpha_from_sum(sum, even_odd)
+    let start = x0 + prev.to_u32()
+    if tail != 0u16 && right > start { out.push_alpha_repeat(y, start, right - start, tail) }
+    true
+}
+
+/// Calcula, para cada tramo, si continúa al anterior y si cierra cadena.
+priv fn Accum.analyze(mut a: Accum, lines: [Line]) {
+    a.linked.truncate(0)
+    a.marks.closes.truncate(0)
+    let chain_first: u64 = 0
+    let n = lines.len()
+    for k in 0..n {
+        let l = lines[k]
+        let cont = k > 0 && lines[k - 1].x1 == l.x0 && lines[k - 1].y1 == l.y0
+        if !cont && k > 0 {
+            a.close_chain(lines, chain_first, k - 1)
+            chain_first = k
+        }
+        a.linked.push(cont)
+        a.marks.closes.push(NO_LINE)
+    }
+    if n != 0 { a.close_chain(lines, chain_first, n - 1) }
+}
+
+priv fn Accum.close_chain(mut a: Accum, lines: [Line], first: u64, last: u64) {
+    if last > first && lines[last].x1 == lines[first].x0 && lines[last].y1 == lines[first].y0 {
+        a.marks.closes[last] = first.to_u32()
+    }
+}
+
+priv fn Accum.dirty_runs(a: Accum) -> u64 {
+    let runs: u64 = 0
+    let previous = false
+    let dirty = a.marks.dirty.view_of()
+    for d in dirty {
+        if d && !previous { runs += 1 }
+        previous = d
+    }
+    runs
+}
+
+/// Deja la rejilla limpia sin emitir nada.
+@overflow(wrap)
+priv fn Accum.discard(mut a: Accum) {
+    let stride = a.stride
+    let words = a.words
+    let n = stride * a.height
+    let cells = a.cells.slice_mut(0, n)
+    let owners = a.owner.slice_mut(0, n)
+    let touched = a.touched.slice_mut(0, words * a.height)
+    for row in 0..a.height {
+        let base = row * stride
+        reset_row(mut cells[base..base + stride], mut owners[base..base + stride], mut touched[row * words..(row + 1) * words])
+    }
+}
+
+/// Deposita todos los tramos. `false` si hay que rechazar la figura.
+@overflow(wrap)
+priv fn Accum.deposit(mut a: Accum, lines: [Line], dx: f32, dy: f32) -> bool {
+    let stride = a.stride
+    let words = a.words
+    let height = a.height
+    let n = stride * height
+    let cells = a.cells.slice_mut(0, n)
+    let owners = a.owner.slice_mut(0, n)
+    let touched = a.touched.slice_mut(0, words * height)
+    let linked = a.linked.view_of()
+    for k in 0..lines.len() {
+        a.marks.current = k.to_u32()
+        a.marks.current_linked = linked[k]
+        a.marks.current_closes = a.marks.closes[k]
+        deposit_line(mut cells, mut owners, mut touched, mut a.marks, stride, words, height, lines[k], dx, dy)
+        if a.marks.dirty_rows * 5 > height * 3 || a.marks.too_many { return false }
+    }
+    true
+}
+
+priv fn Accum.exact_strip(mut a: Accum, lines: [Line], even_odd: bool, width: i32, r0: u32, r1: u32, mut out: Coverage, mut work: Work, mut strip_out: Coverage) {
+    a.exact_rows += (r1.wrapping_sub(r0)).to_u64()
+    a.strip.truncate(0)
+    let top = r0.to_f32()
+    let bottom = r1.to_f32()
+    for l in lines {
+        if max32(l.y0, l.y1) > top && min32(l.y0, l.y1) < bottom {
+            a.strip.push(Line { x0: l.x0, y0: l.y0 - top, x1: l.x1, y1: l.y1 - top })
+        }
+    }
+    fill_strip(mut work, mut strip_out, a.strip.view_of(), even_odd, width, r0, r1, mut out)
+}
+
+/// Recorre las filas, emite la cobertura y deja la rejilla a cero. Las filas sucias van al rasterizador exacto, por
+/// tiradas.
+@overflow(wrap)
+priv fn Accum.emit(mut a: Accum, lines: [Line], even_odd: bool, x0: u32, y0: u32, width: i32, mut out: Coverage, mut work: Work, mut strip_out: Coverage) {
+    let stride = a.stride
+    let words = a.words
+    let right = width.to_u32()
+    let pending = false
+    let r0: u32 = 0
+    let r1: u32 = 0
+    for row in 0..a.height {
+        let y = y0 + row.to_u32()
+        let base = row * stride
+        if a.marks.dirty[row] {
+            reset_row(mut a.cells.slice_mut(base, base + stride), mut a.owner.slice_mut(base, base + stride), mut a.touched.slice_mut(row * words, (row + 1) * words))
+            if !pending { r0 = y }
+            r1 = y + 1
+            pending = true
+            continue
+        }
+        if pending {
+            pending = false
+            a.exact_strip(lines, even_odd, width, r0, r1, mut out, mut work, mut strip_out)
+        }
+        let done = emit_row(mut a.cells.slice_mut(base, base + stride), mut a.owner.slice_mut(base, base + stride), mut a.touched.slice_mut(row * words, (row + 1) * words), mut a.marks, lines, even_odd, right, x0, y, mut out)
+        if !done {
+            r0 = y
+            r1 = y + 1
+            pending = true
+        }
+    }
+    if pending { a.exact_strip(lines, even_odd, width, r0, r1, mut out, mut work, mut strip_out) }
+}
+
+/// Rellena `lines` (relativas a `region`). Devuelve `false` si la figura no cabe en la rejilla y debe ir al
+/// rasterizador exacto.
+@overflow(wrap)
+fn Accum.fill(mut a: Accum, lines: [Line], even_odd: bool, clip: Region, mut out: Coverage, mut work: Work, mut strip_out: Coverage) -> bool {
+    let min_x = std.f32.INFINITY
+    let max_x = -std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_y = -std.f32.INFINITY
+    for l in lines {
+        min_x = min32(min_x, min32(l.x0, l.x1))
+        max_x = max32(max_x, max32(l.x0, l.x1))
+        min_y = min32(min_y, min32(l.y0, l.y1))
+        max_y = max32(max_y, max32(l.y0, l.y1))
+    }
+    let w = clip.width().to_f32()
+    let h = clip.height().to_f32()
+    let x0 = clamp32(min_x.floor(), 0.0f32, w)
+    let y0 = clamp32(min_y.floor(), 0.0f32, h)
+    // Verticales sobre el borde izquierdo (o derecho) también cuentan: llevan el giro de toda la fila.
+    let x1 = max32(clamp32(max_x.ceil(), 0.0f32, w), x0 + 1.0f32)
+    let y1 = clamp32(max_y.ceil(), 0.0f32, h)
+    if y1 <= y0 { return true }
+    a.stride = (x1 - x0).to_u64() + 2
+    a.words = (a.stride + 63) / 64
+    a.height = (y1 - y0).to_u64()
+    if a.stride * a.height > MAX_CELLS { return false }
+    let n = a.stride * a.height
+    while a.cells.len() < n { a.cells.push(0.0f32) }
+    let marked = a.words * a.height
+    while a.touched.len() < marked { a.touched.push(0u64) }
+    let nobody = Owner { first: NO_LINE, last: NO_LINE }
+    while a.owner.len() < n { a.owner.push(nobody) }
+    a.analyze(lines)
+    a.marks.dirty.truncate(0)
+    for _row in 0..a.height { a.marks.dirty.push(false) }
+    a.marks.dirty_rows = 0
+    a.marks.entries.truncate(0)
+    a.marks.too_many = false
+    if !a.deposit(lines, x0, y0) {
+        a.discard()
+        a.rejected += 1
+        return false
+    }
+    if a.dirty_runs() > MAX_DIRTY_RUNS {
+        a.discard()
+        a.rejected += 1
+        return false
+    }
+    a.accepted += 1
+    a.emit(lines, even_odd, x0.to_u32(), y0.to_u32(), clip.width(), mut out, mut work, mut strip_out)
+    true
+}

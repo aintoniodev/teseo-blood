@@ -1,0 +1,225 @@
+/// Lo que se llama desde fuera para inflar un flujo entero o por trozos. La lectura en orden está en `ordered`.
+namespace inflate
+
+/// Cómo acabó una pasada.
+priv enum Ran { Done(u64, Stats), Overflow }
+
+fn new_cell(move s: State) -> Vec<std.sync.Mutex<Vec<State>>> {
+    let one: Vec<State> = Vec.with_capacity(1)
+    one.push(move s)
+    let cell: Vec<std.sync.Mutex<Vec<State>>> = Vec.new_linear()
+    cell.push_linear(std.sync.Mutex.new(move one))
+    cell
+}
+fn close_cell(move cell: Vec<std.sync.Mutex<Vec<State>>>) -> Vec<State> {
+    let out: Vec<State> = []
+    for m in move cell { out = std.sync.Mutex.into_inner(move m) }
+    out
+}
+
+/// Infla `payload` con `cfg.threads` hilos, contando este, y espera a que acaben.
+priv fn run_pipeline(fl: Flate, pool: par.Pool, payload: [u8], cfg: Config, ahead: u64, out: Output, room: Option<u64>) -> Ran needs { Io } fails { error.Error } {
+    let cell = new_cell(State.new(fl, payload.len(), cfg, ahead, room))
+    let flags = std.Vec.zeroed_atomic_u64(3)
+    let sig = pool.signal()
+    let j = Job { fl, payload, file: fl.file_of(payload), cfg, cell: cell.view_of(), flags: flags.view_of(), sig, out }
+    let at = context_at(j)
+    pool.share(cfg.threads, Sys.worker(), at)
+    Sys.free(at)
+    sig.close()
+    let trapped = has_trapped(flags.view_of())
+    let state = close_cell(move cell)
+    // Un hilo acabó en un trap: aquí también.
+    assert !trapped
+    verdict(mut state[0])?
+}
+
+priv fn has_trapped(flags: [std.sync.Atomic<u64>]) -> bool { flags[TRAPPED].load(.Acquire) != 0 }
+
+/// Lo que dice el estado cuando ya no queda nadie.
+priv fn verdict(mut s: State) -> Ran fails { error.Error } {
+    if s.overflow { return .Overflow }
+    let failed = std.mem.replace(mut s.error, .None)
+    if move failed is .Some(e) { fail e }
+    if !s.stream_finished { bad("flate: entrada truncada")? }
+    let adler: u32 = 1
+    for i in 0..s.order_lens.len() {
+        if s.delivery_adlers[i] is .Some(a) { adler = adler32_combine(adler, a, s.order_lens[i]) } else { bad("flate: entrega incompleta")? }
+    }
+    if (s.expected_adler ?? adler + 1) != adler { bad("flate: Adler-32 incorrecto")? }
+    .Done(s.total_len, s.stats)
+}
+
+/// Igual que `flate.inflate`, repartido entre los hilos del pool. Los flujos pequeños van por el camino en serie.
+///
+/// `size_hint` es la longitud que se espera, o `None`; solo cambia lo que se reserva.
+pub fn Flate.inflate(fl: Flate, input: [u8], size_hint: Option<u64>) -> Vec<u8> needs { Io } fails { error.Error } {
+    fl.inflate_limited(input, size_hint, std.u64.MAX)?
+}
+
+/// Como `inflate`, pero para poco después de `limit` bytes: la salida pasa de `limit` si el flujo da más, y nunca se
+/// reserva mucho más.
+pub fn Flate.inflate_limited(fl: Flate, input: [u8], size_hint: Option<u64>, limit: u64) -> Vec<u8> needs { Io } fails { error.Error } {
+    let threads = fl.threads()
+    if threads == 1 || input.len() < SERIAL_THRESHOLD { return fl.serial(input, size_hint, limit)? }
+    let payload = flate.parse_zlib_header(input)?
+    if payload.len() < SERIAL_THRESHOLD { return fl.serial(input, size_hint, limit)? }
+    let cfg = default_config(payload.len(), threads).for_fixed_output(payload.len(), size_hint)
+    let (out, _) = fl.inflate_with(input, size_hint, limit, cfg)?
+    out
+}
+
+/// `inflate_limited` con una configuración dada. Para pruebas.
+pub fn Flate.inflate_with(fl: Flate, input: [u8], size_hint: Option<u64>, limit: u64, cfg: Config) -> (Vec<u8>, Stats) needs { Io } fails { error.Error } {
+    if fl.pool is .Some(pool) { if cfg.threads > 1 && fl.head != 0 { return fl.inflate_capped(pool, input, size_hint, limit, cfg)? } }
+    (fl.serial(input, size_hint, limit)?, Stats.zero())
+}
+
+priv fn Flate.inflate_capped(fl: Flate, pool: par.Pool, input: [u8], size_hint: Option<u64>, limit: u64, cfg: Config) -> (Vec<u8>, Stats) needs { Io } fails { error.Error } {
+    let payload = flate.parse_zlib_header(input)?
+    let ceiling = std.u64.saturating_add(limit, 1)
+    let hint = size_hint ?? 0
+    let capacity = std.num.min<u64>(std.num.clamp(if hint > 0 { hint } else { std.u64.saturating_mul(payload.len(), 5) }, 1048576, 1073741824), ceiling)
+    loop {
+        // A cero sin tocar las páginas: solo ocupa lo que se escribe.
+        let storage = std.Vec.zeroed_u8(capacity)
+        let to = Sys.address(storage, 0, 0)
+        match run_pipeline(fl, pool, payload, cfg, std.u64.MAX, .Direct(to), .Some(capacity))? {
+            .Done(total, stats) => {
+                storage.truncate(total)
+                return (move storage, stats)
+            }
+            .Overflow => {}
+        }
+        // Más que el tope: basta el principio, en serie.
+        if capacity >= ceiling { return (fl.serial(input, size_hint, limit)?, Stats.zero()) }
+        // Con tope se salta a él: la memoria sin escribir no cuesta y cada reintento repite el trabajo.
+        capacity = if limit == std.u64.MAX { capacity * 2 } else { ceiling }
+    }
+}
+
+/// Entrega la salida por trozos, en cualquier orden y desde varios hilos a la vez: llama a `entry` con cada uno, que lo
+/// lee con `inflate.Slice.of(arg)` y devuelve 1. Cada byte se entrega una sola vez con su desplazamiento absoluto. Si
+/// devuelve error, lo entregado no vale. Devuelve la longitud de la salida.
+pub fn Flate.chunks<C: std.Copy>(fl: Flate, input: [u8], entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> u64 needs { Io } fails { error.Error } {
+    let at = context_at(ctx)
+    let done = try fl.chunks_from(input, .None, .None, std.u64.MAX, entry.raw(), at)
+    Sys.free(at)
+    unwrap(move done)?
+}
+
+/// Como `chunks`, con reserva inicial ajustada a `size_hint` y tope de memoria en vuelo.
+pub fn Flate.chunks_bounded<C: std.Copy>(fl: Flate, input: [u8], size_hint: Option<u64>, in_flight_limit: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> u64 needs { Io } fails { error.Error } {
+    fl.chunks_windowed(input, size_hint, in_flight_limit, std.u64.MAX, entry, ctx)?
+}
+
+/// Como `chunks_bounded`, para quien tiene que aplicar la salida en orden: no se llama a `entry` con un trozo que empiece
+/// mucho más de `ahead` bytes por delante de lo ya entregado entero (como mucho, una entrega más), así que lo que guarde
+/// fuera de turno está acotado sin que `entry` espere nunca.
+pub fn Flate.chunks_windowed<C: std.Copy>(fl: Flate, input: [u8], size_hint: Option<u64>, in_flight_limit: u64, ahead: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> u64 needs { Io } fails { error.Error } {
+    let at = context_at(ctx)
+    let done = try fl.chunks_from(input, size_hint, .Some(in_flight_limit), ahead, entry.raw(), at)
+    Sys.free(at)
+    unwrap(move done)?
+}
+
+/// `chunks_windowed` con una configuración dada, sin el atajo de los flujos pequeños. Para pruebas.
+pub fn Flate.chunks_with<C: std.Copy>(fl: Flate, input: [u8], cfg: Config, ahead: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> (u64, Stats) needs { Io } fails { error.Error } {
+    let at = context_at(ctx)
+    let done = try fl.chunks_run(input, cfg, ahead, entry.raw(), at)
+    Sys.free(at)
+    match move done {
+        .Ok(r) => r
+        .Err(e) => { fail e }
+    }
+}
+
+/// Una copia de `ctx` en el montón; se suelta con `Sys.free`.
+pub fn context_at<C: std.Copy>(ctx: C) -> u64 needs { Sys, std.Unsafe } {
+    let at = Sys.calloc(1, std.mem.size_of<C>() + 8)
+    assert at != 0
+    std.ffi.MutPtr.from_raw<C>(at).write(ctx.clone())
+    at
+}
+priv fn unwrap(move r: Result<u64, error.Error>) -> u64 fails { error.Error } {
+    match move r {
+        .Ok(n) => n
+        .Err(e) => { fail e }
+    }
+}
+
+priv fn Flate.chunks_from(fl: Flate, input: [u8], size_hint: Option<u64>, in_flight: Option<u64>, ahead: u64, entry: u64, ctx: u64) -> u64 needs { Io } fails { error.Error } {
+    let payload = flate.parse_zlib_header(input)?
+    if payload.len() < SERIAL_THRESHOLD {
+        let out = fl.serial(input, size_hint, std.u64.MAX)?
+        if out.len() != 0 {
+            let sheet = Sys.calloc(1, std.mem.size_of<Slice>())
+            assert sheet != 0
+            hand_over(sheet, entry, Slice { pos: 0, bytes: out, worker: 0, ctx })
+            Sys.free(sheet)
+        }
+        return out.len()
+    }
+    let cfg = default_config(payload.len(), fl.threads())
+    if in_flight is .Some(_) {
+        cfg = cfg.for_fixed_output(payload.len(), size_hint)
+        cfg.max_output = std.num.min<u64>(cfg.max_output, 524288)
+        cfg.in_flight_limit = in_flight
+    }
+    let (total, _) = fl.chunks_run(input, cfg, ahead, entry, ctx)?
+    total
+}
+
+priv fn Flate.chunks_run(fl: Flate, input: [u8], cfg: Config, ahead: u64, entry: u64, ctx: u64) -> (u64, Stats) needs { Io } fails { error.Error } {
+    if fl.pool is .Some(pool) {
+        if cfg.threads > 1 && fl.head != 0 {
+            let payload = flate.parse_zlib_header(input)?
+            return match run_pipeline(fl, pool, payload, cfg, ahead, .Sink(entry, ctx), .None)? {
+                .Done(total, stats) => (total, stats)
+                .Overflow => { fail .Invalid("flate: memoria de salida insuficiente") }
+            }
+        }
+    }
+    (fl.chunks_serial(input, entry, ctx)?, Stats.zero())
+}
+
+/// Con un solo hilo no se especula: se decodifica en serie por tramos con el decodificador de bytes y se entrega cada
+/// uno. Sus errores son los del lector (`Io`), como en Rust.
+priv fn Flate.chunks_serial(fl: Flate, input: [u8], entry: u64, ctx: u64) -> u64 needs { Io } fails { error.Error } {
+    let buf = Vec.filled(131072, 0u8)
+    let sheet = Sys.calloc(1, std.mem.size_of<Slice>())
+    assert sheet != 0
+    let done = match fl.file_of(input) {
+        .Some(b) => try serial_window(input.len(), b, mut buf, sheet, entry, ctx)
+        .None => try serial_memory(fl, input, mut buf, sheet, entry, ctx)
+    }
+    Sys.free(sheet)
+    unwrap(move done)?
+}
+
+priv fn serial_window(total: u64, b: Backing, mut buf: Vec<u8>, sheet: u64, entry: u64, ctx: u64) -> u64 needs { source.Sys, par.Indirect, std.Unsafe } fails { error.Error } {
+    let src = b.source[0]
+    let start = b.start
+    let d = flate.WindowDecoder.new(total, { at, mut out => try src.read_at(start + at, mut out) })?
+    let pos: u64 = 0
+    loop {
+        let n = d.read(mut buf.slice_mut(0, 131072), { at, mut out => try src.read_at(start + at, mut out) })?
+        if n == 0 { return pos }
+        hand_over(sheet, entry, Slice { pos, bytes: buf[0..n], worker: 0, ctx })
+        pos += n
+    }
+}
+
+priv fn serial_memory(fl: Flate, input: [u8], mut buf: Vec<u8>, sheet: u64, entry: u64, ctx: u64) -> u64 needs { par.Indirect, std.Unsafe } fails { error.Error } {
+    let d = flate.Decoder.with_tables(input, fl.take_tables())?
+    let pos: u64 = 0
+    loop {
+        let n = d.read(mut buf.slice_mut(0, 131072))?
+        if n == 0 {
+            fl.give_tables(d.into_tables())
+            return pos
+        }
+        hand_over(sheet, entry, Slice { pos, bytes: buf[0..n], worker: 0, ctx })
+        pos += n
+    }
+}

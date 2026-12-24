@@ -1,0 +1,472 @@
+/// Evaluación por lotes de un `Compiled` (`src/function/batch/eval.rs`): bloques vectoriales de `BLOCK` carriles,
+/// compactación de puntos que terminan un bucle y recálculo con `Function.eval` de los puntos dudosos.
+namespace batch
+
+/// Carriles de un bloque. Los arrays de `kernels.blood` llevan el número escrito.
+pub const BLOCK: u64 = 128
+/// Puntos que se procesan de una vez en el programa exterior.
+priv const CHUNK: u64 = 512
+/// Con un bucle caro, más: los pocos puntos que dan todas las vueltas se juntan y llenan los carriles en vez de correr
+/// casi solos en cada trozo.
+priv const COSTLY_CHUNK: u64 = 4096
+/// Memoria de las variables exteriores de un trozo, por hilo.
+priv const CHUNK_BYTES: u64 = 8388608
+
+/// Puntos por trozo para que `variables × puntos × 8` quepa en `CHUNK_BYTES`, en bloques enteros. Cero si no cabe ni un
+/// bloque: el programa se evalúa punto a punto.
+pub fn chunk_len(c: Compiled) -> u64 {
+    let wanted = if c.is_costly() { COSTLY_CHUNK } else { CHUNK }
+    let vars = std.num.max<u64>(c.vars.len(), 1)
+    std.num.min<u64>(wanted, CHUNK_BYTES / (vars * 8) / BLOCK * BLOCK)
+}
+
+/// Pila y salidas de `Function.eval`, que se reutilizan de un punto a otro.
+struct Scratch { stack: Vec<function.Value>, out: Vec<f64> }
+
+fn Scratch.new(f: function.Function) -> Scratch {
+    Scratch { stack: Vec.filled(256, function.Value.Int(0)), out: Vec.filled(f.outputs(), 0.0) }
+}
+
+/// Convierte un resultado escalar a la forma pública `[f32; 3]`.
+fn Scratch.point(mut s: Scratch, f: function.Function, input: [f64]) -> Option<[f32; 3]> needs { libm.Libm } {
+    f.eval_on(mut s.stack[..], input, mut s.out[..]) catch { _ => return .None }
+    let rgb: [f32; 3] = [0.0; 3]
+    for i in 0..std.num.min<u64>(s.out.len(), 3) { rgb[i] = s.out[i].to_f32() }
+    .Some(rgb)
+}
+
+/// Evalúa el programa compilado sobre `flat` (`c.inputs` coordenadas por punto).
+fn eval_compiled(c: Compiled, f: function.Function, flat: [f64], mut out: [Option<[f32; 3]>], fast_trig: bool)
+    needs { mem.Mem, libm.Libm }
+{
+    let n = out.len()
+    let inputs = c.inputs
+    let scratch = Scratch.new(f)
+    let chunk = chunk_len(c)
+    if chunk == 0 {
+        for k in 0..n { out[k] = scratch.point(f, flat[k * inputs..(k + 1) * inputs]) }
+        return
+    }
+    if n == 0 { return }
+    // Un trozo entero no lee nada del anterior: todo lo que usa un carril sin marcar se ha escrito antes en él.
+    let values = Regs.new(c.vars, (std.num.min<u64>(n, chunk) + BLOCK - 1) / BLOCK)
+    let start: u64 = 0
+    while start < n {
+        let m = std.num.min<u64>(n - start, chunk)
+        eval_chunk(c, f, flat[start * inputs..(start + m) * inputs], mut values, mut out[start..start + m], mut scratch, fast_trig)
+        start += m
+    }
+}
+
+priv fn eval_chunk(
+    c: Compiled, f: function.Function, flat: [f64], mut values: Regs, mut out: [Option<[f32; 3]>], mut scratch: Scratch,
+    fast_trig: bool,
+) needs { mem.Mem, libm.Libm } {
+    let inputs = c.inputs
+    let m = out.len()
+    let nb = (m + BLOCK - 1) / BLOCK
+    let fallback: Vec<[bool; 128]> = Vec.filled(nb, NO_LANE)
+    // Los carriles de relleno del último bloque quedan fuera.
+    for k in m..nb * BLOCK { fallback[k / BLOCK][k % BLOCK] = true }
+    // Entradas: NaN da error y se recalcula; el resto se recorta al dominio.
+    for i in 0..inputs {
+        let lo = c.domain[i][0]
+        let hi = c.domain[i][1]
+        for k in 0..m {
+            let raw = flat[k * inputs + i]
+            if raw.is_nan() { fallback[k / BLOCK][k % BLOCK] = true }
+            values.f[i][k / BLOCK][k % BLOCK] = if raw.is_nan() || raw < lo { lo } else if raw > hi { hi } else { raw }
+        }
+    }
+    for op in c.ops {
+        match op {
+            .Node { dest, op: work, guard } => {
+                if work.is_const() {
+                    values.fill(dest.to_u64(), nb, work)
+                    continue
+                }
+                let w = Work {
+                    op: work, at: registers(work, 0), dest, guard: if guard is .Some(g) { register(g, 0) } else { NO_REG },
+                    num: c.vars[dest.to_u64()] == Ty.Num, fast_trig,
+                }
+                values.exec(w, mut fallback[..])
+            }
+            .Loop { dest, input_vars, body } => run_loop(body[0], input_vars, dest.to_u64(), mut values, m, mut fallback, !(c.mandelbrot is .None))
+            .Trapped { dest, input_vars, plan } => run_trapped(plan[0], input_vars, dest.to_u64(), mut values, m, mut fallback)
+        }
+    }
+    let outputs = c.outputs
+    for k in 0..m {
+        let clean = !fallback[k / BLOCK][k % BLOCK]
+        let rgb: [f32; 3] = [0.0; 3]
+        for j in 0..outputs {
+            if !clean { break }
+            let raw = values.real(c.output_vars[j].to_u64(), k)
+            if !raw.is_finite() { clean = false }
+            let lo = c.range[j][0]
+            let hi = c.range[j][1]
+            if j < 3 { rgb[j] = (if raw < lo { lo } else if raw > hi { hi } else { raw }).to_f32() }
+        }
+        // Puntos dudosos: se recalcula todo con `eval`.
+        out[k] = if clean { .Some(rgb) } else { scratch.point(f, flat[k * inputs..(k + 1) * inputs]) }
+    }
+}
+
+/// Registro de un operando cuando los nodos empiezan en `first`.
+@inline priv fn register(op: Operand, first: u32) -> u32 { match op { .Slot(k) => k, .Node(k) => first + k } }
+
+priv fn registers(op: IrOp, first: u32) -> [u32; 4] {
+    let args = op.args()
+    let at: [u32; 4] = [0; 4]
+    for i in 0..args.n { at[i] = register(args.at[i], first) }
+    at
+}
+
+/// Lee el estado de cada carril limpio, lo lleva al final y lo escribe en las cinco salidas (`cx cy n zx zy`).
+priv fn run_trapped(plan: TrapPlan, input_vars: [u32], dest: u64, mut values: Regs, m: u64, mut fallback: Vec<[bool; 128]>)
+    needs { libm.Libm }
+{
+    let queue: Vec<Item> = Vec.with_capacity(m)
+    for k in 0..m {
+        if fallback[k / BLOCK][k % BLOCK] { continue }
+        let s = State {
+            cx: values.real(input_vars[0].to_u64(), k), cy: values.real(input_vars[1].to_u64(), k),
+            n: values.real(input_vars[2].to_u64(), k).to_i32(), zx: values.real(input_vars[3].to_u64(), k),
+            zy: values.real(input_vars[4].to_u64(), k),
+        }
+        if plan.accepts(s) { queue.push(Item { point: k, s }) } else { fallback[k / BLOCK][k % BLOCK] = true }
+    }
+    for item in plan.run(move queue) {
+        let b = item.point / BLOCK
+        let l = item.point % BLOCK
+        values.f[dest][b][l] = item.s.cx
+        values.f[dest + 1][b][l] = item.s.cy
+        values.i[dest + 2][b][l] = item.s.n
+        values.f[dest + 3][b][l] = item.s.zx
+        values.f[dest + 4][b][l] = item.s.zy
+    }
+}
+
+priv fn run_loop(
+    body: LoopBody, input_vars: [u32], dest: u64, mut values: Regs, m: u64, mut fallback: Vec<[bool; 128]>, interior_shortcut: bool,
+) needs { mem.Mem, libm.Libm } {
+    if body.mandelbrot && run_mandelbrot(body, input_vars, dest, mut values, m, mut fallback, interior_shortcut) { return }
+    if body.kernel is .Some(kernel) {
+        iterate(kernel[0], body.count, input_vars, dest, mut values, m, mut fallback)
+        return
+    }
+    let run = LoopRun.new(body, dest, m)
+    for lane in 0..BLOCK { run.refill(body, lane, input_vars, values, fallback) }
+    while run.active_count > 0 { run.step(body, input_vars, mut values, mut fallback) }
+}
+
+// Bucles enrollados.
+
+/// Un nodo del cuerpo y dónde apunta sus errores.
+@derive(Copy) priv struct LoopWork { work: Work, can_error: bool, outer: bool }
+
+/// Los carriles de un bucle. En `regs` van las ranuras del estado y, detrás, los nodos del cuerpo.
+priv struct LoopRun {
+    regs: Regs
+    /// Referencia de las ranuras periódicas, en el orden de `CycleInfo.q_slots`.
+    snaps: Regs
+    code: Vec<LoopWork>
+    dest: u64
+    m: u64
+    next_point: u64 = 0
+    active_count: u64 = 0
+    active: [bool; 128] = [false; 128]
+    point: [u64; 128] = [0; 128]
+    remaining: [u32; 128] = [0; 128]
+    since: [u32; 128] = [0; 128]
+    power: [u32; 128] = [1; 128]
+    accelerated: [bool; 128] = [false; 128]
+    /// Las salidas leen otras ranuras: hace falta una copia del estado.
+    crossed: bool
+    /// El estado nuevo se intercambia con los nodos que lo calculan en vez de copiarse; entonces `swap_ids` da el nodo de cada
+    /// ranura, o `NO_REG`.
+    swaps: bool
+    swap_ids: Vec<u32>
+}
+
+priv fn crosses(outputs: [Operand]) -> bool {
+    for s in 0..outputs.len() { if outputs[s] is .Slot(k) { if k.to_u64() != s { return true } } }
+    false
+}
+
+priv fn LoopRun.new(body: LoopBody, dest: u64, m: u64) -> LoopRun {
+    let slots = body.input_types.len()
+    let first = slots.to_u32()
+    let types: Vec<Ty> = body.input_types.to_vec()
+    for n in body.nodes { types.push(n.ty) }
+    let regs = Regs.new(types[..], 1)
+    for id in 0..body.nodes.len() { regs.fill(slots + id, 1, body.nodes[id].op) }
+    let snap_types: Vec<Ty> = []
+    if body.cycle is .Some(c) { for s in c.q_slots { snap_types.push(body.input_types[s.to_u64()]) } }
+    let fixed = !(body.fixed_cond is .None)
+    let next = if fixed { body.continue_outputs } else { body.outputs }
+    let crossed = crosses(next)
+    let swaps = fixed && !crossed
+    let swap_ids: Vec<u32> = Vec.filled(next.len(), NO_REG)
+    for s in 0..next.len() {
+        if !swaps { break }
+        if next[s] is .Node(id) {
+            for t in 0..s { if swap_ids[t] == id { swaps = false } }
+            if body.nodes[id.to_u64()].op.is_const() { swaps = false }
+            swap_ids[s] = id
+        }
+    }
+    let code: Vec<LoopWork> = Vec.with_capacity(body.exec_nodes.len())
+    for id in body.exec_nodes {
+        let node = body.nodes[id.to_u64()]
+        if node.op.is_const() { continue }
+        let outer = fixed && same_guard(node.guard, body.fixed_cond)
+        let guard = if !outer && node.guard is .Some(g) { register(g, first) } else { NO_REG }
+        let work = Work { op: node.op, at: registers(node.op, first), dest: first + id, guard, num: node.ty == Ty.Num, fast_trig: false }
+        code.push(LoopWork { work, can_error: node.can_error, outer })
+    }
+    LoopRun { regs, snaps: Regs.new(snap_types[..], 1), code, dest, m, crossed, swaps, swap_ids }
+}
+
+/// Toma el estado del carril como referencia y empieza a contar.
+priv fn LoopRun.take_snapshot(mut r: LoopRun, body: LoopBody, lane: u64) {
+    if body.cycle is .Some(c) {
+        for q in 0..c.q_slots.len() { r.snaps.copy_lane(q, lane, r.regs, c.q_slots[q].to_u64(), lane) }
+    }
+    r.since[lane] = 0
+}
+
+priv fn LoopRun.refill(mut r: LoopRun, body: LoopBody, lane: u64, input_vars: [u32], values: Regs, fallback: Vec<[bool; 128]>) {
+    r.active[lane] = false
+    while r.next_point < r.m {
+        let point = r.next_point
+        r.next_point += 1
+        if fallback[point / BLOCK][point % BLOCK] { continue }
+        for s in 0..body.input_types.len() { r.regs.copy_lane(s, lane, values, input_vars[s].to_u64(), point) }
+        r.active[lane] = true
+        r.point[lane] = point
+        r.remaining[lane] = body.count
+        r.accelerated[lane] = false
+        r.take_snapshot(body, lane)
+        r.power[lane] = 1
+        r.active_count += 1
+        return
+    }
+}
+
+/// Cómo acaba el punto de un carril.
+@derive(Copy, Eq) priv enum Ending {
+    /// Se recalcula con `eval`.
+    Failed
+    /// Su resultado es el estado.
+    Now
+    /// Su resultado es el estado de antes de la vuelta.
+    Before
+}
+
+priv fn LoopRun.finish(mut r: LoopRun, body: LoopBody, lane: u64, how: Ending, input_vars: [u32], mut values: Regs, mut fallback: Vec<[bool; 128]>) {
+    let point = r.point[lane]
+    if how == Ending.Failed {
+        fallback[point / BLOCK][point % BLOCK] = true
+    } else {
+        let slots = body.input_types.len()
+        for s in 0..slots {
+            let from = if how == Ending.Before && r.swaps && r.swap_ids[s] != NO_REG { slots + r.swap_ids[s].to_u64() } else { s }
+            values.copy_lane(r.dest + s, point, r.regs, from, lane)
+        }
+    }
+    r.active_count -= 1
+    r.refill(body, lane, input_vars, values, fallback)
+}
+
+/// Salta los periodos enteros que quedan. Falso si algún contador no cabe en `i32`.
+priv fn LoopRun.skip(mut r: LoopRun, c: CycleInfo, lane: u64) -> bool {
+    let left = r.remaining[lane]
+    let rest = left % r.since[lane]
+    let skipped = (left - rest).to_i64()
+    for n in c.counters {
+        let now = lane_of(r.regs.i[n.slot.to_u64()], lane).to_i64()
+        let end = now + left.to_i64() * n.delta.to_i64()
+        let before = now + skipped * n.delta.to_i64()
+        if end < -2147483648 || end > 2147483647 || before < -2147483648 || before > 2147483647 { return false }
+    }
+    for n in c.counters {
+        let slot = n.slot.to_u64()
+        let now = lane_of(r.regs.i[slot], lane).to_i64()
+        r.regs.i[slot][0][lane] = (now + skipped * n.delta.to_i64()).to_i32()
+    }
+    r.accelerated[lane] = true
+    r.remaining[lane] = rest
+    true
+}
+
+/// Da una vuelta a los `BLOCK` carriles y revisa cada uno: fin, punto fijo y ciclos exactos.
+@overflow(wrap)
+priv fn LoopRun.step(mut r: LoopRun, body: LoopBody, input_vars: [u32], mut values: Regs, mut fallback: Vec<[bool; 128]>)
+    needs { mem.Mem, libm.Libm }
+{
+    let slots = body.input_types.len()
+    let first = slots.to_u32()
+    let lane_bad: [[bool; 128]; 1] = [NO_LANE]
+    let body_bad: [[bool; 128]; 1] = [NO_LANE]
+    let waste: [[bool; 128]; 1] = [NO_LANE]
+    for w in r.code {
+        if !w.can_error { r.regs.exec(w.work, mut waste[..]) }
+        else if w.outer { r.regs.exec(w.work, mut body_bad[..]) }
+        else { r.regs.exec(w.work, mut lane_bad[..]) }
+    }
+    let going = EVERY
+    if body.fixed_cond is .Some(c) { going = r.regs.b[register(c, first).to_u64()][0] }
+    // Nuevo estado a partir de las salidas. Con punto fijo solo se actualizan los carriles que siguen dentro del bucle.
+    if r.swaps {
+        for s in 0..slots { if r.swap_ids[s] != NO_REG { r.regs.swap(s, slots + r.swap_ids[s].to_u64()) } }
+    } else {
+        let next = if body.fixed_cond is .None { body.outputs } else { body.continue_outputs }
+        if r.crossed {
+            let old = Regs.new(body.input_types, 1)
+            for s in 0..slots { old.copy_block(s, r.regs, s, EVERY) }
+            for s in 0..slots { if next[s] is .Slot(k) { r.regs.copy_block(s, old, k.to_u64(), going) } }
+        }
+        for s in 0..slots { if next[s] is .Node(id) { r.regs.move_block(s, slots + id.to_u64(), going) } }
+    }
+    // Igualdad de la parte periódica con la referencia, vectorizada.
+    let same = NO_LANE
+    if body.cycle is .Some(c) {
+        same = EVERY
+        for q in 0..c.q_slots.len() {
+            let s = c.q_slots[q].to_u64()
+            match body.input_types[s] {
+                .Int => {
+                    let now = r.regs.i[s]
+                    let old = r.snaps.i[q]
+                    for i in 0..BLOCK { same[i] = same[i] && now[0][i] == old[0][i] }
+                }
+                .Bool => {
+                    let now = r.regs.b[s]
+                    let old = r.snaps.b[q]
+                    for i in 0..BLOCK { same[i] = same[i] && now[0][i] == old[0][i] }
+                }
+                _ => {
+                    let now = r.regs.f[s]
+                    let old = r.snaps.f[q]
+                    for i in 0..BLOCK { same[i] = same[i] && now[0][i].to_bits() == old[0][i].to_bits() }
+                }
+            }
+        }
+    }
+    let cyclic = !(body.cycle is .None)
+    for i in 0..BLOCK {
+        r.remaining[i] -= 1
+        r.since[i] += 1
+    }
+    for lane in 0..BLOCK {
+        if !r.active[lane] { continue }
+        if lane_bad[0][lane] { r.finish(body, lane, .Failed, input_vars, mut values, mut fallback); continue }
+        if !going[lane] { r.finish(body, lane, .Before, input_vars, mut values, mut fallback); continue }
+        if body_bad[0][lane] { r.finish(body, lane, .Failed, input_vars, mut values, mut fallback); continue }
+        if r.remaining[lane] == 0 { r.finish(body, lane, .Now, input_vars, mut values, mut fallback); continue }
+        if !cyclic || r.accelerated[lane] { continue }
+        if same[lane] {
+            if body.cycle is .Some(c) {
+                if !r.skip(c, lane) { r.finish(body, lane, .Failed, input_vars, mut values, mut fallback) }
+                else if r.remaining[lane] == 0 { r.finish(body, lane, .Now, input_vars, mut values, mut fallback) }
+            }
+        } else if r.since[lane] == r.power[lane] {
+            r.take_snapshot(body, lane)
+            r.power[lane] = if r.power[lane] >= 0x8000_0000 { std.u32.MAX } else { r.power[lane] * 2 }
+        }
+    }
+}
+
+/// Dentro de la cardioide o del disco principal, con holgura para el redondeo.
+priv fn in_main_components(cr: f64, ci: f64) -> bool {
+    let x = cr - 0.25
+    let y2 = ci * ci
+    let q = x * x + y2
+    let cardioid = q * (q + x) + 2.0e-12 < 0.25 * y2
+    let x1 = cr + 1.0
+    let disk = x1 * x1 + y2 + 2.0e-12 < 0.0625
+    cardioid || disk
+}
+
+/// Evalúa el bucle de Mandelbrot reconocido, con la misma aritmética y la misma marca de carriles dudosos que la plantilla
+/// general. Falso si los tipos no son los suyos.
+priv fn run_mandelbrot(
+    body: LoopBody, input_vars: [u32], dest: u64, mut values: Regs, m: u64, mut fallback: Vec<[bool; 128]>, interior_shortcut: bool,
+) -> bool {
+    if input_vars.len() != 5 || body.input_types.len() != 5 { return false }
+    for s in 0..5u64 {
+        let int = s == 2
+        for v in [input_vars[s].to_u64(), dest + s] {
+            let ty = values.types[v]
+            if !(if int { ty == Ty.Int } else { ty.is_f64() }) { return false }
+        }
+    }
+    let count = body.count
+    let vars: [u64; 5] = [0; 5]
+    for s in 0..5u64 { vars[s] = input_vars[s].to_u64() }
+    for k in 0..m {
+        let b = k / BLOCK
+        let l = k % BLOCK
+        if fallback[b][l] { continue }
+        let cr = lane_of(values.f[vars[0]], k)
+        let ci = lane_of(values.f[vars[1]], k)
+        let n = lane_of(values.i[vars[2]], k)
+        let zr = lane_of(values.f[vars[3]], k)
+        let zi = lane_of(values.f[vars[4]], k)
+        if interior_shortcut && n == 1 && zr == cr && zi == ci && in_main_components(cr, ci) {
+            let end = 1 + count.to_i32().to_i64()
+            if end > 2147483647 {
+                fallback[b][l] = true
+                continue
+            }
+            n = end.to_i32()
+        } else {
+            let end = escape(cr, ci, n, zr, zi, count)
+            if end.bad {
+                fallback[b][l] = true
+                continue
+            }
+            n = end.n
+            zr = end.zr
+            zi = end.zi
+        }
+        values.f[dest][b][l] = cr
+        values.f[dest + 1][b][l] = ci
+        values.i[dest + 2][b][l] = n
+        values.f[dest + 3][b][l] = zr
+        values.f[dest + 4][b][l] = zi
+    }
+    true
+}
+
+@derive(Copy) priv struct Escape { zr: f64, zi: f64, n: i32, bad: bool }
+
+/// Itera un punto hasta que escapa, se acaban las vueltas o hay que recalcularlo.
+@overflow(wrap)
+priv fn escape(cr: f64, ci: f64, start: i32, x: f64, y: f64, count: u32) -> Escape {
+    let zr = x
+    let zi = y
+    let n = start
+    for _lap in 0..count {
+        let zr2 = zr * zr
+        let zi2 = zi * zi
+        let sum = zi2 + zr2
+        if !zr2.is_finite() || !zi2.is_finite() || !sum.is_finite() { return Escape { zr, zi, n, bad: true } }
+        if sum >= 4.0 { break }
+        let iv9 = zr2 - zi2
+        let new_r = iv9 + cr
+        let v0 = zr * zi
+        let v1 = v0 * 2.0
+        let new_i = v1 + ci
+        if !iv9.is_finite() || !new_r.is_finite() || !v0.is_finite() || !v1.is_finite() || !new_i.is_finite() || new_i == 0.0
+            || n == std.i32.MAX
+        {
+            return Escape { zr, zi, n, bad: true }
+        }
+        zr = new_r
+        zi = new_i
+        n += 1
+    }
+    Escape { zr, zi, n, bad: false }
+}

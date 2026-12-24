@@ -1,0 +1,84 @@
+/// `stream_image::recognize`: una primera operación de imagen Flate que se reduce según se descomprime. Portado de
+/// `src/render/fast/stream_image.rs` y de su llamada en `src/render/fast.rs`.
+namespace fastr
+
+/// Cómo caen los píxeles de la página, contados desde `(x0, y0)`, en el cuadrado de una imagen alineada con los ejes.
+@derive(Copy) struct AxisMap { transposed: bool, ax: f64, cx: f64, ay: f64, cy: f64, pixel_area: f64 }
+
+fn AxisMap.new(op_to_device: geom.Matrix, x0: u64, y0: u64) -> Option<AxisMap> {
+    let .Some(inv) = op_to_device.invert() else { return .None }
+    if !(inv.a.is_finite() && inv.b.is_finite() && inv.c.is_finite() && inv.d.is_finite() && inv.e.is_finite() && inv.f.is_finite()) { return .None }
+    let normal = inv.a != 0.0 && inv.d != 0.0 && inv.b == 0.0 && inv.c == 0.0
+    let transposed = inv.a == 0.0 && inv.d == 0.0 && inv.b != 0.0 && inv.c != 0.0
+    if !normal && !transposed { return .None }
+    let x = x0.to_f64()
+    let y = y0.to_f64()
+    let ax = if normal { inv.a } else { inv.c }
+    let cx = if normal { inv.e + inv.a * x } else { inv.e + inv.c * y }
+    let ay = if normal { -inv.d } else { -inv.b }
+    let cy = if normal { 1.0 - (inv.f + inv.d * y) } else { 1.0 - (inv.f + inv.b * x) }
+    let pixel_area = (inv.a * inv.d - inv.b * inv.c).abs()
+    if !(pixel_area.is_finite() && pixel_area > 0.0) { return .None }
+    .Some(AxisMap { transposed, ax, cx, ay, cy, pixel_area })
+}
+
+fn expected_bytes(width: u32, height: u32) -> u64 fails { error.Error } {
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > std.u64.MAX / 3 { fail .Invalid("dimensiones de imagen desbordadas") }
+    pixels * 3
+}
+
+/// El trabajo si la primera operación de la raíz es una imagen Flate reducible en streaming.
+priv fn recognize_stream(s: scene.Scene, view: surface.View) -> Option<StreamJob> fails { error.Error } {
+    let root = s.nodes[s.root.index()]
+    if root.group is .Some(_) || root.bbox is .Some(_) { return .None }
+    if root.ops.len() == 0 { return .None }
+    let .Image { image, to_node, state } = root.ops[0] else { return .None }
+    let picture = s.images[image.index()]
+    let st = s.states[state.index()]
+    if st.clip is .Some(_) || st.soft_mask is .Some(_) || st.blend != .Normal || st.fill_alpha != 1.0f32 { return .None }
+    if picture.width == 0 || picture.height == 0 { return .None }
+    let .Flate { source: from_file, from, to, predictor, .. } = picture.data else { return .None }
+    let op_to_device = s.matrices[to_node.index()].then(view.page_to_pixel)
+    let .Some(map) = AxisMap.new(op_to_device, 0, 0) else { return .None }
+    .Some(StreamJob {
+        source: from_file, from, to, predictor, src_w: picture.width.to_u64(), src_h: picture.height.to_u64()
+        out_w: view.width.to_u64(), out_h: view.height.to_u64(), transposed: map.transposed
+        ax: map.ax, cx: map.cx, ay: map.ay, cy: map.cy, pixel_area: map.pixel_area
+        expected: expected_bytes(picture.width, picture.height)?
+    })
+}
+
+/// La escena sin la primera operación de la raíz.
+priv fn without_first_op(a: mem.Arena, s: scene.Scene) -> scene.Scene from { s } needs { mem.Mem } {
+    let root = s.root.index()
+    let nodes: Vec<scene.Node> = Vec.with_capacity(s.nodes.len())
+    for i in 0..s.nodes.len() {
+        let node = s.nodes[i]
+        if i == root { nodes.push(scene.Node { ops: node.ops[1..node.ops.len()], ..node }) } else { nodes.push(node) }
+    }
+    scene.Scene { nodes: a.keep(move nodes), ..s }
+}
+
+/// La página si la primera operación es una imagen que se reduce al inflarla: sola, o como capa bajo el resto.
+pub fn stream_reduce(r: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let .Some(job) = recognize_stream(r.scene, r.view)? else { return .None }
+    if r.scene.nodes[r.scene.root.index()].ops.len() == 1 {
+        let reduced = run_reduction(r.t.fl, job)?
+        return .Some(surface.Image.new(r.view.width, r.view.height, reduced.alone())?)
+    }
+    .Some(draw_over_layer(r, job)?)
+}
+
+priv fn layer_of(fl: inflate.Flate, job: StreamJob) -> Vec<f32> needs { inflate.Io, filters.PredictorJobs, Jobs } fails { error.Error } {
+    // Las sumas se sueltan aquí, antes de dibujar encima.
+    let reduced = run_reduction(fl, job)?
+    reduced.layer()
+}
+
+priv fn draw_over_layer(r: Request, job: StreamJob) -> surface.Image needs { Render } fails { error.Error } {
+    let layer = layer_of(r.t.fl, job)?
+    let rest = materialize_images(r.t, r.a, without_first_op(r.a, r.scene), r.view)?
+    let plan = prepare(r.t, r.a, rest, r.view, BAND_HEIGHT)?
+    render_bands(r.t.pool, r.a, rest, plan, layer.view_of())?
+}

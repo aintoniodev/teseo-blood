@@ -1,0 +1,312 @@
+/// Decodificación de un bloque de código (ISO/IEC 15444-1, anexo D): planos de bits con las tres pasadas y sus modos.
+namespace jpx
+
+/// Modos del estilo de bloque (tabla A.19).
+const BYPASS: u8 = 0x01
+const RESET: u8 = 0x02
+const TERMINATE_ALL: u8 = 0x04
+const CAUSAL: u8 = 0x08
+const SEGMENTATION: u8 = 0x20
+
+/// Bits de cada muestra: qué vecinos son ya significativos (0-7), el signo de los cuatro que comparten lado (8-11) y
+/// el estado propio.
+priv const W: u16 = 1
+priv const E: u16 = 2
+priv const N: u16 = 4
+priv const S: u16 = 8
+priv const NW: u16 = 16
+priv const NE: u16 = 32
+priv const SW: u16 = 64
+priv const SE: u16 = 128
+const NEIGHBOURS: u16 = 0xFF
+const SIGNIFICANT: u16 = 0x1000
+const VISITED: u16 = 0x2000
+const REFINED: u16 = 0x4000
+
+priv fn has(mask: u16, which: u16) -> u8 { if (mask & which) != 0 { 1 } else { 0 } }
+
+/// Contexto de codificación de ceros (tabla D.1) según los vecinos. `HL` es paso alto horizontal.
+priv fn zero_context(band: BandKind, mask: u16) -> u8 {
+    let h = has(mask, W) + has(mask, E)
+    let v = has(mask, N) + has(mask, S)
+    let d = has(mask, NW) + has(mask, NE) + has(mask, SW) + has(mask, SE)
+    if band is .Hh {
+        let hv = h + v
+        if d >= 3 { return 8 }
+        if d == 2 { return if hv >= 1 { 7 } else { 6 } }
+        if d == 1 { return if hv >= 2 { 5 } else if hv == 1 { 4 } else { 3 } }
+        return if hv >= 2 { 2 } else if hv == 1 { 1 } else { 0 }
+    }
+    if band is .Hl {
+        let t = h
+        h = v
+        v = t
+    }
+    if h >= 2 { return 8 }
+    if h == 1 { return if v >= 1 { 7 } else if d >= 1 { 6 } else { 5 } }
+    if v >= 2 { return 4 }
+    if v == 1 { return 3 }
+    if d >= 2 { 2 } else if d == 1 { 1 } else { 0 }
+}
+
+/// La tabla de `zero_context` de las cuatro sub-bandas, 256 entradas cada una.
+fn zero_tables() -> [u8; 1024] {
+    let table: [u8; 1024] = [0; 1024]
+    for b in 0..4 {
+        let band = band_of(b)
+        for mask in 0..256 { table[b * 256 + mask] = zero_context(band, mask.to_u16()) }
+    }
+    table
+}
+
+priv fn band_of(b: u64) -> BandKind { if b == 0 { .Ll } else if b == 1 { .Hl } else if b == 2 { .Lh } else { .Hh } }
+
+fn band_number(kind: BandKind) -> u64 {
+    match kind {
+        .Ll => 0
+        .Hl => 1
+        .Lh => 2
+        .Hh => 3
+    }
+}
+
+priv fn side(flags: u16, significant: u16, negative: u16) -> i32 {
+    if (flags & significant) == 0 { 0 } else if (flags & negative) != 0 { -1 } else { 1 }
+}
+
+priv fn unit(v: i32) -> i32 { if v < -1 { -1 } else if v > 1 { 1 } else { v } }
+
+/// Contexto y bit de inversión del signo (tablas D.2 y D.3).
+fn sign_context(flags: u16) -> (u64, u8) {
+    let h = unit(side(flags, W, 0x100) + side(flags, E, 0x200))
+    let v = unit(side(flags, N, 0x400) + side(flags, S, 0x800))
+    let flip: u8 = if h < 0 || (h == 0 && v < 0) { 1 } else { 0 }
+    if flip == 1 {
+        h = -h
+        v = -v
+    }
+    let context: u64 = if h == 1 && v == 1 { 13 } else if h == 1 && v == 0 { 12 } else if h == 1 { 11 }
+        else if h == 0 && v == 1 { 10 } else { 9 }
+    (context, flip)
+}
+
+struct Block {
+    width: u64
+    height: u64
+    /// `width + 2` por `height + 2`, con un borde que nadie lee.
+    flags: Vec<u16>
+    stride: u64
+    /// El doble de cada magnitud, para guardar el punto medio (E.1.1.2).
+    values: Vec<u64>
+    /// Dónde empieza la tabla de la sub-banda en la de `zero_tables`.
+    zero: u64
+    causal: bool
+    contexts: [u8; 19]
+}
+
+fn new_block(width: u64, height: u64, band: BandKind, style: u8) -> Block {
+    let flags: Vec<u16> = std.Vec.filled((width + 2) * (height + 2), 0)
+    let values: Vec<u64> = std.Vec.filled(width * height, 0)
+    Block { width, height, flags, stride: width + 2, values, zero: band_number(band) * 256,
+        causal: (style & CAUSAL) != 0, contexts: new_contexts() }
+}
+
+@overflow(wrap)
+@inline(always)
+fn Block.at(b: Block, x: u64, y: u64) -> u64 { (y + 1) * b.stride + x + 1 }
+
+/// Marca la muestra como significativa y avisa a sus ocho vecinas.
+@overflow(wrap)
+fn Block.become_significant(mut b: Block, x: u64, y: u64, sign: u8, plane: u32) {
+    let at = b.at(x, y)
+    let stride = b.stride
+    let negative = sign.to_u16()
+    let three: u64 = 3
+    b.values[y * b.width + x] = three << plane.to_u64()
+    b.flags[at] |= SIGNIFICANT | (negative << 15)
+    b.flags[at - 1] |= E | (negative * 0x200)
+    b.flags[at + 1] |= W | (negative * 0x100)
+    b.flags[at + stride] |= N | (negative * 0x400)
+    b.flags[at + stride - 1] |= NE
+    b.flags[at + stride + 1] |= NW
+    // Con causalidad vertical la franja de arriba no ve a esta (D.7).
+    if !(b.causal && y % 4 == 0) {
+        b.flags[at - stride] |= S | (negative * 0x800)
+        b.flags[at - stride - 1] |= SE
+        b.flags[at - stride + 1] |= SW
+    }
+}
+
+priv fn Block.sign(mut b: Block, mut mq: Mq, at: u64) -> u8 {
+    let (context, flip) = sign_context(b.flags[at])
+    mq.decode(mut b.contexts, context) ^ flip
+}
+
+/// Las pasadas recorren las muestras por franjas de cuatro filas (D.1).
+@overflow(wrap)
+priv fn Block.propagation(mut b: Block, mut mq: Mq, zero: [u8], plane: u32) {
+    let top: u64 = 0
+    while top < b.height {
+        let rows = std.num.min<u64>(4, b.height - top)
+        for x in 0..b.width {
+            for y in top..top + rows {
+                let at = b.at(x, y)
+                let flags = b.flags[at]
+                if (flags & SIGNIFICANT) != 0 || (flags & NEIGHBOURS) == 0 { continue }
+                let context = zero[b.zero + (flags & NEIGHBOURS).to_u64()].to_u64()
+                if mq.decode(mut b.contexts, context) == 1 {
+                    let negative = b.sign(mut mq, at)
+                    b.become_significant(x, y, negative, plane)
+                }
+                b.flags[at] |= VISITED
+            }
+        }
+        top += 4
+    }
+}
+
+@overflow(wrap)
+priv fn Block.propagation_raw(mut b: Block, mut raw: Raw, plane: u32) {
+    let top: u64 = 0
+    while top < b.height {
+        let rows = std.num.min<u64>(4, b.height - top)
+        for x in 0..b.width {
+            for y in top..top + rows {
+                let at = b.at(x, y)
+                let flags = b.flags[at]
+                if (flags & SIGNIFICANT) != 0 || (flags & NEIGHBOURS) == 0 { continue }
+                if raw.bit() == 1 {
+                    let negative = raw.bit()
+                    b.become_significant(x, y, negative, plane)
+                }
+                b.flags[at] |= VISITED
+            }
+        }
+        top += 4
+    }
+}
+
+/// Pasada de refinamiento; los bits salen de `mq` según su contexto o, `in_raw`, en crudo.
+@overflow(wrap)
+priv fn Block.refinement(mut b: Block, plane: u32, in_raw: bool, mut mq: Mq, mut raw: Raw) {
+    let one: u64 = 1
+    let half = one << plane.to_u64()
+    let top: u64 = 0
+    while top < b.height {
+        let rows = std.num.min<u64>(4, b.height - top)
+        for x in 0..b.width {
+            for y in top..top + rows {
+                let at = b.at(x, y)
+                let flags = b.flags[at]
+                if (flags & (SIGNIFICANT | VISITED)) != SIGNIFICANT { continue }
+                let context: u64 = if (flags & REFINED) != 0 { 16 } else if (flags & NEIGHBOURS) != 0 { 15 } else { 14 }
+                let bit = if in_raw { raw.bit() } else { mq.decode(mut b.contexts, context) }
+                let i = y * b.width + x
+                let value = b.values[i]
+                b.values[i] = if bit == 1 { value + half } else if value > half { value - half } else { 0 }
+                b.flags[at] |= REFINED
+            }
+        }
+        top += 4
+    }
+}
+
+/// Las cuatro muestras de la columna siguen sin codificar y sin vecinos.
+@overflow(wrap)
+fn Block.quiet_column(b: Block, x: u64, top: u64) -> bool {
+    for y in top..top + 4 {
+        if (b.flags[b.at(x, y)] & (SIGNIFICANT | VISITED | NEIGHBOURS)) != 0 { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn Block.cleanup(mut b: Block, mut mq: Mq, zero: [u8], plane: u32) {
+    let top: u64 = 0
+    while top < b.height {
+        let rows = std.num.min<u64>(4, b.height - top)
+        for x in 0..b.width {
+            let first = top
+            if rows == 4 && b.quiet_column(x, top) {
+                if mq.decode(mut b.contexts, CTX_RUN) == 0 { continue }
+                let high = mq.decode(mut b.contexts, CTX_UNIFORM)
+                let low = mq.decode(mut b.contexts, CTX_UNIFORM)
+                let y = top + (high * 2 + low).to_u64()
+                let negative = b.sign(mut mq, b.at(x, y))
+                b.become_significant(x, y, negative, plane)
+                first = y + 1
+            }
+            for y in first..top + rows {
+                let at = b.at(x, y)
+                let flags = b.flags[at]
+                if (flags & (SIGNIFICANT | VISITED)) == 0 {
+                    let context = zero[b.zero + (flags & NEIGHBOURS).to_u64()].to_u64()
+                    if mq.decode(mut b.contexts, context) == 1 {
+                        let negative = b.sign(mut mq, at)
+                        b.become_significant(x, y, negative, plane)
+                    }
+                }
+                b.flags[at] &= 0xDFFF
+            }
+        }
+        top += 4
+    }
+}
+
+/// El símbolo `1010` que cierra cada plano (D.5). Si no sale, el flujo está dañado.
+priv fn Block.segmentation(mut b: Block, mut mq: Mq) -> bool {
+    let symbol: u8 = 0
+    for _i in 0..4 { symbol = (symbol << 1) | mq.decode(mut b.contexts, CTX_UNIFORM) }
+    symbol == 0xA
+}
+
+/// Indica si la pasada `pass` (desde 0) va en crudo (tabla D.9).
+fn is_raw(style: u8, pass: u32) -> bool {
+    (style & BYPASS) != 0 && pass >= 10 && pass % 3 != 0
+}
+
+/// El doble de cada coeficiente, con signo, en `width * height`. `planes` son los planos de bits que se codifican, ya
+/// sin los planos a cero; solo cuentan los `used` primeros segmentos.
+fn decode_block(width: u64, height: u64, band: BandKind, style: u8, planes: u32, segments: Vec<Segment>, used: u64, zero: [u8]) -> Vec<i64> {
+    let block = new_block(width, height, band, style)
+    run_passes(mut block, style, planes, segments, used, zero)
+    let out: Vec<i64> = std.Vec.filled(width * height, 0)
+    for y in 0..height {
+        for x in 0..width {
+            let value = block.values[y * width + x].to_i64()
+            let negative = (block.flags[block.at(x, y)] & 0x8000) != 0
+            out[y * width + x] = if negative { -value } else { value }
+        }
+    }
+    out
+}
+
+/// Recorre las pasadas de todos los segmentos mientras queden planos.
+priv fn run_passes(mut block: Block, style: u8, coded_planes: u32, segments: Vec<Segment>, used: u64, zero: [u8]) {
+    let planes = std.num.min<u32>(coded_planes, 62)
+    if planes == 0 { return }
+    let total = 3 * planes - 2
+    let pass: u32 = 0
+    for i in 0..used {
+        let count = std.num.min<u32>(segments[i].passes, total - pass)
+        if count == 0 { break }
+        let raw_segment = is_raw(style, pass)
+        let size = segments[i].data.len()
+        let mq = Mq.new(segments[i].data.view_of()[0..if raw_segment { 0 } else { size }])
+        let raw = Raw.new(segments[i].data.view_of()[0..if raw_segment { size } else { 0 }])
+        for _p in 0..count {
+            let plane = planes - 1 - (pass + 2) / 3
+            let kind = pass % 3
+            if kind == 1 {
+                if is_raw(style, pass) { block.propagation_raw(mut raw, plane) } else { block.propagation(mut mq, zero, plane) }
+            } else if kind == 2 {
+                block.refinement(plane, is_raw(style, pass), mut mq, mut raw)
+            } else {
+                block.cleanup(mut mq, zero, plane)
+                if (style & SEGMENTATION) != 0 && !block.segmentation(mut mq) { return }
+            }
+            if (style & RESET) != 0 { block.contexts = new_contexts() }
+            pass += 1
+        }
+    }
+}

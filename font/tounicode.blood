@@ -1,0 +1,299 @@
+/// CMap `ToUnicode` (ISO 32000, 9.10.3): de códigos de la fuente a texto, con `bfchar` y `bfrange` en sus dos formas.
+/// Portado de `src/text/tounicode.rs`.
+///
+/// ```
+/// let map = font.ToUnicode.parse(a, data)
+/// let text: Option<str> = map.get(0x41)
+/// ```
+///
+/// Vive en `font` y no en un paquete de texto porque lo usa `pdf-fonts`, del que dependerá la extracción de texto.
+namespace font
+
+/// Entradas como mucho; un CMap mayor es hostil.
+priv const TU_MAX_ENTRIES: u64 = 262144
+
+/// Un texto en UTF-16: un tramo del búfer de unidades.
+@derive(Copy) priv struct Units { from: u64, to: u64 }
+
+@derive(Copy) priv struct Single { code: u32, text: Units }
+
+@derive(Copy) priv struct TuRange {
+    low: u32
+    high: u32
+    /// Con lista, `dest` es un tramo de las listas (un texto por código); sin ella, el texto del primer código.
+    listed: bool
+    dest: Units
+}
+
+@derive(Copy) pub struct ToUnicode {
+    priv units: [u16]
+    /// Por código, sin repetir.
+    priv singles: [Single]
+    /// Por principio, en orden estable.
+    priv ranges: [TuRange]
+    priv lists: [Units]
+}
+
+priv const TOK_HEX: u8 = 0
+priv const TOK_OPEN: u8 = 1
+priv const TOK_CLOSE: u8 = 2
+priv const TOK_WORD: u8 = 3
+priv const TOK_BEGIN_CHAR: u8 = 4
+priv const TOK_BEGIN_RANGE: u8 = 5
+priv const TOK_END: u8 = 6
+
+/// Una pieza; `from..to` son sus bytes descodificados si es hexadecimal.
+@derive(Copy) priv struct Tok { kind: u8, from: u64, to: u64 }
+
+priv fn is_delimiter(b: u8) -> bool {
+    is_ps_space(b) || b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+priv fn word_tok(word: [u8]) -> u8 {
+    if word == b"beginbfchar" { TOK_BEGIN_CHAR }
+    else if word == b"beginbfrange" { TOK_BEGIN_RANGE }
+    else if word == b"endbfchar" || word == b"endbfrange" { TOK_END }
+    else { TOK_WORD }
+}
+
+/// Siguiente pieza desde `pos`; `.None` al acabar los datos. Con `keep`, los bytes hexadecimales se guardan en `hex`.
+priv fn next_tok(data: [u8], mut pos: u64, keep: bool, mut hex: Vec<u8>) -> Option<Tok> {
+    let n = data.len()
+    let at = pos
+    loop {
+        while at < n && (is_ps_space(data[at]) || data[at] == '>') { at += 1 }
+        if at >= n || data[at] != '%' { break }
+        while at < n && data[at] != '\n' && data[at] != '\r' { at += 1 }
+    }
+    let start = at
+    if start >= n {
+        pos = at
+        return .None
+    }
+    let first = data[start]
+    at += 1
+    let kind = TOK_WORD
+    let from = hex.len()
+    if first == '<' && at < n && data[at] == '<' {
+        at += 1
+    } else if first == '<' {
+        kind = TOK_HEX
+        let high: u8 = 0
+        let half = false
+        while at < n && data[at] != '>' {
+            let d = hex_value(data[at])
+            at += 1
+            if d > 15 || !keep { continue }
+            if half { hex.push((high << 4) | d) } else { high = d }
+            half = !half
+        }
+        if half { hex.push(high << 4) }
+    } else if first == '[' {
+        kind = TOK_OPEN
+    } else if first == ']' {
+        kind = TOK_CLOSE
+    } else if first == '(' {
+        while at < n && data[at] != ')' { at += 1 }
+        at += 1
+    } else if first == '/' {
+        while at < n && !is_delimiter(data[at]) { at += 1 }
+    } else if !(first == ')' || first == '{' || first == '}') {
+        while at < n && !is_delimiter(data[at]) { at += 1 }
+        kind = word_tok(data[start..std.num.min<u64>(at, n)])
+    }
+    pos = at
+    .Some(Tok { kind, from, to: hex.len() })
+}
+
+priv fn code_value(bytes: [u8]) -> u32 {
+    let acc: u32 = 0
+    for b in bytes[0..std.num.min<u64>(bytes.len(), 4)] { acc = (acc << 8) | b.to_u32() }
+    acc
+}
+
+/// UTF-16BE; un solo byte vale como una unidad.
+priv fn units_of(bytes: [u8], mut out: Vec<u16>) -> Units {
+    let from = out.len()
+    let n = bytes.len()
+    if n == 1 {
+        out.push(bytes[0].to_u16())
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let low: u8 = if i + 1 < n { bytes[i + 1] } else { 0 }
+            out.push((bytes[i].to_u16() << 8) | low.to_u16())
+            i += 2
+        }
+    }
+    Units { from, to: out.len() }
+}
+
+/// Los `bfchar` vistos: una tabla abierta de código a posición en la lista (más uno).
+priv struct Seen { slots: Vec<u32>, list: Vec<Single> }
+
+priv fn slot_of(code: u32, mask: u64) -> u64 { (code.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) & mask }
+
+/// Como `HashMap::insert`: el último texto de un código sustituye al anterior.
+priv fn Seen.insert(mut s: Seen, code: u32, text: Units) {
+    if s.list.len() * 2 >= s.slots.len() {
+        let size = std.num.max<u64>(s.slots.len() * 2, 64)
+        let slots: Vec<u32> = Vec.with_capacity(size)
+        for _ in 0..size { slots.push(0) }
+        for i in 0..s.list.len() {
+            let at = slot_of(s.list[i].code, size - 1)
+            while slots[at] != 0 { at = (at + 1) & (size - 1) }
+            slots[at] = (i + 1).to_u32()
+        }
+        s.slots = move slots
+    }
+    let mask = s.slots.len() - 1
+    let at = slot_of(code, mask)
+    loop {
+        let found = s.slots[at]
+        if found == 0 { break }
+        let i = (found - 1).to_u64()
+        if s.list[i].code == code {
+            s.list[i] = Single { code, text }
+            return
+        }
+        at = (at + 1) & mask
+    }
+    s.list.push(Single { code, text })
+    s.slots[at] = s.list.len().to_u32()
+}
+
+priv struct Sections { seen: Seen, ranges: Vec<TuRange>, lists: Vec<Units>, units: Vec<u16> }
+
+/// Las entradas de una sección: `bfrange` si `ranges`.
+priv fn Sections.add(mut s: Sections, ranges: bool, items: [Tok], hex: [u8]) {
+    let n = items.len()
+    let i: u64 = 0
+    while i < n && items[i].kind == TOK_HEX {
+        let first = hex[items[i].from..items[i].to]
+        i += 1
+        if !ranges {
+            if i < n {
+                let dest = items[i]
+                i += 1
+                if dest.kind == TOK_HEX {
+                    let text = units_of(hex[dest.from..dest.to], mut s.units)
+                    s.seen.insert(code_value(first), text)
+                }
+            }
+            continue
+        }
+        if i + 1 >= n || items[i].kind != TOK_HEX { return }
+        let last = hex[items[i].from..items[i].to]
+        let third = items[i + 1]
+        i += 2
+        let listed = false
+        let dest = Units { from: 0, to: 0 }
+        let mark = s.units.len()
+        let list_mark = s.lists.len()
+        if third.kind == TOK_HEX {
+            dest = units_of(hex[third.from..third.to], mut s.units)
+        } else if third.kind == TOK_OPEN {
+            listed = true
+            while i < n {
+                let tok = items[i]
+                i += 1
+                if tok.kind == TOK_HEX {
+                    let text = units_of(hex[tok.from..tok.to], mut s.units)
+                    s.lists.push(text)
+                } else if tok.kind == TOK_CLOSE {
+                    break
+                }
+            }
+            dest = Units { from: list_mark, to: s.lists.len() }
+        } else {
+            continue
+        }
+        let low = code_value(first)
+        let high = code_value(last)
+        if low <= high {
+            s.ranges.push(TuRange { low, high, listed, dest })
+        } else {
+            s.units.truncate(mark)
+            s.lists.truncate(list_mark)
+        }
+    }
+}
+
+pub fn ToUnicode.parse(a: mem.Arena, data: [u8]) -> ToUnicode from {} needs { mem.Mem } {
+    let found = Sections { seen: Seen { slots: Vec.new(), list: Vec.new() }, ranges: Vec.new(), lists: Vec.new(), units: Vec.new() }
+    let pos: u64 = 0
+    let section: u8 = TOK_WORD
+    let items: Vec<Tok> = Vec.new()
+    let hex: Vec<u8> = Vec.new()
+    loop {
+        let keep = section != TOK_WORD
+        if !keep { hex.truncate(0) }
+        let .Some(tok) = next_tok(data, mut pos, keep, mut hex) else { break }
+        if tok.kind == TOK_BEGIN_CHAR || tok.kind == TOK_BEGIN_RANGE {
+            section = tok.kind
+            items.truncate(0)
+            hex.truncate(0)
+        } else if tok.kind == TOK_END {
+            found.add(section == TOK_BEGIN_RANGE, items.view_of(), hex.view_of())
+            section = TOK_WORD
+            items.truncate(0)
+            if found.seen.list.len() + found.ranges.len() >= TU_MAX_ENTRIES { break }
+        } else if keep {
+            items.push(tok)
+        }
+    }
+    let Sections { seen, ranges, lists, units } = move found
+    let Seen { slots, list } = move seen
+    list.sort_by_key({ e => e.code })
+    ranges.sort_by_key({ r => r.low })
+    ToUnicode { units: a.keep(move units), singles: a.keep(move list), ranges: a.keep(move ranges), lists: a.keep(move lists) }
+}
+
+priv fn utf16_text(units: [u16]) -> str { std.utf16.utf16_to_utf8_lossy(units) }
+
+/// Texto del código, si el CMap lo traduce.
+pub fn ToUnicode.get(t: ToUnicode, code: u32) -> Option<str> {
+    let singles = t.singles
+    let low: u64 = 0
+    let high = singles.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if singles[mid].code < code { low = mid + 1 } else { high = mid }
+    }
+    if low < singles.len() && singles[low].code == code {
+        let u = singles[low].text
+        return .Some(utf16_text(t.units[u.from..u.to]))
+    }
+    t.in_ranges(code)
+}
+
+priv fn ToUnicode.in_ranges(t: ToUnicode, code: u32) -> Option<str> {
+    let ranges = t.ranges
+    let low: u64 = 0
+    let high = ranges.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if ranges[mid].low <= code { low = mid + 1 } else { high = mid }
+    }
+    // Los rangos mal hechos pueden solaparse: se miran unos pocos.
+    let after = low
+    let looked: u64 = 0
+    while looked < 8 && looked < after {
+        let range = ranges[after - 1 - looked]
+        looked += 1
+        if code > range.high { continue }
+        let offset = code - range.low
+        if range.listed {
+            if offset.to_u64() >= range.dest.to - range.dest.from { return .None }
+            let u = t.lists[range.dest.from + offset.to_u64()]
+            return .Some(utf16_text(t.units[u.from..u.to]))
+        }
+        if range.dest.from == range.dest.to { return .None }
+        let text: Vec<u16> = Vec.with_capacity(range.dest.to - range.dest.from)
+        for u in t.units[range.dest.from..range.dest.to] { text.push(u) }
+        let last = text.len() - 1
+        text[last] = text[last].wrapping_add(offset.to_u16())
+        return .Some(utf16_text(text.view_of()))
+    }
+    .None
+}

@@ -1,0 +1,1102 @@
+/// Rasterizador exacto por franjas.
+///
+/// Las filas con pocos bordes se resuelven por franjas exactas con los cortes de cada arista; las filas densas parten
+/// la fila en franjas horizontales y acumulan el área con signo de los bordes que delimitan cada intervalo.
+///
+/// Todos los búferes se reutilizan: en régimen estable no se reserva nada por figura.
+namespace raster
+
+/// Regla de relleno: la de `scene`.
+@inline
+priv fn rule_inside(even_odd: bool, winding: i32) -> bool {
+    if even_odd { winding & 1 != 0 } else { winding != 0 }
+}
+
+/// Presupuesto de pares arista-franja para cortar por todos los extremos.
+priv const MODERATE_INCIDENCES: u64 = 8192
+priv const CUT_MAX_ACTIVE: u64 = 4096
+priv const CUT_MAX_BREAKS: u64 = 1024
+priv const CUT_BUDGET: u64 = 600_000
+priv const FALLBACK_STRIPS: u64 = 16
+priv const FINE_FALLBACK_STRIPS: u64 = 128
+priv const TINY_FALLBACK_STRIPS: u64 = 128
+priv const TINY_EDGE_SPAN: f64 = 0.03125
+priv const TINY_ACTIVE_MIN: u64 = 64
+priv const RADIX_BITS: u32 = 12
+priv const RADIX_BUCKETS: u64 = 4096
+priv const KEY_SCALE: f64 = 16777215.0
+priv const DIR_BIT: u32 = 2147483648
+priv const NONE: u32 = 4294967295
+/// Cotas de los búferes fijos de las filas pequeñas (hasta 64 aristas): extremos, cruces y los dos bordes de la fila.
+priv const SMALL_EDGES: u64 = 64
+priv const SMALL_BREAKS: u64 = 2176
+
+// Contadores de las ramas tomadas, para las pruebas y la comparación: un incremento por fila o figura.
+pub const STAT_AXIS_RECT: u64 = 0
+pub const STAT_TINY_SHAPE: u64 = 1
+pub const STAT_MODERATE: u64 = 2
+pub const STAT_ACTIVE_LIST: u64 = 3
+pub const STAT_SMALL_DENSE: u64 = 4
+pub const STAT_SMALL_EVENTS: u64 = 5
+pub const STAT_SMALL_CROSSING: u64 = 6
+pub const STAT_SMALL_OVERFLOW: u64 = 7
+pub const STAT_SLOW_DENSE: u64 = 8
+pub const STAT_SLOW_EVENTS: u64 = 9
+pub const STAT_SLOW_SPLIT: u64 = 10
+pub const STAT_DENSE_ROW: u64 = 11
+pub const STAT_DENSE_HUGE: u64 = 12
+pub const STAT_CUT: u64 = 13
+pub const STAT_CUT_REFUSED: u64 = 14
+pub const STAT_CUT_SPLIT: u64 = 15
+pub const STAT_NO_PARTIAL: u64 = 16
+pub const STAT_BUCKETS: u64 = 17
+pub const STAT_HUGE_BREAKS: u64 = 18
+pub const STAT_HUGE_INPUTS: u64 = 19
+pub const STAT_FINE_STRIPS: u64 = 20
+pub const STAT_SORT_INSERTION: u64 = 21
+pub const STAT_SORT_UNSTABLE: u64 = 22
+pub const STAT_SORT_RADIX: u64 = 23
+pub const STAT_EVENTS_INSERTION: u64 = 24
+pub const STAT_EVENTS_UNSTABLE: u64 = 25
+pub const STAT_THIN_APPLIED: u64 = 26
+pub const STATS: u64 = 27
+
+@derive(Copy) priv struct Edge { y0: f64, y1: f64, x0: f64, slope: f64, dir: i32, row0: u32, row1: u32, line: u32 }
+
+@derive(Copy) priv struct RowEdge { ya: f64, yb: f64, xa: f64, slope: f64, xmin: f64, xmax: f64, dir: i32, line: u32 }
+
+@derive(Copy) priv struct StripLine { x_mid: f64, x0: f64, x1: f64, dir: i32 }
+
+@derive(Copy) priv struct SmallEvent { col: u32, delta: f64, point: f64 }
+
+/// Arista activa de una fila, guardada en coordenadas de la fila.
+@derive(Copy) priv struct ActiveEdge { x_row: f64, slope: f64, ya: f64, yb_rem: f64, dir: i32, id: u32, line: u32 }
+
+/// Segmento ya ordenado por su posición media, con las x en los extremos de la franja. La clave de orden ocupa los
+/// 27 bits bajos y el bit alto guarda la dirección.
+@derive(Copy) priv struct DenseLine { x0: f32, x1: f32, key_dir: u32 }
+
+@derive(Copy) priv struct DenseInput { x: f32, slope: f32, ya: f32, yb: f32, dir: i32 }
+
+/// Un vértice.
+@derive(Copy) priv struct Vertex { x: f64, y: f64 }
+
+/// Contorno cerrado fino: sus vértices son `verts[from..from + count]`. `orient` es el sentido de enrollado interior
+/// en nonzero: +1 o -1.
+@derive(Copy) priv struct ThinPoly { from: u64, count: u64, xmin: f64, xmax: f64, ymin: f64, ymax: f64, orient: i32 }
+
+@inline
+priv fn dense_line(x0: f64, x1: f64, dir: i32, scale: f64) -> DenseLine {
+    let mid = 0.5 * (x0 + x1)
+    let key = (mid * scale).to_u32() & 0x7fff_ffff
+    DenseLine { x0: x0.to_f32(), x1: x1.to_f32(), key_dir: key | if dir > 0 { DIR_BIT } else { 0 } }
+}
+
+@inline
+priv fn dense_line_f32(x0: f32, x1: f32, dir: i32, scale: f32) -> DenseLine {
+    let mid = 0.5f32 * (x0 + x1)
+    let key = (mid * scale).to_u32() & 0x7fff_ffff
+    DenseLine { x0, x1, key_dir: key | if dir > 0 { DIR_BIT } else { 0 } }
+}
+
+/// Búferes de las filas pequeñas.
+priv struct Small {
+    /// Cortes en `y`: se usan los primeros `n`.
+    breaks: Vec<f64>
+    start_masks: Vec<u64>
+    end_masks: Vec<u64>
+    active: Vec<StripLine>
+    events: Vec<SmallEvent>
+    sorted: Vec<SmallEvent>
+    order: Vec<u64>
+    cells: Vec<f64>
+    stack: Vec<Slab>
+}
+
+@derive(Copy) priv struct Slab { v0: f64, v1: f64, depth: u8 }
+
+/// Búferes de las filas densas.
+priv struct Dense {
+    diff_a: Vec<f64>
+    diff_b: Vec<f64>
+    cells: Vec<f64>
+    lines: Vec<DenseLine>
+    edges: Vec<u32>
+    inputs: Vec<DenseInput>
+    bits: Vec<u64>
+    breaks: Vec<f64>
+    bucket_ends: Vec<u64>
+    buckets: Vec<DenseLine>
+}
+
+/// Memoria de la ordenación por dígitos y de la de pocos elementos.
+priv struct Sorter {
+    tmp: Vec<DenseLine>
+    order: Vec<u64>
+    counts: Vec<u32>
+}
+
+priv struct Thin {
+    polys: Vec<ThinPoly>
+    verts: Vec<Vertex>
+    line_poly: Vec<u32>
+    line_orient: Vec<i32>
+    ready: bool
+    selected: Vec<bool>
+    set_aside: u64
+    first: Vec<Vertex>
+    clipped: Vec<Vertex>
+    cell_a: Vec<Vertex>
+    cell_b: Vec<Vertex>
+}
+
+/// Recorrido por filas de las figuras grandes.
+priv struct Bins {
+    start_offsets: Vec<u32>
+    end_offsets: Vec<u32>
+    start_cursor: Vec<u32>
+    end_cursor: Vec<u32>
+    start_order: Vec<u32>
+    end_order: Vec<u32>
+    pos: Vec<u32>
+    row_diff: Vec<i32>
+    row_offsets: Vec<u32>
+    row_cursor: Vec<u32>
+    row_entries: Vec<u32>
+}
+
+struct Work {
+    edges: Vec<Edge>
+    row_edges: Vec<RowEdge>
+    small: Small
+    bins: Bins
+    active: Vec<ActiveEdge>
+    dense_active: Vec<ActiveEdge>
+    dense: Dense
+    sorter: Sorter
+    thin: Thin
+    stats: [u64; 27]
+}
+
+/// Rasterizador con memoria reutilizable entre figuras: uno por trabajador.
+pub struct Rasterizer {
+    priv work: Work
+    /// La acumulación de áreas (`accum.blood`), con su rejilla reutilizable.
+    priv accum: Accum
+    /// Cobertura de una franja de filas resuelta por el rasterizador exacto.
+    priv strip: Coverage
+}
+
+pub fn Rasterizer.new() -> Rasterizer {
+    let zero_line = StripLine { x_mid: 0.0, x0: 0.0, x1: 0.0, dir: 0 }
+    Rasterizer {
+        work: Work {
+            edges: Vec.new()
+            row_edges: Vec.new()
+            small: Small {
+                breaks: Vec.filled(SMALL_BREAKS, 0.0)
+                start_masks: Vec.filled(SMALL_BREAKS, 0u64)
+                end_masks: Vec.filled(SMALL_BREAKS, 0u64)
+                active: Vec.filled(SMALL_EDGES, zero_line)
+                events: Vec.new()
+                sorted: Vec.new()
+                order: Vec.new()
+                cells: Vec.filled(128, 0.0)
+                stack: Vec.new()
+            }
+            bins: Bins {
+                start_offsets: Vec.new(), end_offsets: Vec.new(), start_cursor: Vec.new(), end_cursor: Vec.new()
+                start_order: Vec.new(), end_order: Vec.new(), pos: Vec.new()
+                row_diff: Vec.new(), row_offsets: Vec.new(), row_cursor: Vec.new(), row_entries: Vec.new()
+            }
+            active: Vec.new()
+            dense_active: Vec.new()
+            dense: Dense {
+                diff_a: Vec.new(), diff_b: Vec.new(), cells: Vec.new(), lines: Vec.new(), edges: Vec.new()
+                inputs: Vec.new(), bits: Vec.new(), breaks: Vec.new(), bucket_ends: Vec.new(), buckets: Vec.new()
+            }
+            sorter: Sorter { tmp: Vec.new(), order: Vec.new(), counts: Vec.filled(RADIX_BUCKETS, 0u32) }
+            thin: Thin {
+                polys: Vec.new(), verts: Vec.new(), line_poly: Vec.new(), line_orient: Vec.new(), ready: false
+                selected: Vec.new(), set_aside: 0, first: Vec.new(), clipped: Vec.new(), cell_a: Vec.new()
+                cell_b: Vec.new()
+            }
+            stats: [0; 27]
+        }
+        accum: Accum.new()
+        strip: Coverage.new()
+    }
+}
+
+/// Veces que se ha tomado cada rama (`STAT_*`).
+pub fn Rasterizer.stat(r: Rasterizer, which: u64) -> u64 { r.work.stats[which] }
+
+/// Rellena un conjunto de tramos cerrados en coordenadas relativas a la región.
+pub fn Rasterizer.fill(mut r: Rasterizer, lines: [Line], even_odd: bool, clip: Region, mut out: Coverage) {
+    out.clear()
+    if clip.is_empty() { return }
+    let width = clip.width()
+    let height = clip.height()
+    if lines.len() == 0 { return }
+    if detect_axis_rect(lines) is .Some(rect) {
+        r.work.stats[STAT_AXIS_RECT] = r.work.stats[STAT_AXIS_RECT] + 1
+        fill_rect(rect, width.to_u32(), height.to_u32(), mut out)
+        return
+    }
+    r.work.set_edges(lines, width.to_f64(), height.to_f64())
+    r.work.rasterize(lines, even_odd, width.to_u64(), height.to_u64(), mut out)
+}
+
+/// Indica si `fill_shape` intentará la acumulación de áreas antes que las franjas.
+pub fn wants_accum(lines: [Line], clip: Region) -> bool {
+    lines.len() >= MIN_LINES && !clip.is_empty() && !(detect_axis_rect(lines) is .Some(_))
+}
+
+/// Lo que lleva hecho la acumulación de áreas en este rasterizador.
+pub fn Rasterizer.accum_counters(r: Rasterizer) -> AccumCounters { r.accum.counters() }
+
+/// Como `fill`, pero las figuras con bastantes tramos van por la acumulación de áreas (`accum.blood`), mucho más barata.
+/// Solo para rellenos.
+pub fn Rasterizer.fill_shape(mut r: Rasterizer, lines: [Line], even_odd: bool, clip: Region, mut out: Coverage) {
+    if wants_accum(lines, clip) {
+        out.clear()
+        if r.accum.fill(lines, even_odd, clip, mut out, mut r.work, mut r.strip) { return }
+    }
+    r.fill(lines, even_odd, clip, mut out)
+}
+
+/// Resuelve las filas `r0..r1` de una figura de ancho `width` y las añade a `out`: el `ExactStrip` de `accum.rs`.
+/// Los tramos `ls` son relativos a la fila `r0`.
+pub fn Rasterizer.fill_rows(mut r: Rasterizer, ls: [Line], even_odd: bool, width: i32, r0: u32, r1: u32, mut out: Coverage) {
+    fill_strip(mut r.work, mut r.strip, ls, even_odd, width, r0, r1, mut out)
+}
+
+fn fill_strip(mut w: Work, mut strip: Coverage, ls: [Line], even_odd: bool, width: i32, r0: u32, r1: u32, mut out: Coverage) {
+    let height = r1.wrapping_sub(r0).to_u64()
+    w.set_edges(ls, width.to_f64(), height.to_f64())
+    strip.clear()
+    w.rasterize(ls, even_odd, width.to_u64(), height, mut strip)
+    out.append_shifted(strip, r0)
+}
+
+@overflow(wrap)
+priv fn push_edge(mut edges: Vec<Edge>, x0: f64, y0: f64, x1: f64, y1: f64, height: f64, line: u32) {
+    if y0 == y1 { return }
+    if x0 == x1 && y0 == y1 { return }
+    let down = y0 < y1
+    let ax = if down { x0 } else { x1 }
+    let ay = if down { y0 } else { y1 }
+    let bx = if down { x1 } else { x0 }
+    let by = if down { y1 } else { y0 }
+    let dir: i32 = if down { 1 } else { -1 }
+    let slope = (bx - ax) / (by - ay)
+    if !slope.is_finite() { return }
+    let h_int = height.to_i64()
+    let row0 = clamp_i64(ay.floor().to_i64(), 0, h_int)
+    let row1 = clamp_i64(by.ceil().to_i64() - 1, -1, h_int - 1)
+    if row0 > row1 || row1 < 0 || row0 >= h_int { return }
+    edges.push(Edge { y0: ay, y1: by, x0: ax, slope, dir, row0: row0.to_u32(), row1: row1.to_u32(), line })
+}
+
+@overflow(wrap)
+priv fn Work.set_edges(mut w: Work, lines: [Line], width: f64, height: f64) {
+    w.edges.truncate(0)
+    w.thin.polys.truncate(0)
+    w.thin.verts.truncate(0)
+    w.thin.line_poly.truncate(0)
+    w.thin.line_orient.truncate(0)
+    w.thin.ready = false
+    if width <= 0.0 || height <= 0.0 { return }
+    let n = lines.len()
+    for index in 0..n {
+        let line = lines[index]
+        let x0 = line.x0.to_f64()
+        let y0 = line.y0.to_f64()
+        let x1 = line.x1.to_f64()
+        let y1 = line.y1.to_f64()
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) { continue }
+        let line_id = index.to_u32()
+        if x0 >= 0.0 && y0 >= 0.0 && x1 >= 0.0 && y1 >= 0.0 && x0 <= width && x1 <= width && y0 <= height && y1 <= height {
+            push_edge(mut w.edges, x0, y0, x1, y1, height, line_id)
+        } else {
+            let c = clip_line_raw(x0, y0, x1, y1, 0.0, 0.0, width, height)
+            if c.count >= 1 { push_edge(mut w.edges, c.first.x0, c.first.y0, c.first.x1, c.first.y1, height, line_id) }
+            if c.count >= 2 { push_edge(mut w.edges, c.second.x0, c.second.y0, c.second.x1, c.second.y1, height, line_id) }
+        }
+    }
+}
+
+@inline(always)
+priv fn push_row_edge(mut row_edges: Vec<RowEdge>, edge: Edge, row_f: f64) {
+    // Como `max(.., 0.0)` y `min(.., 1.0)`: con una constante que no es -0.0, basta elegir (un NaN da la constante).
+    let top = edge.y0 - row_f
+    let bottom = edge.y1 - row_f
+    let ya = if top > 0.0 { top } else { 0.0 }
+    let yb = if bottom < 1.0 { bottom } else { 1.0 }
+    if yb <= ya { return }
+    let xa = edge.x0 + (row_f + ya - edge.y0) * edge.slope
+    let xb = edge.x0 + (row_f + yb - edge.y0) * edge.slope
+    row_edges.push(RowEdge { ya, yb, xa, slope: edge.slope, xmin: geom.min(xa, xb), xmax: geom.max(xa, xb), dir: edge.dir, line: edge.line })
+}
+
+@overflow(wrap)
+priv fn Work.rasterize(mut w: Work, lines: [Line], even_odd: bool, width: u64, height: u64, mut out: Coverage) {
+    let count = w.edges.len()
+    if count == 0 || width == 0 || height == 0 { return }
+    let min_row = w.edges[0].row0
+    let max_row = w.edges[0].row1
+    let incidences: u64 = 0
+    {
+        let edges = w.edges.view_of()
+        for edge in edges {
+            if edge.row0 < min_row { min_row = edge.row0 }
+            if edge.row1 > max_row { max_row = edge.row1 }
+            incidences += (edge.row1 - edge.row0 + 1).to_u64()
+        }
+    }
+    let iwidth = width.to_i64()
+    if count <= 12 {
+        w.stats[STAT_TINY_SHAPE] = w.stats[STAT_TINY_SHAPE] + 1
+        let edges = w.edges.view_of()
+        for row in min_row.to_u64()..max_row.to_u64() + 1 {
+            let row32 = row.to_u32()
+            let row_f = row.to_f64()
+            w.row_edges.truncate(0)
+            for edge in edges {
+                if row32 < edge.row0 || row32 > edge.row1 { continue }
+                push_row_edge(mut w.row_edges, edge, row_f)
+            }
+            if w.row_edges.len() != 0 { row_small(w.row_edges.view_of(), mut w.small, row32, even_odd, iwidth, mut out, mut w.stats) }
+        }
+        return
+    }
+    if incidences <= MODERATE_INCIDENCES {
+        w.stats[STAT_MODERATE] = w.stats[STAT_MODERATE] + 1
+        w.rasterize_entries(lines, even_odd, width, min_row, max_row, mut out)
+        return
+    }
+    w.stats[STAT_ACTIVE_LIST] = w.stats[STAT_ACTIVE_LIST] + 1
+    w.rasterize_active(lines, even_odd, width, min_row, max_row, mut out)
+}
+
+/// Cuenta, desplaza y reparte: `order` queda con las aristas agrupadas por fila y en orden de índice.
+@overflow(wrap)
+priv fn prefix_counts(mut offsets: Vec<u32>, mut cursor: Vec<u32>) {
+    let total: u32 = 0
+    let n = offsets.len()
+    let o = offsets.slice_mut(0, n)
+    cursor.truncate(0)
+    for i in 0..n {
+        let c = o[i]
+        o[i] = total
+        cursor.push(total)
+        total += c
+    }
+}
+
+priv fn refill_u32(mut v: Vec<u32>, n: u64, x: u32) {
+    v.truncate(0)
+    for _i in 0..n { v.push(x) }
+}
+
+/// Las figuras con muchas incidencias: aristas activas fila a fila.
+@overflow(wrap)
+priv fn Work.rasterize_active(mut w: Work, lines: [Line], even_odd: bool, width: u64, min_row: u32, max_row: u32, mut out: Coverage) {
+    let row_count = (max_row - min_row + 1).to_u64()
+    refill_u32(mut w.bins.start_offsets, row_count + 1, 0)
+    refill_u32(mut w.bins.end_offsets, row_count + 1, 0)
+    let total = w.edges.len()
+    {
+        let edges = w.edges.view_of()
+        let starts = w.bins.start_offsets.slice_mut(0, row_count + 1)
+        let ends = w.bins.end_offsets.slice_mut(0, row_count + 1)
+        for edge in edges {
+            let s = (edge.row0 - min_row).to_u64()
+            let e = (edge.row1 + 1 - min_row).to_u64()
+            starts[s] += 1
+            ends[e] += 1
+        }
+    }
+    prefix_counts(mut w.bins.start_offsets, mut w.bins.start_cursor)
+    prefix_counts(mut w.bins.end_offsets, mut w.bins.end_cursor)
+    refill_u32(mut w.bins.start_order, total, 0)
+    refill_u32(mut w.bins.end_order, total, 0)
+    {
+        let edges = w.edges.view_of()
+        for idx in 0..total {
+            let edge = edges[idx]
+            let s = (edge.row0 - min_row).to_u64()
+            let slot = w.bins.start_cursor[s]
+            w.bins.start_order[slot.to_u64()] = idx.to_u32()
+            w.bins.start_cursor[s] = slot + 1
+            let e = (edge.row1 + 1 - min_row).to_u64()
+            let end_slot = w.bins.end_cursor[e]
+            w.bins.end_order[end_slot.to_u64()] = idx.to_u32()
+            w.bins.end_cursor[e] = end_slot + 1
+        }
+    }
+    refill_u32(mut w.bins.pos, total, NONE)
+    w.active.truncate(0)
+    let iwidth = width.to_i64()
+    for r in 0..row_count {
+        let row = min_row + r.to_u32()
+        let end_begin = w.bins.end_offsets[r].to_u64()
+        let end_end = w.bins.end_offsets[r + 1].to_u64()
+        for k in end_begin..end_end {
+            let idx = w.bins.end_order[k].to_u64()
+            let p = w.bins.pos[idx]
+            if p != NONE {
+                let last = w.active.len() - 1
+                if p.to_u64() != last {
+                    let moved = w.active[last]
+                    w.active[p.to_u64()] = moved
+                    w.bins.pos[moved.id.to_u64()] = p
+                }
+                w.active.truncate(last)
+                w.bins.pos[idx] = NONE
+            }
+        }
+        let start_begin = w.bins.start_offsets[r].to_u64()
+        let start_end = w.bins.start_offsets[r + 1].to_u64()
+        let row_f = row.to_f64()
+        for k in start_begin..start_end {
+            let idx = w.bins.start_order[k]
+            let edge = w.edges[idx.to_u64()]
+            let from_top = edge.y0 - row_f
+            let ya = if from_top < 0.0 { 0.0 } else if from_top > 1.0 { 1.0 } else { from_top }
+            let yb_rem = edge.y1 - row_f
+            if yb_rem <= 0.0 { continue }
+            w.bins.pos[idx.to_u64()] = w.active.len().to_u32()
+            w.active.push(ActiveEdge {
+                x_row: edge.x0 + (row_f - edge.y0) * edge.slope, slope: edge.slope, ya, yb_rem, dir: edge.dir, id: idx, line: edge.line
+            })
+        }
+        let live = w.active.len()
+        if live != 0 {
+            if live <= SMALL_EDGES {
+                w.row_edges.truncate(0)
+                let active = w.active.view_of()
+                for edge in active {
+                    let ya = edge.ya
+                    let yb = geom.min(edge.yb_rem, 1.0)
+                    let xa = edge.x_row + ya * edge.slope
+                    let xb = edge.x_row + yb * edge.slope
+                    w.row_edges.push(RowEdge { ya, yb, xa, slope: edge.slope, xmin: geom.min(xa, xb), xmax: geom.max(xa, xb), dir: edge.dir, line: edge.line })
+                }
+                row_small(w.row_edges.view_of(), mut w.small, row, even_odd, iwidth, mut out, mut w.stats)
+            } else {
+                row_dense(w.active.view_of(), mut w.dense, mut w.sorter, mut w.thin, lines, row, even_odd, width, mut out, mut w.stats)
+            }
+        }
+        if r + 1 < row_count {
+            let active = w.active.slice_mut(0, w.active.len())
+            for i in 0..active.len() {
+                let edge = active[i]
+                let ya = edge.ya
+                if ya > 0.0 { ya = geom.max(ya - 1.0, 0.0) }
+                active[i] = ActiveEdge { x_row: edge.x_row + edge.slope, ya, yb_rem: edge.yb_rem - 1.0, slope: edge.slope, dir: edge.dir, id: edge.id, line: edge.line }
+            }
+        }
+    }
+    w.active.truncate(0)
+}
+
+/// Las figuras moderadas: cada fila con la lista de sus aristas.
+@overflow(wrap)
+priv fn Work.rasterize_entries(mut w: Work, lines: [Line], even_odd: bool, width: u64, min_row: u32, max_row: u32, mut out: Coverage) {
+    let row_count = (max_row - min_row + 1).to_u64()
+    w.bins.row_diff.truncate(0)
+    for _i in 0..row_count + 1 { w.bins.row_diff.push(0i32) }
+    {
+        let edges = w.edges.view_of()
+        let diff = w.bins.row_diff.slice_mut(0, row_count + 1)
+        for edge in edges {
+            let a = (edge.row0 - min_row).to_u64()
+            let b = (edge.row1 - min_row).to_u64()
+            diff[a] += 1
+            diff[b + 1] -= 1
+        }
+    }
+    w.bins.row_offsets.truncate(0)
+    w.bins.row_cursor.truncate(0)
+    let running: i32 = 0
+    let total: u32 = 0
+    for r in 0..row_count {
+        running += w.bins.row_diff[r]
+        w.bins.row_offsets.push(total)
+        w.bins.row_cursor.push(total)
+        if running > 0 { total += running.to_u32() }
+    }
+    w.bins.row_offsets.push(total)
+    refill_u32(mut w.bins.row_entries, total.to_u64(), 0)
+    {
+        let edges = w.edges.view_of()
+        let cursor = w.bins.row_cursor.slice_mut(0, row_count)
+        let entries = w.bins.row_entries.slice_mut(0, total.to_u64())
+        for idx in 0..edges.len() {
+            let edge = edges[idx]
+            for row in edge.row0.to_u64()..edge.row1.to_u64() + 1 {
+                let pos = row - min_row.to_u64()
+                let slot = cursor[pos]
+                entries[slot.to_u64()] = idx.to_u32()
+                cursor[pos] = slot + 1
+            }
+        }
+    }
+    let iwidth = width.to_i64()
+    let edges = w.edges.view_of()
+    for r in 0..row_count {
+        let start = w.bins.row_offsets[r].to_u64()
+        let end = w.bins.row_offsets[r + 1].to_u64()
+        if start == end { continue }
+        let row = min_row + r.to_u32()
+        let row_f = row.to_f64()
+        w.row_edges.truncate(0)
+        let entries = w.bins.row_entries.view_of()
+        for slot in start..end {
+            push_row_edge(mut w.row_edges, edges[entries[slot].to_u64()], row_f)
+        }
+        if w.row_edges.len() <= SMALL_EDGES {
+            row_small(w.row_edges.view_of(), mut w.small, row, even_odd, iwidth, mut out, mut w.stats)
+        } else {
+            w.dense_active.truncate(0)
+            let row_edges = w.row_edges.view_of()
+            for re in row_edges {
+                w.dense_active.push(ActiveEdge { x_row: re.xa - re.ya * re.slope, slope: re.slope, ya: re.ya, yb_rem: re.yb, dir: re.dir, id: 0, line: re.line })
+            }
+            row_dense(w.dense_active.view_of(), mut w.dense, mut w.sorter, mut w.thin, lines, row, even_odd, width, mut out, mut w.stats)
+        }
+    }
+}
+
+/// Grupo de `y` crecientes: inserción estable.
+@inline @overflow(wrap)
+priv fn sort_floats(mut v: [f64]) {
+    for i in 1..v.len() {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+/// `dedup`: quita los iguales seguidos y devuelve cuántos quedan.
+@overflow(wrap)
+priv fn dedup(mut v: [f64]) -> u64 {
+    let k: u64 = 1
+    for i in 1..v.len() {
+        let x = v[i]
+        if x != v[k - 1] {
+            v[k] = x
+            k += 1
+        }
+    }
+    k
+}
+
+/// Posición de `x` entre los cortes. Rust usa `binary_search_by(total_cmp)`: los cortes no se repiten y el único valor
+/// que puede faltar es un `-0.0`, cuyo sustituto es el `0.0` del principio, así que basta con la igualdad.
+@inline @overflow(wrap)
+priv fn find_break(v: [f64], x: f64, other: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if v[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < v.len() && v[lo] == x { lo } else { other }
+}
+
+/// `sign * P(c)` para la parte de un borde dentro de una celda, sin más.
+@inline
+priv fn primitive_g(z: f64) -> f64 {
+    if z <= 0.0 { 0.0 } else if z < 1.0 { 0.5 * z * z } else { z - 0.5 }
+}
+
+/// Integral de `clamp(valor, 0, 1)` cuando el valor va linealmente de `a` a `b` a lo largo de una altura `height`.
+@inline
+priv fn clamp_integral(a: f64, b: f64, height: f64) -> f64 {
+    if a <= 0.0 && b <= 0.0 { return 0.0 }
+    if a >= 1.0 && b >= 1.0 { return height }
+    if a >= 0.0 && a <= 1.0 && b >= 0.0 && b <= 1.0 { return height * 0.5 * (a + b) }
+    let d = b - a
+    let scale = 1.0 + geom.max(a.abs(), b.abs())
+    if d.abs() <= 1e-12 * scale {
+        let m = 0.5 * (a + b)
+        height * (if m < 0.0 { 0.0 } else if m > 1.0 { 1.0 } else { m })
+    } else {
+        height * (primitive_g(b) - primitive_g(a)) / d
+    }
+}
+
+/// El menor y el mayor de dos `x` de una franja. Solo se usan redondeados a columna, donde el signo del cero no
+/// cuenta; un NaN se descarta como en `f64::min`.
+@inline(always)
+priv fn lesser(a: f64, b: f64) -> f64 { if a < b || b.is_nan() { a } else { b } }
+@inline(always)
+priv fn greater(a: f64, b: f64) -> f64 { if a > b || b.is_nan() { a } else { b } }
+
+@inline @overflow(wrap)
+priv fn add_dense_interval(mut cells: [f64], cell_min: i64, cell_max: i64, left: StripLine, right: StripLine, h: f64, width: i64) {
+    let left_min = lesser(left.x0, left.x1)
+    let left_max = greater(left.x0, left.x1)
+    let right_min = lesser(right.x0, right.x1)
+    let right_max = greater(right.x0, right.x1)
+    let min_x = lesser(left_min, right_min)
+    let max_x = greater(left_max, right_max)
+    let c0 = min_x.floor().to_i64()
+    if c0 < cell_min { c0 = cell_min }
+    let c1 = max_x.ceil().to_i64() - 1
+    if c1 > cell_max { c1 = cell_max }
+    if c1 > width - 1 { c1 = width - 1 }
+    if c0 > c1 { return }
+    let full_first = left_max.ceil().to_i64()
+    if full_first < c0 { full_first = c0 }
+    let full_last = (right_min - 1.0).floor().to_i64()
+    if full_last > c1 { full_last = c1 }
+    if full_first <= full_last {
+        for c in full_first..full_last + 1 { cells[(c - cell_min).to_u64()] += h }
+        partial_cells(mut cells, cell_min, c0, full_first, left, right, h)
+        partial_cells(mut cells, cell_min, full_last + 1, c1 + 1, left, right, h)
+    } else {
+        partial_cells(mut cells, cell_min, c0, c1 + 1, left, right, h)
+    }
+}
+
+/// Las columnas `from..to` de un intervalo, que sus bordes cortan.
+@inline @overflow(wrap)
+priv fn partial_cells(mut cells: [f64], cell_min: i64, from: i64, to: i64, left: StripLine, right: StripLine, h: f64) {
+    for c in from..to {
+        let cp = (c + 1).to_f64()
+        let il = clamp_integral(cp - left.x0, cp - left.x1, h)
+        let ir = clamp_integral(cp - right.x0, cp - right.x1, h)
+        let value = il - ir
+        if value != 0.0 { cells[(c - cell_min).to_u64()] += value }
+    }
+}
+
+@overflow(wrap)
+priv fn add_small_line(mut events: Vec<SmallEvent>, line: StripLine, sign: f64, h: f64, width: i64) {
+    let xmin = lesser(line.x0, line.x1)
+    let xmax = greater(line.x0, line.x1)
+    let c_min = xmin.floor().to_i64()
+    if c_min < 0 { c_min = 0 }
+    let c_max = xmax.ceil().to_i64() - 1
+    if c_max > width - 1 { c_max = width - 1 }
+    if c_min <= c_max {
+        for c in c_min..c_max + 1 {
+            let a = (c + 1).to_f64() - line.x0
+            let b = (c + 1).to_f64() - line.x1
+            let integral = clamp_integral(a, b, h)
+            if integral != 0.0 { events.push(SmallEvent { col: c.to_u32(), delta: 0.0, point: sign * integral }) }
+        }
+    }
+    let suffix_start = xmax.ceil().to_i64()
+    if suffix_start < 0 { suffix_start = 0 }
+    if suffix_start < width && xmax > -1.0 {
+        events.push(SmallEvent { col: suffix_start.to_u32(), delta: sign * h, point: 0.0 })
+    }
+}
+
+@inline
+priv fn emit_small_gap(mut out: Coverage, y: u32, x: u32, len: u32, value: f64) {
+    if len == 0 { return }
+    if value <= 0.0 { return }
+    if value >= 1.0 {
+        out.push_full(y, x, len)
+        return
+    }
+    let alpha = quantize(value)
+    if alpha == 0 { return }
+    if alpha == FULL_ALPHA {
+        out.push_full(y, x, len)
+    } else {
+        out.push_alpha_repeat(y, x, len, alpha)
+    }
+}
+
+/// Inserción estable de las aristas de una franja por su `x` media.
+@inline @overflow(wrap)
+priv fn sort_strip(mut a: [StripLine]) {
+    for i in 1..a.len() {
+        let current = a[i]
+        let j = i
+        while j > 0 && a[j - 1].x_mid > current.x_mid {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = current
+    }
+}
+
+@inline @overflow(wrap)
+priv fn strips_cross(a: [StripLine]) -> bool {
+    for i in 1..a.len() {
+        if a[i - 1].x0 > a[i].x0 + 1e-12 || a[i - 1].x1 > a[i].x1 + 1e-12 { return true }
+    }
+    false
+}
+
+/// La arista de la fila en la franja `[v0, v1]`.
+@inline
+priv fn at_slab(e: RowEdge, v0: f64, v1: f64, mid: f64) -> StripLine {
+    StripLine { x_mid: e.xa + (mid - e.ya) * e.slope, x0: e.xa + (v0 - e.ya) * e.slope, x1: e.xa + (v1 - e.ya) * e.slope, dir: e.dir }
+}
+
+/// El borde derecho de la región, para los intervalos que no se cierran dentro.
+@inline
+priv fn right_side(width_f: f64) -> StripLine { StripLine { x_mid: width_f, x0: width_f, x1: width_f, dir: 0 } }
+
+/// Ordena los sucesos por columna y escribe la fila.
+@overflow(wrap)
+priv fn emit_events(mut events: Vec<SmallEvent>, mut sorted: Vec<SmallEvent>, mut order: Vec<u64>, y: u32, width: i64, mut out: Coverage, mut stats: [u64; 27]) {
+    let n = events.len()
+    if n > 1 && n <= 48 {
+        stats[STAT_EVENTS_INSERTION] += 1
+        let e = events.slice_mut(0, n)
+        for i in 1..n {
+            let current = e[i]
+            let j = i
+            while j > 0 && e[j - 1].col > current.col {
+                e[j] = e[j - 1]
+                j -= 1
+            }
+            e[j] = current
+        }
+    }
+    if n <= 48 {
+        walk_events(events.view_of(), y, width, mut out)
+        return
+    }
+    stats[STAT_EVENTS_UNSTABLE] += 1
+    order.truncate(0)
+    {
+        let e = events.view_of()
+        for i in 0..n { order.push((e[i].col.to_u64() << 32) | i) }
+    }
+    sort_packed(mut order.slice_mut(0, n))
+    sorted.truncate(0)
+    {
+        let e = events.view_of()
+        let o = order.view_of()
+        for k in o { sorted.push(e[k & 0xffff_ffff]) }
+    }
+    walk_events(sorted.view_of(), y, width, mut out)
+}
+
+@overflow(wrap)
+priv fn walk_events(events: [SmallEvent], y: u32, width: i64, mut out: Coverage) {
+    let n = events.len()
+    let suffix: f64 = 0.0
+    let cursor: i64 = 0
+    let i: u64 = 0
+    let width_u = width.to_u32()
+    while i < n {
+        let col = events[i].col.to_i64()
+        if col >= width { break }
+        if cursor < col { emit_small_gap(mut out, y, cursor.to_u32(), (col - cursor).to_u32(), suffix) }
+        let delta: f64 = 0.0
+        let point: f64 = 0.0
+        let this_col = events[i].col
+        while i < n && events[i].col == this_col {
+            delta += events[i].delta
+            point += events[i].point
+            i += 1
+        }
+        suffix += delta
+        emit_small_gap(mut out, y, this_col, 1, suffix + point)
+        cursor = col + 1
+    }
+    if cursor < width { emit_small_gap(mut out, y, cursor.to_u32(), width_u - cursor.to_u32(), suffix) }
+}
+
+/// Fila de hasta 64 aristas sin cruces: franjas entre sus extremos, con máscaras de las aristas vivas.
+@overflow(wrap)
+priv fn row_small(edges: [RowEdge], mut s: Small, y: u32, even_odd: bool, width: i64, mut out: Coverage, mut stats: [u64; 27]) {
+    let edge_count = edges.len()
+    if edge_count == 0 || edge_count > SMALL_EDGES {
+        if edge_count > 0 { row_small_slow(edges, mut s, y, even_odd, width, mut out, mut stats) }
+        return
+    }
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let n_breaks: u64 = 0
+    {
+        let br = s.breaks.slice_mut(0, 2 + 2 * edge_count)
+        br[0] = 0.0
+        br[1] = 1.0
+        let k: u64 = 2
+        for edge in edges {
+            br[k] = edge.ya
+            br[k + 1] = edge.yb
+            k += 2
+            min_x = lesser(min_x, edge.xmin)
+            max_x = greater(max_x, edge.xmax)
+        }
+        sort_floats(mut br)
+        n_breaks = dedup(mut br)
+    }
+    let breaks = s.breaks.view_of()[0..n_breaks]
+    let single_slab = n_breaks == 2
+    if !single_slab {
+        let starts = s.start_masks.slice_mut(0, n_breaks)
+        let ends = s.end_masks.slice_mut(0, n_breaks)
+        for i in 0..n_breaks {
+            starts[i] = 0
+            ends[i] = 0
+        }
+        let bit: u64 = 1
+        for edge in edges {
+            let ya_idx = find_break(breaks, edge.ya, 0)
+            let yb_idx = find_break(breaks, edge.yb, n_breaks - 1)
+            starts[ya_idx] |= bit
+            ends[yb_idx] |= bit
+            bit <<= 1
+        }
+    }
+    let c_min = clamp_i64(min_x.floor().to_i64(), 0, width)
+    let c_max = clamp_i64(max_x.ceil().to_i64() - 1, -1, width - 1)
+    let dense = c_max >= c_min && c_max - c_min < 128
+
+    let dense_max = c_max
+    s.events.truncate(0)
+    let cells = s.cells.slice_mut(0, 128)
+    let ncells: u64 = 0
+    if dense {
+        ncells = (c_max - c_min + 1).to_u64()
+        std.slice.fill(mut cells[0..ncells], 0.0)
+    }
+    let active = s.active.slice_mut(0, SMALL_EDGES)
+    let width_f = width.to_f64()
+    let active_mask: u64 = 0
+    let crossing = false
+    let dense_overflow = false
+    for slab in 0..n_breaks - 1 {
+        let v0 = breaks[slab]
+        let v1 = breaks[slab + 1]
+        let h = v1 - v0
+        if h <= 0.0 { continue }
+        let mid = 0.5 * (v0 + v1)
+        let bits: u64 = 0
+        if single_slab {
+            bits = if edge_count == 64 { std.u64.MAX } else { (1u64 << edge_count) - 1 }
+        } else {
+            active_mask &= std.u64.MAX ^ s.end_masks[slab]
+            active_mask |= s.start_masks[slab]
+            bits = active_mask
+        }
+        let n: u64 = 0
+        while bits != 0 {
+            let idx = bits.trailing_zeros()
+            bits &= bits - 1
+            active[n & 63] = at_slab(edges[idx], v0, v1, mid)
+            n += 1
+        }
+        sort_strip(mut active[0..n])
+        if strips_cross(active[0..n]) {
+            crossing = true
+            break
+        }
+        let winding: i32 = 0
+        let has_left = false
+        let left = right_side(width_f)
+        for i in 0..n {
+            let line = active[i]
+            let was_inside = rule_inside(even_odd, winding)
+            winding += line.dir
+            let now_inside = rule_inside(even_odd, winding)
+            if !was_inside && now_inside {
+                has_left = true
+                left = line
+            } else if was_inside && !now_inside && has_left {
+                has_left = false
+                if dense {
+                    add_dense_interval(mut cells[0..ncells], c_min, dense_max, left, line, h, width)
+                } else {
+                    add_small_line(mut s.events, left, 1.0, h, width)
+                    add_small_line(mut s.events, line, -1.0, h, width)
+                }
+            }
+        }
+        if has_left {
+            let right = right_side(width_f)
+            if dense {
+                if dense_max < width - 1 {
+                    if width - c_min < 128 {
+                        let new_len = (width - c_min).to_u64()
+                        std.slice.fill(mut cells[ncells..new_len], 0.0)
+                        ncells = new_len
+                        dense_max = width - 1
+                    } else {
+                        dense_overflow = true
+                        break
+                    }
+                }
+                add_dense_interval(mut cells[0..ncells], c_min, dense_max, left, right, h, width)
+            } else {
+                add_small_line(mut s.events, left, 1.0, h, width)
+                add_small_line(mut s.events, right, -1.0, h, width)
+            }
+        }
+    }
+    if crossing || dense_overflow {
+        let which = if crossing { STAT_SMALL_CROSSING } else { STAT_SMALL_OVERFLOW }
+        stats[which] += 1
+        row_small_slow(edges, mut s, y, even_odd, width, mut out, mut stats)
+        return
+    }
+    if dense {
+        stats[STAT_SMALL_DENSE] += 1
+        out.push_dense_row(y, c_min.to_u32(), s.cells.view_of()[0..ncells])
+        return
+    }
+    stats[STAT_SMALL_EVENTS] += 1
+    emit_events(mut s.events, mut s.sorted, mut s.order, y, width, mut out, mut stats)
+}
+
+/// Fila pequeña con cruces: las franjas se parten también en ellos.
+@overflow(wrap)
+priv fn row_small_slow(edges: [RowEdge], mut s: Small, y: u32, even_odd: bool, width: i64, mut out: Coverage, mut stats: [u64; 27]) {
+    let edge_count = edges.len()
+    let most = 2 + 2 * edge_count + edge_count * edge_count / 2
+    while s.breaks.len() < most { s.breaks.push(0.0) }
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let n_breaks: u64 = 0
+    {
+        let br = s.breaks.slice_mut(0, most)
+        br[0] = 0.0
+        br[1] = 1.0
+        let k: u64 = 2
+        for edge in edges {
+            br[k] = edge.ya
+            br[k + 1] = edge.yb
+            k += 2
+            min_x = lesser(min_x, edge.xmin)
+            max_x = greater(max_x, edge.xmax)
+        }
+        // Los cruces entre aristas dentro de la fila también parten las franjas: así el orden de las aristas no cambia
+        // dentro de ninguna franja.
+        for i in 0..edge_count {
+            let a = edges[i]
+            let ba = a.xa - a.ya * a.slope
+            for j in i + 1..edge_count {
+                let b = edges[j]
+                let lo = geom.max(a.ya, b.ya)
+                let hi = geom.min(a.yb, b.yb)
+                if hi <= lo { continue }
+                let denom = a.slope - b.slope
+                if denom == 0.0 || !denom.is_finite() { continue }
+                let bb = b.xa - b.ya * b.slope
+                let cross = (bb - ba) / denom
+                if cross > lo && cross < hi && cross.is_finite() {
+                    br[k] = cross
+                    k += 1
+                }
+            }
+        }
+        sort_floats(mut br[0..k])
+        n_breaks = dedup(mut br[0..k])
+    }
+    let breaks = s.breaks.view_of()[0..n_breaks]
+    let right_open = false
+    for p in 0..n_breaks - 1 {
+        if breaks[p + 1] > breaks[p] {
+            let mid = 0.5 * (breaks[p] + breaks[p + 1])
+            let total: i32 = 0
+            for edge in edges {
+                if mid >= edge.ya && mid <= edge.yb { total += edge.dir }
+            }
+            if rule_inside(even_odd, total) {
+                right_open = true
+                break
+            }
+        }
+    }
+    let c_min = clamp_i64(min_x.floor().to_i64(), 0, width)
+    let max_col = if right_open { width - 1 } else { max_x.ceil().to_i64() - 1 }
+    let c_max = clamp_i64(max_col, -1, width - 1)
+    let dense = c_max >= c_min && c_max - c_min < 128
+
+    s.events.truncate(0)
+    let cells = s.cells.slice_mut(0, 128)
+    let ncells: u64 = 0
+    if dense {
+        ncells = (c_max - c_min + 1).to_u64()
+        std.slice.fill(mut cells[0..ncells], 0.0)
+    }
+    while s.active.len() < edge_count { s.active.push(right_side(0.0)) }
+    let active = s.active.slice_mut(0, edge_count)
+    let width_f = width.to_f64()
+
+    s.stack.truncate(0)
+    for p in 0..n_breaks - 1 {
+        if breaks[p + 1] > breaks[p] { s.stack.push(Slab { v0: breaks[p], v1: breaks[p + 1], depth: 0 }) }
+    }
+    while s.stack.len() != 0 {
+        let top = s.stack.len() - 1
+        let slab = s.stack[top]
+        s.stack.truncate(top)
+        let v0 = slab.v0
+        let v1 = slab.v1
+        let depth = slab.depth
+        let h = v1 - v0
+        if h <= 0.0 { continue }
+        let mid = 0.5 * (v0 + v1)
+        let n: u64 = 0
+        for edge in edges {
+            if mid >= edge.ya && mid <= edge.yb {
+                active[n] = at_slab(edge, v0, v1, mid)
+                n += 1
+            }
+        }
+        sort_strip(mut active[0..n])
+        if strips_cross(active[0..n]) && depth < 8 {
+            stats[STAT_SLOW_SPLIT] += 1
+            let half = 0.5 * (v0 + v1)
+            s.stack.push(Slab { v0: half, v1, depth: depth + 1 })
+            s.stack.push(Slab { v0, v1: half, depth: depth + 1 })
+            continue
+        }
+        let winding: i32 = 0
+        let has_left = false
+        let left = right_side(width_f)
+        for i in 0..n {
+            let line = active[i]
+            let was_inside = rule_inside(even_odd, winding)
+            winding += line.dir
+            let now_inside = rule_inside(even_odd, winding)
+            if !was_inside && now_inside {
+                has_left = true
+                left = line
+            } else if was_inside && !now_inside && has_left {
+                has_left = false
+                if dense {
+                    add_dense_interval(mut cells[0..ncells], c_min, c_max, left, line, h, width)
+                } else {
+                    add_small_line(mut s.events, left, 1.0, h, width)
+                    add_small_line(mut s.events, line, -1.0, h, width)
+                }
+            }
+        }
+        if has_left {
+            let right = right_side(width_f)
+            if dense {
+                add_dense_interval(mut cells[0..ncells], c_min, c_max, left, right, h, width)
+            } else {
+                add_small_line(mut s.events, left, 1.0, h, width)
+                add_small_line(mut s.events, right, -1.0, h, width)
+            }
+        }
+    }
+    if dense {
+        stats[STAT_SLOW_DENSE] += 1
+        out.push_dense_row(y, c_min.to_u32(), s.cells.view_of()[0..ncells])
+        return
+    }
+    stats[STAT_SLOW_EVENTS] += 1
+    emit_events(mut s.events, mut s.sorted, mut s.order, y, width, mut out, mut stats)
+}

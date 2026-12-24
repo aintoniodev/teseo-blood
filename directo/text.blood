@@ -1,0 +1,297 @@
+/// Operadores de texto del intérprete directo. Calculan la matriz de cada serie y la posición de cada glifo con las mismas
+/// operaciones que el intérprete general, para que el dibujo salga idéntico. Portado de
+/// `src/content/parallel/direct/text.rs`.
+namespace directo
+
+/// Campos del estado de texto que lee un operador que muestra cadenas.
+priv const SHOW_BITS: u32 = 0x3ee00
+/// Campos que lee el paso a la línea siguiente.
+priv const NEXT_LINE_BITS: u32 = 0x41000
+
+/// Serie de glifos en curso dentro de un operador de texto. Sus glifos se escriben ya en la tabla, desde `first`.
+@derive(Copy) struct Run {
+    origin: geom.Matrix
+    font_size: f64
+    hscale: f64
+    rise: f64
+    ctm: geom.Matrix
+    local_x: f64
+    first: u64
+}
+
+priv fn Run.to_node(run: Run) -> geom.Matrix {
+    geom.Matrix.scale(run.font_size * run.hscale, run.font_size).then(geom.Matrix.translate(0.0, run.rise)).then(run.origin).then(run.ctm)
+}
+
+/// La matriz `m` corrida `tx` a lo largo del texto.
+@inline(always)
+priv fn advanced(m: geom.Matrix, tx: f64) -> geom.Matrix { geom.Matrix { a: m.a, b: m.b, c: m.c, d: m.d, e: tx * m.a + m.e, f: tx * m.b + m.f } }
+
+fn Exec.text_operator(mut e: Exec, r: Res, data: [u8], code: u32) needs { builder.Io } fails { Fail } {
+    match code {
+        0x4254 => e.set_line(geom.Matrix.identity())                  // BT
+        0x4554 => {}                                                  // ET
+        0x5466 => e.set_font(r, data)?                                // Tf
+        0x5464 | 0x5444 => {                                          // Td TD
+            e.read(INH_TEXT_LINE_MATRIX)
+            let ty = e.num(0)?
+            let tx = e.num(1)?
+            e.set_line(geom.Matrix.translate(tx, ty).then(e.state.text_line_matrix))
+            if code == 0x5444 {
+                e.state.leading = -ty
+                e.wrote(INH_LEADING)
+            }
+        }
+        0x546d => e.set_line(e.matrix6()?)                            // Tm
+        0x542a => e.next_line()                                       // T*
+        0x546a => {                                                   // Tj
+            let at = e.string_at()?
+            e.show_one(r, data, at)?
+        }
+        0x544a => e.show_array(r, data)?                              // TJ
+        0x27 => {                                                     // '
+            let at = e.string_at()?
+            e.next_line()
+            e.show_one(r, data, at)?
+        }
+        0x22 => {                                                     // "
+            let word_spacing = e.num(2)?
+            let char_spacing = e.num(1)?
+            let at = e.string_at()?
+            e.state.word_spacing = word_spacing
+            e.state.char_spacing = char_spacing
+            e.wrote(INH_WORD_SPACING | INH_CHAR_SPACING)
+            e.next_line()
+            e.show_one(r, data, at)?
+        }
+        _ => e.text_param(code)?
+    }
+}
+
+priv fn Exec.text_param(mut e: Exec, code: u32) fails { Fail } {
+    match code {
+        0x5463 => {                                                   // Tc
+            e.state.char_spacing = e.num(0)?
+            e.wrote(INH_CHAR_SPACING)
+        }
+        0x5477 => {                                                   // Tw
+            e.state.word_spacing = e.num(0)?
+            e.wrote(INH_WORD_SPACING)
+        }
+        0x547a => {                                                   // Tz
+            e.state.horizontal_scale = e.num(0)?
+            e.wrote(INH_HORIZONTAL_SCALE)
+        }
+        0x544c => {                                                   // TL
+            e.state.leading = e.num(0)?
+            e.wrote(INH_LEADING)
+        }
+        0x5473 => {                                                   // Ts
+            e.state.rise = e.num(0)?
+            e.wrote(INH_RISE)
+        }
+        0x5472 => {                                                   // Tr
+            let mode = e.small_integer()?
+            if mode != 0 && mode != 3 { fail .Unsupported }
+            e.state.render_mode = mode
+            e.wrote(INH_RENDER_MODE)
+        }
+        _ => fail .Unsupported
+    }
+}
+
+/// La matriz de texto y la de línea pasan a ser `m`.
+@inline
+priv fn Exec.set_line(mut e: Exec, m: geom.Matrix) {
+    e.state.text_matrix = m
+    e.state.text_line_matrix = m
+    e.wrote(INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX)
+}
+
+priv fn Exec.next_line(mut e: Exec) {
+    e.read(NEXT_LINE_BITS)
+    e.set_line(geom.Matrix.translate(0.0, -e.state.leading).then(e.state.text_line_matrix))
+}
+
+priv fn Exec.set_font(mut e: Exec, r: Res, data: [u8]) needs { builder.Io } fails { Fail } {
+    let at = e.name(1)?
+    let raw = data[at.from..at.to]
+    let size = e.num(0)?
+    if e.font == NO_FONT || e.font_name.view_of() != raw {
+        let id = decoded_font(r, raw, mut e.decoded)?
+        e.font_name.clear()
+        e.font_name.push_bytes(raw)
+        e.font = id
+    }
+    e.state.font = e.font
+    e.state.font_size = size
+    e.wrote(INH_FONT | INH_FONT_SIZE)
+}
+
+priv fn decoded_font(r: Res, raw: [u8], mut buf: Vec<u8>) -> u32 needs { builder.Io } fails { Fail } {
+    let name = content.decode_name(raw, mut buf) catch { _ => fail .Unsupported }
+    r.font(name)?
+}
+
+/// Una cadena del contenido.
+@derive(Copy) priv struct Text { at: Cut, kind: content.StringKind }
+
+@overflow(wrap)
+priv fn Exec.string_at(e: Exec) -> Text fails { Fail } {
+    let n = e.operands.len()
+    if n != 0 { if e.operands[n - 1] is .Str(at, kind) { return Text { at, kind } } }
+    fail .Unsupported
+}
+
+priv fn Exec.begin_run(mut e: Exec, r: Res) -> Run fails { Fail } {
+    e.read(SHOW_BITS)
+    if e.state.font == NO_FONT { if e.written & INH_FONT == 0 { fail .NotReady } else { fail .Unsupported } }
+    if e.font != e.state.font {
+        // `Q` pudo devolver otra fuente que la del último `Tf`.
+        if r.entry(e.state.font) is .None { fail .Unsupported }
+        e.font_name.clear()
+        e.font = e.state.font
+    }
+    let ctm = e.read_ctm()
+    Run {
+        origin: e.state.text_matrix, font_size: e.state.font_size, hscale: e.state.horizontal_scale / 100.0, rise: e.state.rise, ctm
+        local_x: 0.0, first: e.sheet.glyphs.len()
+    }
+}
+
+priv fn Exec.show_one(mut e: Exec, r: Res, data: [u8], text: Text) needs { builder.Io } fails { Fail } {
+    let run = e.begin_run(r)?
+    let .Some(held) = r.entry(e.font) else { fail .Unsupported }
+    e.show_string(r, held.get()[0], data[text.at.from..text.at.to], text.kind, mut run)
+    e.finish_run(run)?
+}
+
+@overflow(wrap)
+priv fn Exec.show_array(mut e: Exec, r: Res, data: [u8]) needs { builder.Io } fails { Fail } {
+    let n = e.operands.len()
+    if n == 0 { fail .Unsupported }
+    let .Array(span) = e.operands[n - 1] else { fail .Unsupported }
+    let run = e.begin_run(r)?
+    let .Some(held) = r.entry(e.font) else { fail .Unsupported }
+    let font = held.get()[0]
+    for i in span.from..span.to {
+        match e.items[i] {
+            .Str(at, kind) => e.show_string(r, font, data[at.from..at.to], kind, mut run)
+            .Num(v) => {
+                let tx = (-v / 1000.0) * e.state.font_size * run.hscale
+                e.state.text_matrix = advanced(e.state.text_matrix, tx)
+                run.local_x += tx
+            }
+        }
+    }
+    e.finish_run(run)?
+}
+
+priv fn plain(raw: [u8]) -> bool {
+    for b in raw { if b == '\\' || b == '\r' || b == '\n' { return false } }
+    true
+}
+
+priv fn Exec.show_string(mut e: Exec, r: Res, font: FontEntry, raw: [u8], kind: content.StringKind, mut run: Run) needs { pdffonts.Io } {
+    if kind == .Literal && plain(raw) {
+        e.show_bytes(r, font, raw, mut run)
+        return
+    }
+    let decoded = std.mem.replace(mut e.decoded, [])
+    content.decode_string(raw, kind, mut decoded)
+    e.show_bytes(r, font, decoded, mut run)
+    e.decoded = move decoded
+}
+
+/// Avanza por los códigos de la cadena.
+@overflow(wrap)
+priv fn Exec.show_bytes(mut e: Exec, r: Res, font: FontEntry, bytes: [u8], mut run: Run) needs { pdffonts.Io } {
+    if font.codes.len() == 256 {
+        e.show_codes(r, font.codes, bytes, mut run)
+        return
+    }
+    let font_size = e.state.font_size
+    let hscale = run.hscale
+    let char_spacing = e.state.char_spacing
+    let word_spacing = e.state.word_spacing
+    let render_text = e.state.render_mode == 0
+    let outline = font.standard.outline
+    let glyph_codes = font.standard.glyphs
+    let advances = font.standard.advances
+    let widths = font.widths
+    let first_char = font.first_char
+    let scale_x = font_size * hscale
+    let m = e.state.text_matrix
+    let local_x = run.local_x
+    for code in bytes {
+        let at = code.to_u64()
+        // Sin `/Widths` la tabla está vacía. Antes del primero, la resta da la vuelta y se sale.
+        let index = (at.to_i64() - first_char).to_u64()
+        let width = if index < widths.len() { widths[index] } else { advances[at] }
+        if render_text && outline[at] {
+            let x = if scale_x == 0.0 { 0.0 } else { local_x / scale_x }
+            e.sheet.glyphs.push(scene.RunGlyph { glyph: scene.GlyphId.of(glyph_codes[at]), x: x.to_f32() })
+        }
+        let spacing = if code == 32 { word_spacing } else { 0.0 }
+        let tx = (width / 1000.0 * font_size + char_spacing + spacing) * hscale
+        m.e = tx * m.a + m.e
+        m.f = tx * m.b + m.f
+        local_x += tx
+    }
+    e.state.text_matrix = m
+    run.local_x = local_x
+}
+
+/// Como `show_bytes`, con los glifos y avances de una fuente del PDF.
+@overflow(wrap)
+priv fn Exec.show_codes(mut e: Exec, r: Res, codes: [fastr.CodeEntry], bytes: [u8], mut run: Run) needs { pdffonts.Io } {
+    let font_size = e.state.font_size
+    let hscale = run.hscale
+    let char_spacing = e.state.char_spacing
+    let word_spacing = e.state.word_spacing
+    let render_text = e.state.render_mode == 0
+    let scale_x = font_size * hscale
+    let m = e.state.text_matrix
+    let local_x = run.local_x
+    for code in bytes {
+        let entry = codes[code.to_u64()]
+        if render_text {
+            if entry.glyph is .Some(glyph) {
+                if e.has_ink(r, glyph) {
+                    let x = if scale_x == 0.0 { 0.0 } else { local_x / scale_x }
+                    e.sheet.glyphs.push(scene.RunGlyph { glyph, x: x.to_f32() })
+                }
+            }
+        }
+        let spacing = char_spacing + if code == 32 { word_spacing } else { 0.0 }
+        let tx = (entry.width * font_size + spacing) * hscale
+        m.e = tx * m.a + m.e
+        m.f = tx * m.b + m.f
+        local_x += tx
+    }
+    e.state.text_matrix = m
+    run.local_x = local_x
+}
+
+/// Un glifo que no se puede preparar anula el bloque al acabar la serie. Lo preguntado se recuerda en el bloque.
+priv fn Exec.has_ink(mut e: Exec, r: Res, glyph: scene.GlyphId) -> bool needs { pdffonts.Io } {
+    let at = (glyph.id - fastr.FONT_GLYPH_BASE).to_u64()
+    if at < e.ink.len() { if e.ink[at] != 0 { return e.ink[at] == 2 } }
+    let inked = r.inked(glyph) catch { _ => {
+        e.glyph_refused = true
+        return false
+    } }
+    while e.ink.len() <= at { e.ink.push(0) }
+    e.ink[at] = if inked { 2 } else { 1 }
+    inked
+}
+
+priv fn Exec.finish_run(mut e: Exec, run: Run) fails { Fail } {
+    if e.glyph_refused { fail .Unsupported }
+    let end = e.sheet.glyphs.len()
+    if end == run.first { return }
+    let paint = e.fill_paint()
+    let state = e.scene_state()
+    e.sheet.runs.push(scene.GlyphRun { to_node: run.to_node(), paint, first: run.first.to_u32(), end: end.to_u32() })
+    e.sheet.ops.push(.Glyphs { run: scene.RunId.of((e.sheet.runs.len() - 1).to_u32()), state })
+}

@@ -1,0 +1,139 @@
+/// Imágenes que se leen al acabar la escena, cuando ya se sabe a qué tamaño se dibuja cada una: el resultado no depende
+/// del orden de pintado ni de cuántos hilos la hayan construido. Portado de `src/content/deferred.rs`.
+namespace builder
+
+/// Bytes que las anotaciones de una página leen al momento.
+priv const EAGER: u64 = 67108864
+
+/// El hueco de una imagen XObject en la escena. Con `eager`, lo que las anotaciones llevan leído: las que quepan se leen
+/// ya, para que un fallo quite la anotación entera.
+fn image_placeholder(c: image.Ctx, reference: syntax.ObjRef, stream: syntax.Stream, mut eager: Option<u64>) -> scene.ImageSource from {} needs { image.Io } fails { error.Error } {
+    if eager is .Some(spent) {
+        let header = image_header(c, stream.dict)?
+        // Una JPX mide lo que diga su fichero, no su diccionario.
+        let size = if image.is_jpx(c, stream.dict)? { image.stored_size(c, stream.dict, .Stream(stream), .None)? } else { header.size }
+        let bytes = std.u64.saturating_mul(size.0.to_u64() * size.1.to_u64(), 3)
+        let total = std.u64.saturating_add(spent, bytes)
+        if total <= EAGER {
+            eager = .Some(total)
+            return parse_image_source(c, stream.dict, .Stream(stream), .None)?
+        }
+    }
+    pending_image(c, .Some(reference), .Stream(c.a.one(stream)), eager is .Some(_))?
+}
+
+/// El diccionario de una imagen pendiente y de dónde salen sus muestras.
+fn pending_dict(p: scene.PendingInput) -> syntax.Dict { match p { .Stream(s) => s[0].dict, .Inline { dict, .. } => dict } }
+fn pending_input(p: scene.PendingInput) -> image.Input { match p { .Stream(s) => .Stream(s[0]), .Inline { data, .. } => .Inline(data) } }
+
+fn pending_image(c: image.Ctx, reference: Option<syntax.ObjRef>, input: scene.PendingInput, optional: bool) -> scene.ImageSource from {} needs { image.Io } fails { error.Error } {
+    let dict = pending_dict(input)
+    let header = image_header(c, dict)?
+    let interpolate = image.parse_interpolate(c, dict)?
+    // La opacidad que trae el propio JPX sustituye a la máscara del estado.
+    let soft = false
+    if image.is_jpx(c, dict)? { if (try image.own_opacity(c, dict, pending_input(input))) is .Ok(own) { soft = own } }
+    if !soft { if values.get_optional(c.d, c.a, dict, b"SMask")? is .Some(mask) { soft = !is_named(mask, b"None") } }
+    let opaque = !soft && values.get_optional(c.d, c.a, dict, b"Mask")? is .None
+    let pending = c.a.one(scene.PendingImage { reference, input, soft, opaque, optional, stencil: .None })
+    scene.ImageSource { width: header.size.0, height: header.size.1, interpolate, data: .Pending(pending) }
+}
+
+priv fn is_named(o: syntax.Obj, name: [u8]) -> bool { if o is .Name(n) { n == name } else { false } }
+
+/// El hueco de una plantilla de color liso: se decide con la escena completa si se pinta con rectángulos o como máscara.
+fn stencil_placeholder(c: image.Ctx, reference: Option<syntax.ObjRef>, input: scene.PendingInput, rgb: [f32; 3], optional: bool) -> scene.ImageSource from {} needs { image.Io } fails { error.Error } {
+    let dict = pending_dict(input)
+    let (width, height) = image.stencil_size(c, dict)?
+    let _ = image.painted_bit(c, dict)?
+    let pending = c.a.one(scene.PendingImage { reference, input, soft: false, opaque: false, optional, stencil: .Some(rgb) })
+    scene.ImageSource { width: width.to_u32(), height: height.to_u32(), interpolate: false, data: .Pending(pending) }
+}
+
+/// El objeto de una máscara y si es `/SMask`.
+@derive(Copy, Eq, Hash) struct MaskRef { object: syntax.ObjRef, soft: bool }
+
+/// Una imagen de la escena y los huecos que la comparten: de `ids` en `Groups`, los que apuntan a ella.
+@derive(Copy) struct Group {
+    pending: scene.PendingImage
+    drawn: (f64, f64)
+    mask: Option<MaskRef>
+    /// El mayor tamaño al que se dibuja cualquiera de las que usan `mask`.
+    shared: Option<(f64, f64)>
+    /// Su posición antes de ordenar, que es la que llevan los huecos.
+    index: u64
+}
+
+/// Los grupos, y a cuál va cada imagen de la escena que estaba pendiente.
+struct Groups { all: mem.List<Group>, of_image: Vec<Option<u64>> }
+
+/// Lee las imágenes pendientes de la escena. Sin `v`, todas enteras.
+fn resolve_images(c: image.Ctx, mut s: scene.SceneBuf, v: Option<view.View>) needs { image.Io } fails { error.Error } {
+    vectorize(c, mut s, v is .Some(_))?
+    let any = false
+    for i in s.images { if i.data is .Pending(_) { any = true } }
+    if !any { return }
+    let drawn: Vec<(f64, f64)> = if v is .Some(w) { drawn_sizes(s, w) } else { std.Vec.filled(s.images.len(), (0.0, 0.0)) }
+    let groups = group_images(c.a, s, drawn.view_of())
+    let plan = Plan { factor: .None, coarse: false }
+    if v is .Some(_) { plan = plan_budget(c, mut groups.all)? }
+    for i in 0..groups.all.len() {
+        let g = groups.all.get(i)
+        let shrink: Option<image.Shrink> = .None
+        if v is .Some(_) {
+            let base = if plan.factor is .Some(f) { image.Shrink.new(g.drawn, f) } else { image.Shrink.unbudgeted(g.drawn) }
+            shrink = .Some(image.Shrink { shared: g.shared, coarse: plan.coarse, ..base })
+        }
+        if g.pending.stencil is .Some(_) {
+            fill_masks(c, mut s, groups, g, shrink)?
+            continue
+        }
+        let read = try parse_image_source(c, pending_dict(g.pending.input), pending_input(g.pending.input), shrink)
+        let found: mem.List<scene.ImageSource> = mem.List.new()
+        match read {
+            .Ok(source) => found.push(c.a, source)
+            .Err(e) => {
+                if !g.pending.optional { fail e }
+                found.push(c.a, unseen(c.a))
+            }
+        }
+        for id in 0..groups.of_image.len() { if groups.of_image[id] == .Some(g.index) { s.images[id] = found.get(0) } }
+    }
+    c.store.forget_weights()
+}
+
+priv fn group_images(a: mem.Arena, s: scene.SceneBuf, drawn: [(f64, f64)]) -> Groups needs { mem.Mem } {
+    let all: mem.List<Group> = mem.List.new()
+    let of_image: Vec<Option<u64>> = Vec.with_capacity(s.images.len())
+    let by_reference: std.Map<syntax.ObjRef, u64> = std.Map.new()
+    let by_content: std.Map<InlineKey, u64> = std.Map.new()
+    for id in 0..s.images.len() {
+        let .Pending(found) = s.images[id].data else {
+            of_image.push(.None)
+            continue
+        }
+        let pending = found[0]
+        let known: Option<u64> = .None
+        let inline = inline_key(a, pending)
+        if pending.reference is .Some(r) { known = by_reference.lookup(r) } else if inline is .Some(k) { known = by_content.lookup(k) }
+        let at = known ?? all.len()
+        of_image.push(.Some(at))
+        if known is .Some(_) {
+            let g = all.get(at)
+            g.drawn = larger(g.drawn, drawn[id])
+            all.set(at, g)
+            continue
+        }
+        if pending.reference is .Some(r) { by_reference.insert(r, at) } else if inline is .Some(k) { by_content.insert(k, at) }
+        all.push(a, Group { pending, drawn: drawn[id], mask: .None, shared: .None, index: at })
+    }
+    Groups { all, of_image }
+}
+
+fn larger(x: (f64, f64), y: (f64, f64)) -> (f64, f64) { (geom.max(x.0, y.0), geom.max(x.1, y.1)) }
+
+/// Un píxel transparente.
+fn unseen(a: mem.Arena) -> scene.ImageSource from {} needs { mem.Mem } {
+    let alpha = scene.ImageAlpha { width: 1, height: 1, interpolate: false, replaces_soft_mask: false, data: a.keep([0u8]), levels: scene.AlphaLevels.none() }
+    scene.ImageSource { width: 1, height: 1, interpolate: false, data: .Masked { rgb: a.keep([0u8, 0u8, 0u8]), alpha } }
+}

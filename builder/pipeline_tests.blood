@@ -1,0 +1,147 @@
+namespace builder
+
+/// Los hilos de las pruebas de la tubería.
+pub shareable extern service PipeTestJobs {
+    @c_symbol("builder_test_pipe") fn stage() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+const T_BLOCK: u64 = 1000
+
+@derive(Copy) struct PipeTest {
+    p: Pipe
+    /// El valor de cada resultado, en el hueco de su bloque.
+    out: [std.sync.Atomic<u64>]
+    helped: [std.sync.Atomic<u64>]
+    blocks: u64
+    factor: u64
+    /// Si el que infla sigue interpretando al acabar, porque está solo.
+    alone: bool
+}
+
+/// Cola corta: cuatro bloques la llenan.
+fn small_limits() -> PipeLimits { PipeLimits { target_block: T_BLOCK, max_queue_bytes: 4 * T_BLOCK, max_ahead: 8 } }
+
+priv fn t_work(x: PipeTest, index: u64, mut text: Vec<Vec<u8>>) needs { par.Threads, std.Unsafe } {
+    let value = text[0][0].to_u64()
+    x.p.recycle(mut text)
+    x.out[x.p.slot_of(index)].store(value * x.factor, .Relaxed)
+    x.p.put_result(index)
+}
+
+priv fn t_serve(x: PipeTest) needs { par.Threads, std.Unsafe } {
+    loop {
+        let taken: Vec<Vec<u8>> = []
+        let .Some(index) = x.p.pop_block(mut taken) else { return }
+        t_work(x, index, mut taken)
+    }
+}
+
+/// Entrega los bloques como lo haría el que infla.
+priv fn t_feed(x: PipeTest) needs { par.Threads, std.Unsafe } {
+    for k in 0..x.blocks {
+        loop {
+            let taken: Vec<Vec<u8>> = []
+            match x.p.make_room(mut taken) {
+                .Room => { break }
+                .Stopped => return
+                .Help(index) => {
+                    let _ = x.helped[0].fetch_add(1, .Relaxed)
+                    t_work(x, index, mut taken)
+                }
+            }
+        }
+        let slot: Vec<Vec<u8>> = [std.Vec.filled(T_BLOCK, (k % 256).to_u8())]
+        x.p.push(mut slot)
+    }
+    x.p.finish()
+}
+
+@c_fn("builder_test_pipe") pub fn pipe_test_stage(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { par.Threads, par.Indirect } {
+        let t = par.Task.of(arg)
+        let x = t.context<PipeTest>()
+        if t.index == 0 { t_feed(x) }
+        if t.index != 0 || x.alone { t_serve(x) }
+    } }
+    1
+}
+
+/// Corre la tubería con `servers` intérpretes y toma los resultados en orden; con `stop`, la aborta tras tantos. Devuelve los que
+/// llegaron en su orden y los que interpretó el que infla.
+priv fn t_run(seed: Option<u64>, blocks: u64, servers: u64, factor: u64, stop: u64) -> (u64, u64) needs { par.Par, PipeTestJobs } {
+    let pool = par.Pool.with_threads(servers + 2)
+    pool.set_pauses(seed, .None)
+    let cell: Vec<std.sync.Mutex<Vec<PipeState>>> = Vec.new_linear()
+    let states: Vec<PipeState> = [PipeState.new(small_limits())]
+    cell.push_linear(std.sync.Mutex.new(move states))
+    let abort = std.Vec.zeroed_atomic_u64(1)
+    let out = std.Vec.zeroed_atomic_u64(8)
+    let helped = std.Vec.zeroed_atomic_u64(1)
+    let p = Pipe { cell: cell.view_of(), abort: abort.view_of(), work: pool.signal(), space: pool.signal(), results: pool.signal(), limits: small_limits() }
+    let x = PipeTest { p, out: out.view_of(), helped: helped.view_of(), blocks, factor, alone: servers == 0 }
+    let threads = pool.start(servers + 1, .Run, PipeTestJobs.stage(), x)
+    let next: u64 = 0
+    let right: u64 = 0
+    while p.take_next(next) == .Result {
+        if x.out[p.slot_of(next)].load(.Relaxed) == next % 256 * factor { right += 1 }
+        next += 1
+        p.mark_consumed(next)
+        if next == stop { p.fail() }
+    }
+    threads.join()
+    p.close()
+    let by_producer = x.helped[0].load(.Relaxed)
+    for m in move cell { let _ = std.sync.Mutex.into_inner(move m) }
+    pool.close()
+    if stop == 0 { assert right == next && next == blocks }
+    (right, by_producer)
+}
+
+test "the producer interprets when the queue is full and nobody else does" {
+    provide { std.Unsafe } { provide { par.Threads, par.Indirect, PipeTestJobs } {
+        // Sin intérpretes, la cola llena no puede bloquear al que infla: él mismo toma bloques. Si durmiera, no acabaría.
+        let (got, helped) = t_run(.None, 40, 0, 1, 0)
+        assert got == 40
+        // Los cuatro últimos caben en la cola y se toman al acabar.
+        assert helped >= 36
+    } }
+}
+
+test "interpreters and producer share the blocks once each and in order" {
+    provide { std.Unsafe } { provide { par.Threads, par.Indirect, PipeTestJobs } {
+        let (got, _) = t_run(.None, 200, 3, 2, 0)
+        assert got == 200
+        for seed in 1u64..25 {
+            let (paused, _) = t_run(.Some(seed), 60, 1 + seed % 4, 2, 0)
+            assert paused == 60
+        }
+    } }
+}
+
+test "stopping midway releases every stage" {
+    provide { std.Unsafe } { provide { par.Threads, par.Indirect, PipeTestJobs } {
+        for seed in 0u64..12 {
+            let (seen, _) = t_run(if seed == 0 { .None } else { .Some(seed) }, 10000, 3, 1, 25)
+            assert seen >= 25 && seen < 10000
+        }
+    } }
+}
+
+test "the producer wakes only once the queue is half empty" {
+    let limits = small_limits()
+    let s = PipeState.new(limits)
+    for index in 0u64..4 {
+        s.queue.push_back(Queued { index, bytes: std.Vec.filled(T_BLOCK, 0u8) })
+        s.queued_bytes += T_BLOCK
+    }
+    s.produced = 4
+    let slot: Vec<Vec<u8>> = []
+    // Se retira el primero: queda por encima de la mitad.
+    let first = poll_state(mut s, limits, mut slot)
+    assert first.found && !first.half_empty
+    // Dos bloques son la mitad: ahora sí avisa.
+    let second = poll_state(mut s, limits, mut slot)
+    assert second.found && second.half_empty && second.index == 1
+    let third = poll_state(mut s, limits, mut slot)
+    assert third.found && third.half_empty && slot.len() == 3
+}

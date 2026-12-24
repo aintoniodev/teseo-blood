@@ -1,0 +1,362 @@
+/// Análisis estructural: qué nodos son grupos aislados repetidos y cómo se colocan (`memo/analysis.rs`).
+namespace memo
+
+/// Densidad de textura: muestras por píxel a lo largo de cada eje.
+pub const TEXEL_DENSITY: f64 = 16.0
+/// Extensión máxima en píxeles de página de un nodo con textura.
+pub const TEXTURE_MAX_EXTENT: f64 = 80.0
+/// Tope de texels por textura para no pasar de memoria.
+pub const MAX_TEXELS: u64 = 8000000
+/// Lado mínimo de textura para no perder el detalle interno de nodos minúsculos.
+priv const MIN_TEXTURE_SIDE: f64 = 64.0
+/// Sin índice.
+pub const NOWHERE: u64 = 18446744073709551615
+
+/// Reparto de la raíz y de los nodos repetidos.
+@derive(Copy) pub struct Layout {
+    pub before: [scene.Op]
+    pub after: [scene.Op]
+    pub span: [scene.Op]
+    /// Los nodos alcanzables, hijos antes que padres.
+    pub node_ids: [scene.NodeId]
+    /// De nodo de la escena a posición en `node_ids`, o `NOWHERE`.
+    pub node_index: [u64]
+    pub textures: [Option<TextureSpec>]
+}
+
+/// Lo que admite cada nodo: sin grupo dentro de otro, como grupo repetido y como máscara.
+struct Support { leaf: Vec<bool>, group: Vec<bool>, mask: Vec<bool> }
+
+pub fn op_state(op: scene.Op) -> scene.StateId {
+    match op {
+        .Fill { state, .. } => state
+        .Stroke { state, .. } => state
+        .Shade { state, .. } => state
+        .Image { state, .. } => state
+        .Glyphs { state, .. } => state
+        .Child { state, .. } => state
+    }
+}
+
+pub fn invertible(m: geom.Matrix) -> bool { !(m.invert() is .None) }
+
+/// La matriz `id`, si existe y tiene inversa.
+fn placed_by(s: scene.Scene, id: scene.MatrixId) -> bool { id.index() < s.matrices.len() && invertible(s.matrices[id.index()]) }
+
+/// Los nodos que hay que tener antes que el de `op`: su hijo y su máscara. `NOWHERE` si no hay.
+priv fn needed(s: scene.Scene, op: scene.Op) -> (u64, u64) {
+    let child = if op is .Child { node, .. } { node.index() } else { NOWHERE }
+    let st = op_state(op).index()
+    let mask = NOWHERE
+    if st < s.states.len() {
+        if s.states[st].soft_mask is .Some(m) { mask = m.node.index() }
+    }
+    (child, mask)
+}
+
+/// Orden con hijos y máscaras antes que sus padres; `.None` si algo falla.
+priv fn topo_order(s: scene.Scene) -> Option<Vec<u64>> {
+    let n = s.nodes.len()
+    let waiting: Vec<u64> = std.Vec.filled(n, 0u64)
+    // Los padres de `c` son `parents[at[c]..at[c + 1]]`, en el orden de la escena.
+    let at: Vec<u64> = std.Vec.filled(n + 1, 0u64)
+    for ni in 0..n {
+        for op in s.nodes[ni].ops {
+            let (child, mask) = needed(s, op)
+            for want in [child, mask] {
+                if want == NOWHERE { continue }
+                if want >= n { return .None }
+                waiting[ni] += 1
+                at[want + 1] += 1
+            }
+        }
+    }
+    for i in 0..n { at[i + 1] += at[i] }
+    let cursor: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { cursor.push(at[i]) }
+    let parents: Vec<u64> = std.Vec.filled(at[n], 0u64)
+    for ni in 0..n {
+        for op in s.nodes[ni].ops {
+            let (child, mask) = needed(s, op)
+            for want in [child, mask] {
+                if want == NOWHERE { continue }
+                parents[cursor[want]] = ni
+                cursor[want] += 1
+            }
+        }
+    }
+    // `order` es también la cola: lo que hay de `head` en adelante está por mirar.
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { if waiting[i] == 0 { order.push(i) } }
+    let head: u64 = 0
+    while head < order.len() {
+        let u = order[head]
+        head += 1
+        for k in at[u]..at[u + 1] {
+            let p = parents[k]
+            waiting[p] -= 1
+            if waiting[p] == 0 { order.push(p) }
+        }
+    }
+    if order.len() == n { .Some(order) } else { .None }
+}
+
+fn clip_chain_valid(s: scene.Scene, clip: Option<scene.ClipId>) -> bool {
+    let current = clip
+    let steps: u64 = 0
+    while current is .Some(id) {
+        if id.index() >= s.clips.len() { return false }
+        let c = s.clips[id.index()]
+        if !invertible(c.to_node) || s.paths.get(c.path) is .None || steps > s.clips.len() { return false }
+        current = c.parent
+        steps += 1
+    }
+    true
+}
+
+priv fn state_supported(s: scene.Scene, id: scene.StateId, mask: [bool]) -> bool {
+    if id.index() >= s.states.len() { return false }
+    let st = s.states[id.index()]
+    if !clip_chain_valid(s, st.clip) { return false }
+    if st.soft_mask is .Some(m) {
+        if m.params is .Some(_) || !invertible(m.to_node) { return false }
+        return m.node.index() < mask.len() && mask[m.node.index()]
+    }
+    true
+}
+
+priv fn simple_child_state(s: scene.Scene, id: scene.StateId) -> bool {
+    if id.index() >= s.states.len() { return false }
+    let st = s.states[id.index()]
+    st.blend == .Normal && st.fill_alpha == 1.0f32 && st.stroke_alpha == 1.0f32 && st.soft_mask is .None && clip_chain_valid(s, st.clip)
+}
+
+/// El color liso `paint`, o `.None` si no lo es.
+pub fn paint_rgb(s: scene.Scene, paint: scene.PaintId) -> Option<[f32; 3]> {
+    if paint.index() >= s.paints.len() { return .None }
+    if s.paints[paint.index()] is .Rgb(rgb) { .Some(rgb) } else { .None }
+}
+
+priv fn direct_op_supported(s: scene.Scene, op: scene.Op, mask: [bool]) -> bool {
+    match op {
+        .Fill { path, to_node, paint, state, .. } =>
+            !(s.paths.get(path) is .None) && placed_by(s, to_node) && !(paint_rgb(s, paint) is .None) && state_supported(s, state, mask)
+        .Stroke { path, to_node, style, paint, state } =>
+            !(s.paths.get(path) is .None) && placed_by(s, to_node) && style.index() < s.strokes.len()
+                && !(paint_rgb(s, paint) is .None) && state_supported(s, state, mask)
+        .Shade { shading, to_node, state } => shade_supported(s, shading, to_node) && state_supported(s, state, mask)
+        _ => false
+    }
+}
+
+priv fn shade_supported(s: scene.Scene, id: scene.ShadingId, to_node: scene.MatrixId) -> bool {
+    if !placed_by(s, to_node) || id.index() >= s.shadings.len() { return false }
+    match s.shadings[id.index()].kind {
+        .FunctionBased { matrix, .. } => invertible(matrix)
+        .Axial { .. } => true
+        .Radial { .. } => true
+        .LatticeMesh { .. } => false
+    }
+}
+
+priv fn op_supported(s: scene.Scene, op: scene.Op, allow_group_child: bool, support: Support) -> bool {
+    let .Child { node, to_node, state } = op else { return direct_op_supported(s, op, support.mask.view_of()) }
+    if node.index() >= s.nodes.len() || !placed_by(s, to_node) { return false }
+    if s.nodes[node.index()].group is .Some(_) {
+        allow_group_child && support.group[node.index()] && state_supported(s, state, support.mask.view_of())
+    } else {
+        simple_child_state(s, state) && support.leaf[node.index()]
+    }
+}
+
+priv fn all_supported(s: scene.Scene, ops: [scene.Op], allow_group_child: bool, support: Support) -> bool {
+    for op in ops { if !op_supported(s, op, allow_group_child, support) { return false } }
+    true
+}
+
+/// Caja finita y con área.
+fn solid_box(bbox: Option<geom.Rect>) -> bool {
+    let .Some(r) = bbox else { return false }
+    r.x0().is_finite() && r.y0().is_finite() && r.x1().is_finite() && r.y1().is_finite() && r.width() > 0.0 && r.height() > 0.0
+}
+
+/// Grupo aislado que no es knockout.
+pub fn isolated(node: scene.Node) -> bool { if node.group is .Some(g) { g.isolated && !g.knockout } else { false } }
+
+priv fn compute_support(s: scene.Scene, order: [u64]) -> Support {
+    let n = s.nodes.len()
+    let support = Support { leaf: std.Vec.filled(n, false), group: std.Vec.filled(n, false), mask: std.Vec.filled(n, false) }
+    for ni in order {
+        let node = s.nodes[ni]
+        let leaf_ok = all_supported(s, node.ops, false, support)
+        let knockout = if node.group is .Some(g) { g.knockout } else { false }
+        let group_ok = isolated(node) && solid_box(node.bbox) && node.ops.len() != 0 && all_supported(s, node.ops, true, support)
+        support.leaf[ni] = leaf_ok
+        support.mask[ni] = !knockout && leaf_ok
+        support.group[ni] = group_ok
+    }
+    support
+}
+
+/// Primera y última operación de la raíz que son un grupo repetible, si todo lo que hay entre ellas se admite.
+priv fn split_root(s: scene.Scene, support: Support) -> Option<(u64, u64)> {
+    if s.root.index() >= s.nodes.len() { return .None }
+    let ops = s.nodes[s.root.index()].ops
+    let first = NOWHERE
+    let last: u64 = 0
+    for i in 0..ops.len() {
+        if ops[i] is .Child { node, .. } {
+            if !(s.nodes[node.index()].group is .None) && support.group[node.index()] && op_supported(s, ops[i], true, support) {
+                if first == NOWHERE { first = i }
+                last = i
+            }
+        }
+    }
+    if first == NOWHERE || !all_supported(s, ops[first..last + 1], true, support) { return .None }
+    .Some((first, last))
+}
+
+/// Cuántas veces acaba dibujándose cada nodo.
+priv fn compute_eff(s: scene.Scene, order: [u64], support: Support, span: [scene.Op]) -> Vec<u64> {
+    let eff: Vec<u64> = std.Vec.filled(s.nodes.len(), 0u64)
+    for op in span {
+        if op is .Child { node, .. } { eff[node.index()] = eff[node.index()].saturating_add(1) }
+    }
+    for k in 0..order.len() {
+        let u = order[order.len() - 1 - k]
+        let w = eff[u]
+        if w == 0 { continue }
+        for op in s.nodes[u].ops {
+            if op is .Child { node, .. } {
+                let c = node.index()
+                if !(s.nodes[c].group is .None) && support.group[c] { eff[c] = eff[c].saturating_add(w) }
+            }
+        }
+    }
+    eff
+}
+
+/// Escala máxima a la que se ve cada nodo, en píxeles por unidad suya.
+priv fn compute_scales(s: scene.Scene, view: surface.View, node_ids: [scene.NodeId], map: [u64], support: Support, span: [scene.Op]) -> Vec<f64> {
+    let scales: Vec<f64> = std.Vec.filled(node_ids.len(), 0.0)
+    let root_scale = norm(view.page_to_pixel)
+    raise_scales(s, mut scales, map, support, span, root_scale)
+    for k in 0..node_ids.len() {
+        let idx = node_ids.len() - 1 - k
+        let from = scales[idx]
+        if from <= 0.0 || !from.is_finite() { continue }
+        raise_scales(s, mut scales, map, support, s.nodes[node_ids[idx].index()].ops, from)
+    }
+    scales
+}
+
+priv fn raise_scales(s: scene.Scene, mut scales: Vec<f64>, map: [u64], support: Support, ops: [scene.Op], from: f64) {
+    for op in ops {
+        if op is .Child { node, to_node, .. } {
+            if !support.group[node.index()] { continue }
+            let idx = map[node.index()]
+            if idx != NOWHERE { scales[idx] = geom.max(scales[idx], from * norm(s.matrices[to_node.index()])) }
+        }
+    }
+}
+
+priv fn texture_for(s: scene.Scene, id: scene.NodeId, eff: u64, scale: f64) -> Option<TextureSpec> {
+    if eff < 2 || !scale.is_finite() || scale <= 0.0 { return .None }
+    let .Some(bbox) = s.nodes[id.index()].bbox else { return .None }
+    let extent = geom.max(bbox.width(), bbox.height()) * scale
+    if !extent.is_finite() || extent > TEXTURE_MAX_EXTENT { return .None }
+    let w = geom.max((bbox.width() * TEXEL_DENSITY * scale).ceil(), MIN_TEXTURE_SIDE)
+    let h = geom.max((bbox.height() * TEXEL_DENSITY * scale).ceil(), MIN_TEXTURE_SIDE)
+    if !w.is_finite() || !h.is_finite() || w * h > MAX_TEXELS.to_f64() || w > 4294967295.0 { return .None }
+    .Some(TextureSpec { width: w.to_u32(), height: h.to_u32() })
+}
+
+/// Tiene dibujo propio, no solo grupos.
+priv fn has_leaf_ops(s: scene.Scene, id: scene.NodeId) -> bool {
+    for op in s.nodes[id.index()].ops {
+        let own = match op {
+            .Fill { .. } => true
+            .Stroke { .. } => true
+            .Shade { .. } => true
+            .Child { node, .. } => s.nodes[node.index()].group is .None
+            _ => false
+        }
+        if own { return true }
+    }
+    false
+}
+
+/// Texturas solo donde hacen falta: el primer nodo que cabe en cada camino desde la raíz y los que tienen dibujo propio.
+priv fn choose_textures(s: scene.Scene, span: [scene.Op], map: [u64], node_ids: [scene.NodeId], specs: [Option<TextureSpec>]) -> Vec<Option<TextureSpec>> {
+    let n = node_ids.len()
+    let untextured: Vec<bool> = std.Vec.filled(n, false)
+    mark_children(mut untextured, span, map)
+    let chosen: Vec<Option<TextureSpec>> = std.Vec.filled(n, .None)
+    for k in 0..n {
+        let idx = n - 1 - k
+        if !untextured[idx] { continue }
+        if specs[idx] is .Some(_) {
+            chosen[idx] = specs[idx]
+        } else {
+            mark_children(mut untextured, s.nodes[node_ids[idx].index()].ops, map)
+        }
+    }
+    for idx in 0..n {
+        if !(specs[idx] is .None) && has_leaf_ops(s, node_ids[idx]) { chosen[idx] = specs[idx] }
+    }
+    chosen
+}
+
+priv fn mark_children(mut marks: Vec<bool>, ops: [scene.Op], map: [u64]) {
+    for op in ops {
+        if op is .Child { node, .. } {
+            let idx = map[node.index()]
+            if idx != NOWHERE { marks[idx] = true }
+        }
+    }
+}
+
+/// Construye el reparto estructural o devuelve `.None` si no toca este camino.
+pub fn analyze(a: mem.Arena, s: scene.Scene, view: surface.View) -> Option<Layout> from { s } needs { mem.Mem } {
+    if s.nodes.len() < 2 { return .None }
+    let candidate = false
+    for ni in 0..s.nodes.len() {
+        let node = s.nodes[ni]
+        if ni != s.root.index() && isolated(node) && !(node.bbox is .None) && node.ops.len() != 0 {
+            candidate = true
+            break
+        }
+    }
+    if !candidate { return .None }
+    let .Some(order) = topo_order(s) else { return .None }
+    let support = compute_support(s, order.view_of())
+    let .Some((first, last)) = split_root(s, support) else { return .None }
+    let root_ops = s.nodes[s.root.index()].ops
+    let span = root_ops[first..last + 1]
+    let eff = compute_eff(s, order.view_of(), support, span)
+    let repeated = false
+    for e in eff { if e >= 2 { repeated = true } }
+    if !repeated { return .None }
+    // Nodos alcanzables, hijos antes que padres.
+    let ids: Vec<scene.NodeId> = Vec.new()
+    let index: Vec<u64> = std.Vec.filled(s.nodes.len(), NOWHERE)
+    for ni in order {
+        if eff[ni] > 0 && support.group[ni] {
+            index[ni] = ids.len()
+            ids.push(scene.NodeId.of(ni.to_u32()))
+        }
+    }
+    if ids.is_empty() { return .None }
+    let scales = compute_scales(s, view, ids.view_of(), index.view_of(), support, span)
+    let specs: Vec<Option<TextureSpec>> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() { specs.push(texture_for(s, ids[i], eff[ids[i].index()], scales[i])) }
+    let textures = choose_textures(s, span, index.view_of(), ids.view_of(), specs.view_of())
+    .Some(Layout {
+        before: root_ops[0..first]
+        after: root_ops[last + 1..root_ops.len()]
+        span
+        node_ids: a.keep(move ids)
+        node_index: a.keep(move index)
+        textures: a.keep(move textures)
+    })
+}

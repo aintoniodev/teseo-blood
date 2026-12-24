@@ -1,0 +1,210 @@
+/// Tabla de páginas: qué objeto es cada página y qué atributos hereda. Portada de `src/pages/table.rs`.
+///
+/// Recorre el árbol real una vez, con las mismas decisiones que el recorrido por página (mandan los `/Count`), y solo
+/// apunta lo que ese recorrido daría. Lo que no se apunta (árbol roto) lo resuelve el recorrido, que da su error.
+///
+/// **Memoria.** Rust suelta cada nodo resuelto; aquí se resuelven en una arena de paso que se cambia por otra cuando
+/// crece, y lo que la tabla conserva (los `/Resources` de los nodos) se copia a la arena del árbol.
+namespace pages
+
+/// Casilla sin página.
+priv const UNFILLED: u32 = 4294967295
+/// La arena de paso se cambia al pasar de este tamaño.
+priv const SCRATCH_LIMIT: u64 = 8388608
+
+@derive(Copy) struct Slot { page: syntax.ObjRef, attrs: u32 }
+
+@derive(Copy) struct PageTable { slots: [Slot], attrs: [NodeAttrs] }
+
+/// Página `number` (desde 1) y lo que hereda, si quedó apuntada.
+fn PageTable.get(t: PageTable, number: u32) -> Option<(syntax.ObjRef, NodeAttrs)> {
+    if number == 0 || number.to_u64() > t.slots.len() { return .None }
+    let slot = t.slots[number.to_u64() - 1]
+    if slot.attrs.to_u64() >= t.attrs.len() { return .None }
+    .Some((slot.page, t.attrs[slot.attrs.to_u64()]))
+}
+
+/// Nodo interno a medio recorrer: sus hijos (de `at` a `to` en `Walk.kids`) cubren las páginas desde `next` hasta
+/// `end`, contando desde cero.
+@derive(Copy) priv struct Frame { at: u64, to: u64, base: u64, next: u64, end: u64, attrs: u32 }
+
+/// Lo que el recorrido sabe de un hijo antes de decidir si entra en él.
+@derive(Copy) priv enum Kid {
+    Indexed(Indexed)
+    Resolved(syntax.Obj, u32)
+}
+
+priv fn kid_count(kid: Kid) -> u32 {
+    match kid {
+        .Indexed(found) => match found { .Leaf => 1, .Node(node) => node.count }
+        .Resolved(_, count) => count
+    }
+}
+
+priv struct Walk {
+    index: Option<PageIndex>
+    /// Secuencias de objetos distintas que se han tocado, y su tope (`.None`: sin contarlas).
+    seen: Vec<u32>
+    max_streams: Option<u64>
+    slots: Vec<Slot>
+    attrs: mem.List<NodeAttrs>
+    stack: Vec<Frame>
+    /// Los hijos pendientes de todos los niveles abiertos, uno detrás de otro.
+    kids: Vec<Option<syntax.ObjRef>>
+}
+
+/// `false` cuando resolver `reference` pasaría del límite.
+priv fn Walk.admits(mut w: Walk, d: document.Document, reference: syntax.ObjRef) -> bool {
+    let .Some(limit) = w.max_streams else { return true }
+    let .Some(stream) = d.compressed_stream_of(reference) else { return true }
+    if w.seen.contains(stream) { return true }
+    w.seen.push(stream)
+    w.seen.len() <= limit
+}
+
+priv fn Walk.put(mut w: Walk, position: u64, page: syntax.ObjRef, attrs: u32) {
+    if position < w.slots.len() { w.slots[position] = Slot { page, attrs } }
+}
+
+priv fn Walk.push(mut w: Walk, base: u64, start: u64, end: u64, attrs: u32) {
+    w.stack.push(Frame { at: base, to: w.kids.len(), base, next: start, end, attrs })
+}
+
+priv fn Walk.push_refs(mut w: Walk, refs: [syntax.ObjRef]) {
+    for r in refs { w.kids.push(.Some(r)) }
+}
+
+/// Entra en un nodo que cubre las páginas `start..end`.
+priv fn Walk.enter(mut w: Walk, d: document.Document, keep: mem.Arena, scratch: mem.Arena, reference: syntax.ObjRef, kid: Kid, start: u64, end: u64, attrs: u32) needs { document.Io } {
+    let own = detach(keep, w.attrs.get(attrs.to_u64()))
+    let base = w.kids.len()
+    let changed = false
+    match kid {
+        .Indexed(found) => match found {
+            .Leaf => { w.put(start, reference, attrs); return }
+            .Node(entry) => {
+                let node: NodeRecord = scratch.hold(scratch.one(entry.clone())).get()[0]
+                if node.attrs is .Some(more) {
+                    own = merged(keep, own, more)
+                    changed = true
+                }
+                w.push_refs(node.kids)
+            }
+        }
+        .Resolved(obj, _) => {
+            let .Some(dict) = obj.as_dict() else { return }
+            let kids: Option<[syntax.Obj]> = try { kids_of(d, scratch, dict)? } catch { _ => return }
+            let .Some(items) = kids else { w.put(start, reference, attrs); return }
+            let found: NodeAttrs = try { node_attrs(d, scratch, dict)? } catch { _ => return }
+            changed = found.any()
+            own = merged(keep, own, keep_attrs(keep, found))
+            for k in items { w.kids.push(k.as_ref()) }
+        }
+    }
+    let index = if changed {
+        w.attrs.push(keep, own)
+        (w.attrs.len() - 1).to_u32()
+    } else { attrs }
+    w.push(base, start, end, index)
+}
+
+/// Recorre lo apilado. La profundidad y el número de hijos mirados están acotados para que un ciclo no lo alargue.
+/// `.false` si hay que tener el índice.
+priv fn Walk.run(mut w: Walk, d: document.Document, keep: mem.Arena, mut scratch: mem.Arena, budget: u64) -> bool needs { document.Io } {
+    let max_depth = std.num.max(d.object_count(), 1)
+    let left = budget
+    while w.stack.len() > 0 {
+        let top = w.stack.len() - 1
+        let frame = w.stack[top]
+        let reference: Option<syntax.ObjRef> = if frame.at < frame.to { w.kids[frame.at] } else { .None }
+        if reference is .None || frame.next >= frame.end || left == 0 {
+            w.pop()
+            continue
+        }
+        let .Some(r) = reference else { w.pop(); continue }
+        w.stack[top] = Frame { at: frame.at + 1, ..frame }
+        left -= 1
+        // Aquí no queda vivo nada de la arena de paso.
+        if scratch.used() > SCRATCH_LIMIT {
+            scratch.close()
+            scratch = mem.Arena.open()
+        }
+        let found: Option<syntax.Obj> = .None
+        let count: u32 = 0
+        let kid: Option<Kid> = .None
+        let indexed: Option<Indexed> = indexed_lookup(w.index, r)
+        if indexed is .Some(entry) {
+            kid = .Some(.Indexed(entry))
+        } else {
+            if !w.admits(d, r) { return false }
+            try {
+                let obj = d.resolve(scratch, r)?
+                let n = kid_count_normal(d, scratch, obj)?
+                kid = .Some(.Resolved(obj, n))
+            } catch { _ => {} }
+        }
+        let .Some(child) = kid else {
+            // El recorrido por página falla aquí y no llega a sus hermanos.
+            w.pop()
+            continue
+        }
+        let after = frame.next + kid_count(child).to_u64()
+        w.stack[top] = Frame { at: frame.at + 1, next: after, ..frame }
+        if after > frame.next && w.stack.len() < max_depth {
+            w.enter(d, keep, scratch, r, child.clone(), frame.next, std.num.min(after, frame.end), frame.attrs)
+        }
+    }
+    true
+}
+
+priv fn Walk.pop(mut w: Walk) {
+    let top = w.stack.len() - 1
+    w.kids.truncate(w.stack[top].base)
+    w.stack.truncate(top)
+}
+
+/// Recorre el árbol desde `root`. Sin `index`, `max_streams` limita las secuencias de objetos que se resuelven una a
+/// una; `.None` si se pasa. La tabla queda en `keep`.
+fn PageTable.build(d: document.Document, keep: mem.Arena, root: syntax.ObjRef, count: u32, index: Option<PageIndex>, max_streams: Option<u64>) -> Option<PageTable> from {} needs { document.Io } {
+    // Cada página es un objeto: un `/Count` mayor no merece sus casillas.
+    let len = std.num.min(count.to_u64(), d.object_count())
+    let empty = Slot { page: syntax.ObjRef { num: 0, gen: 0 }, attrs: UNFILLED }
+    let walk = Walk {
+        index
+        seen: Vec.new()
+        max_streams
+        slots: std.Vec.filled(len, empty)
+        attrs: mem.List.new()
+        stack: Vec.new()
+        kids: Vec.new()
+    }
+    walk.attrs.push(keep, NodeAttrs.new())
+    let scratch = mem.Arena.open()
+    // La raíz cubre todas las páginas, diga lo que diga como hijo.
+    if len > 0 {
+        try {
+            let obj = d.resolve(scratch, root)?
+            walk.enter(d, keep, scratch, root, .Resolved(obj, count), 0, len, 0)
+        } catch { _ => {} }
+    }
+    let budget = std.u64.saturating_add(std.u64.saturating_mul(d.object_count(), 2), count.to_u64())
+    let complete = walk.run(d, keep, mut scratch, budget)
+    scratch.close()
+    if !complete { return .None }
+    let Walk { slots, attrs, .. } = move walk
+    let slots = keep.keep(move slots)
+    let attrs = attrs.view(keep)
+    .Some(PageTable { slots, attrs })
+}
+
+/// Copia a `keep` lo que un nodo define, que está en la arena de paso.
+priv fn keep_attrs(keep: mem.Arena, n: NodeAttrs) -> NodeAttrs from {} needs { mem.Mem } {
+    let resources: Option<syntax.Dict> = if n.resources is .Some(r) { .Some(keep_dict(keep, r)) } else { .None }
+    NodeAttrs { media: n.media, crop: n.crop, rotate: n.rotate, resources }
+}
+
+/// Lo mismo sin el préstamo de la lista: los `/Resources` que hay en ella ya son de `keep`.
+priv fn detach(keep: mem.Arena, n: NodeAttrs) -> NodeAttrs from {} needs { mem.Mem } {
+    let resources: Option<syntax.Dict> = if n.resources is .Some(r) { .Some(syntax.Dict { entries: keep.hold(r.entries).get() }) } else { .None }
+    NodeAttrs { media: n.media, crop: n.crop, rotate: n.rotate, resources }
+}

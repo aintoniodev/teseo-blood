@@ -1,0 +1,139 @@
+//! `referencia-fastr` necesita llegar a lo privado de Teseo: se copia `src` tal cual a `OUT_DIR`, con `lib.rs` como
+//! raíz y `src/cases.rs` colgado de `render::fast`, que es donde se ven sus módulos hermanos.
+use std::fs;
+use std::path::Path;
+
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            if entry.file_name() != "bin" {
+                copy(&entry.path(), &target);
+            }
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+const MEMO_KIND: &str = r#"
+impl Memo {
+    pub fn kind(&self) -> &'static str {
+        match &self.plan.pyramid {
+            _ if self.plan.stack.is_some() => "memo-tramos",
+            Some(plan) if pyramid::cacheable(plan) => "memo-piramide",
+            Some(_) => "memo-puntos",
+            None => "memo-nodos",
+        }
+    }
+}
+"#;
+/// Cambia trozos de un archivo de la copia; cada uno tiene que estar una sola vez.
+fn patch(path: &Path, changes: &[(&str, &str)]) {
+    let mut source = fs::read_to_string(path).unwrap();
+    for (old, new) in changes {
+        assert_eq!(source.matches(old).count(), 1, "{old}");
+        source = source.replacen(old, new, 1);
+    }
+    fs::write(path, source).unwrap();
+}
+
+fn main() {
+    // Fuera del repositorio (una copia de `blood/`), `TESEO_RAIZ` dice dónde está.
+    let teseo = std::env::var("TESEO_RAIZ").unwrap_or_else(|_| "/tmp/teseo-blood/rust-nuevo".into());
+    let teseo = Path::new(&teseo);
+    let out = std::env::var("OUT_DIR").unwrap();
+    let out = Path::new(&out);
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let tree = out.join("tree");
+    let _ = fs::remove_dir_all(&tree);
+    copy(&teseo.join("src"), &tree);
+    copy(&teseo.join("assets"), &out.join("assets"));
+
+    // Por dónde va cada página de contenido enorme.
+    patch(&tree.join("render/fast.rs"), &[
+        ("        && let Some(image) = dots::render(raws, view)\n    {\n", "        && let Some(image) = dots::render(raws, view)\n    {\n        compare::mark(\"ruta-puntos\");\n"),
+    ]);
+    patch(&tree.join("render/fast/stream.rs"), &[
+        ("    Ok(render_streaming_tuned(doc, page, raws, view, tuning).0)", "    let (image, direct) = render_streaming_tuned(doc, page, raws, view, tuning);\n    crate::render::fast::compare::mark(if direct { \"ruta-directo\" } else { \"ruta-general\" });\n    Ok(image)"),
+    ]);
+    patch(&tree.join("render/fast/stream/tail.rs"), &[
+        ("    crate::render::fast::render_over(&scene, view, base)", "    let done = crate::render::fast::render_over(&scene, view, base);\n    if done.is_some() {\n        crate::render::fast::compare::mark(\"ruta-final\");\n    }\n    done"),
+    ]);
+
+    let library = fs::read_to_string(tree.join("lib.rs")).unwrap();
+    let mut root: String = library
+        .lines()
+        .filter(|line| !line.starts_with("//!") && !line.starts_with("#!"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    root.push_str("pub fn fastr_main() {\n    render::fast::compare::main()\n}\n");
+    fs::write(tree.join("root.rs"), root).unwrap();
+
+    // El cortador de bloques, sin sus comentarios de módulo, para `shrink_cases.rs`.
+    let cut = fs::read_to_string(tree.join("content/parallel/cut.rs")).unwrap();
+    let cut: String = cut.lines().filter(|line| !line.starts_with("//!")).map(|line| format!("{line}\n")).collect();
+    fs::write(tree.join("shrink_cut.rs"), cut).unwrap();
+
+    // El módulo privado `render::fast` gana un hijo, que ve a sus hermanos.
+    let fast = tree.join("render/fast.rs");
+    let mut source = fs::read_to_string(&fast).unwrap();
+    source.push_str(&format!("#[path = \"{manifest}/src/cases.rs\"]\npub(crate) mod compare;\n"));
+    fs::write(fast, source).unwrap();
+
+    // `materialize_within` queda a la vista, y el tope de todas las imágenes juntas lo pone el caso.
+    let stream = tree.join("render/fast/stream_image.rs");
+    let mut source = fs::read_to_string(&stream).unwrap();
+    for (old, new) in [
+        ("fn materialize_within(", "pub(crate) fn materialize_within("),
+        ("over_budget::crowded(scene, view, FAST_TOTAL_LIMIT)?", "over_budget::crowded(scene, view, crate::render::fast::compare::total_limit())?"),
+    ] {
+        assert!(source.contains(old), "{old}");
+        source = source.replace(old, new);
+    }
+    fs::write(stream, source).unwrap();
+    // `layers` apunta qué rama toma cada caso.
+    patch(&tree.join("render/fast/layers.rs"), &[
+        ("return form::render(scene, &inner, ops);", "mark(\"form\"); return form::render(scene, &inner, ops);"),
+        ("|| root.ops.len() < 2\n    {\n", "|| root.ops.len() < 2\n    {\n        mark(\"puerta\");\n"),
+        ("                return Ok(Some(image));\n            }\n", "                mark(&format!(\"partido-{under}-{over}\"));\n                return Ok(Some(image));\n            }\n"),
+        ("return Ok(Some(Core::Density(density)));", "mark(\"nucleo-density\"); return Ok(Some(Core::Density(density)));"),
+        ("return Ok(Some(Core::Oracle(params)));", "mark(\"nucleo-oracle\"); return Ok(Some(Core::Oracle(params)));"),
+        ("return Ok(Some(Core::Shrink(shrink)));", "mark(\"nucleo-shrink\"); return Ok(Some(Core::Shrink(shrink)));"),
+        ("return Ok(Some(Core::Hatch(hatch)));", "mark(\"nucleo-hatch\"); return Ok(Some(Core::Hatch(hatch)));"),
+        ("return Ok(Some(Core::Mesh(mesh)));", "mark(\"nucleo-mesh\"); return Ok(Some(Core::Mesh(mesh)));"),
+        ("Some(found) => (found, Some(rect)),", "Some(found) => { mark(\"recorte-comun\"); (found, Some(rect)) }"),
+        ("let Some(below) = draw_below(scene, view, under)? else {\n", "let Some(below) = draw_below(scene, view, under)? else {\n        mark(\"bajo-no-se-copia\");\n"),
+        ("    // Lo de debajo, descrito por las operaciones", "    mark(match &below { None => \"papel-nada\", Some(i) if uniform_color(&i.rgb).is_some() => \"papel-liso\", Some(_) => \"papel-dibujo\" });\n    // Lo de debajo, descrito por las operaciones"),
+        ("mesh.render(scene, view, under)?", "{ mark(match &under { mesh::Under::Clear => \"malla-clear\", mesh::Under::Solid(..) => \"malla-solid\", mesh::Under::Tone(..) => \"malla-tone\", mesh::Under::Over(..) => \"malla-over\" }); mesh.render(scene, view, under)? }"),
+        ("let Some(mut image) = found.render(scene, view, below.as_ref(), flat, tone)? else {\n", "let Some(mut image) = found.render(scene, view, below.as_ref(), flat, tone)? else {\n        mark(\"nucleo-no-compone\");\n"),
+        ("    if let Some(rects) = rects {\n", "    if let Some(rects) = rects {\n        mark(\"compone-rectangulos\");\n"),
+        ("let Some(piece) = piece_scene(scene, ops, view.page_to_pixel) else {\n", "mark(\"compone-pieza\");\n    let Some(piece) = piece_scene(scene, ops, view.page_to_pixel) else {\n        mark(\"compone-no-se-copia\");\n"),
+        ("let new = self.rect_clip(rect);", "mark(\"recorte-profundo\"); let new = self.rect_clip(rect);"),
+        ("            Op::Glyphs { run, state } => {\n                self.bounded = false;\n", "            Op::Glyphs { run, state } => {\n                mark(\"glifos-copiados\");\n                self.bounded = false;\n"),
+        ("let Some(area) = area else {\n", "let Some(area) = area else {\n        mark(\"pieza-sin-area\");\n"),
+        ("use std::collections::HashMap;", "use std::collections::HashMap;\nuse crate::render::fast::compare::mark;"),
+    ]);
+    patch(&tree.join("render/fast/layers/form.rs"), &[
+        ("return Ok(Some(found.render()));", "crate::render::fast::compare::mark(\"form-trama-sola\"); return Ok(Some(found.render()));"),
+        ("    peel(scene, view, ops)\n}", "    crate::render::fast::compare::mark(\"form-partida\");\n    peel(scene, view, ops)\n}"),
+    ]);
+    // Las escenas de mallas montan almacenes compactos, y `shading` solo enseña su constructor a sus pruebas.
+    let shading = tree.join("shading.rs");
+    let mut source = fs::read_to_string(&shading).unwrap();
+    source.push_str("pub(crate) use compact::CompactBuilder as SceneCompactBuilder;\n");
+    fs::write(shading, source).unwrap();
+    // Qué parte del camino memorizado dibuja la página: su plan solo se ve desde dentro.
+    let memo = tree.join("render/fast/memo/mod.rs");
+    let mut source = fs::read_to_string(&memo).unwrap();
+    source.push_str(MEMO_KIND);
+    fs::write(memo, source).unwrap();
+
+    println!("cargo:rerun-if-changed={}/src", teseo.display());
+    println!("cargo:rerun-if-env-changed=TESEO_RAIZ");
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=build.rs");
+}

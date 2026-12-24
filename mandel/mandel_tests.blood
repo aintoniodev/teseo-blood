@@ -1,0 +1,252 @@
+/// Pruebas portadas de `mandelbrot.rs` y `mandelbrot/lanes.rs`. Las de `steps.rs` no tienen equivalente: la barrera
+/// entre niveles es el fin de cada región del pool.
+namespace mandel
+
+priv const THRESHOLD: u32 = 10000
+
+priv struct SplitMix64 { state: u64 }
+
+@overflow(wrap)
+priv fn SplitMix64.next_u64(mut s: SplitMix64) -> u64 {
+    s.state = s.state + 0x9E3779B97F4A7C15
+    let z = s.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+priv fn SplitMix64.next_unit(mut s: SplitMix64) -> f64 { (s.next_u64() >> 11).to_f64() * (1.0 / 9007199254740992.0) }
+
+priv struct Run { n: u32, escaped: bool }
+
+priv fn reference_iterations(cx: f64, cy: f64, threshold: u32) -> Run {
+    let zr: f64 = 0.0
+    let zi: f64 = 0.0
+    let n: u32 = 0
+    while n < threshold {
+        let zr2 = zr * zr
+        let zi2 = zi * zi
+        if zi2 + zr2 >= 4.0 { return Run { n, escaped: true } }
+        let next_zr = (zr2 - zi2) + cx
+        zi = (zr * zi) * 2.0 + cy
+        zr = next_zr
+        n += 1
+    }
+    Run { n, escaped: false }
+}
+
+/// Todos los puntos por los carriles; cada resultado queda en su celda.
+priv fn iterate(cx: [f64], cy: [f64], threshold: u32) -> Vec<Outcome> {
+    let cells: Vec<std.sync.Atomic<u32>> = Vec.new()
+    for _ in 0..cx.len() { cells.push(std.sync.Atomic.new(0u32)) }
+    let cursor: Vec<std.sync.Atomic<u64>> = Vec.new()
+    cursor.push(std.sync.Atomic.new(0u64))
+    let params = plain_params([0.0, 1.0, 0.0, 1.0], 1, 1, threshold)
+    let g = Grid { params, cells: cells.view_of(), width: cx.len(), height: 1, cursor: cursor.view_of() }
+    let feed = Feed.new(0, 0)
+    for k in 0..cx.len() { feed.queue.push(Point.new(k.to_u32(), cx[k], cy[k])) }
+    let lanes = Lanes.new(threshold)
+    lanes.run(mut feed, g)
+    let out: Vec<Outcome> = Vec.new()
+    for k in 0..cx.len() {
+        let .Some(o) = g.outcome(k) else { assert false; continue }
+        out.push(o)
+    }
+    out
+}
+
+priv fn assert_fast_matches_reference(cx: f64, cy: f64) {
+    let reference = reference_iterations(cx, cy, THRESHOLD)
+    let xs: [f64; 1] = [cx]
+    let ys: [f64; 1] = [cy]
+    let fast = iterate(xs[..], ys[..], THRESHOLD)
+    match fast[0] {
+        .Escaped(n) => assert reference.escaped && n == reference.n
+        .Black => assert !reference.escaped
+    }
+}
+
+/// Parámetros que llevan una imagen de `width` × `height` al rectángulo `domain` del plano de `c`, con la paleta del
+/// oráculo. Sin cosenos: los tres desfases se dan ya hechos.
+priv fn plain_params(domain: [f64; 4], width: u64, height: u64, threshold: u32) -> RenderParams {
+    let sx = (domain[1] - domain[0]) / width.to_f64()
+    let sy = (domain[3] - domain[2]) / height.to_f64()
+    let range: [[f64; 2]; 3] = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]
+    let cos_d: [f64; 3] = [1.0, 0.6427876096865394, -0.3420201433256685]
+    let sin_d: [f64; 3] = [0.0, 0.766044443118978, 0.9396926207859084]
+    RenderParams {
+        to_domain: geom.Matrix.new(sx, 0.0, 0.0, -sy, domain[0], domain[3])
+        domain: [-2.1, 0.7, -1.4, 1.4]
+        range, scale: 40.0, cos_d, sin_d, threshold, width, height
+    }
+}
+
+/// Color de un píxel por el bucle escalar, sin atajos.
+priv fn scalar_pixel(params: RenderParams, x: u64, y: u64) -> [u8; 3] {
+    let m = params.to_domain
+    let fx = x.to_f64() + 0.5
+    let fy = y.to_f64() + 0.5
+    let cx = m.a * fx + m.c * fy + m.e
+    let cy = m.b * fx + m.d * fy + m.f
+    let d = params.domain
+    if !(cx >= d[0] && cx <= d[1] && cy >= d[2] && cy <= d[3]) { return [255, 255, 255] }
+    let run = reference_iterations(cx, cy, params.threshold)
+    if run.escaped { color_from_count(run.n, params) } else { [0, 0, 0] }
+}
+
+test "render matches scalar loop on every kind of domain" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, Jobs } {
+        // Solo exterior, solo interior (cardioide), el borde y todo el dominio (con píxeles fuera de él).
+        let domains: [[f64; 4]; 5] = [
+            [0.45, 0.7, 0.8, 1.05], [-0.3, 0.1, -0.2, 0.2], [-0.80, -0.70, 0.05, 0.15], [-0.16, -0.10, 1.00, 1.06]
+            [-2.3, 0.9, -1.5, 1.5]
+        ]
+        let widths: [u64; 5] = [61, 50, 73, 64, 97]
+        let heights: [u64; 5] = [47, 50, 67, 64, 83]
+        let a = mem.Arena.open()
+        defer a.close()
+        let single = par.Pool.with_threads(1)
+        defer single.close()
+        let seven = par.Pool.with_threads(7)
+        defer seven.close()
+        for i in 0..5u64 {
+            let width = widths[i]
+            let height = heights[i]
+            let params = plain_params(domains[i], width, height, 3000)
+            let one: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
+            let many: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
+            render_into(single, a, params, mut one, paper.Paper.white())
+            render_into(seven, a, params, mut many, paper.Paper.white())
+            for k in 0..one.len() { assert one[k] == many[k] }
+            for y in 0..height {
+                for x in 0..width {
+                    let at = (y * width + x) * 3
+                    let want = scalar_pixel(params, x, y)
+                    assert one[at] == want[0] && one[at + 1] == want[1] && one[at + 2] == want[2]
+                }
+            }
+        }
+    } }
+}
+
+test "late escaping pixels match scalar reference" {
+    let rows: [u64; 6] = [338, 378, 533, 740, 813, 854]
+    let cols: [u64; 6] = [1424, 1436, 1293, 1767, 675, 891]
+    for i in 0..6u64 {
+        let cx = (cols[i].to_f64() + 0.5) * 2.8 / 2000.0 - 1.4 - 0.7
+        let cy = 1.4 - (rows[i].to_f64() + 0.5) * 2.8 / 2000.0
+        assert_fast_matches_reference(cx, cy)
+    }
+}
+
+test "random boundary ring matches scalar reference" {
+    provide { libm.Libm } {
+        let rng = SplitMix64 { state: 0x5EED1234 }
+        for _ in 0..1000u64 {
+            let angle = rng.next_unit() * std.f64.TAU
+            let radius = 0.9 + 0.25 * rng.next_unit()
+            let cx = -0.75 + radius * libm.Libm.cos(angle)
+            let cy = radius * libm.Libm.sin(angle)
+            assert_fast_matches_reference(cx, cy)
+        }
+    }
+}
+
+test "lanes match scalar loop" {
+    let xs: Vec<f64> = Vec.new()
+    let ys: Vec<f64> = Vec.new()
+    for i in 0..40u64 {
+        for j in 0..40u64 {
+            xs.push(-2.1 + 2.8 * i.to_f64() / 39.0)
+            ys.push(-1.4 + 2.8 * j.to_f64() / 39.0)
+        }
+    }
+    let got = iterate(xs.view_of(), ys.view_of(), 3000)
+    for k in 0..xs.len() {
+        let want = reference_iterations(xs[k], ys[k], 3000)
+        match got[k] {
+            .Escaped(n) => assert want.escaped && n == want.n
+            .Black => assert !want.escaped
+        }
+    }
+}
+
+/// Cómo envuelve el Form al sombreado.
+@derive(Copy, Eq) priv enum Wrap { Bare, Form, SmallBbox, Grouped, InnerClip }
+
+/// El programa del oráculo, con 200 vueltas.
+priv fn oracle_function(a: mem.Arena) -> [function.Function] from {} needs { mem.Mem } fails { error.Error } {
+    let step = "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if\n"
+    let color = "pop pop 3 1 roll pop pop dup 200 ge {pop 0 0 0} {sqrt 40 mul dup sin 1 add 2 div exch dup 50 add sin 1 add 2 div exch 110 add sin 1 add 2 div} ifelse"
+    let text: Vec<u8> = Vec.new()
+    text.push_str("{ 0 0 0\n")
+    for _ in 0..200u64 { text.push_str(step) }
+    text.push_str(color)
+    text.push_str(" }")
+    let domain: [[f64; 2]; 2] = [[-2.1, 0.7], [-1.4, 1.4]]
+    let range: [[f64; 2]; 3] = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]
+    let kept: mem.List<function.Function> = mem.List.new()
+    kept.push(a, function.Function.from_type4(a, text.view_of(), domain[..], range[..])?)
+    a.one(kept.get(0))
+}
+
+/// El oráculo sobre 64 × 64, envuelto según `wrap`.
+priv fn oracle_scene(a: mem.Arena, func: [function.Function], wrap: Wrap) -> scene.Scene from {} needs { mem.Mem } {
+    let s = scene.SceneBuf.new()
+    let scale = 64.0 / 2.8
+    let shade = s.add_shading(shading.Shading {
+        kind: .FunctionBased {
+            domain: [-2.1, 0.7, -1.4, 1.4]
+            matrix: geom.Matrix.new(scale, 0.0, 0.0, scale, 2.1 * scale, 1.4 * scale)
+            function: func
+        }
+        background: .None
+        bbox: .None
+    })
+    let identity = s.add_matrix(geom.Matrix.identity())
+    let state = scene.State.new()
+    if wrap == .InnerClip {
+        let path = scene.PathBuilder.new()
+        path.rect(geom.Rect.new(0.0, 0.0, 64.0, 64.0))
+        let id = s.add_path(path.finish())
+        state.clip = .Some(s.add_clip(scene.Clip { parent: .None, path: id, to_node: geom.Matrix.identity(), rule: .NonZero }))
+    }
+    let op: scene.Op = .Shade { shading: shade, to_node: identity, state: s.add_state(state) }
+    let root = s.root
+    if wrap == .Bare {
+        s.push_op(root, op)
+    } else {
+        let side = if wrap == .SmallBbox { 32.0 } else { 64.0 }
+        let ops: Vec<scene.Op> = Vec.new()
+        ops.push(op)
+        let group: Option<scene.Group> = if wrap == .Grouped { .Some(scene.Group { isolated: true, knockout: false }) } else { .None }
+        let node = s.add_node(scene.NodeBuf { bbox: .Some(geom.Rect.new(0.0, 0.0, side, side)), group, ops })
+        let plain = s.add_state(scene.State.new())
+        s.push_op(root, .Child { node, to_node: identity, state: plain })
+    }
+    s.freeze(a)
+}
+
+test "a covering form renders like the bare shading" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, Jobs } {
+        let a = mem.Arena.open()
+        defer a.close()
+        let pool = par.Pool.with_threads(4)
+        defer pool.close()
+        let view = surface.View { width: 64, height: 64, page_to_pixel: geom.Matrix.identity() }
+        try {
+            let func = oracle_function(a)?
+            let bare_scene = oracle_scene(a, func, .Bare)
+            bare_scene.validate()?
+            let bare = try_render(pool, a, bare_scene, view)?
+            let .Some(first) = bare else { assert false; return }
+            let formed = try_render(pool, a, oracle_scene(a, func, .Form), view)?
+            let .Some(second) = formed else { assert false; return }
+            assert first.same(second)
+            let wraps: [Wrap; 3] = [.SmallBbox, .Grouped, .InnerClip]
+            for i in 0..3u64 {
+                assert try_render(pool, a, oracle_scene(a, func, wraps[i]), view)? is .None
+            }
+        } catch { _ => assert false }
+    } }
+}

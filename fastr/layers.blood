@@ -1,0 +1,454 @@
+/// Una ruta rápida es una capa dentro de la escena, no la escena entera. Portado de `src/render/fast/layers.rs`.
+///
+/// Los reconocedores (`density`, `shrink`, `hatch`, el oráculo y la malla) aceptan hoy solo páginas que son exactamente su
+/// objeto. Aquí se parte la lista de operaciones de la raíz en tres tramos: lo de debajo (P), el núcleo (M) y lo de encima
+/// (S). Algún reconocedor acepta M como escena; P y S son operaciones corrientes (rellenos y trazos lisos, texto) que se
+/// dibujan por el camino general.
+///
+/// Orden de pintado: P, el núcleo sobre P y S sobre el núcleo. El núcleo se dibuja sobre el papel que deja P: cada ruta sabe
+/// pintar sobre un papel liso o sobre una imagen ya dibujada. Las que no lo saben (la malla) solo se usan si P no deja nada
+/// visible. Nada se copia: P y S son escenas pequeñas que solo llevan lo que usan sus operaciones.
+namespace fastr
+
+/// Operaciones corrientes que se aceptan como mucho a cada lado del núcleo.
+const PEEL_PIECES: u64 = 4
+
+/// El objeto que una ruta rápida sabe dibujar.
+priv enum LayerCore {
+    Density(density.Density)
+    Shrink(shrink.Shrink)
+    Hatch(hatch.Hatch)
+    Oracle(mandel.RenderParams)
+    Mesh(MeshPage)
+}
+
+/// Lo que queda de las piezas de debajo.
+priv enum LayerBelow {
+    /// No se saben copiar.
+    Uncopyable
+    /// No hay piezas: papel blanco.
+    Nothing
+    Drawn(surface.Image)
+}
+
+/// El núcleo reconocido y, si iba bajo un recorte rectangular común, la caja por la que se compone después.
+priv struct LayerFound { core: LayerCore, clip: Option<(f64, f64, f64, f64)> }
+
+/// Un intento de partición: cuántas operaciones quedan debajo y cuántas encima.
+priv fn draw_split(r: Request, ops: [scene.Op], under: u64, over: u64) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let core = ops[under..ops.len() - over]
+    try_core(r, ops[..under], core, ops[ops.len() - over..])?
+}
+
+/// `layers::render`: dibuja la escena como capas si algún corte de sus operaciones deja un núcleo que una ruta rápida
+/// reconoce. `.None` si no hay tal corte.
+pub fn render_layers(r: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    if page_hatch(r.scene, r.view) is .Some(form) {
+        let (node, inner) = form
+        return render_form(Request { view: inner, ..r }, r.scene.nodes[node].ops)?
+    }
+    if r.scene.root.index() >= r.scene.nodes.len() { return .None }
+    let root = r.scene.nodes[r.scene.root.index()]
+    // Un grupo ni aislado ni de exclusión en la raíz no cambia cómo se pinta sobre la página; la malla lo admite, los demás
+    // reconocedores no.
+    if root.bbox is .Some(_) { return .None }
+    if root.group is .Some(g) {
+        if g.knockout || g.isolated { return .None }
+    }
+    if root.ops.len() < 2 { return .None }
+    peel(r, root.ops)?
+}
+
+/// Aparta piezas de los extremos de `ops` hasta reconocer el núcleo.
+fn peel(r: Request, ops: [scene.Op]) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let n = ops.len()
+    let below: u64 = 0
+    while below < std.num.min(n, PEEL_PIECES) && is_piece(r.scene, ops[below]) { below += 1 }
+    let above: u64 = 0
+    while above < std.num.min(n, PEEL_PIECES) && is_piece(r.scene, ops[n - 1 - above]) { above += 1 }
+    for total in 1..below + above + 1 {
+        // De más piezas debajo a menos.
+        let tries = std.num.min(total, below) + 1
+        for k in 0..tries {
+            let under = tries - 1 - k
+            let over = total - under
+            if over > above || under + over >= n { continue }
+            if draw_split(r, ops, under, over)? is .Some(image) { return .Some(move image) }
+        }
+    }
+    .None
+}
+
+/// El núcleo de `ops`: tal cual o quitándole un recorte rectangular común, que se compone después a través de él.
+priv fn find_core(r: Request, ops: [scene.Op]) -> Option<LayerFound> from { r } needs { Render } fails { error.Error } {
+    if recognize_core(r, ops, .None)? is .Some(core) { return .Some(LayerFound { core: move core, clip: .None }) }
+    let .Some((id, rect)) = common_rect_clip(r.scene, ops, r.view) else { return .None }
+    if recognize_core(r, ops, .Some(id))? is .Some(core) { return .Some(LayerFound { core: move core, clip: .Some(rect) }) }
+    .None
+}
+
+/// Reconoce el núcleo y dibuja las tres capas. `.None` si no es un núcleo o no se puede componer.
+priv fn try_core(r: Request, under: [scene.Op], core: [scene.Op], over: [scene.Op]) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let .Some(found) = find_core(r, core)? else { return .None }
+    let LayerFound { core: kind, clip } = move found
+    let below = draw_below(r, under)?
+    if below is .Uncopyable { return .None }
+    // Lo de debajo, descrito por las operaciones: un único relleno opaco de la página entera es un fondo liso exacto,
+    // también si es blanco.
+    let flat: Option<[f32; 3]> = if under.len() == 1 { page_fill(r.scene, under[0], r.view) } else { .None }
+    let tone: Option<[f32; 3]> = if flat is .None { single_tone(r.scene, under, r.view) } else { .None }
+    let .Some(image) = render_core(move kind, r, below, flat, tone)? else { return .None }
+    if clip is .Some(rect) { clip_through(mut image, below, rect) }
+    if over.len() == 0 { return .Some(move image) }
+    compose(r, over, .Some(move image))?
+}
+
+/// Dibuja el núcleo sobre lo de debajo (papel blanco si no hay). `.None` si la ruta no sabe componerse sobre ese dibujo y
+/// hay que seguir por el camino general.
+priv fn render_core(
+    move core: LayerCore, r: Request, below: LayerBelow, flat: Option<[f32; 3]>, tone: Option<[f32; 3]>,
+) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    match move core {
+        .Density(d) => .Some(d.render_over(r.t.pool, r.a, sheet_of(below))?)
+        .Oracle(params) => .Some(mandel.render(r.t.pool, r.a, params, sheet_of(below))?)
+        .Shrink(found) => {
+            let clips = move found
+            match below {
+                .Drawn(under) => clips.render_over(r.t.pool, under)
+                _ => clips.render(r.t.pool)
+            }
+        }
+        .Hatch(h) => {
+            let lines = move h
+            match below {
+                .Drawn(under) => .Some(lines.render_over(r.t.pool, r.a, under.rgb.view_of())?)
+                _ => .Some(lines.render(r.t.pool, r.a)?)
+            }
+        }
+        .Mesh(page) => {
+            match below {
+                .Drawn(under) => {
+                    let what: MeshUnder = if flat is .Some(color) {
+                        .Solid(color)
+                    } else if tone is .Some(color) {
+                        .Tone(color, under.rgb.view_of())
+                    } else {
+                        .Over(under.rgb.view_of())
+                    }
+                    page.draw_over(r, what)?
+                }
+                _ => page.draw_over(r, .Clear)?
+            }
+        }
+    }
+}
+
+/// El papel que deja lo de debajo.
+priv fn sheet_of(below: LayerBelow) -> paper.Paper from { below } {
+    match below {
+        .Drawn(under) => paper.Paper.of(under.rgb.view_of())
+        _ => paper.Paper.white()
+    }
+}
+
+/// El color común de unas operaciones que son todas rellenos de rectángulos opacos, lisos y sin mezcla (lo de debajo
+/// descrito por lo que pintan).
+priv fn single_tone(s: scene.Scene, ops: [scene.Op], view: surface.View) -> Option<[f32; 3]> {
+    if ops.len() == 0 { return .None }
+    let .Some((_, tone)) = solid_rect(s, ops[0], view) else { return .None }
+    for i in 1..ops.len() {
+        let .Some((_, c)) = solid_rect(s, ops[i], view) else { return .None }
+        if !(c[0] == tone[0] && c[1] == tone[1] && c[2] == tone[2]) { return .None }
+    }
+    .Some(tone)
+}
+
+/// Dibuja las operaciones sobre `onto` (papel blanco si no hay): los rectángulos lisos, directamente; lo demás, por el
+/// camino general. `.None` si alguna no se sabe copiar.
+fn compose(r: Request, ops: [scene.Op], move onto: Option<surface.Image>) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let rects: Vec<((f64, f64, f64, f64), [f32; 3])> = Vec.new()
+    let all = true
+    for op in ops {
+        if solid_rect(r.scene, op, r.view) is .Some(found) {
+            rects.push(found)
+        } else {
+            all = false
+            break
+        }
+    }
+    if all {
+        let image = match move onto {
+            .Some(drawn) => drawn
+            .None => white(r.view)?
+        }
+        for i in 0..rects.len() {
+            let (rect, rgb) = rects[i]
+            paint_rect(mut image, rect, rgb)
+        }
+        return .Some(move image)
+    }
+    // La pieza y su plan se sueltan al acabar de dibujarla.
+    let a = mem.Arena.open()
+    defer a.close()
+    let .Some(piece) = piece_scene(a, r.scene, ops, r.view.page_to_pixel) else { return .None }
+    .Some(draw_piece(Request { a, ..r }, piece, move onto)?)
+}
+
+priv fn white(view: surface.View) -> surface.Image fails { error.Error } {
+    let rgb: Vec<u8> = std.Vec.filled(view.width.to_u64() * view.height.to_u64() * 3, 255u8)
+    surface.Image.new(view.width, view.height, move rgb)?
+}
+
+/// Cuánto cubre `[lo, hi]` del píxel `at`.
+@inline
+priv fn covered(lo: f64, hi: f64, at: u64) -> f64 {
+    let v = geom.min(hi, at.to_f64() + 1.0) - geom.max(lo, at.to_f64())
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+/// `v.round().clamp(0.0, 255.0) as u8`.
+@inline
+priv fn layer_byte(v: f32) -> u8 {
+    if v >= 255.0f32 { return 255 }
+    if !(v > 0.0f32) { return 0 }
+    let floor = v.floor()
+    (if v - floor >= 0.5f32 { floor + 1.0f32 } else { floor }).to_u8()
+}
+
+/// Pinta un rectángulo opaco con la cobertura de área de cada píxel.
+priv fn paint_rect(mut image: surface.Image, rect: (f64, f64, f64, f64), rgb: [f32; 3]) {
+    let (x0, y0, x1, y1) = rect
+    let width = image.width.to_u64()
+    let height = image.height.to_u64()
+    let first_x = geom.max(x0.floor(), 0.0).to_u64()
+    let last_x = std.num.min(geom.max(x1.ceil(), 0.0).to_u64(), width)
+    let first_y = geom.max(y0.floor(), 0.0).to_u64()
+    let last_y = std.num.min(geom.max(y1.ceil(), 0.0).to_u64(), height)
+    for y in first_y..last_y {
+        let weight_y = covered(y0, y1, y)
+        for x in first_x..last_x {
+            let weight = (weight_y * covered(x0, x1, x)).to_f32()
+            let at = (y * width + x) * 3
+            for ch in 0..3u64 {
+                let behind = image.rgb[at + ch].to_f32()
+                let mixed = behind + (rgb[ch] * 255.0f32 - behind) * weight
+                image.rgb[at + ch] = layer_byte(mixed)
+            }
+        }
+    }
+}
+
+/// Dibuja las piezas de debajo. Un primer relleno liso que cubre la página entera no se dibuja: da el color del papel.
+priv fn draw_below(r: Request, under: [scene.Op]) -> LayerBelow needs { Render } fails { error.Error } {
+    if under.len() == 0 { return .Nothing }
+    let image: Option<surface.Image> = .None
+    let rest = under
+    if page_fill(r.scene, under[0], r.view) is .Some(color) {
+        image = .Some(filled(r.view, paper.color_bytes(color))?)
+        rest = under[1..]
+    }
+    if rest.len() != 0 {
+        let .Some(drawn) = compose(r, rest, move image)? else { return .Uncopyable }
+        return .Drawn(move drawn)
+    }
+    match move image {
+        .Some(drawn) => .Drawn(drawn)
+        .None => .Nothing
+    }
+}
+
+/// Una imagen de un solo color.
+priv fn filled(view: surface.View, color: [u8; 3]) -> surface.Image fails { error.Error } {
+    let pixels = view.width.to_u64() * view.height.to_u64()
+    let rgb: Vec<u8> = std.Vec.filled(pixels * 3, 0u8)
+    for i in 0..pixels {
+        let at = i * 3
+        rgb[at] = color[0]
+        rgb[at + 1] = color[1]
+        rgb[at + 2] = color[2]
+    }
+    surface.Image.new(view.width, view.height, move rgb)?
+}
+
+/// `f32::clamp(0.0, 1.0)`: el NaN se queda.
+@inline
+priv fn unit_color(c: f32) -> f32 { if c < 0.0f32 { 0.0f32 } else if c > 1.0f32 { 1.0f32 } else { c } }
+
+/// Un relleno de color liso, opaco y sin recorte, de un rectángulo alineado con los ejes: su caja en píxeles y su color.
+priv fn solid_rect(s: scene.Scene, op: scene.Op, view: surface.View) -> Option<((f64, f64, f64, f64), [f32; 3])> {
+    let .Fill { path, to_node, paint, state, .. } = op else { return .None }
+    if state.index() >= s.states.len() || paint.index() >= s.paints.len() { return .None }
+    let st = s.states[state.index()]
+    let .Rgb(rgb) = s.paints[paint.index()] else { return .None }
+    if st.clip is .Some(_) || st.blend != .Normal || st.soft_mask is .Some(_) || st.fill_alpha < 1.0f32 { return .None }
+    if to_node.index() >= s.matrices.len() { return .None }
+    let to_pixel = s.matrices[to_node.index()].then(view.page_to_pixel)
+    let .Some(rect) = paper.path_rect(s, path, to_pixel) else { return .None }
+    let color: [f32; 3] = [unit_color(rgb[0]), unit_color(rgb[1]), unit_color(rgb[2])]
+    .Some((rect, color))
+}
+
+/// El color, sin redondear, de un relleno que cubre toda la página.
+priv fn page_fill(s: scene.Scene, op: scene.Op, view: surface.View) -> Option<[f32; 3]> {
+    let .Some((rect, rgb)) = solid_rect(s, op, view) else { return .None }
+    if !view.is_filled_by(rect) { return .None }
+    .Some(rgb)
+}
+
+/// Prueba cada reconocedor sobre el tramo, del más barato al más caro. Con `clip`, el tramo puede ir bajo ese recorte, que
+/// la ruta no dibuja.
+priv fn recognize_core(r: Request, ops: [scene.Op], clip: Option<scene.ClipId>) -> Option<LayerCore> from { r } needs { Render } fails { error.Error } {
+    if ops.len() == 1 {
+        if density.recognize_ops(r.t.pool, r.scene, ops, clip, r.view) is .Some(found) { return .Some(.Density(move found)) }
+        if mandel.recognize_ops(r.a, r.scene, ops, clip, r.view) is .Some(params) { return .Some(.Oracle(params)) }
+    }
+    if clip is .None {
+        if shrink.recognize_ops(r.t.pool, r.scene, ops, r.view) is .Some(found) { return .Some(.Shrink(move found)) }
+    }
+    let strokes = true
+    let shades = false
+    for op in ops {
+        if !(op is .Stroke { .. }) { strokes = false }
+        if op is .Shade { .. } { shades = true }
+    }
+    if strokes {
+        if hatch.recognize_ops(r.scene, ops, clip, r.view) is .Some(found) { return .Some(.Hatch(move found)) }
+    }
+    if clip is .None && shades {
+        if recognize_meshes(r.a, r.scene, .Some(ops), r.view)? is .Some(found) { return .Some(.Mesh(found)) }
+    }
+    .None
+}
+
+/// El recorte que comparten todas las operaciones del tramo, si es un rectángulo alineado con los ejes y sin recorte padre.
+priv fn common_rect_clip(s: scene.Scene, ops: [scene.Op], view: surface.View) -> Option<(scene.ClipId, (f64, f64, f64, f64))> {
+    let common: Option<scene.ClipId> = .None
+    for op in ops {
+        let state = match op {
+            .Fill { state, .. } => state
+            .Stroke { state, .. } => state
+            _ => return .None
+        }
+        if state.index() >= s.states.len() { return .None }
+        let .Some(clip) = s.states[state.index()].clip else { return .None }
+        match common {
+            .None => common = .Some(clip)
+            .Some(first) => if first.id != clip.id { return .None }
+        }
+    }
+    let .Some(id) = common else { return .None }
+    if id.index() >= s.clips.len() { return .None }
+    if s.clips[id.index()].parent is .Some(_) { return .None }
+    let .Some(rect) = paper.clip_rect(s, id, view.page_to_pixel) else { return .None }
+    .Some((id, rect))
+}
+
+/// Deja en `image` lo dibujado solo dentro del rectángulo, y lo de debajo fuera; en los bordes, por cobertura de área.
+priv fn clip_through(mut image: surface.Image, below: LayerBelow, rect: (f64, f64, f64, f64)) {
+    let (x0, y0, x1, y1) = rect
+    let width = image.width.to_u64()
+    let height = image.height.to_u64()
+    let columns: Vec<f32> = Vec.with_capacity(width)
+    for x in 0..width { columns.push(covered(x0, x1, x).to_f32()) }
+    for row in 0..height {
+        let weight_y = covered(y0, y1, row).to_f32()
+        for x in 0..width {
+            let weight = weight_y * columns[x]
+            if weight >= 1.0f32 { continue }
+            let at = (row * width + x) * 3
+            for ch in 0..3u64 {
+                let behind = match below {
+                    .Drawn(under) => under.rgb[at + ch].to_f32()
+                    _ => 255.0f32
+                }
+                let mixed = behind + (image.rgb[at + ch].to_f32() - behind) * weight
+                image.rgb[at + ch] = layer_byte(mixed)
+            }
+        }
+    }
+}
+
+/// Una operación corriente: relleno o trazo liso, o texto.
+priv fn is_piece(s: scene.Scene, op: scene.Op) -> bool {
+    let paint: scene.PaintId = scene.PaintId.of(0)
+    let state: scene.StateId = scene.StateId.of(0)
+    match op {
+        .Fill { paint: p, state: st, .. } => { paint = p; state = st }
+        .Stroke { paint: p, state: st, .. } => { paint = p; state = st }
+        .Glyphs { run, state: st } => {
+            if run.index() >= s.runs.len() { return false }
+            paint = s.runs[run.index()].paint
+            state = st
+        }
+        _ => return false
+    }
+    if paint.index() >= s.paints.len() || !(s.paints[paint.index()] is .Rgb(_)) { return false }
+    // Solo la mezcla normal: `draw_piece` parte de una base opaca, y cualquier otro modo lee la opacidad de lo de debajo.
+    if state.index() >= s.states.len() { return false }
+    let found = s.states[state.index()]
+    found.soft_mask is .None && found.blend == .Normal
+}
+
+/// `v.clamp(0.0, max as f64) as usize`.
+@inline
+priv fn clamp_side(v: f64, max: u64) -> u64 {
+    let top = max.to_f64()
+    (if v < 0.0 { 0.0 } else if v > top { top } else { v }).to_u64()
+}
+
+/// La caja de píxeles, ya redondeada hacia fuera, dentro de la imagen; `.None` si queda vacía.
+priv fn clamp_area(rect: geom.Rect, width: u64, height: u64) -> Option<(u64, u64, u64, u64)> {
+    let x0 = clamp_side((rect.x0() - 1.0).floor(), width)
+    let y0 = clamp_side((rect.y0() - 1.0).floor(), height)
+    let x1 = clamp_side((rect.x1() + 1.0).ceil(), width)
+    let y1 = clamp_side((rect.y1() + 1.0).ceil(), height)
+    if !(x0 < x1 && y0 < y1) { return .None }
+    .Some((x0, y0, x1, y1))
+}
+
+/// Recorte de la imagen como capa base: RGBA premultiplicado y opaco.
+priv fn crop_layer(image: surface.Image, x0: u64, y0: u64, x1: u64, y1: u64) -> Vec<f32> {
+    let width = image.width.to_u64()
+    let layer: Vec<f32> = Vec.with_capacity((x1 - x0) * (y1 - y0) * 4)
+    for row in y0..y1 {
+        let line = image.rgb.view_of()[(row * width + x0) * 3..(row * width + x1) * 3]
+        for i in 0..x1 - x0 {
+            layer.push(line[i * 3].to_f32() / 255.0f32)
+            layer.push(line[i * 3 + 1].to_f32() / 255.0f32)
+            layer.push(line[i * 3 + 2].to_f32() / 255.0f32)
+            layer.push(1.0f32)
+        }
+    }
+    layer
+}
+
+/// Dibuja las operaciones de la escena `piece` por el camino general, sobre `onto` (papel blanco si no hay). Solo se recorre
+/// la caja que tocan.
+priv fn draw_piece(r: Request, piece: LayerPiece, move onto: Option<surface.Image>) -> surface.Image needs { Render } fails { error.Error } {
+    let width = r.view.width.to_u64()
+    let height = r.view.height.to_u64()
+    let image = match move onto {
+        .Some(drawn) => drawn
+        .None => white(r.view)?
+    }
+    let area: Option<(u64, u64, u64, u64)> = .Some((0, 0, width, height))
+    if !piece.unbounded {
+        if piece.area is .Some(rect) { area = clamp_area(rect, width, height) }
+    }
+    let .Some((x0, y0, x1, y1)) = area else { return image }
+    let local = surface.View {
+        width: (x1 - x0).to_u32()
+        height: (y1 - y0).to_u32()
+        page_to_pixel: r.view.page_to_pixel.then(geom.Matrix.translate(-(x0.to_f64()), -(y0.to_f64())))
+    }
+    let base = crop_layer(image, x0, y0, x1, y1)
+    // Rust llama aquí a `materialize`: una pieza no lleva imágenes.
+    let plan = prepare(r.t, r.a, piece.scene, local, BAND_HEIGHT)?
+    let drawn = render_bands(r.t.pool, r.a, piece.scene, plan, base.view_of())?
+    let line = (x1 - x0) * 3
+    for row in 0..y1 - y0 {
+        let start = ((y0 + row) * width + x0) * 3
+        let _ = std.slice.copy_from(mut image.rgb[start..start + line], drawn.rgb.view_of()[row * line..(row + 1) * line])
+    }
+    image
+}

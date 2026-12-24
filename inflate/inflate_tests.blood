@@ -1,0 +1,636 @@
+/// Las pruebas de `src/flate/parallel/{tests,difftests}.rs`, `chain/ordered_tests.rs` y `window.rs`. Las de los pánicos
+/// están en `trap`: solo una biblioteca contiene un trap.
+namespace inflate
+
+pub shareable extern service TestJobs {
+    fn paste(to: u64, from: [u8]) -> u64 = "memcpy";
+    fn open(@ptr path: [u8], flags: i32, ...mode: i32) -> i32 = "open";
+    fn write(fd: i32, data: [u8]) -> i64 = "write";
+    fn close(fd: i32) -> i32 = "close";
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink";
+    fn getpid() -> i32 = "getpid";
+    @c_symbol("inflate_test_paste") fn sink() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("inflate_test_slow") fn slow() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Un destino que cuenta lo recibido.
+@derive(Copy) pub struct Sheet { to: u64, room: u64, got: [Atomic<u64>] }
+
+@c_fn("inflate_test_paste") pub fn test_paste(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { TestJobs } {
+        let s = Slice.of(arg)
+        let c = s.context<Sheet>()
+        if s.pos + s.bytes.len() <= c.room { let _ = TestJobs.paste(c.to + s.pos, s.bytes) }
+        let _ = c.got[0].fetch_add(s.bytes.len(), .Relaxed)
+    } }
+    1
+}
+
+/// El valor de una operación que no puede fallar aquí. Con un `Engine` vivo no se puede salir con `?`.
+priv fn must<T>(move r: Result<T, error.Error>) -> T {
+    let slot: Vec<T> = Vec.with_capacity(1)
+    match move r {
+        .Ok(v) => slot.push(move v)
+        .Err(e) => { assert e.text() == "" }
+    }
+    loop { if slot.try_pop() is .Some(v) { return move v } }
+}
+
+priv fn seen(v: [Atomic<u64>]) -> u64 { v[0].load(.Relaxed) }
+
+priv fn opts(threads: u64, chunk: u64, cap: u64) -> Config { Config.of(chunk, threads, cap) }
+priv fn wide_opts(threads: u64, chunk: u64) -> Config { opts(threads, chunk, default_max_output(threads)) }
+
+/// Todos los trozos juntos: cada byte una vez y sin huecos. `room` es lo que se espera como mucho.
+priv fn gather(fl: Flate, input: [u8], cfg: Config, room: u64) -> (Vec<u8>, Stats) needs { Io, TestJobs } fails { error.Error } {
+    let buf = std.Vec.zeroed_u8(room + 1)
+    let got = std.Vec.zeroed_atomic_u64(1)
+    let (total, stats) = fl.chunks_with(input, cfg, std.u64.MAX, TestJobs.sink(), Sheet { to: Sys.address(buf, 0, 0), room, got })?
+    assert total <= room && seen(got) == total
+    buf.truncate(total)
+    (move buf, stats)
+}
+
+priv fn both(fl: Flate, input: [u8], text: [u8], cfg: Config) needs { Io, TestJobs } fails { error.Error } {
+    let (a, _) = fl.inflate_with(input, .None, std.u64.MAX, cfg)?
+    assert a.view_of() == text
+    let (b, _) = gather(fl, input, cfg, text.len())?
+    assert b.view_of() == text
+}
+
+priv fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
+    for i in 0..s.len() / 2 { out.push(digit(s.byte(2 * i)) * 16 + digit(s.byte(2 * i + 1))) }
+    out
+}
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+test "los flujos de zlib dan lo mismo que en serie con trozos diminutos" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(10)
+        let e = Engine.open(pool)
+        for (_, text) in vectors() {
+            let input = hex(text)
+            let want = must(try flate.inflate(input, .None))
+            for cfg in [wide_opts(2, 97), wide_opts(3, 64), wide_opts(10, 53), wide_opts(3, 16), wide_opts(10, 13)] { must(try both(e.flate(), input, want, cfg)) }
+        }
+        e.close()
+        pool.close()
+    } }
+}
+
+test "muchos bloques guardados obligan a miles de uniones" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(10)
+        let e = Engine.open(pool)
+        let s = stored_stream(3000)
+        assert s.stream.len() == 2 + 3000 * 6 + 4
+        assert must(try flate.inflate(s.stream, .None)) == s.text
+        for cfg in [wide_opts(2, 11), wide_opts(3, 7), wide_opts(10, 5)] { must(try both(e.flate(), s.stream, s.text, cfg)) }
+        e.close()
+        pool.close()
+    } }
+}
+
+test "un flujo pequeño va en serie por la interfaz pública" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(3)
+        let e = Engine.open(pool)
+        for (name, text) in vectors() {
+            let input = hex(text)
+            if input.len() >= SERIAL_THRESHOLD { continue }
+            assert name != "window32k"
+            let want = must(try flate.inflate(input, .None))
+            assert must(try e.flate().inflate(input, .None)) == want
+            let buf = std.Vec.zeroed_u8(want.len() + 1)
+            let got = std.Vec.zeroed_atomic_u64(1)
+            let total = must(try e.flate().chunks(input, TestJobs.sink(), Sheet { to: Sys.address(buf, 0, 0), room: want.len(), got }))
+            buf.truncate(total)
+            assert total == want.len() && seen(got) == total && buf == want
+        }
+        e.close()
+        pool.close()
+    } }
+}
+
+test "las sumas de dos tramos se juntan como la del todo" {
+    let data: Vec<u8> = []
+    for i in 0..20000u64 { data.push(((i * 91 + 7) % 256).to_u8()) }
+    let whole = flate.adler32_update(1, data)
+    for cut in [0u64, 1, 7, 4096, 19999, 20000] {
+        assert adler32_combine(flate.adler32_update(1, data[0..cut]), flate.adler32_update(1, data[cut..data.len()]), data.len() - cut) == whole
+    }
+    assert adler32_combine(whole, whole, 65521 * 2 + 17) == adler32_combine(whole, whole, 17)
+}
+
+test "un trozo que no encaja se rehace y el tope parte los demás" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(3)
+        let e = Engine.open(pool)
+        let s = false_start_stream()
+        must(try both(e.flate(), s.stream, s.text, wide_opts(3, 20)))
+        let (out, stats) = must(try gather(e.flate(), s.stream, wide_opts(3, 20), s.text.len()))
+        assert out == s.text && stats.redone > 0
+        let (again, capped) = must(try gather(e.flate(), s.stream, opts(3, 20, 1), s.text.len()))
+        assert again == s.text && capped.redone > 0 && capped.capped > 0
+        let many = stored_stream(3000)
+        let (parts, split) = must(try gather(e.flate(), many.stream, opts(3, 700, 50), many.text.len()))
+        assert parts == many.text && split.capped >= 10
+        e.close()
+        pool.close()
+    } }
+}
+
+test "un error en medio se cuenta y no cuelga" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(4)
+        let e = Engine.open(pool)
+        // El LEN del bloque guardado 1500.
+        let s = stored_stream(3000)
+        s.stream[2 + 1500 * 6 + 1] = s.stream[2 + 1500 * 6 + 1] ^ 0x40
+        // En el tramo que ya va en serie.
+        let f = fixed_stream(24, 300)
+        let middle = 2 + (f.stream.len() - 2) / 2
+        f.stream[middle] = f.stream[middle] ^ 0x5A
+        for (input, cfg) in [(s.stream.view_of(), wide_opts(3, 700)), (f.stream.view_of(), wide_opts(4, 64))] {
+            assert (try flate.inflate(input, .None)).is_err()
+            assert (try e.flate().inflate_with(input, .None, std.u64.MAX, cfg)).is_err()
+            assert (try gather(e.flate(), input, cfg, 1000000)).is_err()
+        }
+        e.close()
+        pool.close()
+    } }
+}
+
+test "los bytes en vuelo no pasan del tope" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(10)
+        let e = Engine.open(pool)
+        let s = zeros_stream()
+        let (out, stats) = must(try gather(e.flate(), s.stream, opts(10, 2048, 262144), s.text.len()))
+        assert out.len() == s.text.len()
+        assert stats.capped > 0 && stats.max_in_flight_bytes <= IN_FLIGHT_BUDGET
+        e.close()
+        pool.close()
+    } }
+}
+
+test "sin candidatos deja de especular y vuelve cuando los hay" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(4)
+        let e = Engine.open(pool)
+        let f = fixed_stream(24, 300)
+        let (out, stats) = must(try gather(e.flate(), f.stream, wide_opts(4, 64), f.text.len()))
+        assert out == f.text && stats.resumes >= 1
+        let attempts = stats.skipped + stats.redone
+        assert attempts <= 16 && attempts * 4 < (f.stream.len() + 63) / 64
+        let z = zone_stream(16, 256, 16, 2, 4)
+        let (mixed, back) = must(try gather(e.flate(), z.stream, wide_opts(4, 64), z.text.len()))
+        assert mixed == z.text
+        assert back.skipped + back.redone > 0 && back.resumes > 0 && back.resumed_spec_chunks > 0
+        e.close()
+        pool.close()
+    } }
+}
+
+// El tope por delante.
+
+/// Lo entregado seguido desde el principio, según quien lo recibe, y lo más que ha empezado un tramo por delante.
+struct Prefix { done: u64, later: Vec<(u64, u64)>, farthest: u64, twice: bool }
+priv fn Prefix.arrive(mut p: Prefix, at: u64) { p.farthest = std.num.max<u64>(p.farthest, at.saturating_sub(p.done)) }
+priv fn Prefix.keep(mut p: Prefix, at: u64, len: u64) {
+    if at < p.done { p.twice = true }
+    p.later.push((at, len))
+    let i: u64 = 0
+    while i < p.later.len() {
+        let (from, n) = p.later[i]
+        if from != p.done { i += 1; continue }
+        p.done += n
+        let _ = try p.later.remove_copy(i)
+        i = 0
+    }
+}
+@derive(Copy) pub struct Holding { seen: [std.sync.Mutex<Prefix>], until: u64, hold_ns: u64 }
+priv fn arrived(m: std.sync.Mutex<Prefix>, at: u64) { m.with { mut p => p.arrive(at) } }
+priv fn kept(m: std.sync.Mutex<Prefix>, at: u64, len: u64) { m.with { mut p => p.keep(at, len) } }
+priv fn farthest(m: std.sync.Mutex<Prefix>) -> u64 { m.with { mut p => p.farthest } }
+
+/// Retiene el primer tramo hasta que otro llegue a `until` o pase el tiempo.
+@c_fn("inflate_test_slow") pub fn test_slow(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { par.Threads } {
+        let s = Slice.of(arg)
+        let c = s.context<Holding>()
+        arrived(c.seen[0], s.pos)
+        let from = std.perf.now_ns()
+        while s.pos == 0 && std.perf.now_ns() - from < c.hold_ns && farthest(c.seen[0]) < c.until { let _ = par.Threads.sched_yield() }
+        kept(c.seen[0], s.pos, s.bytes.len())
+    } }
+    1
+}
+
+priv fn farthest_ahead(fl: Flate, input: [u8], cfg: Config, ahead: u64, until: u64, hold_ms: u64) -> u64 needs { Io, TestJobs } fails { error.Error } {
+    let seen: Vec<std.sync.Mutex<Prefix>> = Vec.new_linear()
+    seen.push_linear(std.sync.Mutex.new(Prefix { done: 0, later: [], farthest: 0, twice: false }))
+    let (total, _) = must(try fl.chunks_with(input, cfg, ahead, TestJobs.slow(), Holding { seen: seen.view_of(), until, hold_ns: hold_ms * 1000000 }))
+    let far: u64 = 0
+    let right = false
+    for m in move seen {
+        let p = std.sync.Mutex.into_inner(move m)
+        right = p.done == total && !p.twice && p.later.len() == 0
+        far = p.farthest
+    }
+    assert right
+    far
+}
+
+test "un trozo lento frena a los que van muy por delante" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(4)
+        let e = Engine.open(pool)
+        let s = stored_stream(40000)
+        // Sin tope, los demás entregan todo el flujo mientras el primero no vuelve.
+        assert must(try farthest_ahead(e.flate(), s.stream, opts(4, 512, 256), std.u64.MAX, 20000, 8000)) >= 20000
+        // Con él, como mucho una entrega más: el tope de salida y su último bloque.
+        assert must(try farthest_ahead(e.flate(), s.stream, opts(4, 512, 256), 2048, std.u64.MAX, 200)) <= 2048 + 2048
+        e.close()
+        pool.close()
+    } }
+}
+
+test "sin sitio por delante llegan todos los bytes" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(8)
+        let e = Engine.open(pool)
+        let stored = stored_stream(3000)
+        let redone = false_start_stream()
+        let zeros = zeros_stream()
+        for t in [2u64, 3, 8] {
+            for _ in 0..20 {
+                let _ = must(try farthest_ahead(e.flate(), stored.stream, opts(t, 700, 50), 0, 0, 0))
+                let _ = must(try farthest_ahead(e.flate(), redone.stream, opts(t, 20, 16), 0, 0, 0))
+            }
+            let _ = must(try farthest_ahead(e.flate(), zeros.stream, opts(t, 2048, 262144), 0, std.u64.MAX, 5))
+        }
+        e.close()
+        pool.close()
+    } }
+}
+
+// Los flujos al azar.
+
+priv fn text_of(r: Result<Vec<u8>, error.Error>) -> str { if r is .Err(e) { e.text() } else { "" } }
+
+priv fn stepped(input: [u8], step: u64) -> Vec<u8> fails { error.Error } {
+    let d = flate.Decoder.new(input)?
+    let out: Vec<u8> = []
+    let buf = std.Vec.zeroed_u8(step)
+    loop {
+        let n = d.read(mut buf.slice_mut(0, step))?
+        if n == 0 { return out }
+        out.push_bytes(buf[0..n])
+    }
+}
+
+/// Trozos y topes pequeños, para que haya marcas, continuaciones e historias cortas.
+priv fn random_configs(mut g: Rng, len: u64) -> [Config; 3] {
+    let caps: [u64; 4] = [1024, 5000, 40000, 1048576]
+    let out = [opts(2, 64, 1024); 3]
+    let threads: [u64; 3] = [2, 3, 10]
+    for i in 0..3u64 {
+        out[i] = opts(threads[i], std.num.max<u64>(len / (2 + g.below(12)), 64), caps[g.below(4)])
+        out[i].shake = if g.below(4) == 0 { g.next() | 1 } else { 0 }
+    }
+    out
+}
+
+priv fn check_valid(fl: Flate, mut g: Rng, s: Sample) needs { Io, TestJobs } fails { error.Error } {
+    assert flate.inflate(s.stream, .None)? == s.text
+    let steps: [u64; 3] = [1, 7, 4096]
+    let step = if s.text.len() < 65536 { steps[g.below(3)] } else { 1048576 }
+    assert stepped(s.stream, step)? == s.text
+    for cfg in random_configs(mut g, s.stream.len()) { both(fl, s.stream, s.text, cfg)? }
+}
+
+/// Un flujo estropeado falla en todos los caminos, o en ninguno; en serie, con el mismo error; en paralelo, siempre con
+/// el mismo.
+priv fn check_spoiled(fl: Flate, mut g: Rng, input: [u8]) needs { Io, TestJobs } {
+    let want = try flate.inflate(input, .None)
+    let other = try stepped(input, 4096)
+    assert text_of(other).contains(text_of(want)) || want.is_ok()
+    assert want.is_ok() == other.is_ok()
+    for cfg in random_configs(mut g, input.len()) {
+        let got = try { let (v, _) = fl.inflate_with(input, .None, std.u64.MAX, cfg)?; v }
+        let again = try { let (v, _) = fl.inflate_with(input, .None, std.u64.MAX, cfg)?; v }
+        assert text_of(got) == text_of(again)
+        match move got {
+            .Ok(v) => { assert want is .Ok(w) && w == v }
+            .Err(_) => { assert want.is_err() }
+        }
+    }
+}
+
+priv fn random_run(seed: u64, count: u64) needs { Io, TestJobs } fails { error.Error } {
+    let pool = par.Pool.with_threads(10)
+    let e = Engine.open(pool)
+    let g = Rng { s: seed }
+    let done = try random_cases(e.flate(), mut g, count)
+    e.close()
+    pool.close()
+    done?
+}
+priv fn random_cases(fl: Flate, mut g: Rng, count: u64) needs { Io, TestJobs } fails { error.Error } {
+    for _ in 0..count {
+        let s = random_stream(mut g)
+        check_valid(fl, mut g, s)?
+        let bad = s.stream.clone()
+        spoil(mut g, mut bad)
+        check_spoiled(fl, mut g, bad)
+    }
+}
+test "flujos al azar, buenos y estropeados, 1" { provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } { random_run(0x9E3779B97F4A7C15, 600)? } } }
+test "flujos al azar, buenos y estropeados, 2" { provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } { random_run(0xD1B54A32D192ED03, 600)? } } }
+test "flujos al azar, buenos y estropeados, 3" { provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } { random_run(0x2545F4914F6CDD1D, 600)? } } }
+test "flujos al azar, buenos y estropeados, 4" { provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } { random_run(0x510E527FADE682D1, 700)? } } }
+
+test "flujos de copias cortas" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(10)
+        let e = Engine.open(pool)
+        let g = Rng { s: 0x6A09E667F3BCC908 }
+        for _ in 0..400u64 {
+            let w = BitSink.new()
+            let text: Vec<u8> = []
+            let blocks = 1 + g.below(4)
+            for b in 0..blocks {
+                let count = 200 + g.below(4000)
+                let symbols = copy_symbols(mut g, mut text, count)
+                w.dynamic(mut g, symbols, b + 1 == blocks)
+            }
+            let s = Sample { stream: w.finish(text), text }
+            must(try check_valid(e.flate(), mut g, s))
+            let bad = s.stream.clone()
+            spoil(mut g, mut bad)
+            check_spoiled(e.flate(), mut g, bad)
+        }
+        e.close()
+        pool.close()
+    } }
+}
+
+test "una copia que mira antes del principio es un error" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(3)
+        let e = Engine.open(pool)
+        let g = Rng { s: 0xBB67AE8584CAA73B }
+        for _ in 0..200u64 {
+            let text = std.Vec.zeroed_u8(64)
+            let symbols = [Symbol { len: 0, dist: 0 }, Symbol { len: 3 + g.below(30), dist: 2 + g.below(HISTORY - 1) }].to_vec()
+            for s in copy_symbols(mut g, mut text, 500) { symbols.push(s) }
+            let w = BitSink.new()
+            w.dynamic(mut g, symbols, true)
+            let input = w.finish(text)
+            assert (try flate.inflate(input, .None)).is_err()
+            assert (try e.flate().inflate_with(input, .None, std.u64.MAX, opts(3, 64, 1048576))).is_err()
+        }
+        e.close()
+        pool.close()
+    } }
+}
+
+test "búferes sucios en los grupos y pistas equivocadas" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(10)
+        let e = Engine.open(pool)
+        let fl = e.flate()
+        let g = Rng { s: 0x3C6EF372FE94F82B }
+        let w = BitSink.new()
+        let text: Vec<u8> = []
+        for b in 0..40u64 {
+            let symbols: Vec<Symbol> = []
+            for _ in 0..8000u64 { let byte = g.below(200); text.push(byte.to_u8()); symbols.push(Symbol { len: byte, dist: 0 }) }
+            w.dynamic(mut g, symbols, b == 39)
+        }
+        let input = w.finish(text)
+        for hint in [Option<u64>.None, .Some(1), .Some(text.len()), .Some(text.len() * 50)] {
+            for t in [2u64, 3, 10] {
+                for _ in 0..8 { fl.give_wide(std.Vec.filled(200000, 0xAAu8)); fl.give_bytes(std.Vec.filled(100000, 0x55u8)) }
+                let (out, _) = must(try fl.inflate_with(input, hint, std.u64.MAX, opts(t, input.len() / 8, 1048576).for_fixed_output(input.len(), hint)))
+                assert out == text
+            }
+        }
+        // `clear_pools` los suelta todos.
+        fl.clear_pools()
+        let (a, b, c, d) = fl.pooled()
+        assert a == 0 && b == 0 && c == 0 && d == 0
+        e.close()
+        pool.close()
+    } }
+}
+
+test "la configuración de un destino fijo acota el trozo y la estimación" {
+    let big = opts(10, 2097152, 1048576).for_fixed_output(1000, .Some(1140))
+    assert big.chunk_bytes == 524288 && big.expansion_percent == 114
+    let low = opts(10, 64, 1048576).for_fixed_output(1000, .Some(10))
+    assert low.chunk_bytes == 64 && low.expansion_percent == 100
+    assert opts(10, 64, 1048576).for_fixed_output(1000, .Some(1073741824)).expansion_percent == 300
+    assert opts(10, 64, 1048576).for_fixed_output(1000, .None).expansion_percent == 300
+}
+
+// La lectura en orden.
+
+struct Read { out: Vec<u8>, error: str }
+
+/// Lee hasta el final o el primer error, con lecturas de tamaños variados.
+priv fn drain(mut r: OrderedReader) -> Read needs { Io } {
+    let sizes: [u64; 4] = [1, 7, 4096, 70000]
+    let buf = std.Vec.zeroed_u8(70000)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    loop {
+        let got = try r.read(mut buf.slice_mut(0, sizes[i % 4]))
+        i += 1
+        match move got {
+            .Ok(n) => { if n == 0 { return Read { out: move out, error: "" } }; out.push_bytes(buf[0..n]) }
+            .Err(e) => { return Read { out: move out, error: e.text() } }
+        }
+    }
+}
+priv fn drain_serial(input: [u8]) -> Read {
+    let out: Vec<u8> = []
+    let opened = try flate.Decoder.new(input)
+    match move opened {
+        .Err(e) => Read { out: move out, error: error.Error.Io(e.text()).text() }
+        .Ok(d) => {
+            let buf = std.Vec.zeroed_u8(4096)
+            loop {
+                let got = try d.read(mut buf.slice_mut(0, 4096))
+                match move got {
+                    .Ok(n) => { if n == 0 { return Read { out: move out, error: "" } }; out.push_bytes(buf[0..n]) }
+                    .Err(e) => { return Read { out: move out, error: e.text() } }
+                }
+            }
+        }
+    }
+}
+
+/// Misma salida y mismo error que en serie. Con error, uno puede haber dado más que el otro, pero nunca algo distinto.
+priv fn same_in_order(fl: Flate, input: [u8]) needs { Io } {
+    let want = drain_serial(input)
+    for cfg in [opts(1, 512, 65536), opts(2, 97, 65536), opts(4, 2048, 65536), opts(10, 301, 65536)] {
+        let r = fl.ordered_with(input, cfg, 1048576)
+        let got = drain(mut r)
+        r.close()
+        assert got.error == want.error
+        if want.error.len() == 0 { assert got.out == want.out }
+        let n = std.num.min<u64>(got.out.len(), want.out.len())
+        assert got.out[0..n] == want.out[0..n]
+    }
+}
+
+test "leer en orden da lo mismo que en serie, también si el flujo falla" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys } {
+        let pool = par.Pool.with_threads(10)
+        let e = Engine.open(pool)
+        let fl = e.flate()
+        for s in [stored_stream(3000), fixed_stream(40, 3000), zone_stream(40, 40000, 40, 40, 4), long_distance_stream()] {
+            assert drain_serial(s.stream).out == s.text
+            same_in_order(fl, s.stream)
+            let len = s.stream.len()
+            for cut in [1u64, 2, 9, len / 3, len - 2] { same_in_order(fl, s.stream[0..cut]) }
+            for at in [0u64, len / 4, len / 2, len - 1] {
+                let bad = s.stream.clone()
+                bad[at] = bad[at] ^ 0x10
+                same_in_order(fl, bad)
+            }
+        }
+        e.close()
+        pool.close()
+    } }
+}
+
+priv fn rest_for(ms: u64) needs { par.Threads } {
+    let from = std.perf.now_ns()
+    while std.perf.now_ns() - from < ms * 1000000 { let _ = par.Threads.sched_yield() }
+}
+
+test "un lector lento llena el tope sin pasarlo y dejarlo pronto para a los hilos" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys } {
+        let pool = par.Pool.with_threads(8)
+        let e = Engine.open(pool)
+        let s = zeros_stream()
+        let r = e.flate().ordered_with(s.stream, opts(8, 2048, 262144), 8388608)
+        let total: u64 = 0
+        let peak: u64 = 0
+        loop {
+            let n = must(try r.next_slice(65536)).len()
+            if n == 0 { break }
+            if total % 8388608 < n { rest_for(20) }
+            total += n
+            peak = r.stats().max_in_flight_bytes
+        }
+        r.close()
+        assert total == s.text.len()
+        assert peak > 1048576 && peak <= 12582912
+        for _ in 0..20 {
+            let early = e.flate().ordered_with(s.stream, opts(8, 2048, 262144), 4194304)
+            assert must(try early.next_slice(4)) == b"\x00\x00\x00\x00"
+            early.close()
+            // Y sin leer nada.
+            e.flate().ordered_with(s.stream, opts(8, 2048, 262144), 4194304).close()
+        }
+        e.close()
+        pool.close()
+    } }
+}
+
+// Las ventanas.
+
+priv fn numbers(n: u64, modulus: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push((i % modulus).to_u8()) }
+    out
+}
+
+/// Un archivo de prueba nuevo en `/tmp`; devuelve su ruta.
+priv fn on_disk(name: str, data: [u8]) -> Vec<u8> needs { TestJobs } {
+    let path = std.bytes.of_str("/tmp/teseo-inflate-${TestJobs.getpid()}-$name")
+    path.push(0)
+    let flags: i32 = if std.os.target() is .MacOs { 0x601 } else { 0x241 }
+    let fd = TestJobs.open(path, flags, 0x1a4)
+    assert fd >= 0 && TestJobs.write(fd, data) == data.len().to_i64()
+    let _ = TestJobs.close(fd)
+    path.truncate(path.len() - 1)
+    path
+}
+priv fn off_disk(path: [u8]) needs { TestJobs } {
+    let name = path.to_vec()
+    name.push(0)
+    let _ = TestJobs.unlink(name)
+}
+
+test "un flujo enorme de un archivo se lee por ventanas y sale igual" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, mem.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(4)
+        let e = Engine.open(pool)
+        let data = numbers(WINDOWED_MIN + 100000, 131)
+        // Bloques guardados, y un solo bloque fijo mucho mayor que una ventana.
+        let stored = BitSink.new()
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min<u64>(at + 65535, data.len())
+            stored.stored(end == data.len(), data[at..end])
+            at = end
+        }
+        let fixed = BitSink.new()
+        fixed.bits(3, 3)
+        for b in data { fixed.fixed(b.to_u64()) }
+        fixed.fixed(256)
+        for stream in [stored.finish(data), fixed.finish(data)] {
+            let path = on_disk("flujo", stream)
+            let a = mem.Arena.open()
+            let held = [must(try source.Source.open(a, path))]
+            let fl = e.flate().over(held)
+            assert fl.file_of(held[0].bytes[2..held[0].bytes.len()]) is .Some(_)
+            let buf = std.Vec.zeroed_u8(data.len() + 1)
+            let got = std.Vec.zeroed_atomic_u64(1)
+            let total = must(try fl.chunks(held[0].bytes, TestJobs.sink(), Sheet { to: Sys.address(buf, 0, 0), room: data.len(), got }))
+            buf.truncate(total)
+            assert total == data.len() && buf == data
+            fl.forget_file()
+            held[0].close()
+            a.close()
+            off_disk(path)
+        }
+        e.close()
+        pool.close()
+    } }
+}
+
+test "una ventana trae el tramo que se le pide" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, mem.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(2)
+        let e = Engine.open(pool)
+        let data = numbers(WINDOWED_MIN + 4096, 251)
+        let path = on_disk("ventana", data)
+        let a = mem.Arena.open()
+        let held = [must(try source.Source.open(a, path))]
+        let fl = e.flate().over(held)
+        let payload = held[0].bytes[16..held[0].bytes.len()]
+        let file = fl.file_of(payload)
+        let view = View { buf: [], base: 0 }
+        for (start, limit) in [(0u64, Option<u64>.Some(800)), (4000003, .Some(64000000)), (9, .None)] {
+            assert view.load(payload.len(), file, start, limit)
+            assert view.base <= start / 8 && view.buf.len() != 0
+            assert view.buf.view_of() == payload[view.base..view.base + view.buf.len()]
+        }
+        // Lo que está en memoria no se lee por ventanas.
+        assert fl.file_of(data) is .None
+        assert !view.load(data.len(), .None, 0, .None)
+        fl.forget_file()
+        held[0].close()
+        a.close()
+        off_disk(path)
+        e.close()
+        pool.close()
+    } }
+}

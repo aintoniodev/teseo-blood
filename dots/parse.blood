@@ -1,0 +1,332 @@
+/// Lector de un trozo de contenido formado por trazos sueltos (`dots/parse.rs`). Los operandos y la frase
+/// `x y m x y l S` se leen de una pasada; lo que no sea un operador de los de esta ruta se rechaza y la página va por el
+/// camino general (ISO 32000, 8.4 y 8.5).
+namespace dots
+
+/// Cifras que caben exactas en un `f64`; con más, el número no se lee aquí.
+priv const MAX_DIGITS: u64 = 15
+/// Rachas y operadores por trozo: cada uno ocupa mucho más que su texto.
+pub const MAX_ITEMS: u64 = 1 << 14
+/// Largo máximo de un nombre (ISO 32000, anexo C).
+pub const MAX_NAME: u64 = 127
+priv const POW10: [f64; 16] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+/// Operador que no es un trazo suelto, en el orden en que aparece.
+@derive(Copy) pub enum Op {
+    Save
+    Restore
+    Concat([f64; 6])
+    Width(f64)
+    Cap(u8)
+    StrokeSpace(gstate.DeviceSpace)
+    /// Componentes del color de trazo y cuántos son.
+    StrokeColor([f32; 4], u8)
+    StrokeDevice(gstate.DeviceSpace, [f32; 4])
+    Move(f64, f64)
+    Line(f64, f64)
+    Close
+    Rect(f64, f64, f64, f64)
+    Clip
+    EndPath
+    Stroke
+}
+
+/// Parte de un trozo: una racha de trazos sueltos o un operador.
+@derive(Copy) pub enum Item {
+    /// Trazos `[x0, y0, x1, y1]` del índice `.0` al `.1`, sin incluirlo.
+    Segments(u64, u64)
+    Op(Op)
+}
+
+pub struct Parsed { pub segments: Vec<[f64; 4]>, pub items: Vec<Item> }
+
+pub fn Parsed.new() -> Parsed { Parsed { segments: Vec.new(), items: Vec.new() } }
+
+@inline(always)
+pub fn is_white(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 12 || b == 0 }
+
+@inline(always)
+priv fn is_delimiter(b: u8) -> bool {
+    is_white(b) || b == '/' || b == '[' || b == ']' || b == '(' || b == ')' || b == '<' || b == '>' || b == '%'
+        || b == '{' || b == '}'
+}
+
+@inline(always)
+priv fn skip_white(data: [u8], pos: u64) -> u64 {
+    let at = pos
+    while at < data.len() && is_white(data[at]) { at += 1 }
+    at
+}
+
+/// Número que empieza en `pos`: su valor y dónde acaba.
+@inline(always) @overflow(wrap)
+priv fn number(data: [u8], pos: u64) -> Option<(f64, u64)> {
+    let i = pos
+    if i >= data.len() { return .None }
+    let negative = data[i] == '-'
+    if data[i] == '+' || data[i] == '-' { i += 1 }
+    let mantissa: u64 = 0
+    let digits: u64 = 0
+    let fraction: u64 = 0
+    let dot = false
+    while i < data.len() {
+        let c = data[i]
+        let d = c.wrapping_sub('0')
+        if d <= 9 {
+            mantissa = mantissa * 10 + d.to_u64()
+            digits += 1
+            if dot { fraction += 1 }
+        } else if c == '.' && !dot {
+            dot = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if digits == 0 || digits > MAX_DIGITS || (i < data.len() && !is_delimiter(data[i])) { return .None }
+    let value = mantissa.to_f64() / POW10[fraction]
+    .Some((if negative { -value } else { value }, i))
+}
+
+/// Número precedido de blancos obligatorios.
+@inline(always)
+priv fn spaced_number(data: [u8], pos: u64) -> Option<(f64, u64)> {
+    let start = skip_white(data, pos)
+    if start == pos { return .None }
+    number(data, start)
+}
+
+/// El operador de una letra `op`, entre blancos; devuelve dónde acaba.
+@inline(always)
+priv fn spaced_word(data: [u8], pos: u64, op: u8) -> Option<u64> {
+    let start = skip_white(data, pos)
+    let end = start + 1
+    if start > pos && start < data.len() && data[start] == op && (end >= data.len() || is_delimiter(data[end])) {
+        .Some(end)
+    } else {
+        .None
+    }
+}
+
+/// Un trazo suelto `x y m x y l S` desde `pos`, sin blancos delante.
+pub fn segment(data: [u8], pos: u64) -> Option<([f64; 4], u64)> {
+    let .Some((x0, i)) = number(data, pos) else { return .None }
+    let .Some((y0, j)) = spaced_number(data, i) else { return .None }
+    let .Some(k) = spaced_word(data, j, 'm') else { return .None }
+    let .Some((x1, l)) = spaced_number(data, k) else { return .None }
+    let .Some((y1, m)) = spaced_number(data, l) else { return .None }
+    let .Some(n) = spaced_word(data, m, 'l') else { return .None }
+    let .Some(end) = spaced_word(data, n, 'S') else { return .None }
+    .Some(([x0, y0, x1, y1], end))
+}
+
+/// Operandos pendientes de su operador.
+@derive(Copy) priv struct Operands {
+    numbers: [f64; 6]
+    count: u64
+    /// El nombre es `data[name_from..name_to]`, si lo hay.
+    named: bool
+    name_from: u64
+    name_to: u64
+    /// 0 sin lista, 1 abierta, 2 cerrada. Solo se admite la lista vacía.
+    array: u8
+}
+
+priv fn Operands.new() -> Operands { Operands { numbers: [0.0; 6], count: 0, named: false, name_from: 0, name_to: 0, array: 0 } }
+
+priv fn Operands.is_empty(a: Operands) -> bool { a.count == 0 && !a.named && a.array == 0 }
+
+/// Si hay exactamente `n` números y nada más.
+priv fn Operands.exact(a: Operands, n: u64) -> bool { a.count == n && !a.named && a.array == 0 }
+
+/// Los componentes recortados a 0..1; `.None` si no los hay.
+priv fn Operands.components(a: Operands) -> Option<[f32; 4]> {
+    if a.count == 0 || a.count > 4 || a.named || a.array != 0 { return .None }
+    let out: [f32; 4] = [0.0f32; 4]
+    for i in 0..a.count {
+        let v = a.numbers[i].to_f32()
+        out[i] = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    }
+    .Some(out)
+}
+
+priv fn Operands.device_space(a: Operands, data: [u8]) -> Option<gstate.DeviceSpace> {
+    if !a.named { return .None }
+    let name = data[a.name_from..a.name_to]
+    if word_is(name, "DeviceGray") {
+        .Some(.Gray)
+    } else if word_is(name, "DeviceRGB") {
+        .Some(.Rgb)
+    } else if word_is(name, "DeviceCMYK") {
+        .Some(.Cmyk)
+    } else {
+        .None
+    }
+}
+
+priv fn Operands.device_color(a: Operands, space: gstate.DeviceSpace) -> Word {
+    let .Some(comps) = a.components() else { return .Bad }
+    if a.count != space.components() { return .Bad }
+    .Do(.StrokeDevice(space, comps))
+}
+
+priv fn word_is(word: [u8], text: str) -> bool {
+    if word.len() != text.len() { return false }
+    for i in 0..word.len() {
+        if word[i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// Lo que es una palabra: algo que no se sabe, algo que no cambia nada de lo que se dibuja aquí o un operador.
+@derive(Copy) priv enum Word { Bad, Skip, Do(Op) }
+
+/// Traduce un operador.
+priv fn operator(data: [u8], word: [u8], args: Operands) -> Word {
+    let n = word.len()
+    if n == 0 || n > 3 { return .Bad }
+    let key: u32 = word[0].to_u32()
+    for i in 1..n { key = (key << 8) | word[i].to_u32() }
+    // Las letras de la palabra, la primera en el byte alto.
+    if key == 0x71 { return .Do(.Save) }  // q
+    if key == 0x51 { return .Do(.Restore) }  // Q
+    if key == 0x636d {  // cm
+        return if args.exact(6) { .Do(.Concat(args.numbers)) } else { .Bad }
+    }
+    if key == 0x77 { return if args.exact(1) { .Do(.Width(args.numbers[0])) } else { .Bad } }  // w
+    if key == 0x4a {  // J
+        if !args.exact(1) { return .Bad }
+        let v = args.numbers[0]
+        return if v == 0.0 || v == 1.0 || v == 2.0 { .Do(.Cap(v.to_u32().to_u8())) } else { .Bad }
+    }
+    if key == 0x5247 { return args.device_color(.Rgb) }  // RG
+    if key == 0x47 { return args.device_color(.Gray) }  // G
+    if key == 0x4b { return args.device_color(.Cmyk) }  // K
+    if key == 0x4353 {  // CS
+        let .Some(space) = args.device_space(data) else { return .Bad }
+        return .Do(.StrokeSpace(space))
+    }
+    if key == 0x5343 || key == 0x53434e {  // SC, SCN
+        let .Some(comps) = args.components() else { return .Bad }
+        return .Do(.StrokeColor(comps, args.count.to_u8()))
+    }
+    if key == 0x6d { return if args.exact(2) { .Do(.Move(args.numbers[0], args.numbers[1])) } else { .Bad } }  // m
+    if key == 0x6c { return if args.exact(2) { .Do(.Line(args.numbers[0], args.numbers[1])) } else { .Bad } }  // l
+    if key == 0x68 { return .Do(.Close) }  // h
+    if key == 0x7265 {  // re
+        return if args.exact(4) { .Do(.Rect(args.numbers[0], args.numbers[1], args.numbers[2], args.numbers[3])) } else { .Bad }
+    }
+    if key == 0x57 || key == 0x572a { return .Do(.Clip) }  // W, W*
+    if key == 0x6e { return .Do(.EndPath) }  // n
+    if key == 0x53 { return .Do(.Stroke) }  // S
+    // El relleno, la unión, el inglete y el contenido marcado no cambian un trazo de un solo segmento.
+    if key == 0x7267 || key == 0x67 || key == 0x6b { return .Skip }  // rg, g, k
+    if key == 0x6373 {  // cs
+        return if args.device_space(data) is .Some(_) { .Skip } else { .Bad }
+    }
+    if key == 0x7363 || key == 0x73636e {  // sc, scn
+        return if args.components() is .Some(_) { .Skip } else { .Bad }
+    }
+    if key == 0x6a || key == 0x4d || key == 0x69 { return if args.exact(1) { .Skip } else { .Bad } }  // j, M, i
+    if key == 0x64 { return if args.array == 2 && args.count == 1 { .Skip } else { .Bad } }  // d
+    if key == 0x7269 || key == 0x424d43 || key == 0x424443 || key == 0x454d43 { return .Skip }  // ri, BMC, BDC, EMC
+    .Bad
+}
+
+/// Lee un texto que empieza y acaba en frontera de operador.
+pub fn parse(data: [u8]) -> Option<Parsed> {
+    let .Some((parsed, used)) = parse_up_to(data, std.u64.MAX) else { return .None }
+    if used == data.len() { .Some(parsed) } else { .None }
+}
+
+/// Lee el principio de `data` hasta juntar `max_items` elementos o acabarlo. Devuelve también hasta dónde llegan los
+/// operadores completos: lo que sigue se lee en otra llamada, sin haber perdido nada. `.None` si no se sabe leer.
+pub fn parse_up_to(data: [u8], max_items: u64) -> Option<(Parsed, u64)> {
+    let out = Parsed { segments: Vec.with_capacity(data.len() / 24), items: Vec.new() }
+    let args = Operands.new()
+    let run: u64 = 0
+    let pos = skip_white(data, 0)
+    // Principio de la frase con operandos aún sin operador. La vía corta de los trazos no lo toca: es el bucle caliente.
+    let phrase = pos
+    while pos < data.len() {
+        if args.is_empty() {
+            let found: Option<([f64; 4], u64)> = match quick_segment(data, pos) {
+                .Some(x) => .Some(x)
+                .None => segment(data, pos)
+            }
+            if found is .Some((seg, end)) {
+                out.segments.push(seg)
+                pos = skip_white(data, end)
+                continue
+            }
+        }
+        let start = pos
+        if args.is_empty() { phrase = pos }
+        let b = data[pos]
+        if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+            let .Some((value, end)) = number(data, pos) else { return .None }
+            if args.count >= 6 { return .None }
+            args.numbers[args.count] = value
+            args.count += 1
+            pos = end
+        } else if b == '/' {
+            pos += 1
+            while pos < data.len() && !is_delimiter(data[pos]) { pos += 1 }
+            if pos - start - 1 > MAX_NAME || args.named { return .None }
+            args.named = true
+            args.name_from = start + 1
+            args.name_to = pos
+        } else if b == '[' && args.array == 0 && args.count == 0 {
+            args.array = 1
+            pos += 1
+        } else if b == ']' && args.array == 1 && args.count == 0 {
+            args.array = 2
+            pos += 1
+        } else {
+            if is_delimiter(b) { return .None }
+            while pos < data.len() && !is_delimiter(data[pos]) { pos += 1 }
+            match operator(data, data[start..pos], args) {
+                .Bad => return .None
+                .Skip => {}
+                .Do(op) => {
+                    close_run(mut out, mut run)
+                    out.items.push(.Op(op))
+                    if out.items.len() >= max_items {
+                        args = Operands.new()
+                        pos = skip_white(data, pos)
+                        break
+                    }
+                }
+            }
+            args = Operands.new()
+        }
+        pos = skip_white(data, pos)
+    }
+    close_run(mut out, mut run)
+    let used = if args.is_empty() { pos } else { phrase }
+    .Some((move out, used))
+}
+
+/// Apunta la racha de trazos leída desde el último operador.
+priv fn close_run(mut out: Parsed, mut run: u64) {
+    if out.segments.len() > run {
+        out.items.push(.Segments(run, out.segments.len()))
+        run = out.segments.len()
+    }
+}
+
+@inline
+priv fn cut(data: [u8], i: u64) -> bool {
+    data[i] == 'S' && i > 0 && is_white(data[i - 1]) && i + 1 < data.len() && is_white(data[i + 1])
+}
+
+/// Posiciones justo después del primer y del último operador `S` rodeado de blancos: ahí se puede cortar, porque no queda
+/// operando ni trazado abierto.
+pub fn split_points(data: [u8]) -> Option<(u64, u64)> {
+    let first: u64 = 0
+    while first < data.len() && !cut(data, first) { first += 1 }
+    if first >= data.len() { return .None }
+    let last = data.len() - 1
+    while !cut(data, last) { last -= 1 }
+    .Some((first + 1, last + 1))
+}

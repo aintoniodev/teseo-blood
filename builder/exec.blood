@@ -1,0 +1,159 @@
+/// Estado de ejecución de un flujo de contenido y su bucle. Portado de `Exec` y `execute_content` de
+/// `src/content/interp.rs`.
+///
+/// Con `Builder.spec.on` es un trozo especulativo: los operadores pasan por `spec_operator` (`spec.blood`).
+namespace builder
+
+/// El trazado en curso y el recorte que espera a que se pinte.
+struct PathState {
+    builder: scene.PathBuilder
+    has_path: bool
+    ctm: geom.Matrix
+    current: Option<geom.Point>
+    subpath_start: Option<geom.Point>
+    pending_nonzero: bool
+    pending_evenodd: bool
+}
+
+fn PathState.new() -> PathState {
+    PathState { builder: scene.PathBuilder.new(), has_path: false, ctm: geom.Matrix.identity(), current: .None, subpath_start: .None, pending_nonzero: false, pending_evenodd: false }
+}
+
+/// Empieza un trazado si no lo hay: su matriz es la de ese momento.
+@inline
+fn PathState.start(mut p: PathState, ctm: geom.Matrix) {
+    if !p.has_path {
+        p.reset()
+        p.has_path = true
+        p.ctm = ctm
+    }
+}
+
+/// Como uno nuevo, conservando su memoria.
+fn PathState.reset(mut p: PathState) {
+    p.builder.clear()
+    p.has_path = false
+    p.ctm = geom.Matrix.identity()
+    p.current = .None
+    p.subpath_start = .None
+    p.pending_nonzero = false
+    p.pending_evenodd = false
+}
+
+@inline
+fn PathState.move_to(mut p: PathState, to: geom.Point) {
+    p.builder.move_to(to)
+    p.current = .Some(to)
+    p.subpath_start = .Some(to)
+}
+
+fn PathState.close(mut p: PathState) {
+    if p.has_path {
+        p.builder.close()
+        if p.subpath_start is .Some(start) { p.current = .Some(start) }
+    }
+}
+
+struct Exec {
+    scope: values.ResourceScopeId
+    depth: u64
+    state: gstate.GraphicsState
+    /// Cuántos estados de `q` tiene apilados este flujo en `Builder.saved`.
+    saved: u64
+    ops: Vec<scene.Op>
+    operands: content.OperandStack
+    items: Vec<content.ArrayItem>
+    path: PathState
+    bx_depth: u32
+    /// Glifos del operador de texto en curso; vacía entre operadores.
+    run_glyphs: Vec<scene.RunGlyph>
+    last_font: Option<(content.Span, gstate.FontDefId)>
+    marks: gstate.MarkedContent
+}
+
+fn Exec.new(scope: values.ResourceScopeId, initial: gstate.GraphicsState, depth: u64) -> Exec {
+    Exec {
+        scope
+        depth
+        state: initial
+        saved: 0
+        ops: []
+        operands: content.OperandStack.new()
+        items: []
+        path: PathState.new()
+        bx_depth: 0
+        run_glyphs: []
+        last_font: .None
+        marks: gstate.MarkedContent.new()
+    }
+}
+
+fn Exec.take_ops(mut e: Exec) -> Vec<scene.Op> { std.mem.replace(mut e.ops, []) }
+
+/// Dentro de una capa apagada no se pinta.
+@inline fn Exec.hidden(e: Exec) -> bool { e.marks.hidden() }
+
+fn Exec.shows_fill(e: Exec) -> bool { !e.marks.hidden() && !(e.state.fill_color is .Invisible) }
+fn Exec.shows_stroke(e: Exec) -> bool { !e.marks.hidden() && !(e.state.stroke_color is .Invisible) }
+
+/// Mezclar relleno y trazo de una vez solo sale igual que por separado si todo es opaco.
+fn Exec.is_opaque(e: Exec) -> bool {
+    e.state.fill_alpha == 1.0f32 && e.state.stroke_alpha == 1.0f32 && e.state.blend == .Normal && e.state.soft_mask is .None
+}
+
+/// Ejecuta un contenido entero; las operaciones quedan en `exec.ops`.
+fn Builder.execute(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>]) needs { Io } fails { error.Error } {
+    let lex = content.Lexer.new()
+    b.run_tokens(mut exec, mut lex, chunks)?
+    // Los `q` sin su `Q` no salen del flujo.
+    b.saved.truncate(b.saved.len() - exec.saved)
+}
+
+/// Ejecuta el rango global `[start, end)` de los flujos y dice si una pieza quedó cortada por su final. Los `q` abiertos
+/// se quedan en `Builder.saved`, para el trozo siguiente. Un rango que lo abarca todo va con el léxico sin límite.
+fn Builder.execute_range(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], start: u64, end: u64) -> bool needs { Io } fails { error.Error } {
+    let total: u64 = 0
+    for i in 0..chunks.len() { total += chunks[i].len() }
+    let lex = if start == 0 && end >= total { content.Lexer.new() } else { content.Lexer.new_range(chunks, start, end) }
+    let done = try b.run_tokens(mut exec, mut lex, chunks)
+    // Cortada la pieza, no se ha ejecutado nada más: el fallo es del corte y no del contenido.
+    if !lex.boundary_bad() { done? }
+    lex.boundary_bad()
+}
+
+/// El bucle: hasta el final de lo que da `lex` o hasta que el trozo renuncia.
+priv fn Builder.run_tokens(mut b: Builder, mut exec: Exec, mut lex: content.Lexer, chunks: [Vec<u8>]) needs { Io } fails { error.Error } {
+    loop {
+        let .Some(tok) = lex.next_common(chunks)? else { break }
+        match tok.kind {
+            .Number(v) => exec.operands.push(.Number(v))
+            .Name(n) => exec.operands.push(.Name(lex.span(tok.offset, n.len())))
+            .Literal(s) => exec.operands.push(.Str(lex.span(tok.offset, s.len()), .Literal))
+            .Hex(s) => exec.operands.push(.Str(lex.span(tok.offset, s.len()), .Hex))
+            .ArrayStart => {
+                let (start, len, _) = content.parse_array(mut lex, chunks, mut exec.items, tok.offset)?
+                exec.operands.push(.Array { start: start.to_u32(), len: len.to_u32() })
+            }
+            .DictStart => {
+                content.skip_dict(mut lex, chunks)?
+                exec.operands.push(.Dict)
+            }
+            .ArrayEnd => fail .Syntax { offset: tok.offset, what: "cierre de array inesperado" }
+            .DictEnd => fail .Syntax { offset: tok.offset, what: "cierre de diccionario inesperado" }
+            .Keyword(word) => {
+                if word.len() >= 4 && (word == b"true" || word == b"false") { exec.operands.push(.Bool) }
+                else if word.len() == 4 && word == b"null" { exec.operands.push(.Null) }
+                else {
+                    // `Do` y `BI` no pasan por `operator`: su marco se repetiría en cada nivel de formularios anidados.
+                    if b.spec.on { b.spec_operator(mut exec, chunks, word)? }
+                    else if word == b"Do" { b.draw_xobject(mut exec, chunks)? }
+                    else if word == b"BI" { b.inline_image(mut exec, mut lex, chunks)? }
+                    else { b.operator(mut exec, chunks, word)? }
+                    exec.operands.reset()
+                    exec.items.truncate(0)
+                    if b.spec.renounced { break }
+                }
+            }
+        }
+    }
+}

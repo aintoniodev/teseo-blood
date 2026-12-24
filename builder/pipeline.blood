@@ -1,0 +1,242 @@
+/// Tubería de bloques inflados: un productor, varios intérpretes que dejan un resultado por bloque y un consumidor que
+/// los toma en orden. Portado de `Pipeline` de `src/content/parallel/stream.rs`.
+///
+/// Aquí solo va el orden: el resultado del bloque `i` lo guarda quien usa la tubería en un hueco `i % max_ahead`, que
+/// es suyo desde que toma el bloque hasta que el consumidor lo da por consumido.
+///
+/// El estado va en un cerrojo y las esperas en tres avisos (`par.Signal`). Quien espera lee la cuenta de su aviso
+/// **antes** de mirar el estado: si algo cambia entre medias, no duerme.
+///
+/// Con la cola llena el productor no duerme mientras pueda interpretar él mismo un bloque (`make_room`), así que la tubería
+/// avanza aunque ningún intérprete haya empezado todavía.
+namespace builder
+
+/// Tamaños de la tubería.
+@derive(Copy) pub struct PipeLimits {
+    /// Tamaño de bloque objetivo del contenido inflado.
+    pub target_block: u64
+    /// Tope de bytes de bloques esperando intérprete.
+    pub max_queue_bytes: u64
+    /// Máximo de bloques por delante del que consume resultados.
+    pub max_ahead: u64
+}
+
+/// Límites para construir la escena entera: bloques grandes y mucha cola.
+pub const SCENE_LIMITS: PipeLimits = PipeLimits { target_block: 2097152, max_queue_bytes: 8388608, max_ahead: 12 }
+/// Límites para dibujar en flujo: bloques medianos y cola acotada, para que la memoria viva no dependa del tamaño del
+/// contenido. Con menos cola, un hilo retrasado por otros procesos frena toda la tubería.
+pub const STREAM_LIMITS: PipeLimits = PipeLimits { target_block: 524288, max_queue_bytes: 3145728, max_ahead: 8 }
+
+/// Lo que gira el productor con la cola llena antes de interpretar él mismo un bloque, en nanosegundos.
+priv const HELP_AFTER: u64 = 30000
+/// Búferes de bloque que se guardan para reutilizar.
+priv const SPARE_BLOCKS: u64 = 8
+
+pub struct Queued { pub index: u64, pub bytes: Vec<u8> }
+
+pub struct PipeState {
+    pub queue: std.VecDeque<Queued>
+    pub queued_bytes: u64
+    pub produced: u64
+    pub active: u64
+    pub consumed: u64
+    pub finished: bool
+    /// Si llegó el resultado del bloque `i`, en `i % max_ahead`.
+    pub ready: Vec<bool>
+    /// Búferes de bloques ya interpretados, para no pedir memoria nueva por cada bloque.
+    pub spare: Vec<Vec<u8>>
+}
+
+pub fn PipeState.new(limits: PipeLimits) -> PipeState {
+    PipeState {
+        queue: std.VecDeque.new(), queued_bytes: 0, produced: 0, active: 0, consumed: 0, finished: false
+        ready: std.Vec.filled(limits.max_ahead, false), spare: []
+    }
+}
+
+/// La tubería como la ven sus hilos. Quien la abre guarda la celda hasta después de esperarlos.
+@derive(Copy) pub struct Pipe {
+    pub cell: [std.sync.Mutex<Vec<PipeState>>]
+    /// Distinto de 0: abortada. Fuera del cerrojo, para poder abortar cuando un hilo acaba en un trap con él cogido.
+    pub abort: [std.sync.Atomic<u64>]
+    /// Para los intérpretes: hay un bloque, avanzó la ventana o se acabó.
+    pub work: par.Signal
+    /// Para el productor: la cola bajó a la mitad o se abortó.
+    pub space: par.Signal
+    /// Para quien toma los resultados en orden.
+    pub results: par.Signal
+    pub limits: PipeLimits
+}
+
+/// Libera los avisos. Ningún hilo puede estar ya en la tubería.
+pub fn Pipe.close(p: Pipe) needs { par.Threads, std.Unsafe } {
+    p.work.close()
+    p.space.close()
+    p.results.close()
+}
+
+/// Avisa a todas las etapas.
+priv fn Pipe.notify_all(p: Pipe) needs { par.Threads, std.Unsafe } {
+    p.work.notify()
+    p.space.notify()
+    p.results.notify()
+}
+
+/// El productor acabó bien.
+pub fn Pipe.finish(p: Pipe) needs { par.Threads, std.Unsafe } {
+    p.cell[0].with { mut s => s[0].finished = true }
+    p.notify_all()
+}
+
+pub fn Pipe.fail(p: Pipe) needs { par.Threads, std.Unsafe } {
+    p.abort[0].store(1, .Release)
+    p.notify_all()
+}
+
+pub fn Pipe.aborted(p: Pipe) -> bool { p.abort[0].load(.Acquire) != 0 }
+
+/// Si cabe otro bloque en la cola. Solo el productor la llena, así que si cabe, seguirá cabiendo.
+priv fn Pipe.has_room(p: Pipe) -> bool {
+    let most = p.limits.max_queue_bytes
+    p.cell[0].with { mut s => s[0].queued_bytes < most || s[0].queue.is_empty() }
+}
+
+/// Lo que da `poll`: si dejó un bloque en `slot`, y si hay que avisar al productor.
+@derive(Copy) pub struct Polled { pub found: bool, pub index: u64, pub half_empty: bool }
+
+/// Toma el primer bloque si la ventana de lectura por delante del consumidor lo permite.
+pub fn poll_state(mut s: PipeState, limits: PipeLimits, mut slot: Vec<Vec<u8>>) -> Polled {
+    let none = Polled { found: false, index: 0, half_empty: false }
+    let first = s.produced - s.queue.len()
+    if s.queue.is_empty() || first >= s.consumed + limits.max_ahead { return none }
+    let .Some(taken) = s.queue.pop_front() else { return none }
+    let Queued { index, bytes } = move taken
+    s.queued_bytes -= bytes.len()
+    s.active += 1
+    slot.push(move bytes)
+    // Al productor solo se le despierta con la cola a la mitad: así trabaja de una tirada en vez de una vez por bloque.
+    Polled { found: true, index, half_empty: s.queued_bytes <= limits.max_queue_bytes / 2 }
+}
+
+pub fn Pipe.poll(p: Pipe, mut slot: Vec<Vec<u8>>) -> Polled needs { par.Threads, std.Unsafe } {
+    let limits = p.limits
+    let got = p.cell[0].with { mut s => poll_state(mut s[0], limits, mut slot) }
+    if got.half_empty { p.space.notify_one() }
+    got
+}
+
+priv fn enqueue(mut s: PipeState, mut slot: Vec<Vec<u8>>) {
+    if slot.try_pop() is .Some(bytes) {
+        s.queued_bytes += bytes.len()
+        let index = s.produced
+        s.queue.push_back(Queued { index, bytes })
+        s.produced += 1
+    }
+}
+
+@derive(Copy) pub enum Room {
+    /// Cabe un bloque.
+    Room
+    /// La cola está llena: hay que interpretar este bloque, que queda en `slot`.
+    Help(u64)
+    /// La tubería se abortó.
+    Stopped
+}
+
+/// Espera a que quepa un bloque. Con la cola llena, en vez de dormir hasta que haya sitio, el productor toma un bloque para
+/// interpretarlo él mismo y volver a preguntar; solo duerme si no hay ninguno que pueda tomar.
+pub fn Pipe.make_room(p: Pipe, mut slot: Vec<Vec<u8>>) -> Room needs { par.Threads, std.Unsafe } {
+    loop {
+        // Vale para todas las esperas de esta vuelta: cualquier aviso posterior a mirar el estado las corta.
+        let seen = p.space.epoch()
+        if p.aborted() { return .Stopped }
+        if p.has_room() { return .Room }
+        if p.space.spin(seen, HELP_AFTER) { continue }
+        let got = p.poll(mut slot)
+        if got.found { return .Help(got.index) }
+        p.space.wait(seen, 0)
+    }
+    .Stopped
+}
+
+/// Pone en la cola el bloque de `slot`, que cabe.
+pub fn Pipe.push(p: Pipe, mut slot: Vec<Vec<u8>>) needs { par.Threads, std.Unsafe } {
+    p.cell[0].with { mut s => enqueue(mut s[0], mut slot) }
+    p.work.notify_one()
+}
+
+/// Guarda el búfer de un bloque ya interpretado.
+pub fn Pipe.recycle(p: Pipe, mut slot: Vec<Vec<u8>>) {
+    p.cell[0].with { mut s => if s[0].spare.len() < SPARE_BLOCKS { if slot.try_pop() is .Some(bytes) { s[0].spare.push(bytes) } } }
+}
+
+/// Deja en `slot` un búfer para reutilizar, si hay alguno.
+pub fn Pipe.take_spare(p: Pipe, mut slot: Vec<Vec<u8>>) {
+    p.cell[0].with { mut s => if s[0].spare.try_pop() is .Some(bytes) { slot.push(bytes) } }
+}
+
+priv fn drained(s: PipeState) -> bool { s.finished && s.queue.is_empty() }
+
+/// Espera un bloque para un intérprete, que queda en `slot`; ninguno si no quedan.
+pub fn Pipe.pop_block(p: Pipe, mut slot: Vec<Vec<u8>>) -> Option<u64> needs { par.Threads, std.Unsafe } {
+    loop {
+        let seen = p.work.epoch()
+        if p.aborted() { return .None }
+        let got = p.poll(mut slot)
+        if got.found { return .Some(got.index) }
+        if (p.cell[0].with { mut s => drained(s[0]) }) { return .None }
+        p.work.wait(seen, 0)
+    }
+    .None
+}
+
+/// Los bloques anteriores a `next` ya están consumidos.
+pub fn Pipe.mark_consumed(p: Pipe, next: u64) needs { par.Threads, std.Unsafe } {
+    let most = p.limits.max_queue_bytes
+    let full = p.cell[0].with { mut s => advance_to(mut s[0], next, most) }
+    p.work.notify()
+    // Con la cola llena, la ventana abierta le da al productor un bloque que interpretar.
+    if full { p.space.notify() }
+}
+priv fn advance_to(mut s: PipeState, next: u64, most: u64) -> bool {
+    s.consumed = next
+    s.queued_bytes >= most
+}
+
+/// El hueco del bloque `index`.
+pub fn Pipe.slot_of(p: Pipe, index: u64) -> u64 { index % p.limits.max_ahead }
+
+/// El resultado del bloque `index` ya está en su hueco.
+pub fn Pipe.put_result(p: Pipe, index: u64) needs { par.Threads, std.Unsafe } {
+    let at = p.slot_of(index)
+    p.cell[0].with { mut s => note_result(mut s[0], at) }
+    p.results.notify()
+}
+priv fn note_result(mut s: PipeState, at: u64) {
+    s.ready[at] = true
+    s.active -= 1
+}
+
+@derive(Copy, Eq) pub enum PipeWait { Result, Done, Abort, Later }
+
+/// Espera el resultado `expected`, que queda en su hueco.
+pub fn Pipe.take_next(p: Pipe, expected: u64) -> PipeWait needs { par.Threads, std.Unsafe } {
+    let at = p.slot_of(expected)
+    loop {
+        let seen = p.results.epoch()
+        let stopped = p.aborted()
+        let got = p.cell[0].with { mut s => next_result(mut s[0], expected, at, stopped) }
+        if got != .Later { return got }
+        p.results.wait(seen, 0)
+    }
+    .Abort
+}
+priv fn next_result(mut s: PipeState, expected: u64, at: u64, stopped: bool) -> PipeWait {
+    if s.ready[at] {
+        s.ready[at] = false
+        return .Result
+    }
+    if stopped { return .Abort }
+    if drained(s) && s.active == 0 && expected >= s.produced { return .Done }
+    .Later
+}

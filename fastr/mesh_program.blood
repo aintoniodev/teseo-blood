@@ -1,0 +1,414 @@
+/// Programa de una página solo de mallas y su evaluación en un punto (`fast/mesh/program.rs` y `vertex_cache.rs`).
+///
+/// En Rust el programa es un árbol de cajas. Aquí son tablas planas: cada nodo dice qué tramo de `ops` es suyo y cada
+/// operación, por posición, su sombreado o su grupo. Así se construye con `Vec` y lo leen todos los hilos.
+namespace fastr
+
+/// Sin máscara, o máscara que no es de un solo sombreado.
+pub const NO_MESH: u64 = std.u64.MAX
+
+/// Recorte rectangular resuelto en coordenadas de dispositivo.
+@derive(Copy) pub struct RectClip { pub inv: geom.Matrix, pub rect: geom.Rect }
+
+/// Máscara suave: su nodo se evalúa en un lienzo aislado. `single` es su sombreado si no tiene otra cosa, o `NO_MESH`.
+/// Si `node` es `NO_MESH` no hay máscara.
+@derive(Copy) pub struct MeshMask { pub node: u64, pub single: u64 }
+
+/// Sombreado de malla. Sus recortes son `clips[clip_from..clip_to]`.
+@derive(Copy) pub struct MeshShade {
+    pub geom: u64
+    pub alpha: f32
+    pub blend: scene.Blend
+    pub clip_from: u64
+    pub clip_to: u64
+    pub bbox: Option<geom.Rect>
+    pub inv: geom.Matrix
+    pub mask: MeshMask
+}
+
+/// Grupo hijo; `has_group` distingue al hijo sin grupo.
+@derive(Copy) pub struct MeshGroup {
+    pub child: u64
+    pub alpha: f32
+    pub blend: scene.Blend
+    pub clip_from: u64
+    pub clip_to: u64
+    pub mask: MeshMask
+    pub has_group: bool
+    pub isolated: bool
+}
+
+@derive(Copy) pub enum MeshOp { Shade(u64), Group(u64) }
+
+/// Nodo con su caja local, la inversa de su matriz a dispositivo y su tramo de `ops`.
+@derive(Copy) pub struct MeshNode { pub bbox: Option<geom.Rect>, pub inv_device: geom.Matrix, pub from: u64, pub to: u64 }
+
+/// Lo que necesita el color de cada malla.
+@derive(Copy) pub struct MeshColors { pub cols: u64, pub inv_device: geom.Matrix, pub vertices: shading.MeshVertices }
+
+/// Programa de la página entera.
+@derive(Copy) pub struct MeshProgram {
+    pub nodes: [MeshNode]
+    pub ops: [MeshOp]
+    pub shades: [MeshShade]
+    pub groups: [MeshGroup]
+    pub clips: [RectClip]
+    pub geoms: [MeshColors]
+    pub root: u64
+    /// La raíz es una lista de sombreados sin recortes y con máscaras de un solo sombreado.
+    pub flat: bool
+    /// Además, ningún sombreado tiene caja ni sus máscaras recortes, y no hay fondo.
+    pub simple: bool
+    /// Color opaco que hay bajo la página; sin él, la página es transparente sobre blanco.
+    pub backdrop: Option<[f32; 3]>
+}
+
+pub fn MeshProgram.root_ops(p: MeshProgram) -> [MeshOp] from { p } { p.ops[p.nodes[p.root].from..p.nodes[p.root].to] }
+
+/// Ninguna operación ni grupo mezcla con un modo que no sea normal. Las máscaras no cuentan.
+pub fn MeshProgram.is_normal(p: MeshProgram, node: u64) -> bool {
+    for op in p.ops[p.nodes[node].from..p.nodes[node].to] {
+        match op {
+            .Shade(s) => if p.shades[s].blend != .Normal { return false }
+            .Group(g) => if p.groups[g].blend != .Normal || !p.is_normal(p.groups[g].child) { return false }
+        }
+    }
+    true
+}
+
+/// Sombreados de un nodo y de sus grupos.
+pub fn MeshProgram.count_shades(p: MeshProgram, node: u64) -> u64 {
+    let n: u64 = 0
+    for op in p.ops[p.nodes[node].from..p.nodes[node].to] {
+        n += match op {
+            .Shade(_) => 1u64
+            .Group(g) => p.count_shades(p.groups[g].child)
+        }
+    }
+    n
+}
+
+/// Si todos los sombreados planos son sencillos: sin caja propia y como mucho con una máscara de un solo sombreado sin
+/// recortes. Un fondo bajo la página lo lee el camino general.
+pub fn MeshProgram.is_simple(p: MeshProgram) -> bool {
+    if !p.flat || p.backdrop is .Some(_) { return false }
+    for op in p.root_ops() {
+        let .Shade(at) = op else { return false }
+        let s = p.shades[at]
+        if s.bbox is .Some(_) { return false }
+        if s.mask.node != NO_MESH && p.shades[s.mask.single].bbox is .Some(_) { return false }
+    }
+    true
+}
+
+/// Lienzo de una sola muestra con alfa recta, como el del modo exacto.
+@derive(Copy) pub struct MeshCanvas { pub rgba: [f32; 4], pub own_alpha: f32, pub track_own: bool }
+
+pub fn MeshCanvas.isolated() -> MeshCanvas { MeshCanvas { rgba: [0.0f32; 4], own_alpha: 0.0f32, track_own: false } }
+
+/// Lienzo con un fondo opaco ya pintado, si lo hay.
+priv fn MeshCanvas.page(backdrop: Option<[f32; 3]>) -> MeshCanvas {
+    let c = MeshCanvas.isolated()
+    if backdrop is .Some(b) { c.rgba = [b[0], b[1], b[2], 1.0f32] }
+    c
+}
+
+/// El lienzo con un color encima.
+@inline(always)
+pub fn MeshCanvas.composite(c: MeshCanvas, source: [f32; 3], opacity: f32, mode: scene.Blend) -> MeshCanvas {
+    let alpha = unit(opacity)
+    if alpha <= 0.0f32 { return c }
+    let cs: [f32; 3] = [unit(source[0]), unit(source[1]), unit(source[2])]
+    let own = if c.track_own { c.own_alpha + alpha - c.own_alpha * alpha } else { c.own_alpha }
+    if c.rgba[3] == 0.0f32 && mode == .Normal {
+        return MeshCanvas { rgba: [cs[0], cs[1], cs[2], alpha], own_alpha: own, track_own: c.track_own }
+    }
+    let cb: [f32; 3] = [c.rgba[0], c.rgba[1], c.rgba[2]]
+    let ab = c.rgba[3]
+    let ar = ab + alpha - ab * alpha
+    if ar <= 0.0f32 { return MeshCanvas { rgba: [0.0f32; 4], own_alpha: c.own_alpha, track_own: c.track_own } }
+    let t = alpha / ar
+    let rest = 1.0f32 - t
+    let mixed = cs
+    if mode != .Normal {
+        let blended = blend.blend(mode, cb, cs)
+        let bare = 1.0f32 - ab
+        mixed = [bare * cs[0] + ab * blended[0], bare * cs[1] + ab * blended[1], bare * cs[2] + ab * blended[2]]
+    }
+    MeshCanvas {
+        rgba: [unit(rest * cb[0] + t * mixed[0]), unit(rest * cb[1] + t * mixed[1]), unit(rest * cb[2] + t * mixed[2]), unit(ar)]
+        own_alpha: own
+        track_own: c.track_own
+    }
+}
+
+/// El color sobre blanco, sin redondear, en `[0, 1]`.
+@inline(always)
+priv fn MeshCanvas.finish(c: MeshCanvas) -> [f32; 3] {
+    let alpha = unit(c.rgba[3])
+    let rest = 1.0f32 - alpha
+    [unit(unit(c.rgba[0]) * alpha + rest), unit(unit(c.rgba[1]) * alpha + rest), unit(unit(c.rgba[2]) * alpha + rest)]
+}
+
+/// Filas y columnas de la ventana de vértices (potencias de dos).
+priv const CACHE_ROWS: u64 = 8
+priv const CACHE_COLS: u64 = 16
+
+/// Memoria de un hilo para evaluar muestras. Lleva una caché de correspondencia directa de vértices ya descodificados: las
+/// muestras de un píxel caen en triángulos vecinos, que comparten vértices, y descodificarlos es lo más caro del color.
+pub struct SampleScratch {
+    priv canvases: Vec<MeshCanvas>
+    /// Marca de cada malla: `epoch` si no tiene color en esta muestra, `epoch + 1` si está en `colors`; menor si no se ha
+    /// mirado.
+    priv stamps: Vec<u64>
+    priv epoch: u64
+    priv colors: Vec<[f32; 3]>
+    /// Índice del vértice más uno, o cero si el hueco está libre.
+    priv keys: Vec<u64>
+    priv vertices: Vec<shading.MeshVertex>
+}
+
+pub fn SampleScratch.new(geoms: u64) -> SampleScratch {
+    let slots = geoms * CACHE_ROWS * CACHE_COLS
+    SampleScratch {
+        canvases: std.Vec.filled(4, MeshCanvas.isolated())
+        stamps: std.Vec.filled(geoms, 0u64)
+        epoch: 0
+        colors: std.Vec.filled(geoms, [0.0f32; 3])
+        keys: std.Vec.filled(slots, 0u64)
+        vertices: std.Vec.filled(slots, shading.MeshVertex { x: 0.0f32, y: 0.0f32, color: [0; 3] })
+    }
+}
+
+/// Un hueco de la caché.
+@inline(always) @overflow(wrap)
+priv fn cache_slot(geom: u64, row: u64, col: u64) -> u64 { geom * CACHE_ROWS * CACHE_COLS + (row % CACHE_ROWS) * CACHE_COLS + col % CACHE_COLS }
+
+/// Los vértices `(row, col)` y `(row, col + 1)` de la malla `geom`.
+@inline(always) @overflow(wrap)
+fn SampleScratch.vertex_pair(mut s: SampleScratch, geom: u64, g: MeshColors, row: u64, col: u64) -> [shading.MeshVertex; 2] {
+    let index = row * g.cols + col
+    let i = cache_slot(geom, row, col)
+    let j = cache_slot(geom, row, col + 1)
+    if s.keys[i] == index + 1 && s.keys[j] == index + 2 { return [s.vertices[i], s.vertices[j]] }
+    let pair: [shading.MeshVertex; 2] = if g.vertices is .Compact(c) {
+        let (left, right) = c.get_pair_rc(row, col)
+        [left, right]
+    } else {
+        [g.vertices.get(index), g.vertices.get(index + 1)]
+    }
+    s.keys[i] = index + 1
+    s.keys[j] = index + 2
+    s.vertices[i] = pair[0]
+    s.vertices[j] = pair[1]
+    pair
+}
+
+/// El vértice `(row, col)` de la malla `geom`.
+@inline(always) @overflow(wrap)
+fn SampleScratch.vertex(mut s: SampleScratch, geom: u64, g: MeshColors, row: u64, col: u64) -> shading.MeshVertex {
+    let index = row * g.cols + col
+    let i = cache_slot(geom, row, col)
+    if s.keys[i] == index + 1 { return s.vertices[i] }
+    let v = if g.vertices is .Compact(c) { c.get_rc(row, col) } else { g.vertices.get(index) }
+    s.keys[i] = index + 1
+    s.vertices[i] = v
+    v
+}
+
+/// Una muestra: su punto de dispositivo y dónde está su triángulo visible. El de la malla `g` es `vis[g * stride + index]`.
+@derive(Copy) pub struct MeshSample { pub vis: [u32], pub stride: u64, pub index: u64, pub at: geom.Point }
+
+/// Color del triángulo de clave `key` en un punto de dispositivo.
+@overflow(wrap)
+priv fn triangle_color(g: MeshColors, geom: u64, key: u32, at: geom.Point, mut s: SampleScratch) -> Option<[f32; 3]> {
+    let tri = (key - 1).to_u64()
+    let cell = tri >> 1
+    let cy = cell / (g.cols - 1)
+    let cx = cell - cy * (g.cols - 1)
+    // Fila del par de la arista compartida y vértice suelto.
+    let second = tri & 1
+    let pair = s.vertex_pair(geom, g, cy + second, cx)
+    let b = s.vertex(geom, g, cy + 1 - second, cx + second)
+    let a = pair[0]
+    let c = pair[1]
+    let p = g.inv_device.apply(at)
+    let px = p.x.to_f32()
+    let py = p.y.to_f32()
+    let d = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if d == 0.0f32 { return .None }
+    let inv_d = 1.0f32 / d
+    let l0 = ((b.x - px) * (c.y - py) - (b.y - py) * (c.x - px)) * inv_d
+    let l1 = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) * inv_d
+    let l2 = 1.0f32 - l0 - l1
+    let k = 1.0f32 / 255.0f32
+    .Some([
+        unit((a.color[0].to_f32() * l0 + b.color[0].to_f32() * l1 + c.color[0].to_f32() * l2) * k)
+        unit((a.color[1].to_f32() * l0 + b.color[1].to_f32() * l1 + c.color[1].to_f32() * l2) * k)
+        unit((a.color[2].to_f32() * l0 + b.color[2].to_f32() * l1 + c.color[2].to_f32() * l2) * k)
+    ])
+}
+
+/// El color visible de una malla en la muestra, calculado una vez.
+@overflow(wrap)
+priv fn visible_color(p: MeshProgram, q: MeshSample, geom: u64, mut s: SampleScratch) -> Option<[f32; 3]> {
+    let stamp = s.stamps[geom]
+    if stamp > s.epoch { return .Some(s.colors[geom]) }
+    if stamp == s.epoch { return .None }
+    let key = q.vis[geom * q.stride + q.index]
+    let found: Option<[f32; 3]> = if key == 0 { .None } else { triangle_color(p.geoms[geom], geom, key, q.at, mut s) }
+    if found is .Some(color) {
+        s.stamps[geom] = s.epoch + 1
+        s.colors[geom] = color
+    } else {
+        s.stamps[geom] = s.epoch
+    }
+    found
+}
+
+@inline
+priv fn boxed_out(b: Option<geom.Rect>, inv: geom.Matrix, at: geom.Point) -> bool {
+    if b is .Some(r) { !r.contains(inv.apply(at)) } else { false }
+}
+
+priv fn clips_contain(p: MeshProgram, from: u64, to: u64, at: geom.Point) -> bool {
+    for i in from..to { if !p.clips[i].rect.contains(p.clips[i].inv.apply(at)) { return false } }
+    true
+}
+
+/// Evalúa el programa en una muestra: el color final sobre blanco, sin redondear, en `[0, 1]`.
+@inline
+pub fn MeshProgram.eval(p: MeshProgram, q: MeshSample, mut s: SampleScratch) -> [f32; 3] {
+    s.epoch += 2
+    if p.simple { return p.eval_simple(q, mut s) }
+    if !p.flat {
+        s.canvases[0] = MeshCanvas.page(p.backdrop)
+        p.run_node(p.root, 0, q, mut s)
+        return s.canvases[0].finish()
+    }
+    let canvas = MeshCanvas.page(p.backdrop)
+    for op in p.root_ops() {
+        let .Shade(i) = op else { continue }
+        let shade = p.shades[i]
+        if boxed_out(shade.bbox, shade.inv, q.at) { continue }
+        let .Some(color) = visible_color(p, q, shade.geom, mut s) else { continue }
+        let mask = if shade.mask.node == NO_MESH { 1.0f32 } else { p.single_luminance(shade.mask, q, mut s) }
+        let alpha = shade.alpha * mask
+        if alpha > 0.0f32 { canvas = canvas.composite(color, alpha, shade.blend) }
+    }
+    canvas.finish()
+}
+
+/// Igual, para una lista ya comprobada con `is_simple`: evita lo que no puede fallar.
+priv fn MeshProgram.eval_simple(p: MeshProgram, q: MeshSample, mut s: SampleScratch) -> [f32; 3] {
+    let canvas = MeshCanvas.isolated()
+    let opaque = false
+    let acc: [f32; 3] = [0.0f32; 3]
+    for op in p.root_ops() {
+        let .Shade(i) = op else { continue }
+        let shade = p.shades[i]
+        let mask = if shade.mask.node == NO_MESH { 1.0f32 } else { p.simple_luminance(shade.mask, q, mut s) }
+        let .Some(color) = visible_color(p, q, shade.geom, mut s) else { continue }
+        let alpha = unit(shade.alpha * mask)
+        if alpha <= 0.0f32 { continue }
+        let source: [f32; 3] = [unit(color[0]), unit(color[1]), unit(color[2])]
+        if opaque {
+            let mixed = if shade.blend == .Normal { source } else { blend.blend(shade.blend, acc, source) }
+            let rest = 1.0f32 - alpha
+            acc = [rest * acc[0] + alpha * mixed[0], rest * acc[1] + alpha * mixed[1], rest * acc[2] + alpha * mixed[2]]
+        } else if shade.blend == .Normal && alpha >= 1.0f32 {
+            acc = source
+            opaque = true
+        } else {
+            canvas = canvas.composite(source, alpha, shade.blend)
+        }
+    }
+    if opaque { return [unit(acc[0]), unit(acc[1]), unit(acc[2])] }
+    canvas.finish()
+}
+
+@inline(always)
+priv fn mesh_luminance(c: [f32; 3], alpha: f32) -> f32 { unit((0.30f32 * c[0] + 0.59f32 * c[1] + 0.11f32 * c[2]) * alpha) }
+
+priv fn MeshProgram.simple_luminance(p: MeshProgram, m: MeshMask, q: MeshSample, mut s: SampleScratch) -> f32 {
+    let node = p.nodes[m.node]
+    let shade = p.shades[m.single]
+    if boxed_out(node.bbox, node.inv_device, q.at) { return 0.0f32 }
+    if visible_color(p, q, shade.geom, mut s) is .Some(c) { mesh_luminance(c, shade.alpha) } else { 0.0f32 }
+}
+
+/// Luminosidad de una máscara de un solo sombreado.
+priv fn MeshProgram.single_luminance(p: MeshProgram, m: MeshMask, q: MeshSample, mut s: SampleScratch) -> f32 {
+    let node = p.nodes[m.node]
+    let shade = p.shades[m.single]
+    if boxed_out(node.bbox, node.inv_device, q.at) || boxed_out(shade.bbox, shade.inv, q.at) { return 0.0f32 }
+    if visible_color(p, q, shade.geom, mut s) is .Some(c) { mesh_luminance(c, shade.alpha) } else { 0.0f32 }
+}
+
+/// Dibuja un nodo en el lienzo `canvas`; los grupos usan los siguientes.
+priv fn MeshProgram.run_node(p: MeshProgram, id: u64, canvas: u64, q: MeshSample, mut s: SampleScratch) {
+    let node = p.nodes[id]
+    if boxed_out(node.bbox, node.inv_device, q.at) { return }
+    for op in p.ops[node.from..node.to] {
+        match op {
+            .Shade(i) => p.run_shade(p.shades[i], canvas, q, mut s)
+            .Group(i) => p.run_group(p.groups[i], canvas, q, mut s)
+        }
+    }
+}
+
+priv fn MeshProgram.run_shade(p: MeshProgram, shade: MeshShade, canvas: u64, q: MeshSample, mut s: SampleScratch) {
+    if !clips_contain(p, shade.clip_from, shade.clip_to, q.at) || boxed_out(shade.bbox, shade.inv, q.at) { return }
+    let .Some(color) = visible_color(p, q, shade.geom, mut s) else { return }
+    let alpha = shade.alpha * p.mask_luminance(shade.mask, canvas, q, mut s)
+    if alpha > 0.0f32 { s.canvases[canvas] = s.canvases[canvas].composite(color, alpha, shade.blend) }
+}
+
+/// Un lienzo recién puesto encima de `canvas`; da su posición.
+priv fn SampleScratch.raise(mut s: SampleScratch, canvas: u64, fresh: MeshCanvas) -> u64 {
+    if s.canvases.len() <= canvas + 1 { s.canvases.push(fresh) } else { s.canvases[canvas + 1] = fresh }
+    canvas + 1
+}
+
+priv fn MeshProgram.run_group(p: MeshProgram, g: MeshGroup, canvas: u64, q: MeshSample, mut s: SampleScratch) {
+    if !clips_contain(p, g.clip_from, g.clip_to, q.at) { return }
+    if !g.has_group {
+        p.run_node(g.child, canvas, q, mut s)
+        return
+    }
+    let mask = p.mask_luminance(g.mask, canvas, q, mut s)
+    if g.isolated {
+        let up = s.raise(canvas, MeshCanvas.isolated())
+        p.run_node(g.child, up, q, mut s)
+        let child = s.canvases[up].rgba
+        let alpha = unit(child[3]) * g.alpha * mask
+        if alpha > 0.0f32 { s.canvases[canvas] = s.canvases[canvas].composite([child[0], child[1], child[2]], alpha, g.blend) }
+        return
+    }
+    let parent = s.canvases[canvas]
+    let up = s.raise(canvas, MeshCanvas { rgba: parent.rgba, own_alpha: 0.0f32, track_own: true })
+    p.run_node(g.child, up, q, mut s)
+    let child = s.canvases[up]
+    let ag = unit(child.own_alpha)
+    if g.blend == .Normal && g.alpha == 1.0f32 && g.mask.node == NO_MESH {
+        let own = if parent.track_own { parent.own_alpha + ag - parent.own_alpha * ag } else { parent.own_alpha }
+        s.canvases[canvas] = MeshCanvas { rgba: child.rgba, own_alpha: own, track_own: parent.track_own }
+        return
+    }
+    if ag <= 0.0f32 { return }
+    let coeff = parent.rgba[3] / ag - parent.rgba[3]
+    let c: [f32; 3] = [0.0f32; 3]
+    for ch in 0..3u64 { c[ch] = child.rgba[ch] + (child.rgba[ch] - parent.rgba[ch]) * coeff }
+    let alpha = ag * g.alpha * mask
+    if alpha > 0.0f32 { s.canvases[canvas] = parent.composite(c, alpha, g.blend) }
+}
+
+/// Lo que deja pasar una máscara en la muestra; sin máscara, todo.
+priv fn MeshProgram.mask_luminance(p: MeshProgram, m: MeshMask, canvas: u64, q: MeshSample, mut s: SampleScratch) -> f32 {
+    if m.node == NO_MESH { return 1.0f32 }
+    if m.single != NO_MESH { return p.single_luminance(m, q, mut s) }
+    let up = s.raise(canvas, MeshCanvas.isolated())
+    p.run_node(m.node, up, q, mut s)
+    let c = s.canvases[up].rgba
+    unit(0.30f32 * c[0] * c[3] + 0.59f32 * c[1] * c[3] + 0.11f32 * c[2] * c[3])
+}

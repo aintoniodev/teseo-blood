@@ -1,0 +1,475 @@
+/// Modo especulativo: un trozo del contenido de la página interpretado sin saber en qué estado empieza. Portado de lo que
+/// `src/content/interp.rs` hace con `SPEC`.
+///
+/// El constructor de un trozo lleva `spec.on`. Todos los operadores pasan entonces por `spec_operator`, que envuelve a
+/// `operator`: apunta qué campos ha fijado ya el trozo (los demás son «heredados» y se completan al unir, en
+/// `parallel.blood`), y renuncia a lo que crearía nodos o depende de lo de antes. Un trozo que renuncia, o que falla, se
+/// rehace en serie: por eso aquí no importa qué error sale primero.
+namespace builder
+
+// Campos de `GraphicsState` que un trozo no conoce al empezar. A uno, el valor es el del estado con que empieza.
+const INH_LINE_WIDTH: u32 = 0x1
+const INH_LINE_CAP: u32 = 0x2
+const INH_LINE_JOIN: u32 = 0x4
+const INH_MITER_LIMIT: u32 = 0x8
+const INH_DASH: u32 = 0x10
+const INH_FILL_SPACE: u32 = 0x20
+const INH_FILL_COLOR: u32 = 0x40
+const INH_STROKE_SPACE: u32 = 0x80
+const INH_STROKE_COLOR: u32 = 0x100
+const INH_CHAR_SPACING: u32 = 0x200
+const INH_WORD_SPACING: u32 = 0x400
+const INH_HORIZONTAL_SCALE: u32 = 0x800
+const INH_LEADING: u32 = 0x1000
+const INH_FONT: u32 = 0x2000
+const INH_FONT_SIZE: u32 = 0x4000
+const INH_RENDER_MODE: u32 = 0x8000
+const INH_RISE: u32 = 0x10000
+const INH_TEXT_MATRIX: u32 = 0x20000
+const INH_TEXT_LINE_MATRIX: u32 = 0x40000
+const INH_BLEND: u32 = 0x80000
+const INH_FILL_ALPHA: u32 = 0x100000
+const INH_STROKE_ALPHA: u32 = 0x200000
+const INH_SOFT_MASK: u32 = 0x400000
+const INH_CLIP: u32 = 0x800000
+const INH_ALL: u32 = 0xffffff
+
+/// Los que entran en un `scene.State`.
+const STATE_INH_MASK: u32 = 0xf80000
+/// Los que entran en un `scene.StrokeStyle`.
+const STROKE_INH_MASK: u32 = 0x1f
+
+/// Los que, si el trozo los usó heredados, tienen que valer lo predicho: todos menos los del trazo, los colores y el
+/// recorte, que se completan al unir.
+const DEFAULT_CHECK_MASK: u32 = 0x7ffea0
+
+/// Un punto del trazado que dejó abierto el trozo anterior.
+@derive(Copy, Eq) enum PriorPoint { Current, Subpath }
+
+/// El punto `index` del trazado hay que cambiarlo por el de antes.
+@derive(Copy) struct PathFixup { index: u64, source: PriorPoint }
+
+/// Un recorte del trozo: si su padre es el que había al empezar, y si su matriz es la del primer trazado, que cambia si
+/// venía abierto.
+@derive(Copy) struct ClipMeta { inherited: bool, dual: bool }
+
+@derive(Copy, Eq, Hash) struct SpecStateKey { key: gstate.StateKey, flags: u32 }
+@derive(Copy, Eq, Hash) struct SpecStrokeKey { key: gstate.StrokeKey, flags: u32 }
+@derive(Copy) struct SpecLast { state: scene.State, flags: u32, id: u32 }
+
+/// Lo que un trozo especulativo sabe de sí mismo. Está en el constructor porque el de un trozo solo ejecuta un flujo.
+struct SpecControl {
+    on: bool
+    /// Hay que rehacer el trozo en serie.
+    renounced: bool
+    flags: u32
+    /// Los de cada `q` apilado.
+    saved_flags: Vec<u32>
+    used_ctm: bool
+    /// Campos heredados que se usaron con el valor predicho.
+    used_default: u32
+    // Mientras el primer trazado del trozo puede continuar el de antes.
+    prior_possible: bool
+    current_sym: Option<PriorPoint>
+    subpath_sym: Option<PriorPoint>
+    fixups: Vec<PathFixup>
+    /// Hubo un cierre antes de añadir nada: cierra lo de antes.
+    leading_close: bool
+    path_has_data: bool
+    ctm_captured: bool
+    local_path_ctm: geom.Matrix
+    /// Trazados terminados.
+    resets: u64
+    nz_inherited: bool
+    eo_inherited: bool
+    used_nz: bool
+    used_eo: bool
+    nz_override: Option<bool>
+    eo_override: Option<bool>
+    requires_open: bool
+    /// `W` o `W*` antes de construir ningún trazado: solo recorta si lo de antes dejó uno abierto.
+    clip_before_path: bool
+    bt_depth: u64
+    // Lo que se completa al unir. Por identificador: estados y trazos, sus campos heredados; recortes, lo suyo.
+    fill_paint: Option<scene.PaintId>
+    stroke_paint: Option<scene.PaintId>
+    stroke_meta: Vec<u32>
+    stroke_ids: Index<SpecStrokeKey>
+    state_meta: Vec<u32>
+    state_ids: Index<SpecStateKey>
+    /// El último estado guardado: ninguno o uno.
+    last_state: mem.List<SpecLast>
+    clip_meta: Vec<ClipMeta>
+    /// El primer trazado, si se guardó, con los arreglos que tenía.
+    first_path: Option<scene.PathId>
+    first_fixups: Vec<PathFixup>
+    first_close: bool
+    /// La matriz del primer trazado.
+    dual_matrix: Option<scene.MatrixId>
+}
+
+fn SpecControl.new(on: bool) -> SpecControl {
+    SpecControl {
+        on, renounced: false, flags: INH_ALL, saved_flags: [], used_ctm: false, used_default: 0
+        prior_possible: true, current_sym: .Some(.Current), subpath_sym: .Some(.Subpath), fixups: [], leading_close: false
+        path_has_data: false, ctm_captured: false, local_path_ctm: geom.Matrix.identity(), resets: 0
+        nz_inherited: true, eo_inherited: true, used_nz: false, used_eo: false, nz_override: .None, eo_override: .None
+        requires_open: false, clip_before_path: false, bt_depth: 0
+        fill_paint: .None, stroke_paint: .None, stroke_meta: [], stroke_ids: Index.new(), state_meta: [], state_ids: Index.new()
+        last_state: mem.List.new(), clip_meta: [], first_path: .None, first_fixups: [], first_close: false, dual_matrix: .None
+    }
+}
+
+@inline priv fn SpecControl.fixed(mut s: SpecControl, bits: u32) { s.flags &= ~bits }
+@inline priv fn SpecControl.used(mut s: SpecControl, bits: u32) { s.used_default |= s.flags & bits }
+
+/// Los trazados siguientes ya son del trozo.
+priv fn SpecControl.reset_path(mut s: SpecControl) {
+    s.prior_possible = false
+    s.current_sym = .None
+    s.subpath_sym = .None
+    s.fixups.truncate(0)
+    s.leading_close = false
+    s.path_has_data = false
+    s.nz_inherited = false
+    s.eo_inherited = false
+    s.nz_override = .None
+    s.eo_override = .None
+    s.resets += 1
+}
+
+/// Un operador añade al trazado: `starts` si empieza un subtrazado (`m`, `re`), y si no, sigue desde el punto actual.
+@inline
+priv fn SpecControl.extend(mut s: SpecControl, ctm: geom.Matrix, starts: bool) {
+    if s.prior_possible {
+        if !starts && s.current_sym is .Some(_) { s.requires_open = true }
+        if !s.ctm_captured {
+            s.local_path_ctm = ctm
+            s.ctm_captured = true
+        }
+        s.path_has_data = true
+        s.current_sym = .None
+        if starts { s.subpath_sym = .None }
+    }
+    s.used_ctm = true
+}
+
+/// Lo que usa quien pinta texto.
+priv const SHOW_MASK: u32 = 0x3ee00
+
+/// Estado con que empieza un trozo especulativo: el predicho, con un trazado que quizá siga el de antes.
+fn Exec.speculative(state: gstate.GraphicsState) -> Exec {
+    let exec = Exec.new(.Page, state, 0)
+    exec.path.has_path = true
+    exec.path.current = .Some(geom.Point.new(0.0, 0.0))
+    exec.path.subpath_start = .Some(geom.Point.new(0.0, 0.0))
+    exec
+}
+
+/// Un operador de un trozo especulativo, también `Do` y `BI`.
+fn Builder.spec_operator(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8]) needs { Io } fails { error.Error } {
+    let n = word.len()
+    if n == 1 { b.spec_short(mut exec, chunks, word, word[0])? }
+    else if n == 2 { b.spec_long(mut exec, chunks, word)? }
+    else if word == b"scn" { b.spec_color(mut exec, chunks, word, true)? }
+    else if word == b"SCN" { b.spec_color(mut exec, chunks, word, false)? }
+    else if content.is_known_operator(word) { b.operator(mut exec, chunks, word)? }
+    // Un operador desconocido puede ser la mitad de una cadena por la que se empezó.
+    else if exec.bx_depth == 0 { b.spec.renounced = true }
+}
+
+/// Los que solo fijan campos del estado: el operador de siempre, y los campos dejan de ser heredados.
+@inline
+priv fn Builder.spec_sets(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8], bits: u32) needs { Io } fails { error.Error } {
+    b.operator(mut exec, chunks, word)?
+    b.spec.fixed(bits)
+}
+
+/// Como `spec_sets`; dentro de un glifo `d1`, el color no cambia.
+priv fn Builder.spec_paints(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8], bits: u32) needs { Io } fails { error.Error } {
+    if b.text.uncolored { return }
+    b.spec_sets(mut exec, chunks, word, bits)?
+}
+
+priv fn Builder.spec_short(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8], letter: u8) needs { Io } fails { error.Error } {
+    match letter {
+        'm' => { b.spec.extend(exec.state.ctm, true); b.operator(mut exec, chunks, word)? }
+        'l' | 'c' | 'y' => { b.spec.extend(exec.state.ctm, false); b.operator(mut exec, chunks, word)? }
+        'v' => {
+            if b.spec.prior_possible {
+                if b.spec.current_sym is .Some(source) { b.spec.fixups.push(PathFixup { index: exec.path.builder.points.len(), source }) }
+            }
+            b.spec.extend(exec.state.ctm, false)
+            b.operator(mut exec, chunks, word)?
+        }
+        'h' => b.spec_close(mut exec)
+        'S' => b.spec_finish(mut exec, false, true, .NonZero)?
+        's' => { b.spec_close(mut exec); b.spec_finish(mut exec, false, true, .NonZero)? }
+        'f' | 'F' => b.spec_finish(mut exec, true, false, .NonZero)?
+        'B' => b.spec_finish(mut exec, true, true, .NonZero)?
+        'b' => { b.spec_close(mut exec); b.spec_finish(mut exec, true, true, .NonZero)? }
+        'n' => b.spec_finish(mut exec, false, false, .NonZero)?
+        'W' => {
+            exec.path.pending_nonzero = true
+            b.spec.nz_inherited = false
+            if b.spec.prior_possible {
+                b.spec.nz_override = .Some(true)
+                if !b.spec.path_has_data { b.spec.clip_before_path = true }
+            }
+        }
+        'q' => {
+            b.operator(mut exec, chunks, word)?
+            let flags = b.spec.flags
+            b.spec.saved_flags.push(flags)
+        }
+        'Q' => {
+            if exec.saved == 0 { b.spec.renounced = true; return }
+            b.operator(mut exec, chunks, word)?
+            b.spec.flags = b.spec.saved_flags.try_pop() ?? INH_ALL
+        }
+        'w' => b.spec_sets(mut exec, chunks, word, INH_LINE_WIDTH)?
+        'J' => b.spec_sets(mut exec, chunks, word, INH_LINE_CAP)?
+        'j' => b.spec_sets(mut exec, chunks, word, INH_LINE_JOIN)?
+        'M' => b.spec_sets(mut exec, chunks, word, INH_MITER_LIMIT)?
+        'd' => b.spec_sets(mut exec, chunks, word, INH_DASH)?
+        'i' => b.operator(mut exec, chunks, word)?
+        'g' | 'k' => b.spec_paints(mut exec, chunks, word, INH_FILL_SPACE | INH_FILL_COLOR)?
+        'G' | 'K' => b.spec_paints(mut exec, chunks, word, INH_STROKE_SPACE | INH_STROKE_COLOR)?
+        '\'' | '"' => {
+            if letter == '"' { b.spec.fixed(INH_WORD_SPACING | INH_CHAR_SPACING) }
+            b.spec.used(INH_LEADING | INH_TEXT_LINE_MATRIX)
+            b.spec.fixed(INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX)
+            b.spec_show(mut exec, chunks, word)?
+        }
+        _ => if exec.bx_depth == 0 { b.spec.renounced = true }
+    }
+}
+
+priv fn Builder.spec_long(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8]) needs { Io } fails { error.Error } {
+    let second = word[1]
+    match word[0] {
+        'T' => b.spec_text(mut exec, chunks, word, second)?
+        'r' => {
+            if second == 'e' { b.spec.extend(exec.state.ctm, true); b.operator(mut exec, chunks, word)? }
+            else if second == 'g' { b.spec_paints(mut exec, chunks, word, INH_FILL_SPACE | INH_FILL_COLOR)? }
+            else { b.spec_other(mut exec, chunks, word)? }
+        }
+        'R' => if second == 'G' { b.spec_paints(mut exec, chunks, word, INH_STROKE_SPACE | INH_STROKE_COLOR)? } else { b.spec_other(mut exec, chunks, word)? }
+        'c' => {
+            if second == 'm' { b.operator(mut exec, chunks, word)?; b.spec.used_ctm = true }
+            else if second == 's' { b.spec_paints(mut exec, chunks, word, INH_FILL_SPACE | INH_FILL_COLOR)? }
+            else { b.spec_other(mut exec, chunks, word)? }
+        }
+        'C' => if second == 'S' { b.spec_paints(mut exec, chunks, word, INH_STROKE_SPACE | INH_STROKE_COLOR)? } else { b.spec_other(mut exec, chunks, word)? }
+        's' => if second == 'c' { b.spec_color(mut exec, chunks, word, true)? } else { b.spec_other(mut exec, chunks, word)? }
+        'S' => if second == 'C' { b.spec_color(mut exec, chunks, word, false)? } else { b.spec_other(mut exec, chunks, word)? }
+        'W' => if second == '*' {
+            exec.path.pending_evenodd = true
+            b.spec.eo_inherited = false
+            if b.spec.prior_possible {
+                b.spec.eo_override = .Some(true)
+                if !b.spec.path_has_data { b.spec.clip_before_path = true }
+            }
+        } else { b.spec_other(mut exec, chunks, word)? }
+        'f' => if second == '*' { b.spec_finish(mut exec, true, false, .EvenOdd)? } else { b.spec_other(mut exec, chunks, word)? }
+        'B' => {
+            if second == '*' { b.spec_finish(mut exec, true, true, .EvenOdd)? }
+            else if second == 'T' {
+                b.spec_sets(mut exec, chunks, word, INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX)?
+                b.spec.bt_depth += 1
+            }
+            else { b.spec_other(mut exec, chunks, word)? }
+        }
+        'b' => if second == '*' { b.spec_close(mut exec); b.spec_finish(mut exec, true, true, .EvenOdd)? } else { b.spec_other(mut exec, chunks, word)? }
+        'E' => {
+            if second == 'T' { b.operator(mut exec, chunks, word)?; b.spec.bt_depth = std.u64.saturating_sub(b.spec.bt_depth, 1) }
+            else { b.spec_other(mut exec, chunks, word)? }
+        }
+        _ => b.spec_other(mut exec, chunks, word)?
+    }
+}
+
+/// Los que no dependen del estado, y los que hacen renunciar: `gs`, `sh`, `Do`, `BI` y los desconocidos.
+priv fn Builder.spec_other(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8]) needs { Io } fails { error.Error } {
+    if word == b"sh" && b.text.uncolored { return }
+    for plain in [b"BX", b"EX", b"MP", b"DP", b"ri", b"d0", b"d1"] {
+        if word == plain { b.operator(mut exec, chunks, word)?; return }
+    }
+    if exec.bx_depth == 0 || content.is_known_operator(word) { b.spec.renounced = true }
+}
+
+/// `T` y otra letra.
+priv fn Builder.spec_text(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8], letter: u8) needs { Io } fails { error.Error } {
+    match letter {
+        'j' | 'J' => b.spec_show(mut exec, chunks, word)?
+        'd' => { b.spec.used(INH_TEXT_LINE_MATRIX); b.spec_sets(mut exec, chunks, word, INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX)? }
+        'D' => { b.spec.used(INH_TEXT_LINE_MATRIX); b.spec_sets(mut exec, chunks, word, INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX | INH_LEADING)? }
+        '*' => { b.spec.used(INH_LEADING | INH_TEXT_LINE_MATRIX); b.spec_sets(mut exec, chunks, word, INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX)? }
+        'm' => b.spec_sets(mut exec, chunks, word, INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX)?
+        'f' => b.spec_sets(mut exec, chunks, word, INH_FONT | INH_FONT_SIZE)?
+        'c' => b.spec_sets(mut exec, chunks, word, INH_CHAR_SPACING)?
+        'w' => b.spec_sets(mut exec, chunks, word, INH_WORD_SPACING)?
+        'z' => b.spec_sets(mut exec, chunks, word, INH_HORIZONTAL_SCALE)?
+        'L' => b.spec_sets(mut exec, chunks, word, INH_LEADING)?
+        's' => b.spec_sets(mut exec, chunks, word, INH_RISE)?
+        'r' => b.spec_sets(mut exec, chunks, word, INH_RENDER_MODE)?
+        _ => if exec.bx_depth == 0 { b.spec.renounced = true }
+    }
+}
+
+priv fn Builder.spec_show(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8]) needs { Io } fails { error.Error } {
+    b.spec.used(SHOW_MASK)
+    b.spec.used_ctm = true
+    b.operator(mut exec, chunks, word)?
+    b.spec.fixed(INH_TEXT_MATRIX)
+}
+
+/// `sc`, `scn` y los de trazo: dependen del espacio, que quizá sea el predicho. Un patrón crea nodos.
+priv fn Builder.spec_color(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8], fill: bool) needs { Io } fails { error.Error } {
+    if b.text.uncolored { return }
+    b.spec.used(if fill { INH_FILL_SPACE } else { INH_STROKE_SPACE })
+    let space = if fill { exec.state.fill_space } else { exec.state.stroke_space }
+    if space is .Pattern(_) || space is .PatternSpecial(_) { b.spec.renounced = true; return }
+    b.spec_sets(mut exec, chunks, word, if fill { INH_FILL_COLOR } else { INH_STROKE_COLOR })?
+}
+
+/// `h` y los que cierran antes de pintar.
+priv fn Builder.spec_close(mut b: Builder, mut exec: Exec) {
+    if !b.spec.prior_possible {
+        exec.path.close()
+        return
+    }
+    if b.spec.path_has_data { exec.path.builder.close() } else { b.spec.leading_close = true }
+    if b.spec.subpath_sym is .Some(_) {
+        b.spec.current_sym = b.spec.subpath_sym
+        exec.path.current = .Some(geom.Point.new(0.0, 0.0))
+    } else {
+        b.spec.current_sym = .None
+        exec.path.current = exec.path.subpath_start
+    }
+}
+
+/// `finish_paint` y `finish_no_paint` de un trozo: con el primer trazado, que quizá siga el de antes, no se sabe si está
+/// vacío ni con qué matriz empezó.
+priv fn Builder.spec_finish(mut b: Builder, mut exec: Exec, fill: bool, stroke: bool, rule: scene.FillRule) needs { Io } fails { error.Error } {
+    let shows_fill = fill && exec.shows_fill()
+    let shows_stroke = stroke && exec.shows_stroke()
+    let visible = shows_fill || shows_stroke
+    let prior = b.spec.prior_possible
+    let empty = exec.path.builder.verbs.len() == 0
+    if prior {
+        if visible && !b.spec.path_has_data { b.spec.requires_open = true }
+        if b.spec.nz_inherited { b.spec.used_nz = true }
+        if b.spec.eo_inherited { b.spec.used_eo = true }
+    }
+    let paints = visible && (prior || !empty)
+    if paints || !empty || exec.path.pending_nonzero || exec.path.pending_evenodd {
+        let path = b.scene.paths.add_slice(exec.path.builder.verbs.view_of(), exec.path.builder.points.view_of())
+        if prior && b.spec.first_path is .None {
+            b.spec.first_path = .Some(path)
+            b.spec.first_fixups = std.mem.replace(mut b.spec.fixups, [])
+            b.spec.first_close = b.spec.leading_close
+        }
+        let ctm = if prior { b.spec.local_path_ctm.clone() } else { exec.path.ctm.clone() }
+        if paints { b.spec_paint_path(mut exec, path, ctm, prior, shows_fill, shows_stroke, rule)? }
+        if exec.path.pending_nonzero { b.spec_clip(mut exec, path, ctm, prior, .NonZero) }
+        if exec.path.pending_evenodd { b.spec_clip(mut exec, path, ctm, prior, .EvenOdd) }
+    }
+    b.spec.reset_path()
+    exec.path.reset()
+}
+
+priv fn Builder.spec_paint_path(mut b: Builder, mut exec: Exec, path: scene.PathId, ctm: geom.Matrix, prior: bool, fill: bool, stroke: bool, rule: scene.FillRule)
+    needs { mem.Mem } fails { error.Error }
+{
+    // Mezclar relleno y trazo exige que todo sea opaco, y eso aún no se sabe.
+    if fill && stroke {
+        b.spec.used(INH_BLEND | INH_FILL_ALPHA | INH_STROKE_ALPHA | INH_SOFT_MASK)
+        if !exec.is_opaque() { b.spec.renounced = true }
+    }
+    // El orden de las tablas es parte de la salida.
+    let inside: Option<scene.PaintId> = if fill { .Some(b.spec_paint(exec, true)?) } else { .None }
+    let line: Option<scene.PaintId> = if stroke { .Some(b.spec_paint(exec, false)?) } else { .None }
+    if b.spec.renounced { return }
+    let style: Option<scene.StrokeId> = if stroke { .Some(b.stroke_id(exec)) } else { .None }
+    let state = b.state_id(exec)
+    let to_node = if prior {
+        let id = b.scene.add_matrix(ctm)
+        b.spec.dual_matrix = .Some(id)
+        id
+    } else { b.intern_matrix(ctm) }
+    if inside is .Some(paint) { exec.ops.push(.Fill { path, to_node, rule, paint, state }) }
+    if line is .Some(paint) { if style is .Some(found) { exec.ops.push(.Stroke { path, to_node, style: found, paint, state }) } }
+}
+
+/// La pintura de un trozo: la suya, o una por completar si el color es el de antes.
+fn Builder.spec_paint(mut b: Builder, exec: Exec, fill: bool) -> scene.PaintId fails { error.Error } {
+    if b.spec.flags & (if fill { INH_FILL_COLOR } else { INH_STROKE_COLOR }) != 0 {
+        if (if fill { b.spec.fill_paint } else { b.spec.stroke_paint }) is .Some(id) { return id }
+        let id = b.scene.add_paint(.Rgb([0.0f32, 0.0f32, 0.0f32]))
+        if fill { b.spec.fill_paint = .Some(id) } else { b.spec.stroke_paint = .Some(id) }
+        return id
+    }
+    match (if fill { exec.state.fill_color } else { exec.state.stroke_color }) {
+        .Rgb(rgb) => b.intern_paint(.Rgb(rgb))
+        .UnsetPattern => fail .Invalid("color de patrón sin seleccionar")
+        // Un patrón o un color que no pinta: se rehace, y este identificador no lo ve nadie.
+        _ => {
+            b.spec.renounced = true
+            scene.PaintId.of(0)
+        }
+    }
+}
+
+/// El estado actual, con lo heredado a su valor por defecto y apuntado aparte.
+fn Builder.spec_state(mut b: Builder, exec: Exec) -> scene.StateId needs { mem.Mem } {
+    let flags = b.spec.flags & STATE_INH_MASK
+    let state = exec.state.scene_state()
+    if flags & INH_CLIP != 0 { state.clip = .None }
+    if flags & INH_BLEND != 0 { state.blend = .Normal }
+    if flags & INH_FILL_ALPHA != 0 { state.fill_alpha = 1.0f32 }
+    if flags & INH_STROKE_ALPHA != 0 { state.stroke_alpha = 1.0f32 }
+    if flags & INH_SOFT_MASK != 0 { state.soft_mask = .None }
+    if b.spec.last_state.len() != 0 {
+        let last = b.spec.last_state.get(0)
+        if last.flags == flags && last.state == state { return scene.StateId.of(last.id) }
+    }
+    let a = context(b.held).a
+    let key = SpecStateKey { key: gstate.state_key(state), flags }
+    let id: u32 = 0
+    if b.spec.state_ids.lookup(key) is .Some(known) { id = known }
+    else {
+        id = b.scene.add_state(a, state).id
+        b.spec.state_ids.insert(a, key, id)
+        b.spec.state_meta.push(flags)
+    }
+    b.spec.last_state.clear()
+    b.spec.last_state.push(a, SpecLast { state, flags, id })
+    scene.StateId.of(id)
+}
+
+/// El estilo de trazo, con lo heredado apuntado aparte.
+fn Builder.spec_stroke(mut b: Builder, exec: Exec) -> scene.StrokeId needs { mem.Mem } {
+    let flags = b.spec.flags & STROKE_INH_MASK
+    let style = exec.state.stroke_style()
+    let id: scene.StrokeId = if flags == 0 { b.intern_stroke(style) } else {
+        let key = SpecStrokeKey { key: gstate.stroke_key(style), flags }
+        if b.spec.stroke_ids.lookup(key) is .Some(known) { return scene.StrokeId.of(known) }
+        let a = context(b.held).a
+        let added = b.scene.add_stroke(a, style)
+        b.spec.stroke_ids.insert(a, key, added.id)
+        added
+    }
+    if b.spec.stroke_meta.len() < b.scene.strokes.len() { b.spec.stroke_meta.push(flags) }
+    id
+}
+
+/// Un recorte: siempre nuevo, porque lo que lo distingue no se sabe hasta unir.
+priv fn Builder.spec_clip(mut b: Builder, mut exec: Exec, path: scene.PathId, to_node: geom.Matrix, dual: bool, rule: scene.FillRule) {
+    let inherited = b.spec.flags & INH_CLIP != 0
+    let parent: Option<scene.ClipId> = if inherited { .None } else { exec.state.clip }
+    let id = b.scene.add_clip(scene.Clip { parent, path, to_node, rule })
+    b.spec.clip_meta.push(ClipMeta { inherited, dual })
+    b.spec.fixed(INH_CLIP)
+    exec.state.clip = .Some(id)
+}

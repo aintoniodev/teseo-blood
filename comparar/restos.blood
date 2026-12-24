@@ -1,0 +1,391 @@
+/// Lo que `fastr` ganó con las piezas que solo cambian la velocidad, función a función: `comparar restos ENTRADAS` lee las
+/// que deja `referencia-restos` (ver allí las clases) y escribe en la salida estándar una respuesta por entrada, con su
+/// longitud delante. Los hilos los pone `TESEO_THREADS`.
+namespace comparar
+
+priv const RS_PRIME: u64 = 0x100000001b3
+priv const RS_SEED: u64 = 0xcbf29ce484222325
+
+priv fn rs_byte(mut h: u64, b: u8) { h = (h ^ b.to_u64()).wrapping_mul(RS_PRIME) }
+priv fn rs_word(mut h: u64, v: u64) { for i in 0..8u64 { rs_byte(mut h, ((v >> (8 * i)) & 255).to_u8()) } }
+priv fn rs_single(mut h: u64, v: u32) { for i in 0..4u32 { rs_byte(mut h, ((v >> (8 * i)) & 255).to_u8()) } }
+
+priv fn rs_hex(mut o: std.bytes.Bytes, v: u64) {
+    let digits: [u8; 16] = [0u8; 16]
+    let n: u64 = 0
+    let x = v
+    loop {
+        digits[n] = HEX[(x & 15).to_u8()]
+        n += 1
+        x = x >> 4
+        if x == 0 { break }
+    }
+    for i in 0..n { o.push_byte(digits[n - 1 - i]) }
+}
+
+priv fn rs_space(mut o: std.bytes.Bytes, v: u64) { o.push_byte(' '); o.push_u64(v) }
+
+priv fn rs_rect(mut o: std.bytes.Bytes, r: geom.Rect) {
+    rs_space(mut o, r.x0().to_bits())
+    rs_space(mut o, r.y0().to_bits())
+    rs_space(mut o, r.x1().to_bits())
+    rs_space(mut o, r.y1().to_bits())
+}
+
+// --- Rejillas leídas por partes ---
+
+priv fn rs_describe(mut o: std.bytes.Bytes, stroke: Option<fastr.RectStroke>, bands: u64) needs { mem.Mem } {
+    let .Some(found) = stroke else {
+        o.push_str("N\n")
+        return
+    }
+    let corner: u64 = match found.corner {
+        .Miter => 0
+        .Round => 1
+        .Bevel => 2
+    }
+    o.push_str("S")
+    rs_space(mut o, found.half_width.to_bits())
+    rs_space(mut o, corner)
+    let scratch: Vec<fastr.RectF> = Vec.new()
+    for band in 0..bands {
+        let h = RS_SEED
+        let rects = found.band_rects(band, mut scratch)
+        for r in rects {
+            rs_single(mut h, r.x0.to_bits())
+            rs_single(mut h, r.y0.to_bits())
+            rs_single(mut h, r.x1.to_bits())
+            rs_single(mut h, r.y1.to_bits())
+        }
+        rs_space(mut o, rects.len())
+        o.push_byte(':')
+        rs_hex(mut o, h)
+    }
+    o.push_byte('\n')
+}
+
+priv fn rs_spill(mut o: std.bytes.Bytes, a: mem.Arena, s: scene.Scene, view: surface.View, band_height: u64, split: u64, other: bool)
+    needs { mem.Mem }
+{
+    let op = s.nodes[s.root.index()].ops[0]
+    let .Stroke { path, .. } = op else { return }
+    let at = fastr.Layout { count: (view.height.to_u64() + band_height - 1) / band_height, height: band_height, view_width: view.width, view_height: view.height }
+    let m = view.page_to_pixel
+    rs_describe(mut o, fastr.build_rect_stroke(a, s, op, m, at), at.count)
+    let .Some(data) = s.paths.get(path) else { return }
+    let cut: u64 = 0
+    for verb in data.verbs[..split] {
+        cut += if verb == scene.VERB_CLOSE { 0 } else if verb == scene.VERB_CUBIC { 3 } else { 1 }
+    }
+    let spill_matrix = m
+    if other { spill_matrix.e += 1.0 }
+    let spill = fastr.GridSpill.new(spill_matrix)
+    let rest = scene.PathRef { verbs: data.verbs[split..], points: data.points[cut..] }
+    if !spill.feed(data.verbs[..split], data.points[..cut]) {
+        o.push_str("F\n")
+    } else {
+        rs_describe(mut o, fastr.build_spilled_rect_stroke(a, s, op, m, move spill, rest, at), at.count)
+    }
+    rs_describe(mut o, fastr.build_rect_stroke_on(a, s, op, m, at, .Some(rest)), at.count)
+}
+
+// --- Cajas sueltas ---
+
+priv fn rs_box(mut o: std.bytes.Bytes, b: raster.Region) {
+    o.push_i64(b.x0.to_i64())
+    o.push_byte(' ')
+    o.push_i64(b.y0.to_i64())
+    o.push_byte(' ')
+    o.push_i64(b.x1.to_i64())
+    o.push_byte(' ')
+    o.push_i64(b.y1.to_i64())
+    o.push_str(" / ")
+}
+
+priv fn rs_boxes(mut o: std.bytes.Bytes, a: mem.Arena, s: scene.Scene, view: surface.View, builtin: font.Builtin, id: u64, rep: u64)
+    needs { fastr.Draw } fails { error.Error }
+{
+    let glyphs = fastr.GlyphTables.from_scene(a, s, .Some(builtin), false)?
+    let .Some(data) = s.paths.get(scene.PathId.of(rep.to_u32())) else { return }
+    let over = fastr.PathOverride { id: scene.PathId.of(id.to_u32()), path: data }
+    for op in s.nodes[s.root.index()].ops {
+        rs_box(mut o, fastr.simple_op_box(glyphs, view, s, op, .None))
+        rs_box(mut o, fastr.simple_op_box(glyphs, view, s, op, .Some(over)))
+        o.push_byte('\n')
+    }
+}
+
+// --- Un hilo o varios ---
+
+priv fn rs_adaptive(mut o: std.bytes.Bytes, pool: par.Pool, ops: [u8]) needs { std.Unsafe } {
+    let at: u64 = 0
+    while at + 10 <= ops.len() {
+        if ops[at] == 1u8 {
+            o.push_byte(if fastr.choose_serial(pool) { '1' } else { '0' })
+        } else {
+            fastr.record(pool, ops[at + 1] != 0u8, fr_length(ops, at + 2))
+        }
+        at += 10
+    }
+}
+
+// --- Fuentes del PDF ---
+
+priv fn rs_area(mut o: std.bytes.Bytes, t: fastr.GlyphTables, id: scene.GlyphId) {
+    let .Some(at) = t.area(id) else {
+        o.push_str(" -")
+        return
+    }
+    let area = t.areas[at]
+    let h = RS_SEED
+    for i in 0..84u64 { rs_single(mut h, area.cells[i].to_bits()) }
+    rs_space(mut o, area.area_em.to_bits().to_u64())
+    rs_rect(mut o, area.bbox)
+    o.push_byte(' ')
+    rs_hex(mut o, h)
+}
+
+priv fn rs_edges(mut o: std.bytes.Bytes, t: fastr.GlyphTables, mut cache: fastr.GlyphCache, id: scene.GlyphId) needs { libm.Libm } {
+    let m = geom.Matrix.new(12.5, 1.0, -0.5, -11.0, 0.0, 0.0)
+    try {
+        let found = cache.get(t, fastr.GlyphKey.new(id, m))?
+        let h = RS_SEED
+        for l in cache.edges.view_of()[found.from..found.to] {
+            rs_single(mut h, l.x0.to_bits())
+            rs_single(mut h, l.y0.to_bits())
+            rs_single(mut h, l.x1.to_bits())
+            rs_single(mut h, l.y1.to_bits())
+        }
+        o.push_str(" e")
+        rs_space(mut o, found.to - found.from)
+        o.push_byte(' ')
+        rs_hex(mut o, h)
+        if found.bbox is .Some(b) { rs_rect(mut o, b) }
+    } catch { e => {
+        o.push_byte(' ')
+        o.push_str(e.text())
+    } }
+}
+
+priv fn rs_is_font(d: syntax.Dict) -> bool {
+    let kind: [u8] = match d.get(b"Type") { .Some(.Name(n)) => n, _ => b"" }
+    let subtype: [u8] = match d.get(b"Subtype") { .Some(.Name(n)) => n, _ => b"" }
+    if subtype == b"CIDFontType0" || subtype == b"CIDFontType2" { return false }
+    kind == b"Font" || subtype == b"Type0" || subtype == b"Type1" || subtype == b"MMType1" || subtype == b"TrueType"
+        || subtype == b"Type3"
+}
+
+priv fn rs_find(x: syntax.Obj, depth: u64, mut out: Vec<syntax.Dict>) {
+    if depth > 6 { return }
+    match x {
+        .Array(xs) => { for e in xs { rs_find(e, depth + 1, mut out) } }
+        .Dict(d) => {
+            if rs_is_font(d) { out.push(d.clone()) }
+            for e in d.entries { rs_find(e.value, depth + 1, mut out) }
+        }
+        .Stream(s) => {
+            if rs_is_font(s[0].dict) { out.push(s[0].dict.clone()) }
+            for e in s[0].dict.entries { rs_find(e.value, depth + 1, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn rs_object(a: mem.Arena, d: document.Document, loader: pdffonts.Loader, num: u64, mut fonts: Vec<pdffonts.PdfFont>)
+    needs { pdffonts.Io }
+{
+    let found: Vec<syntax.Dict> = Vec.new()
+    try {
+        let x = d.resolve(a, syntax.ObjRef { num: num.to_u32(), gen: 0 })?
+        rs_find(x.clone(), 0, mut found)
+    } catch { _ => {} }
+    if found.len() == 0 { return }
+    let dicts: [syntax.Dict] = a.keep(move found)
+    for i in 0..dicts.len() { rs_load(a, loader, dicts[i], mut fonts) }
+}
+
+priv fn rs_load(a: mem.Arena, loader: pdffonts.Loader, dict: syntax.Dict, mut fonts: Vec<pdffonts.PdfFont>) needs { pdffonts.Io } {
+    let subtype: [u8] = match dict.get(b"Subtype") { .Some(.Name(n)) => a.hold(n).get(), _ => b"" }
+    try { rs_push(loader, dict, subtype, mut fonts)? } catch { _ => {} }
+}
+
+priv fn rs_push(loader: pdffonts.Loader, dict: syntax.Dict, subtype: [u8], mut fonts: Vec<pdffonts.PdfFont>) needs { pdffonts.Io }
+    fails { error.Error }
+{
+    if loader.load(dict, subtype)? is .Some(f) && fonts.len() < 40 { fonts.push(f.clone()) }
+}
+
+priv fn rs_open(a: mem.Arena, path: [u8], mut out: Vec<document.Document>) needs { document.Io } fails { error.Error } {
+    out.push(document.Document.open(a, path)?)
+}
+
+priv fn rs_fonts(mut o: std.bytes.Bytes, a: mem.Arena, sans: font.Builtin, path: [u8]) needs { pdffonts.Io } fails { error.Error } {
+    let opened: Vec<document.Document> = Vec.new()
+    rs_open(a, path, mut opened)?
+    let d: [document.Document] = a.keep(move opened)
+    rs_fonts_of(mut o, a, sans, d[0], pdffonts.Shared.open(a))?
+}
+
+priv fn rs_fonts_of(mut o: std.bytes.Bytes, a: mem.Arena, sans: font.Builtin, d: document.Document, shared: pdffonts.Shared) needs { pdffonts.Io } fails { error.Error } {
+    let loader: [pdffonts.Loader] = a.one(pdffonts.Loader.new(a, d, shared))
+    let size: u64 = 0
+    if d.trailer().get(b"Size") is .Some(.Int(n)) && n > 0 { size = std.num.min<u64>(n.to_u64(), 20000) }
+    let fonts: Vec<pdffonts.PdfFont> = Vec.new()
+    for num in 1..std.num.max(size, 1) {
+        if fonts.len() >= 40 { break }
+        rs_object(a, d, loader[0], num, mut fonts)
+    }
+    let base = fastr.GlyphTables.all_winansi(a, sans, true)?
+    let store = fastr.FontStore.new(a, base.areas)
+    let ids: Vec<scene.GlyphId> = Vec.new()
+    let slots = if fonts.len() == 0 { 0u64 } else { std.num.max(fonts.len(), 34) }
+    for slot in 0..slots {
+        let f = fonts[slot % fonts.len()]
+        o.push_str("R ")
+        o.push_u64(slot)
+        if store.register(slot, f) is .Some(codes) {
+            let h = RS_SEED
+            for code in 0..256u64 {
+                let entry = codes[code]
+                rs_word(mut h, entry.width.to_bits())
+                rs_byte(mut h, if entry.glyph is .Some(_) { 1u8 } else { 0u8 })
+                if entry.glyph is .Some(g) && (slot < 6 || code % 37 == 0) { ids.push(g) }
+            }
+            o.push_byte(' ')
+            rs_hex(mut o, h)
+            // La ranura se queda con la primera fuente.
+            if slot == 0 && fonts.len() > 1 {
+                let again = store.register(0, fonts[1]) is .Some(_)
+                rs_space(mut o, if again { 1 } else { 0 })
+            }
+        } else {
+            o.push_str(" -")
+        }
+        o.push_byte('\n')
+    }
+    // Uno de una ranura sin registrar y otro de fuera.
+    ids.push(scene.GlyphId.of(fastr.FONT_GLYPH_BASE + 33 * 256))
+    let tables = fastr.GlyphTables.with_fonts(base, store)
+    let cache = fastr.GlyphCache.new()
+    for n in 0..ids.len() {
+        let id = ids[n]
+        o.push_str("g ")
+        o.push_u64(id.id.to_u64())
+        rs_space(mut o, if store.get(id) is .Some(_) { 1 } else { 0 })
+        try {
+            let inked = store.inked(id)?
+            rs_space(mut o, if inked { 1 } else { 0 })
+        } catch { e => {
+            o.push_byte(' ')
+            o.push_str(e.text())
+        } }
+        if tables.bbox(id) is .Some(b) {
+            o.push_str(" b")
+            rs_rect(mut o, b)
+        } else {
+            o.push_str(" b -")
+        }
+        rs_area(mut o, tables, id)
+        if n % 3 == 0 { rs_edges(mut o, tables, mut cache, id) }
+        o.push_byte('\n')
+    }
+    // Trozos de rótulo de una serie que mezcla glifos de las fuentes y de la incluida.
+    let run: Vec<scene.RunGlyph> = Vec.new()
+    for i in 0..std.num.min(ids.len(), 200) {
+        let glyph = if i % 5 == 4 { scene.GlyphId.of(36 + (i % 40).to_u32()) } else { ids[i] }
+        run.push(scene.RunGlyph { glyph, x: i.to_f32() * 0.7f32 })
+    }
+    tables.label_pieces(run.view_of(), 0.4, { p =>
+        o.push_str("p")
+        rs_space(mut o, p.min_x.to_bits())
+        rs_space(mut o, p.max_x.to_bits())
+        rs_space(mut o, p.min_y.to_bits())
+        rs_space(mut o, p.max_y.to_bits())
+        rs_space(mut o, p.area_em.to_bits())
+        o.push_byte('\n')
+    })
+}
+
+priv fn rs_winansi(mut o: std.bytes.Bytes, a: mem.Arena, sans: font.Builtin) needs { fastr.Draw } fails { error.Error } {
+    let t = fastr.warm_up(a, sans)?
+    for id in 0..3000u32 {
+        let glyph = scene.GlyphId.of(id)
+        if t.bbox(glyph) is .Some(b) {
+            o.push_u64(id.to_u64())
+            rs_rect(mut o, b)
+            rs_area(mut o, t, glyph)
+            o.push_byte('\n')
+        } else if t.area(glyph) is .Some(_) {
+            o.push_u64(id.to_u64())
+            o.push_str(" área sin caja\n")
+        }
+    }
+}
+
+// --- Casos ---
+
+priv fn rs_timed(mut o: std.bytes.Bytes, tools: fastr.Tools, s: scene.Scene, view: surface.View) needs { fastr.Render } {
+    try {
+        let (image, _) = fastr.render_timed(tools, s, view)?
+        o.push_str("I ")
+        o.push_u64(image.width.to_u64())
+        o.push_byte(' ')
+        o.push_u64(image.height.to_u64())
+        o.push_byte('\n')
+        o.push_bytes(image.rgb.view_of())
+    } catch { e => {
+        o.push_str("E ")
+        o.push_str(e.text())
+    } }
+}
+
+priv fn rs_case(mut o: std.bytes.Bytes, tools: fastr.Tools, sans: font.Builtin, input: [u8]) needs { fastr.Render, pdffonts.Io } {
+    let kind = input[0]
+    let a = mem.Arena.open()
+    defer a.close()
+    if kind == 'A' {
+        rs_adaptive(mut o, tools.pool, input[1..])
+    } else if kind == 'F' {
+        try { rs_fonts(mut o, a, sans, input[1..])? } catch { e => {
+            o.push_str("E ")
+            o.push_str(e.text())
+        } }
+    } else if kind == 'W' {
+        try { rs_winansi(mut o, a, sans)? } catch { e => o.push_str(e.text()) }
+    } else {
+        let length = fr_length(input, 1)
+        let (s, view, _, _) = sd_load(input[9..9 + length], a)
+        let extra = 9 + length
+        if kind == 'S' {
+            rs_spill(mut o, a, s, view, fr_length(input, extra), fr_length(input, extra + 8), fr_length(input, extra + 16) != 0)
+        } else if kind == 'B' {
+            try { rs_boxes(mut o, a, s, view, sans, fr_length(input, extra), fr_length(input, extra + 8))? } catch { e => o.push_str(e.text()) }
+        } else {
+            rs_timed(mut o, tools, s, view)
+        }
+    }
+}
+
+priv fn restos_cases(from: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, fastr.Render, pdffonts.Io } {
+    let file: Vec<u8> = std.sys.Fs.read(from) catch { std.sys.IoError { .. } => return 1 }
+    let bytes = file.view_of()
+    let pool = par.Pool.open()
+    let own = mem.Arena.open()
+    let sans = font.Builtin.load(own) catch { _ => return 1 }
+    let tools = fastr.Tools { pool, fl: inflate.Flate.none(), builtin: .Some(sans), gpu: !gpu.disabled() }
+    let at: u64 = 0
+    while at + 8 <= bytes.len() {
+        let length = fr_length(bytes, at)
+        at += 8
+        let o = std.bytes.Bytes.new()
+        if length != 0 { rs_case(mut o, tools, sans, bytes[at..at + length]) }
+        let out = std.bytes.Bytes.new()
+        fr_put(mut out, o.view_of())
+        // Tras cada caso, para que un aborto señale el suyo.
+        std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+        at += length
+    }
+    own.close()
+    pool.close()
+    0
+}

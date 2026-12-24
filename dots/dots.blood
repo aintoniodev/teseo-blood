@@ -1,0 +1,425 @@
+/// Páginas enormes de trazos sueltos (planos de CAD pintados a puntos): millones de `x y m x y l S` con extremo redondo,
+/// cada uno un disco (`src/render/fast/dots/`).
+///
+/// El contenido se infla en paralelo por trozos y cada hilo lee el suyo nada más inflarlo, sin guardar escena. El estado
+/// gráfico se aplica en el orden del contenido y los discos se pintan en máscaras de cobertura por color (`paint`), y la
+/// frase de cada trazo se lee por la vía corta (`quick`) si viene escrita como la escriben los productores. Lo que no sea
+/// un trazo opaco sin uniones con estado sencillo hace que la página siga por el camino general.
+///
+/// La raíz da lo que pide `dots.Render`:
+///
+///     provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, dots.Heap } {
+///         let pool = par.Pool.open()
+///         let engine = inflate.Engine.open(pool)
+///         let a = mem.Arena.open()
+///         if dots.render(pool, engine.flate(), a, raws, view) is .Some(image) { .. }
+///         ..
+///     } }
+namespace dots
+
+/// Contenido del principio que se lee antes de decidir.
+priv const PREFIX: u64 = 65536
+/// Trazos sueltos que debe tener ese principio.
+priv const MIN_PREFIX_SEGMENTS: u64 = 200
+/// Bytes inflados en vuelo.
+priv const IN_FLIGHT: u64 = 48 << 20
+/// Texto sin aplicar entre trozos a partir del cual se lee lo que tenga entero, y tope de la frase que quede.
+priv const MAX_CARRY: u64 = 1 << 20
+/// Texto de un trozo: acota también lo que ocupa una vez leído.
+priv const MAX_CHUNK: u64 = 16 << 20
+/// Cuánto texto por delante del turno entrega el descompresor: acota lo que espera leído.
+pub const MAX_AHEAD: u64 = 128 << 20
+/// Lado máximo de la imagen.
+priv const MAX_SIDE: u64 = 1 << 14
+/// Filas que compone cada pieza.
+priv const BAND: u64 = 8
+
+/// Lo que se llama fuera: memoria y las entradas de los hilos.
+pub shareable extern service Heap {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(at: u64) = "free";
+    @c_symbol("dots_chunk") fn chunk() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("dots_compose") fn compose() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Lo que necesita `render`.
+pub bundle Render = { par.Par, mem.Sys, libm.Libm, inflate.Sys, source.Sys, Heap }
+
+/// Trozo leído en espera de su turno: la cabeza y la cola son medias frases. El cuerpo va leído; uno con demasiados
+/// operadores ocuparía muchas veces su texto una vez leído: se guarda sin leer y se lee por partes en su turno.
+pub struct Chunk {
+    pub at: u64
+    pub len: u64
+    pub head: Vec<u8>
+    /// 0 sin cuerpo, 1 leído (`parsed`), 2 en texto (`text`).
+    pub body: u8
+    pub parsed: Parsed
+    pub text: Vec<u8>
+    pub tail: Vec<u8>
+}
+
+/// Las rachas de un trozo ya leído, listas para pintar.
+pub struct Job { pub parsed: Parsed, pub stretches: Vec<Stretch> }
+
+pub struct Ordered {
+    pub state: State
+    pub next: u64
+    pub pending: Vec<Chunk>
+    /// Final de la frase que sigue en el trozo siguiente.
+    pub carry: Vec<u8>
+    pub jobs: Vec<Job>
+}
+
+/// Lo que ven los hilos que reciben trozos.
+@derive(Copy) pub struct Run {
+    pub canvas: Canvas
+    pub ordered: [std.sync.Mutex<Vec<Ordered>>]
+    /// Desplazamiento, en el contenido entero, del flujo que se infla.
+    pub base: u64
+}
+
+priv fn copied(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    append(mut out, bytes)
+    out
+}
+
+priv fn append(mut to: Vec<u8>, bytes: [u8]) {
+    for i in 0..bytes.len() { to.push(bytes[i]) }
+}
+
+/// Aplica un trozo leído en su sitio del contenido.
+priv fn Ordered.apply(mut o: Ordered, canvas: Canvas, move parsed: Parsed) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    let stretches: Vec<Stretch> = Vec.new()
+    if !o.state.run(canvas, parsed, mut stretches) { return false }
+    if !stretches.is_empty() { o.jobs.push(Job { parsed, stretches }) }
+    true
+}
+
+/// Lee, aplica y pinta `text` por partes, sin guardar más que una. Devuelve hasta dónde llegan sus operadores completos.
+priv fn Ordered.apply_text(mut o: Ordered, canvas: Canvas, text: [u8]) -> Option<u64> needs { Heap, libm.Libm, std.Unsafe } {
+    let at: u64 = 0
+    loop {
+        let .Some((parsed, used)) = parse_up_to(text[at..text.len()], MAX_ITEMS) else { return .None }
+        if used == 0 { return .Some(at) }
+        let stretches: Vec<Stretch> = Vec.new()
+        if !o.state.run(canvas, parsed, mut stretches) { return .None }
+        for i in 0..stretches.len() {
+            let s = stretches[i]
+            if !s.spec.paint(canvas, parsed.segments.view_of()[s.from..s.to]) { return .None }
+        }
+        at += used
+    }
+}
+
+/// Como `apply_text`, para un texto que no puede dejar nada a medias.
+priv fn Ordered.apply_whole(mut o: Ordered, canvas: Canvas, text: [u8]) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    let .Some(used) = o.apply_text(canvas, text) else { return false }
+    used == text.len()
+}
+
+/// Aplica la frase guardada entre dos trozos.
+pub fn Ordered.flush_carry(mut o: Ordered, canvas: Canvas) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    let carry: Vec<u8> = std.mem.replace(mut o.carry, Vec.new())
+    let ok = o.apply_whole(canvas, carry.view_of())
+    carry.truncate(0)
+    o.carry = carry
+    ok
+}
+
+/// Un tramo largo sin ningún `S` no se deja crecer: se aplica hasta el último blanco. Lo que quede es una frase, y si aun
+/// con los blancos juntos pasa del tope no es nada que esta ruta sepa leer. Así no importa por dónde se haya partido el
+/// texto.
+priv fn Ordered.trim_carry(mut o: Ordered, canvas: Canvas) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    let carry: Vec<u8> = std.mem.replace(mut o.carry, Vec.new())
+    let cut = carry.len()
+    while cut > 0 && !is_white(carry[cut - 1]) { cut -= 1 }
+    let .Some(used) = o.apply_text(canvas, carry.view_of()[0..cut]) else { return false }
+    let keep = carry.len() - used
+    for i in 0..keep { carry[i] = carry[used + i] }
+    carry.truncate(keep)
+    if carry.len() > MAX_CARRY {
+        let w: u64 = 1
+        for r in 1..carry.len() {
+            if !(is_white(carry[r]) && is_white(carry[w - 1])) {
+                carry[w] = carry[r]
+                w += 1
+            }
+        }
+        carry.truncate(w)
+    }
+    let fits = carry.len() <= MAX_CARRY
+    o.carry = carry
+    fits
+}
+
+pub fn Ordered.drain(mut o: Ordered, canvas: Canvas) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    loop {
+        let found = o.pending.len()
+        for i in 0..o.pending.len() {
+            if o.pending[i].at == o.next { found = i }
+        }
+        if found == o.pending.len() { return true }
+        o.pending.swap(found, o.pending.len() - 1)
+        let .Some(chunk) = o.pending.try_pop() else { return true }
+        let Chunk { len, head, body, parsed, text, tail, .. } = move chunk
+        o.next += len
+        append(mut o.carry, head.view_of())
+        if body != 0 {
+            if !o.flush_carry(canvas) { return false }
+            let ok = if body == 1 { o.apply(canvas, move parsed) } else { o.apply_whole(canvas, text.view_of()) }
+            if !ok { return false }
+            o.carry = move tail
+        }
+        if o.carry.len() > MAX_CARRY && !o.trim_carry(canvas) { return false }
+    }
+}
+
+/// Lee lo que se puede de un trozo sin saber lo que hay antes. `.None` si no se sabe leer.
+priv fn read_chunk(at: u64, data: [u8]) -> Option<Chunk> {
+    if data.len() > MAX_CHUNK { return .None }
+    let len = data.len()
+    let .Some((first, last)) = split_points(data) else {
+        return .Some(Chunk { at, len, head: copied(data), body: 0, parsed: Parsed.new(), text: Vec.new(), tail: Vec.new() })
+    }
+    let inner = data[first..last]
+    let .Some((parsed, used)) = parse_up_to(inner, MAX_ITEMS) else { return .None }
+    let whole = used == inner.len()
+    .Some(Chunk {
+        at, len
+        head: copied(data[0..first])
+        body: if whole { 1u8 } else { 2u8 }
+        parsed: if whole { move parsed } else { Parsed.new() }
+        text: if whole { Vec.new() } else { copied(inner) }
+        tail: copied(data[last..data.len()])
+    })
+}
+
+/// Trozo recién inflado, en el byte `at` del contenido y desde el hilo que sea: se lee aquí y se pinta lo que ya tenga
+/// estado. No espera nunca: el hilo que llama puede tener en la mano el trozo que falta.
+pub fn Run.chunk(run: Run, at: u64, data: [u8]) needs { Heap, libm.Libm, std.Unsafe } {
+    if run.canvas.failed() { return }
+    let .Some(chunk) = read_chunk(at, data) else {
+        run.canvas.fail()
+        return
+    }
+    let mine: Vec<Chunk> = Vec.new()
+    mine.push(move chunk)
+    keep_locked(run.ordered[0], mut mine)
+    if !drain_locked(run.ordered[0], run.canvas) {
+        run.canvas.fail()
+        return
+    }
+    run.work()
+}
+
+/// Deja el trozo en espera y aplica en su sitio todo lo que ya tenga turno. Son dos tomas del cerrojo: entre una y otra
+/// puede aplicarlo otro hilo, con el mismo resultado.
+priv fn drain_locked(cell: std.sync.Mutex<Vec<Ordered>>, canvas: Canvas) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    cell.with { mut o => o[0].drain(canvas) }
+}
+
+priv fn keep_locked(cell: std.sync.Mutex<Vec<Ordered>>, mut mine: Vec<Chunk>) { cell.with { mut o => keep(mut o[0], mut mine) } }
+
+priv fn keep(mut o: Ordered, mut mine: Vec<Chunk>) {
+    while mine.try_pop() is .Some(c) { o.pending.push(move c) }
+}
+
+priv fn take_locked(cell: std.sync.Mutex<Vec<Ordered>>, mut into: Vec<Job>) { cell.with { mut o => take_job(mut o[0], mut into) } }
+
+priv fn layers_locked(cell: std.sync.Mutex<Vec<Ordered>>, mut into: Vec<Layer>) { cell.with { mut o => layers_of(o[0], mut into) } }
+
+priv fn take_job(mut o: Ordered, mut into: Vec<Job>) {
+    if o.jobs.try_pop() is .Some(j) { into.push(move j) }
+}
+
+priv fn Run.work(run: Run) needs { Heap, libm.Libm, std.Unsafe } {
+    let mine: Vec<Job> = Vec.new()
+    while !run.canvas.failed() {
+        take_locked(run.ordered[0], mut mine)
+        let .Some(job) = mine.try_pop() else { return }
+        for i in 0..job.stretches.len() {
+            let s = job.stretches[i]
+            if !s.spec.paint(run.canvas, job.parsed.segments.view_of()[s.from..s.to]) {
+                run.canvas.fail()
+                break
+            }
+        }
+    }
+}
+
+/// Si el principio del contenido es de los de esta ruta. Así otra página no paga el inflado entero para acabar
+/// renunciando.
+priv fn prefix_fits(raws: [[u8]]) -> bool {
+    let prefix: Vec<u8> = Vec.with_capacity(PREFIX)
+    let buf: Vec<u8> = std.Vec.filled(PREFIX, 0u8)
+    for raw in raws {
+        if !read_prefix(raw, mut prefix, mut buf) { return false }
+        if prefix.len() >= PREFIX { break }
+        prefix.push('\n')
+    }
+    let .Some((_, last)) = split_points(prefix.view_of()) else { return false }
+    let .Some(parsed) = parse(prefix.view_of()[0..last]) else { return false }
+    parsed.segments.len() >= MIN_PREFIX_SEGMENTS
+}
+
+priv fn read_prefix(raw: [u8], mut prefix: Vec<u8>, mut buf: Vec<u8>) -> bool {
+    try {
+        let decoder = flate.Decoder.new(raw)?
+        while prefix.len() < PREFIX {
+            let n = decoder.read(mut buf.slice_mut(0, PREFIX - prefix.len()))?
+            if n == 0 { break }
+            append(mut prefix, buf.view_of()[0..n])
+        }
+        true
+    } catch { _ => false }
+}
+
+/// Infla y lee todos los flujos; `false` si hubo que renunciar.
+pub fn read_all(run: Run, fl: inflate.Flate, raws: [[u8]], ahead: u64) -> bool needs { inflate.Io, Heap, libm.Libm } {
+    let base: u64 = 0
+    for raw in raws {
+        let hint = std.u64.saturating_mul(raw.len(), 6)
+        let this = Run { canvas: run.canvas, ordered: run.ordered, base }
+        let total: u64 = 0
+        try {
+            total = fl.chunks_windowed(raw, .Some(hint), IN_FLIGHT, ahead, Heap.chunk(), this)?
+        } catch { _ => return false }
+        // Entre dos flujos hay un blanco (ISO 32000, 7.8.2).
+        let blank: [u8; 1] = ['\n']
+        this.chunk(base + total, blank[..])
+        base += total + 1
+        if run.canvas.failed() { return false }
+    }
+    true
+}
+
+/// Lo que ven los hilos que componen.
+@derive(Copy) pub struct ComposeJob { pub canvas: Canvas, pub layers: [Layer], pub out: std.ffi.MutPtr<u64> }
+
+/// Compone las filas de la pieza `index` sobre blanco: cada muestra es del último color que la cubre.
+@overflow(wrap)
+pub fn compose_band(job: ComposeJob, index: u64) needs { std.Unsafe } {
+    let width = job.canvas.width
+    let top = index * BAND
+    let bottom = std.num.min(top + BAND, job.canvas.height)
+    let band: Vec<u8> = std.Vec.filled((bottom - top) * width * 3, 255u8)
+    let layers = job.layers
+    for y in top..bottom {
+        for x in 0..width {
+            let taken: u64 = 0
+            let sum: [f32; 3] = [0.0f32; 3]
+            let k = layers.len()
+            while k > 0 {
+                k -= 1
+                let layer = layers[k]
+                let own = layer.shown(job.canvas, x, y) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ taken)
+                if own != 0 {
+                    let count = own.popcount().to_u32().to_f32()
+                    for ch in 0..3u64 { sum[ch] += count * layer.color[ch] }
+                    taken |= own
+                }
+            }
+            if taken != 0 {
+                let white = (64 - taken.popcount()).to_u32().to_f32()
+                let at = ((y - top) * width + x) * 3
+                for ch in 0..3u64 {
+                    let v = ((sum[ch] + white) / 64.0f32 * 255.0f32 + 0.5f32).to_u32()
+                    band[at + ch] = (if v > 255 { 255u32 } else { v }).to_u8()
+                }
+            }
+        }
+    }
+    let start = top * width * 3
+    let bytes = band.view_of()
+    let at: u64 = 0
+    while at + 8 <= bytes.len() {
+        job.out.byte_add(start + at).write(std.bytes.load_u64_le(bytes, at))
+        at += 8
+    }
+    let tail = std.ffi.MutPtr.from_raw<u8>(job.out.raw())
+    while at < bytes.len() {
+        tail.write_at(start + at, bytes[at])
+        at += 1
+    }
+}
+
+priv fn settle(mut o: Ordered, canvas: Canvas) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    o.pending.is_empty() && o.flush_carry(canvas)
+}
+
+priv fn layers_of(o: Ordered, mut into: Vec<Layer>) {
+    for i in 0..o.state.layers.len() { into.push(o.state.layers[i]) }
+}
+
+/// El estado que comparten los hilos, al principio del contenido. Se suelta con `close_ordered`.
+pub fn open_ordered(canvas: Canvas, page_to_pixel: geom.Matrix) -> Vec<std.sync.Mutex<Vec<Ordered>>> {
+    let cell: Vec<std.sync.Mutex<Vec<Ordered>>> = Vec.new_linear()
+    let one: Vec<Ordered> = Vec.new()
+    one.push(Ordered { state: State.new(canvas, page_to_pixel), next: 0, pending: Vec.new(), carry: Vec.new(), jobs: Vec.new() })
+    cell.push_linear(std.sync.Mutex.new(move one))
+    cell
+}
+
+/// Suelta las capas y el cerrojo, cuando ya no queda ningún hilo.
+pub fn close_ordered(move cell: Vec<std.sync.Mutex<Vec<Ordered>>>, canvas: Canvas) needs { Heap, std.Unsafe } {
+    let layers: Vec<Layer> = Vec.new()
+    let held = cell.view_of()
+    layers_locked(held[0], mut layers)
+    for i in 0..layers.len() { layers[i].close(canvas) }
+    for m in move cell { let _ = std.sync.Mutex.into_inner(move m) }
+}
+
+/// Aplica lo que quede, pinta y compone; `.None` si hubo que renunciar. `a` guarda lo que la composición escribe.
+pub fn Run.finish(run: Run, pool: par.Pool, a: mem.Arena) -> Option<Vec<u8>> needs { Render, std.Unsafe } {
+    let canvas = run.canvas
+    let settled = run.ordered[0].with { mut o => settle(mut o[0], canvas) }
+    if !settled { return .None }
+    run.work()
+    if canvas.failed() { return .None }
+    let layers: Vec<Layer> = Vec.new()
+    layers_locked(run.ordered[0], mut layers)
+    let rgb: Vec<u8> = std.Vec.filled(canvas.width * canvas.height * 3, 0u8)
+    let out = std.ffi.MutPtr.from_raw<u64>(mem.address(a, rgb.view_of()))
+    pool.each(par.parts(canvas.height, BAND), Heap.compose(), ComposeJob { canvas, layers: layers.view_of(), out })
+    .Some(move rgb)
+}
+
+/// Dibuja la página si su contenido (`raws`, los flujos Flate tal como están) es de trazos sueltos; `.None` si hay que
+/// seguir por el camino general. `a` guarda lo que la composición escribe.
+pub fn render(pool: par.Pool, fl: inflate.Flate, a: mem.Arena, raws: [[u8]], view: surface.View) -> Option<surface.Image>
+    needs { Render, std.Unsafe }
+{
+    let width = view.width.to_u64()
+    let height = view.height.to_u64()
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || !prefix_fits(raws) { return .None }
+    let canvas = Canvas.new(width, height)
+    defer canvas.close()
+    let cell = open_ordered(canvas, view.page_to_pixel)
+    let run = Run { canvas, ordered: cell.view_of(), base: 0 }
+    let drawn: Option<Vec<u8>> = .None
+    if read_all(run, fl, raws, MAX_AHEAD) { drawn = run.finish(pool, a) }
+    close_ordered(move cell, canvas)
+    let .Some(rgb) = move drawn else { return .None }
+    try {
+        .Some(surface.Image.new(view.width, view.height, move rgb)?)
+    } catch { _ => .None }
+}
+
+@c_fn("dots_chunk") pub fn chunk_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { libm.Libm, Heap } {
+        let s = inflate.Slice.of(arg)
+        let run = s.context<Run>()
+        run.chunk(run.base + s.pos, s.bytes)
+    } }
+    1
+}
+
+@c_fn("dots_compose") pub fn compose_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let t = par.Task.of(arg)
+        let job = t.context<ComposeJob>()
+        while t.next() is .Some(index) { compose_band(job, index) }
+    }
+    1
+}

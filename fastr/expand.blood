@@ -1,0 +1,182 @@
+/// Primera parte del reparto: recorre el árbol de nodos y apunta los pasos, sus contextos, sus grupos y sus recortes.
+namespace fastr
+
+@derive(Copy, Eq, Hash) priv struct ContextKey { m: [u64; 6], in_cell: bool, depth: u32, limited: bool, bounds: [u64; 4] }
+@derive(Copy, Eq, Hash) priv struct ClipKey { head: u32, clip: u32, m: [u64; 6] }
+@derive(Copy, Eq, Hash) priv struct RectKey { head: u32, rect: [u64; 4], m: [u64; 6] }
+
+pub struct Expander {
+    pub steps: Vec<Step>
+    pub contexts: Vec<Context>
+    pub groups: Vec<GroupPlan>
+    pub links: Vec<ClipLink>
+    pub tiling_steps: Vec<u32>
+    pub stroke_steps: Vec<u32>
+    pub drawn: u64
+    priv context_ids: std.Map<ContextKey, u32>
+    priv state_clips: std.Map<ClipKey, u32>
+    priv rect_clips: std.Map<RectKey, u32>
+}
+
+pub fn Expander.new() -> Expander {
+    Expander {
+        steps: Vec.new(), contexts: Vec.new(), groups: Vec.new(), links: Vec.new(), tiling_steps: Vec.new(), stroke_steps: Vec.new()
+        drawn: 0, context_ids: std.Map.new(), state_clips: std.Map.new(), rect_clips: std.Map.new()
+    }
+}
+
+priv fn Expander.intern_context(mut e: Expander, node_to_device: geom.Matrix, in_cell: bool, depth: u64, bounds: Option<geom.Rect>) -> u32 {
+    let bits: [u64; 4] = if bounds is .Some(r) { rect_bits(r) } else { [0u64; 4] }
+    let key = ContextKey { m: matrix_bits(node_to_device), in_cell, depth: depth.to_u32(), limited: bounds is .Some(_), bounds: bits }
+    if e.context_ids.lookup(key) is .Some(id) { return id }
+    let id = e.contexts.len().to_u32()
+    e.contexts.push(Context { node_to_device, in_cell, depth: depth.to_u32(), bounds })
+    e.context_ids.insert(key, id)
+    id
+}
+
+priv fn Expander.add_link(mut e: Expander, s: scene.Scene, parent: u32, clip: ResolvedClip) -> u32 {
+    if parent == CLIP_EMPTY { return CLIP_EMPTY }
+    let found: Option<geom.Rect> = match clip.source {
+        .Path(p) => if s.paths.get(p) is .Some(d) { d.bbox() } else { .None }
+        .Rect(r) => .Some(r)
+    }
+    let .Some(local) = found else { return CLIP_EMPTY }
+    if local.width() <= 0.0 || local.height() <= 0.0 { return CLIP_EMPTY }
+    let bounds = local.transform_bbox(clip.to_device)
+    if parent != CLIP_NONE {
+        if parent.to_u64() >= e.links.len() { return CLIP_EMPTY }
+        let .Some(both) = e.links[parent.to_u64()].bounds.intersect(bounds) else { return CLIP_EMPTY }
+        if !(both.width() > 0.0 && both.height() > 0.0) { return CLIP_EMPTY }
+        bounds = both
+    }
+    let id = e.links.len().to_u32()
+    e.links.push(ClipLink { parent, clip, bounds })
+    id
+}
+
+priv fn Expander.add_state_clip(mut e: Expander, s: scene.Scene, head: u32, clip: Option<scene.ClipId>, node_to_device: geom.Matrix) -> u32 {
+    if head == CLIP_EMPTY { return CLIP_EMPTY }
+    let .Some(leaf) = clip else { return head }
+    // Cada eslabón se guarda por su recorte: la cadena de un `W` tras otro comparte todo lo anterior y no se vuelve a
+    // copiar.
+    let bits = matrix_bits(node_to_device)
+    if e.state_clips.lookup(ClipKey { head, clip: leaf.id, m: bits }) is .Some(link) { return link }
+    let chain: Vec<scene.ClipId> = Vec.new()
+    let current = clip
+    let cur = head
+    while current is .Some(id) {
+        if e.state_clips.lookup(ClipKey { head, clip: id.id, m: bits }) is .Some(link) {
+            cur = link
+            break
+        }
+        if id.index() >= s.clips.len() {
+            e.state_clips.insert(ClipKey { head, clip: leaf.id, m: bits }, CLIP_EMPTY)
+            return CLIP_EMPTY
+        }
+        chain.push(id)
+        current = s.clips[id.index()].parent
+    }
+    while chain.try_pop() is .Some(id) {
+        cur = e.add_scene_link(s, cur, id, node_to_device)
+        e.state_clips.insert(ClipKey { head, clip: id.id, m: bits }, cur)
+    }
+    cur
+}
+
+priv fn Expander.add_scene_link(mut e: Expander, s: scene.Scene, parent: u32, id: scene.ClipId, node_to_device: geom.Matrix) -> u32 {
+    let clip = s.clips[id.index()]
+    if parent == CLIP_EMPTY || !invertible(clip.to_node) { return CLIP_EMPTY }
+    e.add_link(s, parent, ResolvedClip { source: .Path(clip.path), to_device: clip.to_node.then(node_to_device), rule: clip.rule })
+}
+
+priv fn Expander.add_rect_clip(mut e: Expander, s: scene.Scene, head: u32, rect: Option<geom.Rect>, node_to_device: geom.Matrix) -> u32 {
+    let .Some(r) = rect else { return head }
+    if head == CLIP_EMPTY || r.width() <= 0.0 || r.height() <= 0.0 { return CLIP_EMPTY }
+    let key = RectKey { head, rect: rect_bits(r), m: matrix_bits(node_to_device) }
+    if e.rect_clips.lookup(key) is .Some(id) { return id }
+    let id = e.add_link(s, head, ResolvedClip { source: .Rect(r), to_device: node_to_device, rule: .NonZero })
+    e.rect_clips.insert(key, id)
+    id
+}
+
+/// Lo que heredan las operaciones de un nodo.
+@derive(Copy) priv struct Place { ctx: u32, clips: u32, m: geom.Matrix, in_cell: bool, depth: u64, bounds: Option<geom.Rect> }
+
+pub fn Expander.expand_node(
+    mut e: Expander, s: scene.Scene, id: scene.NodeId, m: geom.Matrix, base_clips: u32, in_cell: bool, depth: u64, apply_bbox: bool, outer: Option<geom.Rect>,
+) fails { error.Error } {
+    if depth > MAX_DEPTH { fail .Invalid("la escena supera los 300 niveles de anidamiento") }
+    if id.index() >= s.nodes.len() { fail .Invalid("nodo inexistente") }
+    let node = s.nodes[id.index()]
+    let bounds = outer
+    let clips = base_clips
+    if apply_bbox {
+        if node.bbox is .Some(r) { bounds = intersect_bounds(outer, .Some(r.transform_bbox(m))) }
+        clips = e.add_rect_clip(s, base_clips, node.bbox, m)
+    }
+    let place = Place { ctx: e.intern_context(m, in_cell, depth, bounds), clips, m, in_cell, depth, bounds }
+    for op in node.ops { e.expand_op(s, op, place)? }
+}
+
+priv fn Expander.expand_op(mut e: Expander, s: scene.Scene, op: scene.Op, at: Place) fails { error.Error } {
+    let sid = op_state(op)
+    if sid.index() >= s.states.len() { fail .Invalid("estado inexistente") }
+    let state = s.states[sid.index()]
+    if at.in_cell && state.blend != .Normal { fail .Unsupported("mezcla dentro de celda de patrón") }
+    let .Child { node: child, to_node, .. } = op else { return e.leaf(s, op, state.clip, at)? }
+    let to_mat = s.matrices[to_node.index()]
+    if !invertible(to_mat) { return }
+    let child_m = to_mat.then(at.m)
+    if child.index() >= s.nodes.len() { fail .Invalid("nodo hijo inexistente") }
+    let node = s.nodes[child.index()]
+    let .Some(group) = node.group else {
+        if state.blend != .Normal || state.fill_alpha != 1.0f32 || state.stroke_alpha != 1.0f32 || state.soft_mask is .Some(_) {
+            fail .Unsupported("hijo sin grupo con mezcla, alfa o máscara")
+        }
+        let clips = e.add_state_clip(s, at.clips, state.clip, at.m)
+        if clips != CLIP_EMPTY { e.expand_node(s, child, child_m, clips, at.in_cell, at.depth + 1, true, at.bounds)? }
+        return
+    }
+    if group.knockout { fail .Unsupported("grupo knockout") }
+    if state.fill_alpha <= 0.0f32 { return }
+    let base = e.add_state_clip(s, at.clips, state.clip, at.m)
+    let clip = e.add_rect_clip(s, base, node.bbox, child_m)
+    if clip == CLIP_EMPTY { return }
+    let bounds = at.bounds
+    if node.bbox is .Some(r) { bounds = intersect_bounds(at.bounds, .Some(r.transform_bbox(child_m))) }
+    let id = e.groups.len().to_u32()
+    e.groups.push(GroupPlan {
+        isolated: group.isolated
+        blend: state.blend
+        alpha: state.fill_alpha
+        mask: if state.soft_mask is .Some(_) { .Some(MaskPlan { state: sid, node_to_device: at.m }) } else { .None }
+        clip
+        bounds
+        in_cell: at.in_cell
+        depth: at.depth.to_u32()
+    })
+    e.steps.push(.GroupStart(id))
+    e.expand_node(s, child, child_m, CLIP_NONE, at.in_cell, at.depth + 1, false, bounds)?
+    e.steps.push(.GroupEnd(id))
+}
+
+priv fn Expander.leaf(mut e: Expander, s: scene.Scene, op: scene.Op, state_clip: Option<scene.ClipId>, at: Place) fails { error.Error } {
+    let clip = e.add_state_clip(s, at.clips, state_clip, at.m)
+    if clip == CLIP_EMPTY { return }
+    let drawn = match op {
+        .Fill { to_node, .. } => invertible(s.matrices[to_node.index()])
+        .Stroke { to_node, .. } => invertible(s.matrices[to_node.index()])
+        .Shade { to_node, .. } => invertible(s.matrices[to_node.index()])
+        .Image { to_node, .. } => invertible(s.matrices[to_node.index()])
+        .Glyphs { run, .. } => invertible(s.runs[run.index()].to_node)
+        .Child { .. } => false
+    }
+    if !drawn { return }
+    let index = e.steps.len().to_u32()
+    if op_tiling(s, op) is .Some(_) { e.tiling_steps.push(index) }
+    if op is .Stroke { .. } { e.stroke_steps.push(index) }
+    e.steps.push(.Draw { op, ctx: at.ctx, clip })
+    e.drawn += 1
+    if e.drawn > OP_BUDGET { fail .Unsupported(BUDGET_MESSAGE.clone()) }
+}

@@ -1,0 +1,743 @@
+/// Acumulador de una banda del camino de subpíxeles (`subpixel.rs`): una rejilla fina de 4×4 subceldas por píxel, cada
+/// una con su color premultiplicado sobre blanco, y el dibujo de rellenos, trazos y glifos sobre ella.
+///
+/// Las marcas diminutas depositan la cobertura de cada subcelda y las grandes la reparten por igual; al final se
+/// promedia la rejilla para obtener el píxel.
+namespace fastr
+
+/// Subceldas de un píxel.
+pub const SUB: u64 = 16
+/// Intensidad plena de un canal de subcelda: 10 bits por canal.
+priv const SUB_UNIT: f32 = 1023.0
+/// Subcelda blanca: los tres canales a `SUB_UNIT`.
+priv const SUB_WHITE: u32 = 1073741823
+/// Uno en el punto fijo de `blend_pixel`.
+priv const SUB_ONE: u32 = 16384
+priv const SUB_LABEL_MAX: f64 = 0.15
+
+/// Puntos como mucho de un trazo que se dibuja con el trazador general: cada banda recorre el trazado entero para
+/// recortarlo.
+pub const MAX_GENERAL_STROKE_POINTS: u64 = 16384
+
+/// El umbral de redondeo de cada subcelda y canal, repartido en `[0, 1)`, en el punto fijo de `blend_pixel`: el orden de
+/// Bayer `[0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]` corrido cinco sitios por canal, más medio, entre 16.
+/// Redondear siempre hacia el mismo lado sesgaría el color con 10 bits; con umbrales distintos en las dieciséis
+/// subceldas, el error medio del píxel se anula. No depende del orden de pintado ni de los hilos.
+priv const DITHER_FIXED: [[u32; 3]; 16] = [
+    [512, 4608, 1536], [8704, 14848, 9728], [2560, 6656, 15872], [10752, 3584, 7680], [12800, 11776, 13824], [4608, 1536, 5632], [14848, 9728, 512], [6656, 15872, 8704],
+    [3584, 7680, 2560], [11776, 13824, 10752], [1536, 5632, 12800], [9728, 512, 4608], [15872, 8704, 14848], [7680, 2560, 6656], [13824, 10752, 3584], [5632, 12800, 11776],
+]
+
+/// El mismo umbral en `f32`.
+priv const DITHER: [[f32; 3]; 16] = [
+    [0.03125f32, 0.28125f32, 0.09375f32], [0.53125f32, 0.90625f32, 0.59375f32], [0.15625f32, 0.40625f32, 0.96875f32], [0.65625f32, 0.21875f32, 0.46875f32], [0.78125f32, 0.71875f32, 0.84375f32], [0.28125f32, 0.09375f32, 0.34375f32], [0.90625f32, 0.59375f32, 0.03125f32], [0.40625f32, 0.96875f32, 0.53125f32],
+    [0.21875f32, 0.46875f32, 0.15625f32], [0.71875f32, 0.84375f32, 0.65625f32], [0.09375f32, 0.34375f32, 0.78125f32], [0.59375f32, 0.03125f32, 0.28125f32], [0.96875f32, 0.53125f32, 0.90625f32], [0.46875f32, 0.15625f32, 0.40625f32], [0.84375f32, 0.65625f32, 0.21875f32], [0.34375f32, 0.78125f32, 0.71875f32],
+]
+
+/// `f32::clamp(0.0, 1.0)`: un NaN sigue siendo NaN.
+@inline(always)
+priv fn unit32(x: f32) -> f32 { if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x } }
+
+@inline(always)
+priv fn unpack(cell: u32) -> [f32; 3] {
+    [(cell & 1023).to_f32(), ((cell >> 10) & 1023).to_f32(), (cell >> 20).to_f32()]
+}
+
+/// Empaqueta tres canales ya escalados. La conversión a entero satura por abajo, y por arriba se recorta a 10 bits.
+@inline(always)
+priv fn pack(rgb: [f32; 3], d: [f32; 3]) -> u32 {
+    let r = std.num.min((rgb[0] + d[0]).to_u32(), 1023u32)
+    let g = std.num.min((rgb[1] + d[1]).to_u32(), 1023u32)
+    let b = std.num.min((rgb[2] + d[2]).to_u32(), 1023u32)
+    r | (g << 10) | (b << 20)
+}
+
+/// Compone sobre una subcelda; `a_c` es alfa por color ya escalado.
+@inline(always)
+priv fn over_cell(cell: u32, inv: f32, a_c: [f32; 3], d: [f32; 3]) -> u32 {
+    let v = unpack(cell)
+    pack([v[0] * inv + a_c[0], v[1] * inv + a_c[1], v[2] * inv + a_c[2]], d)
+}
+
+/// Las dieciséis subceldas de un píxel cubierto del todo.
+@inline @overflow(wrap)
+priv fn full_cells(color: [f32; 3]) -> [u32; 16] {
+    let full: [f32; 3] = [color[0] * SUB_UNIT, color[1] * SUB_UNIT, color[2] * SUB_UNIT]
+    let out: [u32; 16] = [0u32; 16]
+    for i in 0..16u64 { out[i] = pack(full, DITHER[i]) }
+    out
+}
+
+/// Compone `color` con la misma cobertura `alpha` sobre las dieciséis subceldas.
+@inline @overflow(wrap)
+priv fn over_cells(cells: [u32; 16], color: [f32; 3], alpha: f32) -> [u32; 16] {
+    let a = unit32(alpha)
+    let inv = 1.0f32 - a
+    let scaled = a * SUB_UNIT
+    let a_c: [f32; 3] = [scaled * color[0], scaled * color[1], scaled * color[2]]
+    let out: [u32; 16] = [0u32; 16]
+    for i in 0..16u64 { out[i] = over_cell(cells[i], inv, a_c, DITHER[i]) }
+    out
+}
+
+/// Compone de golpe las subceldas de un píxel con la cobertura de cada una, en punto fijo de 14 bits: sin conversiones de
+/// coma flotante por canal.
+@inline @overflow(wrap)
+pub fn blend_pixel(cells: [u32; 16], cov: [f32; 16], color: [u32; 3]) -> [u32; 16] {
+    let out: [u32; 16] = [0u32; 16]
+    for i in 0..16u64 {
+        let a = (unit32(cov[i]) * 16384.0f32).to_u32()
+        let inv = SUB_ONE - a
+        let cell = cells[i]
+        let d = DITHER_FIXED[i]
+        let r = ((cell & 1023) * inv + a * color[0] + d[0]) >> 14
+        let g = (((cell >> 10) & 1023) * inv + a * color[1] + d[1]) >> 14
+        let b = (((cell >> 20) & 1023) * inv + a * color[2] + d[2]) >> 14
+        out[i] = r | (g << 10) | (b << 20)
+    }
+    out
+}
+
+/// El color en punto fijo de `blend_pixel`.
+@inline
+priv fn fixed_color(c: [f32; 3]) -> [u32; 3] {
+    [(c[0] * SUB_UNIT + 0.5f32).to_u32(), (c[1] * SUB_UNIT + 0.5f32).to_u32(), (c[2] * SUB_UNIT + 0.5f32).to_u32()]
+}
+
+/// Acumulador persistente de una banda: rejilla fina de color premultiplicado sobre blanco opaco, 10 bits por canal en un
+/// `u32` por subcelda, un tercio de la memoria de `f32` y de sobra para la salida de 8 bits. Un elemento por píxel.
+pub struct SubBand { priv pix: Vec<[u32; 16]>, pub width: u64, pub top: i32, pub rows: u64 }
+
+pub fn SubBand.empty() -> SubBand { SubBand { pix: Vec.new(), width: 0, top: 0, rows: 0 } }
+
+pub fn SubBand.new(width: u64, top: i32, rows: u64) -> SubBand {
+    let band = SubBand.empty()
+    band.reset_region(width, top, rows)
+    band
+}
+
+pub fn SubBand.reset_region(mut s: SubBand, width: u64, top: i32, rows: u64) {
+    s.width = width
+    s.top = top
+    s.rows = rows
+    let n = width * rows
+    let white: [u32; 16] = [SUB_WHITE; 16]
+    if s.pix.len() < n {
+        s.pix = std.Vec.filled(n, white)
+    } else {
+        std.slice.fill(mut s.pix[0..n], white)
+    }
+}
+
+@inline
+pub fn SubBand.row_ok(s: SubBand, py: i32) -> bool { py >= s.top && py < s.top + s.rows.to_i32() }
+
+/// Las subceldas del píxel `pixel` de la banda.
+pub fn SubBand.cell_row(s: SubBand, pixel: u64) -> [u32; 16] { s.pix[pixel] }
+pub fn SubBand.set_cell_row(mut s: SubBand, pixel: u64, cells: [u32; 16]) { s.pix[pixel] = cells }
+
+/// Compone `alpha` de `color` sobre una subcelda.
+@inline
+pub fn SubBand.composite_sub(mut s: SubBand, pixel: u64, sub: u64, color: [f32; 3], alpha: f32) {
+    let a = unit32(alpha)
+    if a <= 0.0f32 { return }
+    let scaled = a * SUB_UNIT
+    let a_c: [f32; 3] = [scaled * color[0], scaled * color[1], scaled * color[2]]
+    s.pix[pixel][sub] = over_cell(s.pix[pixel][sub], 1.0f32 - a, a_c, DITHER[sub])
+}
+
+/// Compone una cobertura por subpíxel de cuarto de píxel sobre la rejilla fina: cada subcelda recibe la cobertura de su
+/// subpíxel. La región y la cobertura están en coordenadas de subpíxel (píxel por 4).
+priv fn SubBand.composite_subcoverage(mut s: SubBand, color: [f32; 3], area: raster.Region, coverage: raster.Coverage) {
+    let width = s.width.to_i32()
+    let bottom = s.top + s.rows.to_i32()
+    let alphas = coverage.alphas()
+    for span in coverage.spans() {
+        let sy = area.y0 + span.y.to_i32()
+        // `div_euclid(4)` y `rem_euclid(4)`.
+        let py = sy >> 2i32
+        if py < s.top || py >= bottom { continue }
+        let sub_y = (sy & 3i32).to_u64()
+        let sx0 = area.x0 + span.x.to_i32()
+        let row = (py - s.top).to_u64()
+        for i in 0..span.len {
+            let value: u16 = if span.alpha == raster.FULL { 65535u16 } else { alphas[(span.alpha + i).to_u64()] }
+            let cov = value.to_f32() / 65535.0f32
+            if cov <= 0.0f32 { continue }
+            let sx = sx0 + i.to_i32()
+            let px = sx >> 2i32
+            if px < 0 || px >= width { continue }
+            let sub = sub_y * 4 + (sx & 3i32).to_u64()
+            s.composite_sub(row * s.width + px.to_u64(), sub, color, cov)
+        }
+    }
+}
+
+/// Promedia la rejilla y deja en `out`, de `width × rows × 3` bytes, los píxeles de la banda.
+pub fn SubBand.finish(s: SubBand, mut out: [u8]) {
+    let n = s.width * s.rows
+    let scale = 255.0f32 / (16.0f32 * SUB_UNIT)
+    let pix = s.pix.view_of()[0..n]
+    for p in 0..n {
+        let r = 0u32
+        let g = 0u32
+        let b = 0u32
+        for i in 0..16u64 {
+            let cell = pix[p][i]
+            r = r.wrapping_add(cell & 1023)
+            g = g.wrapping_add((cell >> 10) & 1023)
+            b = b.wrapping_add(cell >> 20)
+        }
+        out[p * 3] = sub_level(r.to_f32() * scale)
+        out[p * 3 + 1] = sub_level(g.to_f32() * scale)
+        out[p * 3 + 2] = sub_level(b.to_f32() * scale)
+    }
+}
+
+/// `x.round() as u8` de un valor no negativo, sin llamar a la biblioteca.
+@inline(always)
+priv fn sub_level(x: f32) -> u8 {
+    let t = x.to_u32()
+    let up: u32 = if x - t.to_f32() >= 0.5f32 { 1u32 } else { 0u32 }
+    std.num.min(t + up, 255u32).to_u8()
+}
+
+/// Lo que un hilo conserva de banda a banda.
+pub struct SubWorker {
+    pub band: SubBand
+    priv lines: Vec<raster.Line>
+    priv rasterizer: raster.Rasterizer
+    priv stroker: faststroke.Stroker
+    priv coverage: raster.Coverage
+    priv glyph_cache: GlyphCache
+    /// Cobertura del lote por píxel de la banda.
+    priv batch_cov: Vec<[f32; 16]>
+    priv batch_color: [f32; 3]
+    priv batching: bool
+    /// Píxeles con cobertura en el lote y, por píxel, si ya está apuntado.
+    priv batch_touched: Vec<u32>
+    priv batch_marked: Vec<bool>
+}
+
+pub fn SubWorker.new() -> SubWorker {
+    SubWorker {
+        band: SubBand.empty()
+        lines: Vec.new()
+        rasterizer: raster.Rasterizer.new()
+        stroker: faststroke.Stroker.new()
+        coverage: raster.Coverage.new()
+        glyph_cache: GlyphCache.new()
+        batch_cov: Vec.new()
+        batch_color: [0.0f32; 3]
+        batching: false
+        batch_touched: Vec.new()
+        batch_marked: Vec.new()
+    }
+}
+
+/// Reserva el lote para bandas de hasta `pixels` píxeles.
+pub fn SubWorker.reserve_batch(mut w: SubWorker, pixels: u64) {
+    if w.batch_cov.len() >= pixels { return }
+    w.batch_cov = std.Vec.filled(pixels, [0.0f32; 16])
+    w.batch_marked = std.Vec.filled(pixels, false)
+}
+
+pub fn SubWorker.reset_region(mut w: SubWorker, width: u64, top: i32, rows: u64) {
+    w.band.reset_region(width, top, rows)
+    w.reserve_batch(width * rows)
+    w.batching = false
+    w.batch_touched.truncate(0)
+}
+
+@inline
+priv fn SubWorker.ensure_batch_color(mut w: SubWorker, color: [f32; 3]) {
+    // La igualdad de `f32`: un color NaN compone el lote en cada llamada.
+    if w.batching && w.batch_color[0] == color[0] && w.batch_color[1] == color[1] && w.batch_color[2] == color[2] { return }
+    w.flush_batch()
+    w.batch_color = color
+    w.batching = true
+}
+
+/// El píxel de la banda en `(px, py)`, que queda apuntado en el lote.
+@inline
+priv fn SubWorker.batch_pixel(mut w: SubWorker, px: i32, py: i32) -> u64 {
+    let row = (py - w.band.top).to_u64()
+    let pixel = row * w.band.width + px.to_u64()
+    if !w.batch_marked[pixel] {
+        w.batch_marked[pixel] = true
+        w.batch_touched.push(pixel.to_u32())
+    }
+    pixel
+}
+
+@inline
+priv fn SubWorker.add_batch_ready(mut w: SubWorker, px: i32, py: i32, sub: u64, alpha: f32) {
+    if alpha <= 0.0f32 { return }
+    let pixel = w.batch_pixel(px, py)
+    w.batch_cov[pixel][sub] += unit32(alpha)
+}
+
+/// `add_batch_ready` para las subceldas de un píxel a la vez.
+@inline
+priv fn SubWorker.add_batch_cells(mut w: SubWorker, px: i32, py: i32, alpha: [f32; 16]) {
+    let pixel = w.batch_pixel(px, py)
+    let slots = w.batch_cov[pixel]
+    for i in 0..16u64 {
+        let a = alpha[i]
+        slots[i] += if a > 0.0f32 { if a > 1.0f32 { 1.0f32 } else { a } } else { 0.0f32 }
+    }
+    w.batch_cov[pixel] = slots
+}
+
+pub fn SubWorker.flush_batch(mut w: SubWorker) {
+    if !w.batching { return }
+    w.batching = false
+    let fixed = fixed_color(w.batch_color)
+    let none: [f32; 16] = [0.0f32; 16]
+    for t in 0..w.batch_touched.len() {
+        let pixel = w.batch_touched[t].to_u64()
+        w.band.pix[pixel] = blend_pixel(w.band.pix[pixel], w.batch_cov[pixel], fixed)
+        w.batch_cov[pixel] = none
+        w.batch_marked[pixel] = false
+    }
+    w.batch_touched.truncate(0)
+}
+
+priv fn SubWorker.composite_rect(mut w: SubWorker, px: i32, py: i32, x0: f64, x1: f64, y0: f64, y1: f64, density: f64, color: [f32; 3]) {
+    let pxf = px.to_f64()
+    let pyf = py.to_f64()
+    if x1 <= pxf || x0 >= pxf + 1.0 || y1 <= pyf || y0 >= pyf + 1.0 || density <= 0.0 { return }
+    let ox: [f64; 4] = [0.0; 4]
+    let oy: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        let ax = pxf + i.to_f64() * 0.25
+        ox[i] = geom.max(geom.min(x1, ax + 0.25) - geom.max(x0, ax), 0.0)
+        let ay = pyf + i.to_f64() * 0.25
+        oy[i] = geom.max(geom.min(y1, ay + 0.25) - geom.max(y0, ay), 0.0)
+    }
+    w.ensure_batch_color(color)
+    let pixel = w.batch_pixel(px, py)
+    let slots = w.batch_cov[pixel]
+    for j in 0..4u64 {
+        let oyv = oy[j]
+        if oyv <= 0.0 { continue }
+        for i in 0..4u64 {
+            let oxv = ox[i]
+            if oxv > 0.0 { slots[j * 4 + i] += unit64(oxv * oyv * density * 16.0).to_f32() }
+        }
+    }
+    w.batch_cov[pixel] = slots
+}
+
+/// El color de una pintura, recortado; los mosaicos no llegan a este camino.
+pub fn sub_paint_color(s: scene.Scene, paint: scene.PaintId) -> [f32; 3] {
+    match s.paints[paint.index()] {
+        .Rgb(c) => [unit32(c[0]), unit32(c[1]), unit32(c[2])]
+        .Tiling(_) => [0.0f32; 3]
+        .Mark => [0.75f32, 0.75, 0.75]
+    }
+}
+
+/// El trazo se puede dibujar por subpíxeles aunque no sea una rejilla de rectángulos: tiene tramos y no es tan grande que
+/// cada banda pague por él.
+pub fn general_stroke_fits(data: scene.PathRef) -> bool {
+    let parts = data.segments()
+    parts.next() is .Some(_) && data.point_count() <= MAX_GENERAL_STROKE_POINTS
+}
+
+/// Lo que una operación necesita además de ella: la escena, las tablas de glifos, la matriz del nodo, el trazado que
+/// sustituye a uno de la escena (el de la página en flujo) y la banda.
+@derive(Copy) pub struct SubTarget {
+    pub scene: scene.Scene
+    pub glyphs: GlyphTables
+    pub node_to_device: geom.Matrix
+    pub over: Option<PathOverride>
+    pub band: u64
+}
+
+/// Un trazado que se dibuja en lugar del que la escena tiene en `id`.
+@derive(Copy) pub struct PathOverride { pub id: scene.PathId, pub path: scene.PathRef }
+
+priv fn target_path(t: SubTarget, id: scene.PathId) -> Option<scene.PathRef> from { t } {
+    if t.over is .Some(o) {
+        if o.id == id { return .Some(o.path) }
+    }
+    t.scene.paths.get(id)
+}
+
+/// Dibuja una operación en la banda, en su sitio del orden de pintado. `hint` es su caja y `fast`, la rejilla rápida del
+/// trazo si la hay.
+pub fn SubWorker.draw_op(mut w: SubWorker, t: SubTarget, op: scene.Op, hint: raster.Region, fast: Option<RectStroke>)
+    needs { Draw } fails { error.Error }
+{
+    match op {
+        .Fill { path, to_node, rule, paint, .. } => {
+            let color = sub_paint_color(t.scene, paint)
+            if target_path(t, path) is .Some(data) { w.draw_fill(t, data, to_node, rule, hint, color) }
+        }
+        .Stroke { path, to_node, style, paint, .. } => {
+            let found = target_path(t, path)
+            let .Some(data) = found else { fail .Invalid("trazado inexistente") }
+            let color = sub_paint_color(t.scene, paint)
+            if fast is .Some(grid) {
+                w.draw_rect_stroke(grid, t.band, color)
+                return
+            }
+            let area = intersect(w.band_region(), hint)
+            if area.is_empty() { return }
+            if style.index() >= t.scene.strokes.len() { fail .Invalid("estilo de trazo inexistente") }
+            let m = t.scene.matrices[to_node.index()].then(t.node_to_device)
+            // El tono de los guiones más finos que el píxel multiplica la cobertura.
+            let tone = w.stroker.stroke(data, t.scene.strokes[style.index()], m, area, mut w.lines)?
+            w.rasterizer.fill(w.lines.view_of(), false, area, mut w.coverage)
+            w.draw_coverage(area, color, tone.alpha)
+        }
+        .Glyphs { run, .. } => w.draw_glyphs(t, run, hint)?
+        _ => fail .Invalid("operación inesperada en subpíxeles")
+    }
+}
+
+priv fn SubWorker.band_region(w: SubWorker) -> raster.Region {
+    raster.Region { x0: 0, y0: w.band.top, x1: w.band.width.to_i32(), y1: w.band.top + w.band.rows.to_i32() }
+}
+
+priv fn SubWorker.draw_fill(
+    mut w: SubWorker, t: SubTarget, data: scene.PathRef, to_node: scene.MatrixId, rule: scene.FillRule, hint: raster.Region, color: [f32; 3],
+) needs { libm.Libm } {
+    let m = t.scene.matrices[to_node.index()].then(t.node_to_device)
+    let area = intersect(w.band_region(), hint)
+    if area.is_empty() { return }
+    if rule == .NonZero {
+        let m4 = m.then(geom.Matrix.scale(4.0, 4.0))
+        if polygon_small_grid(data, m4, rule) is .Some(grid) {
+            w.draw_small_grid(grid, color)
+            return
+        }
+        if area.width() <= 4 && area.height() <= 4 {
+            if polygon_subgrid(data, m4, rule) is .Some(grid) {
+                w.draw_subgrid(grid, color)
+                return
+            }
+        }
+    }
+    raster.flatten(data, m, area, mut w.lines)
+    w.rasterizer.fill(w.lines.view_of(), even_odd(rule), area, mut w.coverage)
+    w.draw_coverage(area, color, 1.0f32)
+}
+
+/// Coloca la rejilla en los cuatro píxeles que puede tocar y deposita cada uno de golpe.
+priv fn SubWorker.draw_small_grid(mut w: SubWorker, grid: SmallGrid, color: [f32; 3]) {
+    w.flush_batch()
+    let fixed = fixed_color(color)
+    let sx = (grid.ox & 3i32).to_u64()
+    let sy = (grid.oy & 3i32).to_u64()
+    let px0 = grid.ox >> 2i32
+    let py0 = grid.oy >> 2i32
+    let placed: [f32; 64] = [0.0f32; 64]
+    for row in 0..4u64 {
+        for col in 0..4u64 { placed[(sy + row) * 8 + sx + col] = grid.cells[row * 4 + col] }
+    }
+    let width = w.band.width.to_i32()
+    let down: u64 = if sy + grid.height > 4 { 2 } else { 1 }
+    let right: u64 = if sx + grid.width > 4 { 2 } else { 1 }
+    for dy in 0..down {
+        let py = py0 + dy.to_i32()
+        if !w.band.row_ok(py) { continue }
+        for dx in 0..right {
+            let px = px0 + dx.to_i32()
+            if px < 0 || px >= width { continue }
+            let cells: [f32; 16] = [0.0f32; 16]
+            for i in 0..16u64 { cells[i] = placed[(dy * 4 + (i >> 2)) * 8 + dx * 4 + (i & 3)] }
+            let pixel = (py - w.band.top).to_u64() * w.band.width + px.to_u64()
+            w.band.pix[pixel] = blend_pixel(w.band.pix[pixel], cells, fixed)
+        }
+    }
+}
+
+priv fn SubWorker.draw_subgrid(mut w: SubWorker, grid: SubGrid, color: [f32; 3]) {
+    w.ensure_batch_color(color)
+    let width = w.band.width.to_i32()
+    for row in 0..grid.height {
+        let sy = grid.oy + row.to_i32()
+        let py = sy >> 2i32
+        if !w.band.row_ok(py) { continue }
+        let sub_y = (sy & 3i32).to_u64()
+        for col in 0..grid.width {
+            let cov = grid.cells[row * 8 + col]
+            if cov <= 0.0f32 { continue }
+            let sx = grid.ox + col.to_i32()
+            let px = sx >> 2i32
+            if px < 0 || px >= width { continue }
+            w.add_batch_ready(px, py, sub_y * 4 + (sx & 3i32).to_u64(), cov)
+        }
+    }
+}
+
+/// Compone píxel a píxel la cobertura que acaba de dejar el rasterizador, relativa a `area`. El lote abierto se compone
+/// antes del primer píxel que se pinta.
+@overflow(wrap)
+priv fn SubWorker.draw_coverage(mut w: SubWorker, area: raster.Region, color: [f32; 3], tone: f32) {
+    let cov = std.mem.replace(mut w.coverage, raster.Coverage.new())
+    let alphas = cov.alphas()
+    let width = w.band.width.to_i32()
+    // Lo que escribe un píxel cubierto del todo: igual en todos.
+    let solid = full_cells(color)
+    for span in cov.spans() {
+        let py = area.y0 + span.y.to_i32()
+        if !w.band.row_ok(py) { continue }
+        let col0 = area.x0 + span.x.to_i32()
+        let len = span.len.to_i32()
+        let from: i32 = if col0 < 0 { -col0 } else { 0 }
+        let to: i32 = if len > width - col0 { width - col0 } else { len }
+        if from >= to { continue }
+        let start = (py - w.band.top).to_u64() * w.band.width
+        let first = start + (col0 + from).to_u64()
+        let count = (to - from).to_u64()
+        if span.alpha == raster.FULL {
+            let c = 1.0f32 * tone
+            if !(c > 0.0f32) { continue }
+            w.flush_batch()
+            if c >= 1.0f32 - 1e-6f32 {
+                std.slice.fill(mut w.band.pix[first..first + count], solid)
+            } else {
+                for k in 0..count { w.band.pix[first + k] = over_cells(w.band.pix[first + k], color, c) }
+            }
+        } else {
+            let base = (span.alpha + from.to_u32()).to_u64()
+            let values = alphas[base..base + count]
+            for k in 0..count {
+                let c = values[k].to_f32() / 65535.0f32 * tone
+                if !(c > 0.0f32) { continue }
+                w.flush_batch()
+                if c >= 1.0f32 - 1e-6f32 {
+                    w.band.pix[first + k] = solid
+                } else {
+                    w.band.pix[first + k] = over_cells(w.band.pix[first + k], color, c)
+                }
+            }
+        }
+    }
+    w.coverage = cov
+}
+
+// Las rejillas de rectángulos trazados.
+
+/// Píxeles que toca el anillo de un rectángulo dentro de la banda.
+@derive(Copy) priv struct RingSpan { px0: i32, px1: i32, py0: i32, py1: i32 }
+
+priv fn ring_span(rect: RectF, r: f64, area: raster.Region) -> Option<RingSpan> {
+    let ox0 = rect.x0.to_f64() - r
+    let ox1 = rect.x1.to_f64() + r
+    let oy0 = rect.y0.to_f64() - r
+    let oy1 = rect.y1.to_f64() + r
+    if oy1 <= area.y0.to_f64() || oy0 >= area.y1.to_f64() || ox1 <= area.x0.to_f64() || ox0 >= area.x1.to_f64() { return .None }
+    let py0 = std.num.max(oy0.floor().to_i64(), area.y0.to_i64()).to_i32()
+    let py1 = std.num.min(oy1.ceil().to_i64().wrapping_sub(1), area.y1.to_i64() - 1).to_i32()
+    let px0 = std.num.max(ox0.floor().to_i64(), area.x0.to_i64()).to_i32()
+    let px1 = std.num.min(ox1.ceil().to_i64().wrapping_sub(1), area.x1.to_i64() - 1).to_i32()
+    if py0 <= py1 && px0 <= px1 { .Some(RingSpan { px0, px1, py0, py1 }) } else { .None }
+}
+
+priv fn SubWorker.draw_rect_stroke(mut w: SubWorker, fast: RectStroke, band: u64, color: [f32; 3]) needs { mem.Mem, libm.Libm } {
+    w.ensure_batch_color(color)
+    let area = w.band_region()
+    let r = fast.half_width
+    let cut = fast.corner != .Miter && r >= 0.08
+    let scratch: Vec<RectF> = Vec.new()
+    for rect in fast.band_rects(band, mut scratch) {
+        let .Some(span) = ring_span(rect, r, area) else { continue }
+        if !cut && span.px1 - span.px0 < 3 && span.py1 - span.py0 < 3 {
+            w.draw_tiny_ring(rect, r, span)
+            continue
+        }
+        for py in span.py0..span.py1 + 1 { w.draw_ring_row(fast, rect, span, py) }
+    }
+}
+
+/// Anillo sin recorte de esquinas de como mucho 3×3 píxeles: los solapes de cada columna se calculan una sola vez.
+@inline
+priv fn SubWorker.draw_tiny_ring(mut w: SubWorker, rect: RectF, r: f64, span: RingSpan) {
+    let none = RingAxis { outer: [0.0; 4], inner: [0.0; 4] }
+    let columns: [RingAxis; 3] = [none; 3]
+    let count = (span.px1 - span.px0 + 1).to_u64()
+    for i in 0..count { columns[i] = ring_axis(rect.x0, rect.x1, r, span.px0 + i.to_i32()) }
+    for py in span.py0..span.py1 + 1 {
+        let row = ring_axis(rect.y0, rect.y1, r, py)
+        for i in 0..count { w.add_batch_cells(span.px0 + i.to_i32(), py, ring_cells(columns[i], row)) }
+    }
+}
+
+/// Una fila de píxeles del anillo: salta el hueco y recorta las esquinas.
+priv fn SubWorker.draw_ring_row(mut w: SubWorker, fast: RectStroke, rect: RectF, span: RingSpan, py: i32) needs { libm.Libm } {
+    let r = fast.half_width
+    let cut = fast.corner != .Miter && r >= 0.08
+    let row = ring_axis(rect.y0, rect.y1, r, py)
+    let ix0 = rect.x0.to_f64() + r
+    let ix1 = rect.x1.to_f64() - r
+    let iy0 = rect.y0.to_f64() + r
+    let iy1 = rect.y1.to_f64() - r
+    let has_hole = ix1 > ix0 && iy1 > iy0
+    let cx0 = rect.x0.to_f64()
+    let cx1 = rect.x1.to_f64()
+    let cy0 = rect.y0.to_f64()
+    let cy1 = rect.y1.to_f64()
+    let pyf = py.to_f64()
+    let hole_row = has_hole && pyf >= iy0 && pyf + 1.0 <= iy1
+    let near_y = cut && ((pyf < cy0 && pyf + 1.0 > cy0 - r) || (pyf < cy1 + r && pyf + 1.0 > cy1))
+    for px in span.px0..span.px1 + 1 {
+        let pxf = px.to_f64()
+        if hole_row && pxf >= ix0 && pxf + 1.0 <= ix1 { continue }
+        let near_x = (pxf < cx0 && pxf + 1.0 > cx0 - r) || (pxf < cx1 + r && pxf + 1.0 > cx1)
+        if !hole_row && near_y && near_x {
+            let quad = RectF { x0: (cx0 * 4.0).to_f32(), y0: (cy0 * 4.0).to_f32(), x1: (cx1 * 4.0).to_f32(), y1: (cy1 * 4.0).to_f32() }
+            w.add_batch_cells(px, py, corner_subcells(quad, r * 4.0, fast.corner, px, py))
+        } else {
+            w.add_batch_cells(px, py, ring_cells(ring_axis(rect.x0, rect.x1, r, px), row))
+        }
+    }
+}
+
+priv fn corner_subcells(quad: RectF, r4: f64, corner: Corner, px: i32, py: i32) -> [f32; 16] needs { libm.Libm } {
+    let sx = px * 4
+    let sy = py * 4
+    let out: [f32; 16] = [0.0f32; 16]
+    for j in 0..4u64 {
+        for i in 0..4u64 { out[j * 4 + i] = ring_coverage(quad, r4, corner, sx + i.to_i32(), sy + j.to_i32(), true).to_f32() }
+    }
+    out
+}
+
+// Los glifos.
+
+priv fn SubWorker.draw_glyphs(mut w: SubWorker, t: SubTarget, id: scene.RunId, hint: raster.Region) needs { Draw } fails { error.Error } {
+    let run = t.scene.runs[id.index()]
+    let start = run.first.to_u64()
+    let end = run.end.to_u64()
+    if start >= end { return }
+    let color = sub_paint_color(t.scene, run.paint)
+    let r = run.to_node.then(t.node_to_device)
+    let area = intersect(w.band_region(), hint)
+    if area.is_empty() { return }
+    let items = t.scene.glyphs[start..end]
+    if r.b == 0.0 && r.c == 0.0 && t.glyphs.has_areas {
+        let scale_px = geom.max(r.a.abs(), r.d.abs())
+        if scale_px > 0.0 && scale_px < TINY_GLYPH_MAX {
+            if scale_px < SUB_LABEL_MAX {
+                w.draw_label_run(t.glyphs, items, r, area, color)
+            } else {
+                w.draw_tiny_glyphs(t.glyphs, items, r, area, color)
+            }
+            return
+        }
+    }
+    for item in items { w.draw_one_glyph(t.glyphs, item, r, color, area)? }
+}
+
+priv fn SubWorker.draw_label_run(mut w: SubWorker, tables: GlyphTables, items: [scene.RunGlyph], r: geom.Matrix, area: raster.Region, color: [f32; 3]) {
+    tables.label_pieces(items, r.a.abs()) { piece => w.draw_label_piece(piece, r, area, color) }
+}
+
+priv fn SubWorker.draw_label_piece(mut w: SubWorker, piece: LabelPiece, r: geom.Matrix, area: raster.Region, color: [f32; 3]) {
+    let bx0 = r.a * piece.min_x + r.e
+    let bx1 = r.a * piece.max_x + r.e
+    let dxl = if bx0 <= bx1 { bx0 } else { bx1 }
+    let dxr = if bx0 <= bx1 { bx1 } else { bx0 }
+    let by0 = r.d * piece.min_y + r.f
+    let by1 = r.d * piece.max_y + r.f
+    let dyt = if by0 <= by1 { by0 } else { by1 }
+    let dyb = if by0 <= by1 { by1 } else { by0 }
+    let px0 = std.num.max(dxl.floor().to_i64(), area.x0.to_i64()).to_i32()
+    let px1 = std.num.min(dxr.ceil().to_i64().wrapping_sub(1), area.x1.to_i64() - 1).to_i32()
+    let py0 = std.num.max(dyt.floor().to_i64(), area.y0.to_i64()).to_i32()
+    let py1 = std.num.min(dyb.ceil().to_i64().wrapping_sub(1), area.y1.to_i64() - 1).to_i32()
+    let density = piece.area_em / ((piece.max_x - piece.min_x) * (piece.max_y - piece.min_y))
+    w.ensure_batch_color(color)
+    for py in py0..py1 + 1 {
+        for px in px0..px1 + 1 { w.composite_rect(px, py, dxl, dxr, dyt, dyb, density, color) }
+    }
+}
+
+priv fn SubWorker.draw_tiny_glyphs(mut w: SubWorker, tables: GlyphTables, items: [scene.RunGlyph], r: geom.Matrix, area: raster.Region, color: [f32; 3]) {
+    let sx = r.a.abs()
+    let sy = r.d.abs()
+    w.ensure_batch_color(color)
+    for item in items {
+        let .Some(at) = tables.area(item.glyph) else { continue }
+        if tables.areas[at].area_em <= 0.0f32 { continue }
+        let box = tables.areas[at].bbox
+        let max_dev = geom.max(box.width() * sx, box.height() * sy)
+        let from: u64 = if max_dev >= 0.45 { 0 } else if max_dev >= 0.20 { CELLS4 } else { CELLS2 }
+        let g: u64 = if max_dev >= 0.45 { 8 } else if max_dev >= 0.20 { 4 } else { 2 }
+        let cw = box.width() / g.to_f64()
+        let ch = box.height() / g.to_f64()
+        let cell_area = cw * ch
+        let item_x = item.x.to_f64()
+        for gy in 0..g {
+            let ya = box.y0() + gy.to_f64() * ch
+            let dy0 = r.d * ya + r.f
+            let dy1 = r.d * (ya + ch) + r.f
+            let dyt = if dy0 <= dy1 { dy0 } else { dy1 }
+            let dyb = if dy0 <= dy1 { dy1 } else { dy0 }
+            let py0 = std.num.max(dyt.floor().to_i64(), area.y0.to_i64()).to_i32()
+            let py1 = std.num.min(dyb.ceil().to_i64().wrapping_sub(1), area.y1.to_i64() - 1).to_i32()
+            if py0 > py1 { continue }
+            for gx in 0..g {
+                let area_em = tables.areas[at].cells[from + gy * g + gx].to_f64()
+                if area_em <= 0.0 { continue }
+                let xa = box.x0() + gx.to_f64() * cw
+                let dx0 = r.a * (item_x + xa) + r.e
+                let dx1 = r.a * (item_x + xa + cw) + r.e
+                let dxl = if dx0 <= dx1 { dx0 } else { dx1 }
+                let dxr = if dx0 <= dx1 { dx1 } else { dx0 }
+                let px0 = std.num.max(dxl.floor().to_i64(), area.x0.to_i64()).to_i32()
+                let px1 = std.num.min(dxr.ceil().to_i64().wrapping_sub(1), area.x1.to_i64() - 1).to_i32()
+                if px0 > px1 { continue }
+                let density = area_em / cell_area
+                for py in py0..py1 + 1 {
+                    for px in px0..px1 + 1 { w.composite_rect(px, py, dxl, dxr, dyt, dyb, density, color) }
+                }
+            }
+        }
+    }
+}
+
+/// La caja de píxeles de un glifo sin tope de alto: `pixel_box(.., width, u32::MAX)`.
+priv fn glyph_box(r: geom.Rect, width: u64) -> raster.Region {
+    // Con una caja no finita Rust da `y1 = u32::MAX as i32`, que es -1.
+    if !r.x0().is_finite() || !r.y0().is_finite() || !r.x1().is_finite() || !r.y1().is_finite() {
+        return raster.Region { x0: 0, y0: 0, x1: width.to_i32(), y1: -1 }
+    }
+    let w = width.to_f64()
+    let h = 4294967295.0
+    raster.Region {
+        x0: clamp64(r.x0().floor(), 0.0, w).to_i32()
+        y0: clamp64(r.y0().floor(), 0.0, h).to_i32()
+        x1: clamp64(r.x1().ceil(), 0.0, w).to_i32()
+        y1: clamp64(r.y1().ceil(), 0.0, h).to_i32()
+    }
+}
+
+priv fn SubWorker.draw_one_glyph(
+    mut w: SubWorker, tables: GlyphTables, item: scene.RunGlyph, r: geom.Matrix, color: [f32; 3], base: raster.Region,
+) needs { libm.Libm } fails { error.Error } {
+    let cached = w.glyph_cache.get(tables, GlyphKey.new(item.glyph, r))?
+    let .Some(box) = cached.bbox else { return }
+    let x = item.x.to_f64()
+    let tx = x * r.a + r.e
+    let ty = x * r.b + r.f
+    let moved = geom.Rect.new(box.x0() + tx, box.y0() + ty, box.x1() + tx, box.y1() + ty)
+    let area = intersect(base, glyph_box(moved, w.band.width))
+    if area.is_empty() { return }
+    let quad = raster.Region { x0: area.x0 * 4, y0: area.y0 * 4, x1: area.x1 * 4, y1: area.y1 * 4 }
+    w.lines.truncate(0)
+    for edge in w.glyph_cache.edges[cached.from..cached.to] {
+        raster.emit_clipped(
+            geom.Point { x: (edge.x0.to_f64() + tx) * 4.0, y: (edge.y0.to_f64() + ty) * 4.0 },
+            geom.Point { x: (edge.x1.to_f64() + tx) * 4.0, y: (edge.y1.to_f64() + ty) * 4.0 }, quad, mut w.lines
+        )
+    }
+    if w.lines.len() == 0 { return }
+    w.rasterizer.fill(w.lines.view_of(), false, quad, mut w.coverage)
+    w.flush_batch()
+    w.band.composite_subcoverage(color, quad, w.coverage)
+}

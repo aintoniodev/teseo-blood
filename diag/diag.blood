@@ -1,0 +1,129 @@
+/// Diagnóstico de una medida: lo que gastó el proceso en un paso (`diag.rs` y las cuentas de `sys.rs`).
+namespace diag
+
+/// `struct rusage`: dos `timeval` (segundos, y microsegundos en los 32 bits bajos) y 14 contadores.
+@derive(Copy) @repr(C) pub struct RawUsage { words: [i64; 18] }
+
+pub shareable extern service Sys {
+    fn getrusage(who: i32, mut out: RawUsage) -> i32 = "getrusage";
+    fn open(@ptr path: [u8], flags: i32) -> i32 = "open";
+    fn read(fd: i32, mut out: [u8]) -> i64 = "read";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+/// Lo que el sistema cuenta del proceso.
+@derive(Copy) pub struct Usage {
+    /// CPU de usuario más sistema, en segundos.
+    pub cpu: f64
+    /// Fallos de página resueltos sin leer del disco.
+    pub faults: u64
+    /// Fallos de página que leyeron del disco.
+    pub disk_faults: u64
+    /// Bloques leídos del disco.
+    pub blocks_in: u64
+    /// Cambios de contexto, voluntarios e involuntarios.
+    pub switches: u64
+}
+
+/// `RUSAGE_SELF`; ceros si el sistema no lo da.
+priv fn raw() -> Option<RawUsage> needs { Sys } {
+    let r = RawUsage { words: [0; 18] }
+    if Sys.getrusage(0, mut r) == 0 { .Some(r) } else { .None }
+}
+
+priv fn count(v: i64) -> u64 { if v > 0 { v.to_u64() } else { 0 } }
+
+priv fn micros(r: RawUsage, at: u64) -> u64 { count(r.words[at]) * 1_000_000 + (r.words[at + 1] & 0xFFFF_FFFF).to_u64() }
+
+/// Tiempo de CPU del proceso (usuario más sistema) en microsegundos.
+pub fn process_cpu_micros() -> u64 needs { Sys } {
+    let .Some(r) = raw() else { return 0 }
+    micros(r, 0) + micros(r, 2)
+}
+
+/// La memoria residente máxima que ha usado el proceso, en bytes.
+pub fn peak_resident_bytes() -> Option<u64> needs { Sys } {
+    if std.os.target() is .MacOs {
+        // `ru_maxrss` va tras los dos tiempos, en bytes.
+        let .Some(r) = raw() else { return .None }
+        .Some(count(r.words[4]))
+    } else {
+        // En Linux `ru_maxrss` conserva tras `exec` el máximo del padre; `VmHWM` es solo el propio.
+        high_water()
+    }
+}
+
+/// `VmHWM` de `/proc/self/status`, en bytes.
+priv fn high_water() -> Option<u64> needs { Sys } {
+    let fd = Sys.open(b"/proc/self/status\0", 0)
+    if fd < 0 { return .None }
+    let buf: Vec<u8> = std.Vec.filled(8192, 0)
+    let n = Sys.read(fd, mut buf)
+    let _ = Sys.close(fd)
+    if n <= 0 { return .None }
+    let key = b"VmHWM:"
+    let len = n.to_u64()
+    let i: u64 = 0
+    while i + key.len() <= len {
+        if (i == 0 || buf[i - 1] == '\n') && buf[i..i + key.len()] == key {
+            let j = i + key.len()
+            while j < len && (buf[j] == ' ' || buf[j] == '\t') { j += 1 }
+            let kib: u64 = 0
+            while j < len && buf[j] >= '0' && buf[j] <= '9' { kib = kib * 10 + (buf[j] - '0').to_u64(); j += 1 }
+            return .Some(kib * 1024)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Lo gastado por el proceso hasta ahora.
+pub fn Usage.now() -> Usage needs { Sys } {
+    let .Some(r) = raw() else { return Usage { cpu: 0.0, faults: 0, disk_faults: 0, blocks_in: 0, switches: 0 } }
+    // Como `Duration::as_secs_f64`: segundos enteros más nanosegundos sobre 1e9.
+    let us = micros(r, 0) + micros(r, 2)
+    Usage {
+        cpu: (us / 1_000_000).to_f64() + (us % 1_000_000 * 1000).to_f64() / 1_000_000_000.0
+        faults: count(r.words[8])
+        disk_faults: count(r.words[9])
+        blocks_in: count(r.words[11])
+        switches: count(r.words[16]) + count(r.words[17])
+    }
+}
+
+/// Lo gastado desde `earlier`.
+pub fn Usage.since(u: Usage, earlier: Usage) -> Usage {
+    Usage {
+        cpu: std.f64.max(u.cpu - earlier.cpu, 0.0)
+        faults: u.faults.saturating_sub(earlier.faults)
+        disk_faults: u.disk_faults.saturating_sub(earlier.disk_faults)
+        blocks_in: u.blocks_in.saturating_sub(earlier.blocks_in)
+        switches: u.switches.saturating_sub(earlier.switches)
+    }
+}
+
+/// Toma los contadores al empezar un paso y, al acabar, da lo gastado como un objeto JSON para la línea de ese paso.
+@derive(Copy) pub struct Probe { priv usage: Usage }
+
+/// Empieza a contar.
+pub fn Probe.start(pool: par.Pool) -> Probe needs { Sys, std.Unsafe } {
+    let _ = pool.take_stats()
+    Probe { usage: Usage.now() }
+}
+
+priv fn fixed(mut s: str, x: f64, decimals: u8) { std.text.push_f64_ties_even(mut s, x, decimals) }
+
+/// Lo gastado desde `start`, como objeto JSON.
+pub fn Probe.finish(p: Probe, pool: par.Pool) -> str needs { Sys, std.Unsafe } {
+    let used = Usage.now().since(p.usage)
+    let s = pool.take_stats()
+    let mean = if s.tasks == 0 { 0 } else { s.wake_ns / s.tasks / 1000 }
+    let out: str = "{\"cpu\":"
+    fixed(mut out, used.cpu, 6)
+    out.push(",\"fallos\":${used.faults},\"disco\":${used.disk_faults},\"bloques\":${used.blocks_in},\"cambios\":${used.switches}")
+    out.push(",\"hilos\":${pool.threads()},\"regiones\":${s.regions},\"tareas\":${s.tasks},\"despertar_us\":[$mean,${s.wake_max_ns / 1000}]")
+    out.push(",\"esperas\":${s.waits},\"espera_ms\":")
+    fixed(mut out, s.wait_ns.to_f64() / 1000000.0, 3)
+    out.push(",\"despertar_medido_us\":[${pool.measured_wake_us()},${pool.wake_cost_us()}]}")
+    out
+}

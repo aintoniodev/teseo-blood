@@ -1,0 +1,576 @@
+/// La cadena en orden: qué decodifica cada hilo, qué trozos valen y qué se entrega. Portado de `Shared` en
+/// `src/flate/parallel/chain.rs`.
+///
+/// Todo lo de aquí corre con el cerrojo del estado cogido y no espera a nadie. Quien avanza la cadena solo calcula la
+/// ventana de 32 KiB de cada trozo y lo marca listo para entregar.
+///
+/// **Errores.** Rust para a todos en el primer fallo que ve, así que cuál sale depende de los tiempos si hay dos. Aquí,
+/// tras un fallo, se acaban las entregas ya encadenadas y sale el del trozo más temprano, que es el que da el camino en
+/// serie. Un destino que se queda corto sí para a todos, porque la salida se tira.
+namespace inflate
+
+@derive(Copy) struct Plan {
+    next: Option<u64>
+    continuation: bool
+    candidate: Option<u64>
+    search_start: u64
+    search_end: u64
+    limit: Option<u64>
+    exact: bool
+    cancelled: bool
+    issued: bool
+    /// Plan que se prueba a especular durante una recuperación.
+    probe: bool
+}
+
+/// Cómo se decodificó un trozo.
+@derive(Copy, Eq) enum How { Exact, Spec, Redone }
+
+enum Found { Chunk(Chunk), Missing, Failed(error.Error) }
+
+struct Outcome { how: How, found: Found }
+
+struct RedoRequest { plan_id: u64, start_bit: u64, limit: Option<u64>, window: Vec<u8> }
+
+struct Delivery {
+    plan_id: u64
+    order: u64
+    offset: u64
+    mem_bytes: u64
+    body: Body
+    /// La ventana a la que apuntan las marcas; vacía si no hay marcas.
+    window: Vec<u8>
+}
+
+/// Un trozo resuelto: `head` son los bytes que hubo que traducir y `tail[skip..]`, los que ya salieron como bytes.
+struct Piece { head: Vec<u8>, tail: Vec<u8>, skip: u64 }
+
+fn Piece.empty() -> Piece { Piece { head: [], tail: [], skip: 0 } }
+fn Piece.size(p: Piece) -> u64 { p.head.len() + p.tail.len() - p.skip }
+
+/// Lo que pasó en una llamada, para las pruebas.
+@derive(Copy) pub struct Stats {
+    pub spec_chunks: u64
+    pub exact_chunks: u64
+    pub redone: u64
+    pub capped: u64
+    pub skipped: u64
+    /// Máximo de bytes decodificados y aún sin entregar, contando `u16` como dos bytes.
+    pub max_in_flight_bytes: u64
+    /// Veces que se ha reanudado la especulación con un trozo de prueba tras un tramo en serie.
+    pub resumes: u64
+    /// Trozos de prueba aceptados por la cadena al volver a especular.
+    pub resumed_spec_chunks: u64
+}
+pub fn Stats.zero() -> Stats {
+    Stats { spec_chunks: 0, exact_chunks: 0, redone: 0, capped: 0, skipped: 0, max_in_flight_bytes: 0, resumes: 0, resumed_spec_chunks: 0 }
+}
+
+/// Lo que puede hacer ahora un hilo.
+enum Work {
+    Decode(u64, Plan, Option<History>)
+    Redo(RedoRequest)
+    Deliver(Delivery)
+    /// Nada todavía: esperar un aviso.
+    Wait
+    /// Nada más.
+    Done
+}
+
+/// Tras un fallo de especulación, el plan actual se decodifica exacto y el siguiente tramo en serie lo absorbe el plan
+/// con un límite más lejano. El tramo en serie empieza en un segmento y se duplica con cada fallo seguido de una prueba;
+/// con un acierto vuelve a un segmento. Mientras dura la recuperación solo se especula el trozo de prueba, que es el
+/// primer plan fijo que queda tras el tramo en serie.
+struct State {
+    fl: Flate
+    plans: Vec<Plan>
+    results: Vec<Option<Outcome>>
+    /// Historia que heredará cada continuación al decodificarse.
+    histories: Vec<Option<History>>
+    cursor: Option<u64>
+    redoing: bool
+    pending_redo: Option<RedoRequest>
+    prev_end_bit: u64
+    /// Ventana tras el último trozo encadenado.
+    window: Vec<u8>
+    /// Ventana a la que apuntan las marcas de la tanda de continuaciones en curso: la de antes de su primer trozo.
+    marker_window: Vec<u8>
+    lut: Vec<u8>
+    total_len: u64
+    expected_adler: Option<u32>
+    stream_finished: bool
+    /// Al revés: el primero en salir es el último.
+    decode_queue: Vec<u64>
+    deliveries: Vec<Delivery>
+    next_order: u64
+    order_lens: Vec<u64>
+    delivery_adlers: Vec<Option<u32>>
+    deliveries_pending: u64
+    /// Cuántos bytes por delante del principio aún sin entregar puede empezar una entrega.
+    ahead_limit: u64
+    /// Entregas acabadas seguidas desde la primera, y sus bytes.
+    done_order: u64
+    done_bytes: u64
+    active_decodes: u64
+    in_flight_bytes: u64
+    decode_reserve: u64
+    in_flight_limit: u64
+    recovering: bool
+    serial_span: u64
+    /// Se dejó de decodificar; quedan las entregas ya encadenadas.
+    failing: bool
+    /// Parar ya, sin acabar nada.
+    abort: bool
+    overflow: bool
+    /// El fallo del trozo más temprano y su orden.
+    error: Option<error.Error>
+    error_order: u64
+    /// Bytes que caben en el destino directo, o `None` si la salida va a otro sitio.
+    room: Option<u64>
+    stats: Stats
+    /// La salida la lee en orden un consumidor: las entregas dejan el trozo resuelto en `ready` y siguen contando en los
+    /// bytes en vuelo.
+    ordered: bool
+    ready: Vec<Option<Piece>>
+    ready_count: u64
+}
+
+/// Un plan fijo por segmento de `chunk_bytes` bytes comprimidos; el primero se decodifica exacto desde el bit 0.
+fn segment_plans(payload_len: u64, chunk_bytes: u64) -> Vec<Plan> {
+    let segments = std.num.max<u64>((payload_len + chunk_bytes - 1) / chunk_bytes, 1)
+    let plans: Vec<Plan> = Vec.with_capacity(segments + 16)
+    for seg in 0..segments {
+        let start = seg * chunk_bytes
+        let more = seg + 1 < segments
+        plans.push(Plan {
+            next: if more { .Some(seg + 1) } else { .None }, continuation: false,
+            candidate: if seg == 0 { .Some(0) } else { .None },
+            search_start: start * 8, search_end: std.num.min<u64>(start + chunk_bytes, payload_len) * 8,
+            limit: if more { .Some((start + chunk_bytes) * 8) } else { .None },
+            exact: seg == 0, cancelled: false, issued: false, probe: false,
+        })
+    }
+    plans
+}
+
+fn State.new(fl: Flate, payload_len: u64, cfg: Config, ahead: u64, room: Option<u64>) -> State {
+    let plans = segment_plans(payload_len, cfg.chunk_bytes)
+    let n = plans.len()
+    let results: Vec<Option<Outcome>> = Vec.with_capacity(n + 16)
+    let histories: Vec<Option<History>> = Vec.with_capacity(n + 16)
+    let queue: Vec<u64> = Vec.with_capacity(n + 16)
+    for i in 0..n {
+        results.push(.None)
+        histories.push(.None)
+        queue.push(n - 1 - i)
+    }
+    State {
+        fl, plans, results, histories, cursor: .Some(0), redoing: false, pending_redo: .None, prev_end_bit: 0,
+        window: [], marker_window: [], lut: [], total_len: 0, expected_adler: .None, stream_finished: false,
+        decode_queue: queue, deliveries: [], next_order: 0, order_lens: [], delivery_adlers: [], deliveries_pending: 0,
+        ahead_limit: ahead, done_order: 0, done_bytes: 0, active_decodes: 0, in_flight_bytes: 0,
+        decode_reserve: cfg.decode_reserve(), in_flight_limit: cfg.in_flight(payload_len), recovering: false,
+        serial_span: 1, failing: false, abort: false, overflow: false, error: .None, error_order: 0, room,
+        stats: Stats.zero(), ordered: false, ready: [], ready_count: 0,
+    }
+}
+
+fn found_memory(f: Found) -> u64 { if f is .Chunk(c) { c.body.memory() } else { 0 } }
+
+/// Devuelve los búferes de un cuerpo descartado a los grupos para que no queden retenidos en el hilo que lo decodificó.
+/// Los prefijos en `u16` de un trozo que pasó a bytes se sueltan: son cortos y no servirían para decodificar.
+fn Flate.recycle(fl: Flate, move body: Body) needs { std.Unsafe } {
+    let Body { wide, tail, .. } = move body
+    if wide.cap() >= WIDE_BYTES { fl.give_wide(move wide) }
+    fl.give_bytes(move tail)
+}
+fn Flate.recycle_found(fl: Flate, move f: Found) needs { std.Unsafe } {
+    if move f is .Chunk(c) {
+        let Chunk { body, .. } = move c
+        fl.recycle(move body)
+    }
+}
+
+/// Deja de decodificar por el fallo del trozo `order`. Gana el más temprano.
+fn State.fail_at(mut s: State, order: u64, move e: error.Error) {
+    if !s.failing || order < s.error_order {
+        s.error = .Some(move e)
+        s.error_order = order
+    }
+    s.failing = true
+}
+
+/// Crea el plan de continuación de un trozo que se ha parado en el límite de salida. El mismo hilo que decodificó el
+/// trozo lo decodificará justo después, sin esperar a que la cadena lo pida.
+fn State.create_continuation(mut s: State, plan_id: u64, plan: Plan, end_bit: u64, move history: Option<History>) {
+    let id = s.plans.len()
+    let next = s.plans[plan_id].next
+    s.plans.push(Plan {
+        next, continuation: true, candidate: .Some(end_bit), search_start: end_bit, search_end: end_bit,
+        limit: plan.limit, exact: false, cancelled: false, issued: false, probe: plan.probe,
+    })
+    s.plans[plan_id].next = .Some(id)
+    s.results.push(.None)
+    s.histories.push(move history)
+    s.decode_queue.push(id)
+    s.stats.capped += 1
+}
+
+fn State.add_in_flight(mut s: State, bytes: u64) {
+    s.in_flight_bytes += bytes
+    s.stats.max_in_flight_bytes = std.num.max<u64>(s.stats.max_in_flight_bytes, s.in_flight_bytes)
+}
+fn State.drop_in_flight(mut s: State, bytes: u64) { s.in_flight_bytes = s.in_flight_bytes.saturating_sub(bytes) }
+
+fn State.take_result(mut s: State, id: u64) -> Option<Outcome> { std.mem.replace(mut s.results[id], .None) }
+
+/// Cancela un plan y suelta su resultado y su memoria si ya lo tenía. Si sigue en un hilo, los suelta él al ver la marca.
+fn State.cancel_plan(mut s: State, id: u64) needs { std.Unsafe } {
+    s.plans[id].cancelled = true
+    if s.take_result(id) is .Some(o) {
+        s.drop_in_flight(found_memory(o.found))
+        s.fl.recycle_found(move o.found)
+    }
+}
+
+/// Cancela las continuaciones especulativas colgadas de un plan y deja su `next` apuntando al siguiente plan fijo.
+fn State.cancel_continuations_after(mut s: State, plan_id: u64) needs { std.Unsafe } {
+    let next = s.plans[plan_id].next
+    while next is .Some(id) {
+        if !s.plans[id].continuation { break }
+        s.cancel_plan(id)
+        next = s.plans[id].next
+    }
+    s.plans[plan_id].next = next
+}
+
+/// Alarga el plan actual para que absorba `segments` segmentos fijos seguidos y cancela los planes intermedios. El
+/// primer plan fijo que queda después será el trozo de prueba. Devuelve el nuevo límite.
+@cold
+fn State.absorb_serial_stretch(mut s: State, plan_id: u64, segments: u64) -> Option<u64> needs { std.Unsafe } {
+    let limit = s.plans[plan_id].limit
+    let next = s.plans[plan_id].next
+    if segments > 1 {
+        let left = segments - 1
+        while next is .Some(id) {
+            let plan = s.plans[id]
+            if !plan.continuation {
+                if left == 0 { break }
+                limit = plan.limit
+                left -= 1
+            }
+            s.cancel_plan(id)
+            next = plan.next
+        }
+    }
+    s.plans[plan_id].limit = limit
+    s.plans[plan_id].next = next
+    s.plans[plan_id].probe = false
+    if next is .Some(id) {
+        s.plans[id].probe = true
+        s.stats.resumes += 1
+    }
+    limit
+}
+
+/// Tras un fallo de especulación programa un rehecho exacto desde la posición verificada de la cadena. El rehecho cubre
+/// el tramo en serie actual y deja marcado un trozo de prueba para reanudar después.
+@cold
+fn State.schedule_failure_redo(mut s: State, plan_id: u64, no_candidate: bool) -> RedoRequest needs { std.Unsafe } {
+    if no_candidate { s.stats.skipped += 1 } else { s.stats.redone += 1 }
+    s.cancel_continuations_after(plan_id)
+    if s.recovering {
+        s.serial_span = std.u64.saturating_mul(s.serial_span, 2)
+    } else {
+        s.recovering = true
+        s.serial_span = 1
+    }
+    let span = s.serial_span
+    let limit = s.absorb_serial_stretch(plan_id, span)
+    s.redoing = true
+    RedoRequest { plan_id, start_bit: s.prev_end_bit, limit, window: s.window.clone() }
+}
+
+/// Un bloque guardado se lee por su cabecera `LEN/NLEN`. Si la cadena espera un comienzo en `prev` y el trozo se
+/// decodificó desde unos bits antes dentro de la misma alineación de byte, sus bits extra de cabecera caen en lo que el
+/// bloque real ignora al alinear y leen el mismo `LEN/NLEN`. Si en `prev` hay un bloque guardado no final (los tres bits
+/// de cabecera valen cero), ambos trozos decodifican lo mismo y el desplazado vale.
+@cold
+fn stored_shift_equivalent(payload: [u8], c: Chunk, prev: u64) -> bool {
+    if c.finished || c.start_bit >= prev { return false }
+    if (c.start_bit + 10) >> 3 != (prev + 10) >> 3 { return false }
+    // El candidato tiene que haberse leído como bloque guardado (tipo 0) y en la posición esperada tiene que haber otro
+    // bloque guardado no final (last = 0 y tipo = 0).
+    (payload_bits(payload, c.start_bit + 1, 2) ?? 1) == 0 && (payload_bits(payload, prev, 3) ?? 1) == 0
+}
+
+/// Avanza la cadena todo lo que pueda. Si el trozo actual no encaja, deja en `pending_redo` la petición de rehacerlo
+/// exacto, que ejecuta un hilo fuera del cerrojo.
+fn State.advance(mut s: State, payload: [u8]) needs { std.Unsafe } {
+    if s.redoing { return }
+    while !s.abort && !s.failing && !s.stream_finished {
+        let plan_id: u64 = 0
+        if s.cursor is .Some(id) { plan_id = id } else { return }
+        let taken = s.take_result(plan_id)
+        let outcome = match move taken { .Some(o) => move o, .None => { return } }
+        let plan = s.plans[plan_id]
+        let Outcome { how, found } = move outcome
+        match move found {
+            .Missing => {
+                s.pending_redo = .Some(s.schedule_failure_redo(plan_id, true))
+                return
+            }
+            .Failed(e) => {
+                let order = s.next_order
+                s.fail_at(order, move e)
+                return
+            }
+            .Chunk(c) => {
+                if how == .Spec {
+                    if c.start_bit != s.prev_end_bit && !stored_shift_equivalent(payload, c, s.prev_end_bit) {
+                        s.drop_in_flight(c.body.memory())
+                        s.fl.recycle_found(.Chunk(move c))
+                        s.pending_redo = .Some(s.schedule_failure_redo(plan_id, false))
+                        return
+                    }
+                    s.stats.spec_chunks += 1
+                    if s.recovering {
+                        s.stats.resumed_spec_chunks += 1
+                        s.recovering = false
+                        s.serial_span = 1
+                    }
+                } else {
+                    s.stats.exact_chunks += 1
+                }
+                if s.process_chunk(plan_id, plan, move c, how == .Redone) is .Some(r) {
+                    s.pending_redo = .Some(move r)
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// Incorpora un trozo ya decodificado a la cadena y programa su entrega.
+fn State.process_chunk(mut s: State, plan_id: u64, plan: Plan, move c: Chunk, redone: bool) -> Option<RedoRequest> needs { std.Unsafe } {
+    let Chunk { end_bit, finished, expected_adler, body, inherits, .. } = move c
+    let bytes = body.memory()
+    let len = body.size()
+    let order = s.next_order
+    // Un trozo que no hereda historia abre tanda: sus marcas apuntan a la ventana actual.
+    if !inherits {
+        s.marker_window.clear()
+        s.marker_window.push_bytes(s.window)
+    }
+    let window = std.mem.replace(mut s.window, [])
+    let lut = std.mem.replace(mut s.lut, [])
+    let moved = try advance_window(mut window, body, s.marker_window, mut lut)
+    s.window = move window
+    s.lut = move lut
+    if move moved is .Err(e) {
+        s.drop_in_flight(bytes)
+        s.fl.recycle(move body)
+        s.fail_at(order, move e)
+        return .None
+    }
+    if s.room is .Some(room) {
+        if len > room - s.total_len {
+            s.overflow = true
+            s.abort = true
+            s.fl.recycle(move body)
+            return .None
+        }
+    }
+    let marks: Vec<u8> = if body.needs_window() { s.marker_window.clone() } else { [] }
+    s.deliveries.push(Delivery { plan_id, order, offset: s.total_len, mem_bytes: bytes, body: move body, window: move marks })
+    s.total_len += len
+    s.prev_end_bit = end_bit
+    s.next_order += 1
+    s.order_lens.push(len)
+    s.delivery_adlers.push(.None)
+    s.deliveries_pending += 1
+    if finished {
+        s.stream_finished = true
+        s.expected_adler = expected_adler
+        s.cursor = .None
+        return .None
+    }
+    if redone && is_capped(false, end_bit, plan.limit) {
+        s.stats.capped += 1
+        s.redoing = true
+        return .Some(RedoRequest { plan_id, start_bit: end_bit, limit: plan.limit, window: s.window.clone() })
+    }
+    s.cursor = s.plans[plan_id].next
+    if s.cursor is .None {
+        let at = s.next_order
+        s.fail_at(at, .Invalid("flate: entrada truncada"))
+    }
+    .None
+}
+
+fn State.finished(s: State) -> bool { s.abort || ((s.stream_finished || s.failing) && s.deliveries_pending == 0) }
+
+fn State.is_free(s: State, id: u64) -> bool { !s.plans[id].cancelled && !s.plans[id].issued }
+
+/// El plan que la cadena espera ahora siempre puede ejecutarse, aunque el tope de bytes esté lleno. Si no, sus bytes
+/// guardados por delante no se podrían entregar hasta que la cadena llegara a ellos, y la cadena no puede llegar sin
+/// decodificar este plan: bloqueo mutuo. Cuando el cursor es una continuación, su sucesora también se deja pasar porque
+/// nace de ella y es el siguiente eslabón que la cadena pedirá sin soltar antes sus entregas.
+fn State.chain_needed_plan(s: State) -> Option<u64> {
+    if s.cursor is .Some(cursor) {
+        if s.is_free(cursor) { return .Some(cursor) }
+        if s.plans[cursor].continuation {
+            if s.plans[cursor].next is .Some(next) { if s.is_free(next) { return .Some(next) } }
+        }
+    }
+    .None
+}
+
+fn State.issue(mut s: State, id: u64) -> Work {
+    s.plans[id].issued = true
+    s.active_decodes += 1
+    let history = std.mem.replace(mut s.histories[id], .None)
+    .Decode(id, s.plans[id], move history)
+}
+
+/// La entrega del plan `preferred` o, si no, la más vieja de la cola, siempre que no empiece más allá del tope por
+/// delante. Quien recibe la salida no tiene que frenar a ningún hilo: no se le da más de la cuenta.
+fn State.take_delivery(mut s: State, preferred: Option<u64>) -> Option<Delivery> {
+    let n = s.deliveries.len()
+    if n == 0 { return .None }
+    let horizon = std.u64.saturating_add(s.done_bytes, s.ahead_limit)
+    let at = n
+    if preferred is .Some(id) {
+        for i in 0..n {
+            if s.deliveries[i].plan_id == id && s.deliveries[i].offset <= horizon { at = i; break }
+        }
+    }
+    if at == n {
+        if s.deliveries[0].offset > horizon { return .None }
+        at = 0
+    }
+    let taken = try s.deliveries.remove(at)
+    if move taken is .Ok(d) { .Some(move d) } else { .None }
+}
+
+/// Apunta la entrega `order` y avanza el principio aún sin entregar.
+fn State.delivered(mut s: State, order: u64, adler: u32) {
+    s.delivery_adlers[order] = .Some(adler)
+    s.deliveries_pending -= 1
+    while s.done_order < s.delivery_adlers.len() {
+        if s.delivery_adlers[s.done_order] is .None { break }
+        s.done_bytes += s.order_lens[s.done_order]
+        s.done_order += 1
+    }
+}
+
+/// Lo que puede hacer ahora un hilo libre.
+///
+/// Nadie duerme aquí con algo de otro en la mano, y si todos esperan no hay ninguna entrega a medias: la más vieja de la
+/// cola empieza entonces justo en el principio sin entregar, así que cabe en el tope y alguien la toma.
+fn State.select_work(mut s: State, preferred: Option<u64>) -> Work {
+    if s.finished() { return .Done }
+    if s.take_delivery(preferred) is .Some(d) { return .Deliver(move d) }
+    if s.failing { return .Wait }
+    let projected = s.in_flight_bytes + s.active_decodes * s.decode_reserve
+    let fits = projected + s.decode_reserve <= s.in_flight_limit
+    // Con entregas en la cola que no se pueden tomar, la más vieja sin acabar la tiene un hilo que avanza: no hay que
+    // saltarse el tope de memoria por nadie.
+    if s.deliveries.len() != 0 && !fits { return .Wait }
+    let redo = std.mem.replace(mut s.pending_redo, .None)
+    if move redo is .Some(r) { return .Redo(move r) }
+    if s.stream_finished || s.cursor is .None { return .Wait }
+    // Todo plan entra en la cola al crearse, así que basta mirar el cursor y su sucesora: recorrer la cola entera con el
+    // cerrojo tomado costaba más que la propia elección. El plan se queda en la cola y el bucle de abajo lo salta por
+    // estar ya emitido.
+    // Con consumidor en orden la cadena no espera a las entregas: solo se salta el tope si él no tiene nada que leer ni
+    // en camino.
+    let starved = !s.ordered || (s.ready_count == 0 && s.deliveries_pending == 0)
+    if fits || starved { if s.chain_needed_plan() is .Some(id) { return s.issue(id) } }
+    if !fits { return .Wait }
+    if s.recovering {
+        let i = s.decode_queue.len()
+        while i > 0 {
+            i -= 1
+            let id = s.decode_queue[i]
+            if s.is_free(id) && s.plans[id].probe {
+                let _ = try s.decode_queue.remove_copy(i)
+                return s.issue(id)
+            }
+        }
+        return .Wait
+    }
+    while s.decode_queue.try_pop() is .Some(id) { if s.is_free(id) { return s.issue(id) } }
+    .Wait
+}
+
+/// Si `select_work` daría ahora algo que hacer. Tiene que decir lo mismo que ella: si calla de menos, un hilo se queda
+/// dormido con trabajo a la vista.
+fn State.has_work(mut s: State) -> bool {
+    if s.finished() { return false }
+    if s.deliveries.len() != 0 { if s.deliveries[0].offset <= std.u64.saturating_add(s.done_bytes, s.ahead_limit) { return true } }
+    if s.failing { return false }
+    let fits = s.in_flight_bytes + (s.active_decodes + 1) * s.decode_reserve <= s.in_flight_limit
+    if s.deliveries.len() != 0 && !fits { return false }
+    if s.pending_redo is .Some(_) { return true }
+    if s.stream_finished || s.cursor is .None { return false }
+    let starved = !s.ordered || (s.ready_count == 0 && s.deliveries_pending == 0)
+    if fits || starved { if s.chain_needed_plan() is .Some(_) { return true } }
+    if !fits { return false }
+    if s.recovering {
+        for id in s.decode_queue { if s.is_free(id) && s.plans[id].probe { return true } }
+        return false
+    }
+    // Los que ya no valen sobran en la cola: se quitan al pasar.
+    while s.decode_queue.len() != 0 {
+        if s.is_free(s.decode_queue[s.decode_queue.len() - 1]) { return true }
+        let _ = s.decode_queue.try_pop()
+    }
+    false
+}
+
+/// Deja en la cadena lo que salió del plan `plan_id`.
+fn State.store_decoded(mut s: State, payload: [u8], plan_id: u64, plan: Plan, move o: Outcome) needs { std.Unsafe } {
+    s.active_decodes -= 1
+    if s.abort || s.failing || s.stream_finished || s.plans[plan_id].cancelled {
+        s.fl.recycle_found(move o.found)
+        return
+    }
+    let Outcome { how, found } = move o
+    let kept = match move found {
+        .Chunk(c) => {
+            if is_capped(c.finished, c.end_bit, plan.limit) {
+                let history = std.mem.replace(mut c.history, .None)
+                s.create_continuation(plan_id, plan, c.end_bit, move history)
+            }
+            Found.Chunk(move c)
+        }
+        other => move other
+    }
+    s.add_in_flight(found_memory(kept))
+    s.results[plan_id] = .Some(Outcome { how, found: move kept })
+    s.advance(payload)
+}
+
+/// Deja en la cadena un trozo rehecho.
+fn State.store_redo(mut s: State, payload: [u8], plan_id: u64, move f: Found) needs { std.Unsafe } {
+    s.redoing = false
+    if s.abort || s.failing || s.plans[plan_id].cancelled {
+        s.fl.recycle_found(move f)
+        return
+    }
+    s.add_in_flight(found_memory(f))
+    s.results[plan_id] = .Some(Outcome { how: .Redone, found: move f })
+    s.advance(payload)
+}
+
+/// El Adler-32 de dos tramos seguidos a partir de los de cada uno; `len2` es la longitud del segundo.
+pub fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
+    let base: u64 = 65521
+    let rem = len2 % base
+    let a1 = (adler1 & 0xFFFF).to_u64()
+    let sum2 = (rem * a1) % base
+    let sum1 = (a1 + (adler2 & 0xFFFF).to_u64() + base - 1) % base
+    sum2 = (sum2 + (adler1 >> 16).to_u64() + (adler2 >> 16).to_u64() + base - rem) % base
+    ((sum2 << 16) | sum1).to_u32()
+}

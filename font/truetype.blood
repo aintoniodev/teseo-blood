@@ -1,0 +1,369 @@
+/// Lector de TrueType embebido: `glyf`, `cmap` (formatos 0, 4, 6 y 12), `hmtx`, `post` y la tabla `CFF ` de OpenType.
+/// Portado de `src/fonts/truetype.rs`.
+///
+/// Los `HashMap` de Rust son aquí listas ordenadas en las que se busca por bisección: el contenido es el mismo.
+///
+/// ```
+/// let font = font.TrueTypeFont.parse(a, a.keep(move program))?
+/// let gid = if font.cmaps.unicode is .Some(map) { map.get(0x41) } else { .None }
+/// let path = font.outline(gid.unwrap_or(0).to_u64())?
+/// ```
+namespace font
+
+priv const MAX_CMAP_ENTRIES: u64 = 262144
+priv const MAX_CMAP_SUBTABLES: u16 = 32
+
+/// Las tablas de un fichero sfnt: el directorio, ya comprobado.
+@derive(Copy) pub struct Sfnt {
+    priv data: [u8]
+    /// Registros de 16 bytes.
+    priv records: [u8]
+}
+
+pub fn Sfnt.parse(data: [u8]) -> Sfnt from { data } fails { error.Error } {
+    // En una colección (`ttcf`) se toma la primera fuente.
+    let base: u64 = if data.len() >= 4 && data[0..4] == b"ttcf" { u32_at(data, 12)? } else { 0 }
+    let count = u16_at(data, base + 4)?.to_u64()
+    for i in 0..count { let _record = slice(data, base + 12 + 16 * i, 16)? }
+    let records: [u8] = if count == 0 { b"" } else { data[base + 12..base + 12 + 16 * count] }
+    Sfnt { data, records }
+}
+
+/// Comienzo y largo de una tabla. Si la etiqueta se repite, vale la última.
+priv fn Sfnt.span(s: Sfnt, tag: [u8]) -> Option<(u64, u64)> {
+    let records = s.records
+    let at = records.len()
+    while at >= 16 {
+        at -= 16
+        if records[at..at + 4] == tag {
+            let size = s.data.len()
+            let offset = std.num.min<u64>(std.bytes.load_u32_be(records, at + 8).to_u64(), size)
+            // Un largo que se sale se recorta: es un defecto corriente.
+            let length = std.num.min<u64>(std.bytes.load_u32_be(records, at + 12).to_u64(), size - offset)
+            return .Some((offset, length))
+        }
+    }
+    .None
+}
+
+/// Los bytes de la tabla con esa etiqueta de 4 bytes.
+pub fn Sfnt.table(s: Sfnt, tag: [u8]) -> Option<[u8]> from { s } {
+    let .Some((offset, length)) = s.span(tag) else { return .None }
+    .Some(s.data[offset..offset + length])
+}
+
+@derive(Copy) pub struct CmapEntry { pub code: u32, pub gid: u16 }
+
+/// Correspondencia de una subtabla `cmap`: códigos distintos en orden creciente.
+@derive(Copy) pub struct Cmap { pub entries: [CmapEntry] }
+
+pub fn Cmap.get(m: Cmap, code: u32) -> Option<u16> {
+    let entries = m.entries
+    let low: u64 = 0
+    let high = entries.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if entries[mid].code < code { low = mid + 1 } else { high = mid }
+    }
+    if low < entries.len() && entries[low].code == code { .Some(entries[low].gid) } else { .None }
+}
+
+pub fn Cmap.len(m: Cmap) -> u64 { m.entries.len() }
+
+@derive(Copy) pub struct Cmaps { pub unicode: Option<Cmap>, pub symbol: Option<Cmap>, pub mac: Option<Cmap> }
+
+pub fn Cmaps.empty() -> Cmaps { Cmaps { unicode: .None, symbol: .None, mac: .None } }
+
+pub fn Cmaps.parse(a: mem.Arena, table: [u8]) -> Cmaps from {} needs { mem.Mem } {
+    // Se guarda el asa y no el tramo: es lo que se puede reasignar.
+    let unicode: Option<mem.Held<CmapEntry>> = .None
+    let symbol: Option<mem.Held<CmapEntry>> = .None
+    let mac: Option<mem.Held<CmapEntry>> = .None
+    let count: u16 = if table.len() >= 4 { std.bytes.load_u16_be(table, 2) } else { 0 }
+    let best_unicode: u8 = 0
+    let entries: Vec<CmapEntry> = Vec.new()
+    for i in 0..std.num.min<u16>(count, MAX_CMAP_SUBTABLES).to_u64() {
+        let record = 4 + 8 * i
+        if record + 8 > table.len() { break }
+        let platform = std.bytes.load_u16_be(table, record)
+        let encoding = std.bytes.load_u16_be(table, record + 2)
+        let offset = std.bytes.load_u32_be(table, record + 4).to_u64()
+        let rank: u8 = if platform == 3 && encoding == 10 { 3 } else if platform == 3 && encoding == 1 { 2 } else if platform == 0 { 1 } else { 0 }
+        let is_symbol = platform == 3 && encoding == 0
+        let is_mac = platform == 1 && encoding == 0
+        if rank == 0 && !is_symbol && !is_mac { continue }
+        if offset > table.len() { continue }
+        entries.truncate(0)
+        // Una subtabla dañada se descarta entera, sin decir por qué.
+        let good = true
+        try { parse_subtable(table[offset..], mut entries)? } catch { e => good = false }
+        if !good { continue }
+        if is_symbol { symbol = .Some(finish_cmap(a, mut entries)) }
+        else if is_mac { mac = .Some(finish_cmap(a, mut entries)) }
+        else if rank > best_unicode {
+            best_unicode = rank
+            unicode = .Some(finish_cmap(a, mut entries))
+        }
+    }
+    Cmaps { unicode: cmap_of(unicode), symbol: cmap_of(symbol), mac: cmap_of(mac) }
+}
+
+priv fn cmap_of(h: Option<mem.Held<CmapEntry>>) -> Option<Cmap> from {} needs { mem.Mem } {
+    let .Some(held) = h else { return .None }
+    .Some(Cmap { entries: held.get() })
+}
+
+/// Ordena por código y deja de cada uno lo último que se puso, como un `insert` repetido.
+priv fn finish_cmap(a: mem.Arena, mut entries: Vec<CmapEntry>) -> mem.Held<CmapEntry> needs { mem.Mem } {
+    let n = entries.len()
+    let sorted = true
+    for i in 1..n {
+        if entries[i - 1].code >= entries[i].code {
+            sorted = false
+            break
+        }
+    }
+    if !sorted {
+        // Estable: entre iguales manda el orden de llegada.
+        entries.sort_by_key({ e => e.code })
+        let kept: u64 = 0
+        for i in 0..n {
+            let e = entries[i]
+            if i + 1 < n && entries[i + 1].code == e.code { continue }
+            entries[kept] = e
+            kept += 1
+        }
+        entries.truncate(kept)
+    }
+    a.hold(a.dup(entries.view_of()))
+}
+
+priv fn insert(mut map: Vec<CmapEntry>, code: u32, gid: u16) fails { error.Error } {
+    if map.len() >= MAX_CMAP_ENTRIES { fail .Invalid("cmap demasiado grande") }
+    if gid != 0 { map.push(CmapEntry { code, gid }) }
+}
+
+priv fn parse_subtable(sub: [u8], mut map: Vec<CmapEntry>) fails { error.Error } {
+    let format = u16_at(sub, 0)?
+    if format == 0 {
+        for code in 0..256 { insert(mut map, code.to_u32(), u8_at(sub, 6 + code)?.to_u16())? }
+    } else if format == 4 {
+        parse_format4(sub, mut map)?
+    } else if format == 6 {
+        let first = u16_at(sub, 6)?.to_u32()
+        for i in 0..u16_at(sub, 8)?.to_u64() {
+            let gid = u16_at(sub, 10 + 2 * i)?
+            insert(mut map, first + i.to_u32(), gid)?
+        }
+    } else if format == 12 {
+        let work: u64 = 0
+        for i in 0..u32_at(sub, 12)? {
+            let group = slice(sub, 16 + 12 * i, 12)?
+            let start = u32_at(group, 0)?
+            let end = u32_at(group, 4)?
+            let first = u32_at(group, 8)?
+            work += if end >= start { end - start + 1 } else { 1 }
+            if work > MAX_CMAP_ENTRIES { fail .Invalid("cmap demasiado grande") }
+            if end >= start {
+                for code in start..end + 1 {
+                    let gid = first + (code - start)
+                    insert(mut map, code.to_u32(), if gid <= 0xffff { gid.to_u16() } else { 0 })?
+                }
+            }
+        }
+    } else {
+        fail .Invalid("formato de cmap no admitido")
+    }
+}
+
+priv fn parse_format4(sub: [u8], mut map: Vec<CmapEntry>) fails { error.Error } {
+    let segments = u16_at(sub, 6)?.to_u64() / 2
+    let work: u64 = 0
+    for i in 0..segments {
+        let end = u16_at(sub, 14 + 2 * i)?
+        let start = u16_at(sub, 16 + 2 * segments + 2 * i)?
+        let delta = u16_at(sub, 16 + 4 * segments + 2 * i)?
+        let range_at = 16 + 6 * segments + 2 * i
+        let range = u16_at(sub, range_at)?.to_u64()
+        work += if end >= start { (end - start).to_u64() + 1 } else { 1 }
+        if work > MAX_CMAP_ENTRIES { fail .Invalid("cmap demasiado grande") }
+        if start > end { continue }
+        for code in start.to_u64()..end.to_u64() + 1 {
+            let gid: u16 = 0
+            if range == 0 {
+                gid = code.to_u16().wrapping_add(delta)
+            } else {
+                let at = range_at + range + 2 * (code - start.to_u64())
+                let g: u16 = if at + 2 <= sub.len() { std.bytes.load_u16_be(sub, at) } else { 0 }
+                gid = if g == 0 { 0 } else { g.wrapping_add(delta) }
+            }
+            insert(mut map, code.to_u32(), gid)?
+        }
+    }
+}
+
+@derive(Copy) pub struct PostName { pub name: [u8], pub gid: u16 }
+
+/// Nombres de glifo y su número, en orden de bytes y sin repetir.
+@derive(Copy) pub struct PostNames { pub entries: [PostName] }
+
+/// Orden de bytes.
+priv fn compare(x: [u8], y: [u8]) -> std.Ordering {
+    let n = std.num.min<u64>(x.len(), y.len())
+    for i in 0..n {
+        if x[i] < y[i] { return .Less }
+        if x[i] > y[i] { return .Greater }
+    }
+    if x.len() < y.len() { .Less } else if x.len() > y.len() { .Greater } else { .Equal }
+}
+
+pub fn PostNames.get(p: PostNames, name: [u8]) -> Option<u16> {
+    let entries = p.entries
+    let low: u64 = 0
+    let high = entries.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if compare(entries[mid].name, name) is .Less { low = mid + 1 } else { high = mid }
+    }
+    if low < entries.len() && entries[low].name == name { .Some(entries[low].gid) } else { .None }
+}
+
+pub fn PostNames.len(p: PostNames) -> u64 { p.entries.len() }
+
+/// Nombres de glifo propios de la tabla `post` versión 2, más los ASCII. `table` tiene que vivir tanto como la arena.
+priv fn parse_post(a: mem.Arena, table: [u8], count: u64) -> PostNames from {} needs { mem.Mem } {
+    let none = PostNames { entries: a.keep(Vec<PostName>.new()) }
+    if table.len() < 4 || std.bytes.load_u32_be(table, 0) != 0x0002_0000 { return none }
+    let listed: u64 = if table.len() >= 34 { std.bytes.load_u16_be(table, 32).to_u64() } else { 0 }
+    let custom: Vec<PostName> = Vec.new()
+    let pos = 34 + 2 * listed
+    let held = a.hold(table).get()
+    while pos < table.len() {
+        let len = table[pos].to_u64()
+        if pos + 1 + len > table.len() { break }
+        custom.push(PostName { name: held[pos + 1..pos + 1 + len], gid: 0 })
+        pos += 1 + len
+    }
+    let names: Vec<PostName> = Vec.new()
+    for gid in 0..std.num.min<u64>(listed, count) {
+        let at = 34 + 2 * gid
+        if at + 2 > table.len() { break }
+        let index = std.bytes.load_u16_be(table, at).to_u64()
+        // Los índices 3 a 97 del orden Macintosh son el ASCII visible.
+        if index >= 3 && index <= 97 {
+            if BaseEncoding.WinAnsi.glyph_name(index.to_u8() + 29) is .Some(name) {
+                let bytes: [u8] = name
+                names.push(PostName { name: a.hold(bytes).get(), gid: gid.to_u16() })
+            }
+        } else if index >= 258 && index - 258 < custom.len() {
+            names.push(PostName { name: custom[index - 258].name, gid: gid.to_u16() })
+        }
+    }
+    // Estable: de cada nombre se queda el primer glifo.
+    let listed_names = names.len()
+    std.slice.sort_by(mut names[0..listed_names], { x, y => compare(x.name, y.name) })
+    let kept: u64 = 0
+    for i in 0..names.len() {
+        let e = names[i]
+        if kept > 0 && names[kept - 1].name == e.name { continue }
+        names[kept] = e
+        kept += 1
+    }
+    names.truncate(kept)
+    PostNames { entries: a.keep(move names) }
+}
+
+/// Un programa TrueType ya analizado.
+@derive(Copy) pub struct TrueTypeFont {
+    priv data: [u8]
+    priv glyf_at: u64
+    priv glyf_len: u64
+    priv loca_at: u64
+    priv loca_len: u64
+    priv long_loca: bool
+    priv units_per_em: f64
+    pub num_glyphs: u64
+    pub cmaps: Cmaps
+    pub post_names: PostNames
+    priv advances: [u16]
+}
+
+priv fn required(sfnt: Sfnt, tag: [u8]) -> (u64, u64) fails { error.Error } {
+    let .Some(span) = sfnt.span(tag) else { fail .Invalid("falta una tabla TrueType") }
+    span
+}
+
+/// Analiza un programa. `data` tiene que vivir tanto como la arena (`a.keep(move program)`): la fuente lee de él.
+pub fn TrueTypeFont.parse(a: mem.Arena, data: [u8]) -> TrueTypeFont from {} needs { mem.Mem } fails { error.Error } {
+    let data = a.hold(data).get()
+    let sfnt = Sfnt.parse(data)?
+    let .Some(head) = sfnt.table(b"head") else { fail .Invalid("falta head") }
+    let units_per_em = u16_at(head, 18)?
+    if units_per_em == 0 { fail .Invalid("unitsPerEm es cero") }
+    let long_loca = i16_at(head, 50)? != 0
+    let .Some(maxp) = sfnt.table(b"maxp") else { fail .Invalid("falta maxp") }
+    let num_glyphs = u16_at(maxp, 4)?.to_u64()
+    let (glyf_at, glyf_len) = required(sfnt, b"glyf")?
+    let (loca_at, loca_len) = required(sfnt, b"loca")?
+    let cmaps = if sfnt.table(b"cmap") is .Some(table) { Cmaps.parse(a, table) } else { Cmaps.empty() }
+    let post: [u8] = if sfnt.table(b"post") is .Some(table) { table } else { b"" }
+    let post_names = parse_post(a, post, num_glyphs)
+    let advances = read_advances(a, sfnt, num_glyphs)
+    TrueTypeFont {
+        data
+        glyf_at
+        glyf_len
+        loca_at
+        loca_len
+        long_loca
+        units_per_em: units_per_em.to_f64()
+        num_glyphs
+        cmaps
+        post_names
+        advances
+    }
+}
+
+/// Avance en em, para fuentes sin `/Widths`.
+pub fn TrueTypeFont.advance(f: TrueTypeFont, gid: u64) -> f64 {
+    let n = f.advances.len()
+    if n == 0 { return 0.0 }
+    f.advances[std.num.min<u64>(gid, n - 1)].to_f64() / f.units_per_em
+}
+
+/// El tramo de la fuente que ocupa un glifo.
+priv fn TrueTypeFont.glyph_range(f: TrueTypeFont, gid: u64) -> (u64, u64) fails { error.Error } {
+    if gid >= f.num_glyphs { fail .Invalid("glifo fuera de rango") }
+    let loca = slice(f.data, f.loca_at, f.loca_len)?
+    let start: u64 = 0
+    let end: u64 = 0
+    if f.long_loca {
+        start = u32_at(loca, 4 * gid)?
+        end = u32_at(loca, 4 * (gid + 1))?
+    } else {
+        start = u16_at(loca, 2 * gid)?.to_u64() * 2
+        end = u16_at(loca, 2 * (gid + 1))?.to_u64() * 2
+    }
+    // Un `loca` desordenado no dice dónde acaba: el glifo trae su forma.
+    let stop = if end < start { f.glyf_len } else { std.num.min<u64>(end, f.glyf_len) }
+    if start > stop { fail .Invalid("rango de glifo no válido") }
+    (f.glyf_at + start, f.glyf_at + stop)
+}
+
+/// Contorno del glifo en unidades de em.
+pub fn TrueTypeFont.outline(f: TrueTypeFont, gid: u64) -> scene.PathData fails { error.Error } {
+    let scale = 1.0 / f.units_per_em
+    outline_from_glyf(f.data, { g => f.glyph_range(g)? }, gid, scale, MAX_GLYPH_POINTS)?
+}
+
+priv fn read_advances(a: mem.Arena, sfnt: Sfnt, num_glyphs: u64) -> [u16] from {} needs { mem.Mem } {
+    let advances: Vec<u16> = Vec.new()
+    if sfnt.table(b"hhea") is .Some(hhea) && sfnt.table(b"hmtx") is .Some(hmtx) {
+        let listed: u64 = if hhea.len() >= 36 { std.bytes.load_u16_be(hhea, 34).to_u64() } else { 0 }
+        for i in 0..std.num.min<u64>(listed, num_glyphs) {
+            if 4 * i + 2 > hmtx.len() { break }
+            advances.push(std.bytes.load_u16_be(hmtx, 4 * i))
+        }
+    }
+    a.keep(move advances)
+}

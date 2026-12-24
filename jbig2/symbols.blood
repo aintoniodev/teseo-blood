@@ -1,0 +1,381 @@
+/// El diccionario de símbolos (6.5 y 7.4.2).
+namespace jbig2
+
+/// Símbolos de un diccionario, propios y heredados, como mucho.
+priv const MAX_SYMBOLS: u64 = 524288
+/// Lado de un símbolo como mucho.
+priv const MAX_SIDE: i64 = 1048576
+/// Píxeles de todos los símbolos nuevos de un diccionario como mucho.
+priv const MAX_SYMBOL_PIXELS: u64 = 134217728
+
+/// Los contextos de región genérica y de refinamiento, que un diccionario puede dejar para el siguiente.
+struct Statistics {
+    generic: Vec<u8>
+    refine: Vec<u8>
+}
+
+fn Statistics.zero() -> Statistics {
+    Statistics { generic: Vec.filled(GENERIC_CONTEXTS, 0u8), refine: Vec.filled(REFINE_CONTEXTS, 0u8) }
+}
+
+fn Statistics.empty() -> Statistics { Statistics { generic: [], refine: [] } }
+
+fn Statistics.dup(s: Statistics) -> Statistics {
+    Statistics { generic: s.generic.clone(), refine: s.refine.clone() }
+}
+
+/// Lo que entrega un diccionario: sus símbolos, como índices en el `pool` de la página, y los contextos si los retiene
+/// (si no, vacíos).
+struct Dictionary {
+    symbols: Vec<u64>
+    retained: bool
+    statistics: Statistics
+}
+
+@derive(Copy) priv struct SymbolParams {
+    huffman: bool
+    refagg: bool
+    reuse: bool
+    retain: bool
+    template: u8
+    refine_template: u8
+    adaptive: [At; 4]
+    refine_adaptive: [At; 2]
+    exported: u64
+    new: u64
+    flags: u16
+}
+
+priv fn read_symbol_params(mut reader: Reader, data: [u8]) -> SymbolParams fails { error.Error } {
+    let flags = rd_u16(mut reader, data)?
+    let huffman = flags & 1 != 0
+    let refagg = flags & 2 != 0
+    let template = ((flags >> 10) & 3).to_u8()
+    let refine_template = ((flags >> 12) & 1).to_u8()
+    let adaptive = nominal(template)
+    if !huffman {
+        let pairs: u64 = if template == 0 { 4 } else { 1 }
+        for i in 0..pairs { adaptive[i] = rd_point(mut reader, data)? }
+    }
+    let refine_adaptive = [At { x: -1, y: -1 }, At { x: -1, y: -1 }]
+    if refagg && refine_template == 0 {
+        refine_adaptive[0] = rd_point(mut reader, data)?
+        refine_adaptive[1] = rd_point(mut reader, data)?
+    }
+    let exported = rd_u32(mut reader, data)?.to_u64()
+    let new = rd_u32(mut reader, data)?.to_u64()
+    SymbolParams {
+        huffman,
+        refagg,
+        reuse: flags & 0x100 != 0,
+        retain: flags & 0x200 != 0,
+        template,
+        refine_template,
+        adaptive,
+        refine_adaptive,
+        exported,
+        new,
+        flags,
+    }
+}
+
+/// Las tablas propias del diccionario en Huffman, como índices en las de la página. Las del texto de una agregación y
+/// las de un solo refinamiento van en el `Coder`.
+@derive(Copy) priv struct SymbolTables {
+    height: u64
+    width: u64
+    size: u64
+    instances: u64
+    export: u64
+}
+
+/// Las tablas que eligen los campos de una cabecera: estándar, o la siguiente de las propias (`custom`).
+struct Picker { next: u64 }
+
+/// El índice de la tabla estándar B.`number` en las de la página: son las quince primeras.
+priv fn standard_index(number: u8) -> u64 { number.to_u64() - 1 }
+
+/// `choices` son números de tabla estándar; 0, o pasar del final, pide una propia.
+fn Picker.pick(mut p: Picker, custom: [u64], selector: u16, choices: [u8]) -> u64 fails { error.Error } {
+    let i = selector.to_u64()
+    if i < choices.len() && choices[i] > 0 { return standard_index(choices[i]) }
+    if p.next >= custom.len() { fail bad("falta una tabla Huffman propia") }
+    p.next += 1
+    custom[p.next - 1]
+}
+
+priv fn select_symbol_tables(flags: u16, custom: [u64]) -> SymbolTables fails { error.Error } {
+    let picker = Picker { next: 0 }
+    let height = picker.pick(custom, (flags >> 2) & 3, [4, 5, 0, 0])?
+    let width = picker.pick(custom, (flags >> 4) & 3, [2, 3, 0, 0])?
+    let size = picker.pick(custom, (flags >> 6) & 1, [1, 0])?
+    let instances = picker.pick(custom, (flags >> 7) & 1, [1, 0])?
+    SymbolTables { height, width, size, instances, export: standard_index(1) }
+}
+
+priv fn aggregate_tables() -> TextTables {
+    TextTables {
+        fs: standard_index(6),
+        ds: standard_index(8),
+        dt: standard_index(11),
+        rdw: standard_index(15),
+        rdh: standard_index(15),
+        rdx: standard_index(15),
+        rdy: standard_index(15),
+        size: standard_index(1),
+    }
+}
+
+/// El estado mientras se decodifican los símbolos nuevos.
+struct Decoder {
+    params: SymbolParams
+    /// Bits del número de símbolo en una agregación.
+    id_length: u32
+    statistics: Statistics
+    tables: SymbolTables
+    /// El MQ, los bits y los enteros de las agregaciones.
+    coder: Coder
+    height: Integer
+    width: Integer
+    instances: Integer
+    export: Integer
+    /// Los heredados seguidos de los nuevos.
+    symbols: Vec<u64>
+    pixels: u64
+}
+
+priv fn copy_indices(from: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(from.len())
+    for x in from { out.push(x) }
+    out
+}
+
+/// Decodifica un diccionario a partir de los datos de su segmento. Los símbolos nuevos se añaden a `pool`; si falla,
+/// el que llama lo recorta.
+priv fn decode_symbols(data: [u8], inherited: [u64], custom: [u64], previous: Option<u64>, dictionaries: [Dictionary], tables: [Table], mut pool: Vec<Bitmap>, mut budget: Budget) -> Dictionary fails { error.Error } {
+    let reader = Reader { at: 0 }
+    let params = read_symbol_params(mut reader, data)?
+    let total = std.u64.saturating_add(inherited.len(), params.new)
+    if total > MAX_SYMBOLS { fail bad("demasiados símbolos") }
+    let id_length = (64 - (if total == 0 { 0u64 } else { total - 1 }).leading_zeros()).to_u32()
+    if params.huffman { id_length = std.num.max<u32>(id_length, 1) }
+    // Contextos y heredados que se copian en cada diccionario.
+    budget.spend(4 * total + (1 << 17))?
+    let statistics = Statistics.empty()
+    let reused = false
+    if params.reuse {
+        if previous is .Some(p) {
+            if dictionaries[p].retained {
+                statistics = dictionaries[p].statistics.dup()
+                reused = true
+            }
+        }
+    }
+    if !reused { statistics = Statistics.zero() }
+    let body = rest(reader, data)
+    let selected = SymbolTables { height: 0, width: 0, size: 0, instances: 0, export: 0 }
+    if params.huffman { selected = select_symbol_tables(params.flags, custom)? }
+    let decoder = Decoder {
+        params,
+        id_length,
+        statistics: move statistics,
+        tables: selected,
+        coder: Coder {
+            huffman: params.huffman,
+            mq: Mq.new(body),
+            bits: Bits { pos: 0 },
+            ints: Integers.new(id_length),
+            tables: aggregate_tables(),
+            ids: .Fixed(id_length),
+        },
+        height: Integer.new(),
+        width: Integer.new(),
+        instances: Integer.new(),
+        export: Integer.new(),
+        symbols: copy_indices(inherited),
+        pixels: 0,
+    }
+    run_classes(mut decoder, body, total, tables, mut pool, mut budget)?
+    exported(mut decoder, body, tables, mut budget)?
+}
+
+/// Las clases de altura (6.5.5). Un diccionario a medias no vale: sus símbolos, y los de los que vengan detrás,
+/// cambiarían de número.
+priv fn run_classes(mut d: Decoder, data: [u8], total: u64, tables: [Table], mut pool: Vec<Bitmap>, mut budget: Budget) fails { error.Error } {
+    let height: i64 = 0
+    while d.symbols.len() < total {
+        height_class(mut d, data, mut height, total, tables, mut pool, mut budget)?
+        budget.spend(16)?
+    }
+}
+
+priv fn height_class(mut d: Decoder, data: [u8], mut height: i64, total: u64, tables: [Table], mut pool: Vec<Bitmap>, mut budget: Budget) fails { error.Error } {
+    let delta: i64 = 0
+    if d.params.huffman {
+        delta = tables[d.tables.height].value(data, mut d.coder.bits)?
+    } else {
+        delta = required(d.height.decode(mut d.coder.mq, data))?
+    }
+    height = std.i64.saturating_add(height, delta)
+    if height < 0 || height > MAX_SIDE { fail bad("altura de símbolo no válida") }
+    // En Huffman sin agregación los mapas de la clase van juntos al final.
+    let collective = d.params.huffman && !d.params.refagg
+    let widths: Vec<u64> = []
+    let width: i64 = 0
+    let total_width: i64 = 0
+    loop {
+        let next: Option<i64> = .None
+        if d.params.huffman {
+            next = tables[d.tables.width].decode(data, mut d.coder.bits)?
+        } else {
+            next = d.width.decode(mut d.coder.mq, data)
+        }
+        let .Some(step) = next else { break }
+        width = std.i64.saturating_add(width, step)
+        if width < 0 || width > MAX_SIDE || d.symbols.len() + widths.len() >= total { fail bad("anchura de símbolo no válida") }
+        total_width += width
+        d.pixels += (width * height).to_u64() + 1
+        if d.pixels > MAX_SYMBOL_PIXELS { fail bad("símbolos demasiado grandes") }
+        if collective {
+            widths.push(width.to_u64())
+            budget.spend(16)?
+        } else {
+            let symbol = decode_symbol(mut d, data, width.to_u64(), height.to_u64(), tables, pool.view_of(), mut budget)?
+            d.symbols.push(pool.len())
+            pool.push(move symbol)
+        }
+    }
+    if collective {
+        collective_bitmap(mut d, data, widths, total_width.to_u64(), height.to_u64(), tables, mut pool, mut budget)?
+    }
+}
+
+priv fn decode_symbol(mut d: Decoder, data: [u8], width: u64, height: u64, tables: [Table], pool: [Bitmap], mut budget: Budget) -> Bitmap fails { error.Error } {
+    if d.params.refagg { return aggregate(mut d, data, width, height, tables, pool, mut budget)? }
+    let params = GenericParams {
+        width,
+        height,
+        template: d.params.template,
+        typical: false,
+        adaptive: d.params.adaptive,
+        has_skip: false,
+    }
+    let contexts = d.statistics.generic.items.slice_mut(0, d.statistics.generic.len())
+    decode_generic(data, mut d.coder.mq, mut contexts, params, b"", mut budget)?
+}
+
+/// Un símbolo hecho de otros (6.5.8.2).
+priv fn aggregate(mut d: Decoder, data: [u8], width: u64, height: u64, tables: [Table], pool: [Bitmap], mut budget: Budget) -> Bitmap fails { error.Error } {
+    let count: i64 = 0
+    if d.params.huffman {
+        count = tables[d.tables.instances].value(data, mut d.coder.bits)?
+    } else {
+        count = required(d.instances.decode(mut d.coder.mq, data))?
+    }
+    if count == 1 { return single(mut d, data, width, height, tables, pool, mut budget)? }
+    if count < 0 { fail bad("agregación negativa") }
+    let params = TextParams {
+        width,
+        height,
+        instances: count.to_u64(),
+        log_strips: 0,
+        default_pixel: 0,
+        op: .Or,
+        transposed: false,
+        corner: 1,
+        ds_offset: 0,
+        refine: true,
+        refine_template: d.params.refine_template,
+        refine_adaptive: d.params.refine_adaptive,
+    }
+    let contexts = d.statistics.refine.items.slice_mut(0, d.statistics.refine.len())
+    decode_text(params, d.symbols.view_of(), pool, tables, mut contexts, data, mut d.coder, mut budget)?
+}
+
+/// El refinamiento de un solo símbolo (6.5.8.2.2).
+priv fn single(mut d: Decoder, data: [u8], width: u64, height: u64, tables: [Table], pool: [Bitmap], mut budget: Budget) -> Bitmap fails { error.Error } {
+    let id: u64 = 0
+    let dx: i64 = 0
+    let dy: i64 = 0
+    if d.params.huffman {
+        id = d.coder.bits.read(data, d.id_length)?.to_u64()
+        dx = tables[d.coder.tables.rdx].value(data, mut d.coder.bits)?
+        dy = tables[d.coder.tables.rdy].value(data, mut d.coder.bits)?
+    } else {
+        id = symbol_id(mut d.coder.mq, data, mut d.coder.ints.id.items.slice_mut(0, d.coder.ints.id.len()), d.id_length)
+        dx = required(d.coder.ints.rdx.decode(mut d.coder.mq, data))?
+        dy = required(d.coder.ints.rdy.decode(mut d.coder.mq, data))?
+    }
+    if id >= d.symbols.len() { fail bad("símbolo inexistente") }
+    let reference = d.symbols[id]
+    let params = RefineParams {
+        width,
+        height,
+        template: d.params.refine_template,
+        typical: false,
+        adaptive: d.params.refine_adaptive,
+        dx: std.num.clamp<i64>(dx, -MAX_SIDE, MAX_SIDE),
+        dy: std.num.clamp<i64>(dy, -MAX_SIDE, MAX_SIDE),
+    }
+    let contexts = d.statistics.refine.items.slice_mut(0, d.statistics.refine.len())
+    if !d.params.huffman { return decode_refine(data, mut d.coder.mq, mut contexts, pool[reference], params, mut budget)? }
+    let size = tables[d.tables.size].value(data, mut d.coder.bits)?
+    if size < 0 { fail bad("tamaño negativo") }
+    let body = d.coder.bits.take(data, size.to_u64())
+    let mq = Mq.new(body)
+    decode_refine(body, mut mq, mut contexts, pool[reference], params, mut budget)?
+}
+
+/// El mapa común de una clase de altura y su reparto (6.5.9).
+priv fn collective_bitmap(mut d: Decoder, data: [u8], widths: [u64], total: u64, height: u64, tables: [Table], mut pool: Vec<Bitmap>, mut budget: Budget) fails { error.Error } {
+    let size = tables[d.tables.size].value(data, mut d.coder.bits)?
+    if size < 0 { fail bad("tamaño negativo") }
+    let strip = Bitmap.empty()
+    if size == 0 {
+        let stride = (total + 7) / 8
+        let bytes = d.coder.bits.take(data, std.u64.saturating_mul(stride, height))
+        strip = Bitmap.new(total, height, 0, mut budget)?
+        strip.unpack(bytes)
+    } else {
+        let decoded = decode_mmr_region(d.coder.bits.take(data, size.to_u64()), total, height, mut budget)?
+        std.mem.swap(mut strip, mut decoded.bitmap)
+    }
+    let x: u64 = 0
+    for width in widths {
+        let piece = strip.columns(x, width, mut budget)?
+        d.symbols.push(pool.len())
+        pool.push(move piece)
+        x += width
+    }
+}
+
+/// Los símbolos que el diccionario entrega (6.5.10).
+priv fn exported(mut d: Decoder, data: [u8], tables: [Table], mut budget: Budget) -> Dictionary fails { error.Error } {
+    let total = d.symbols.len()
+    let out: Vec<u64> = []
+    let index: u64 = 0
+    let on = false
+    let runs: u64 = 0
+    while index < total {
+        let run: i64 = 0
+        if d.params.huffman {
+            run = tables[d.tables.export].value(data, mut d.coder.bits)?
+        } else {
+            run = required(d.export.decode(mut d.coder.mq, data))?
+        }
+        runs += 1
+        if run < 0 || run.to_u64() > total - index || runs > 2 * total + 2 { fail bad("marcas de exportación no válidas") }
+        let n = run.to_u64()
+        if on {
+            for i in index..index + n { out.push(d.symbols[i]) }
+        }
+        index += n
+        on = !on
+        budget.spend(n + 1)?
+    }
+    if out.len() != d.params.exported { fail bad("el diccionario no exporta lo que declara") }
+    let retained = d.params.retain
+    let statistics = Statistics.empty()
+    if retained { std.mem.swap(mut statistics, mut d.statistics) }
+    Dictionary { symbols: move out, retained, statistics: move statistics }
+}

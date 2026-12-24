@@ -1,0 +1,215 @@
+/// Aceleración del sombreado tipo 1 con la función de Mandelbrot del oráculo (`src/render/fast/mandelbrot.rs`).
+///
+/// La función se reconoce por la semántica de su bucle compilado y de sus salidas (`batch.mandelbrot_plan`). El interior de
+/// la cardioide principal y del disco de periodo 2 se pinta directamente en negro; el resto del negro se rellena por
+/// Mariani–Silver (`tiles`) y cada punto que hay que calcular se itera en carriles anchos con detección de periodicidad
+/// (`lanes`, tipo Brent con igualdad exacta: si `z` se repite, el bucle no escapa nunca, porque cada paso es
+/// determinista). La imagen es idéntica byte a byte con uno o con todos los hilos.
+///
+/// La raíz da lo que pide `mandel.Render`:
+///
+///     provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, mandel.Jobs } {
+///         let pool = par.Pool.open()
+///         let a = mem.Arena.open()
+///         if mandel.try_render(pool, a, scene, view)? is .Some(image) { .. }
+///         a.close()
+///         pool.close()
+///     } }
+namespace mandel
+
+/// Límite de `Form` anidados alrededor del sombreado.
+priv const MAX_FORMS: u64 = 8
+
+/// Lo que necesita `render`.
+pub bundle Render = { par.Par, mem.Sys, libm.Libm, Jobs }
+
+/// Lo reconocido: de píxeles al dominio, la paleta, el umbral y el tamaño.
+@derive(Copy) pub struct RenderParams {
+    pub to_domain: geom.Matrix
+    pub domain: [f64; 4]
+    pub range: [[f64; 2]; 3]
+    pub scale: f64
+    pub cos_d: [f64; 3]
+    pub sin_d: [f64; 3]
+    pub threshold: u32
+    pub width: u64
+    pub height: u64
+}
+
+/// Si la escena es un único sombreado de función con la función reconocida, la dibuja directamente; `.None` en cualquier
+/// otro caso. `a` guarda el programa compilado.
+pub fn try_render(pool: par.Pool, a: mem.Arena, s: scene.Scene, view: surface.View) -> Option<surface.Image>
+    needs { Render } fails { error.Error }
+{
+    let root = s.root.index()
+    if root >= s.nodes.len() { return .None }
+    let .Some(params) = recognize_ops(a, s, s.nodes[root].ops, .None, view) else { return .None }
+    .Some(render(pool, a, params, paper.Paper.white())?)
+}
+
+priv fn same_clip(a: Option<scene.ClipId>, b: Option<scene.ClipId>) -> bool {
+    match a {
+        .Some(x) => if b is .Some(y) { x.id == y.id } else { false }
+        .None => b is .None
+    }
+}
+
+priv fn covers(s: scene.Scene, clip: Option<scene.ClipId>, view: surface.View) -> bool {
+    if clip is .Some(id) { paper.clip_covers_view(s, id, view) } else { false }
+}
+
+/// Reconoce el oráculo en un tramo de las operaciones de la raíz (`ops`), que se pinta con el recorte `clip`.
+pub fn recognize_ops(a: mem.Arena, s: scene.Scene, ops: [scene.Op], clip: Option<scene.ClipId>, view: surface.View) -> Option<RenderParams>
+    needs { mem.Mem, libm.Libm }
+{
+    if view.width == 0 || view.height == 0 { return .None }
+    if s.root.index() >= s.nodes.len() { return .None }
+    let root = s.nodes[s.root.index()]
+    if root.bbox is .Some(_) || root.group is .Some(_) || ops.len() != 1 { return .None }
+    let .Some(inner) = unwrap_forms(s, ops[0], clip, view) else { return .None }
+    let .Shade { shading, to_node, state } = inner.op else { return .None }
+    // Dentro de un Form no se admite ningún recorte.
+    let outer: Option<scene.ClipId> = if inner.inside_form { .None } else { clip }
+    if state.index() >= s.states.len() { return .None }
+    let st = s.states[state.index()]
+    if st.fill_alpha != 1.0f32
+        || st.blend != .Normal
+        || (!same_clip(st.clip, outer)
+            // El `/BBox` de un Form que envuelve la página entera no recorta.
+            && !(outer is .None && !inner.inside_form && covers(s, st.clip, view)))
+        || st.soft_mask is .Some(_)
+    {
+        return .None
+    }
+    if shading.index() >= s.shadings.len() { return .None }
+    let shade = s.shadings[shading.index()]
+    if shade.bbox is .Some(_) { return .None }
+    let .FunctionBased { domain, matrix, function } = shade.kind else { return .None }
+    if to_node.index() >= s.matrices.len() { return .None }
+    let op_to_device = s.matrices[to_node.index()].then(inner.to_pixel)
+    let .Some(inv_dev) = op_to_device.invert() else { return .None }
+    let .Some(inv_matrix) = matrix.invert() else { return .None }
+    let to_domain = inv_dev.then(inv_matrix)
+    let compiled = batch.BatchFunction.new(a, function[0])
+    let .Some(plan) = compiled.mandelbrot_plan() else { return .None }
+    if plan.domain.len() != 2 || plan.range.len() < 3 || !plan.scale.is_finite() { return .None }
+    let range: [[f64; 2]; 3] = [plan.range[0], plan.range[1], plan.range[2]]
+    let cos_d: [f64; 3] = [1.0; 3]
+    let sin_d: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let rad = plan.offsets[i] * (std.f64.PI / 180.0)
+        cos_d[i] = libm.Libm.cos(rad)
+        sin_d[i] = libm.Libm.sin(rad)
+    }
+    .Some(RenderParams {
+        to_domain, domain, range, scale: plan.scale, cos_d, sin_d, threshold: plan.threshold
+        width: view.width.to_u64(), height: view.height.to_u64()
+    })
+}
+
+priv struct Inner { op: scene.Op, to_pixel: geom.Matrix, inside_form: bool }
+
+/// Baja por los `Form` sin grupo que solo envuelven otra operación y no quitan ningún píxel. Devuelve esa operación, la
+/// matriz de su nodo a píxeles y si estaba dentro de alguno.
+priv fn unwrap_forms(s: scene.Scene, first: scene.Op, clip: Option<scene.ClipId>, view: surface.View) -> Option<Inner> {
+    let op = first
+    let to_pixel = view.page_to_pixel
+    for depth in 0..MAX_FORMS {
+        let .Child { node, to_node, state } = op else { return .Some(Inner { op, to_pixel, inside_form: depth > 0 }) }
+        if state.index() >= s.states.len() { return .None }
+        let st = s.states[state.index()]
+        let clipped = !same_clip(st.clip, clip) && !(depth == 0 && clip is .None && covers(s, st.clip, view))
+        if clipped || st.fill_alpha != 1.0f32 || st.blend != .Normal || st.soft_mask is .Some(_) { return .None }
+        if node.index() >= s.nodes.len() || to_node.index() >= s.matrices.len() { return .None }
+        let child = s.nodes[node.index()]
+        to_pixel = s.matrices[to_node.index()].then(to_pixel)
+        if child.group is .Some(_) || child.ops.len() != 1 { return .None }
+        if child.bbox is .Some(bbox) {
+            if !view.is_inside(bbox, to_pixel) { return .None }
+        }
+        op = child.ops[0]
+    }
+    .None
+}
+
+/// Dibuja lo reconocido sobre `sheet`.
+pub fn render(pool: par.Pool, a: mem.Arena, params: RenderParams, sheet: paper.Paper) -> surface.Image
+    needs { mem.Mem, par.Par, Jobs } fails { error.Error }
+{
+    let .Some(total) = checked_area(params.width, params.height) else { fail .Invalid("imagen demasiado grande") }
+    let rgb: Vec<u8> = std.Vec.filled(total, 0u8)
+    render_into(pool, a, params, mut rgb, sheet)
+    surface.Image.new(params.width.to_u32(), params.height.to_u32(), move rgb)?
+}
+
+/// `width * height * 3`, o `.None` si no cabe en 64 bits.
+priv fn checked_area(width: u64, height: u64) -> Option<u64> {
+    if width == 0 || height == 0 { return .Some(0) }
+    if width > std.u64.MAX / height / 3 { return .None }
+    .Some(width * height * 3)
+}
+
+/// Si `c` está en la cardioide principal o en el disco de periodo 2.
+@inline(always)
+pub fn in_main_components(cr: f64, ci: f64) -> bool {
+    let x = cr - 0.25
+    let y2 = ci * ci
+    let q = x * x + y2
+    let cardioid = q * (q + x) + 2.0e-12 < 0.25 * y2
+    let x1 = cr + 1.0
+    let disk = x1 * x1 + y2 + 2.0e-12 < 0.0625
+    cardioid || disk
+}
+
+/// Seno y coseno de `x` con un polinomio propio. Las constantes están copiadas del Rust con un script.
+@inline
+pub fn sin_cos_full(x: f64) -> (f64, f64) {
+    let k = (x / std.f64.TAU).round()
+    let r = x - k * std.f64.TAU
+    let r2 = r * r
+    let sp = 1.0 / 51090942171709440000.0
+    sp = sp * r2 - 1.0 / 121645100408832000.0
+    sp = sp * r2 + 1.0 / 355687428096000.0
+    sp = sp * r2 - 1.0 / 1307674368000.0
+    sp = sp * r2 + 1.0 / 6227020800.0
+    sp = sp * r2 - 1.0 / 39916800.0
+    sp = sp * r2 + 1.0 / 362880.0
+    sp = sp * r2 - 1.0 / 5040.0
+    sp = sp * r2 + 1.0 / 120.0
+    sp = sp * r2 - 1.0 / 6.0
+    sp = sp * r2 + 1.0
+    let sin_r = r * sp
+    let cp = -1.0 / 1124000727777607680000.0
+    cp = cp * r2 + 1.0 / 2432902008176640000.0
+    cp = cp * r2 - 1.0 / 6402373705728000.0
+    cp = cp * r2 + 1.0 / 20922789888000.0
+    cp = cp * r2 - 1.0 / 87178291200.0
+    cp = cp * r2 + 1.0 / 479001600.0
+    cp = cp * r2 - 1.0 / 3628800.0
+    cp = cp * r2 + 1.0 / 40320.0
+    cp = cp * r2 - 1.0 / 720.0
+    cp = cp * r2 + 1.0 / 24.0
+    cp = cp * r2 - 0.5
+    let cos_r = cp * r2 + 1.0
+    (sin_r, cos_r)
+}
+
+/// El color de un píxel que escapa tras `n` iteraciones.
+pub fn color_from_count(n: u32, params: RenderParams) -> [u8; 3] {
+    let q = n.to_f64().sqrt() * params.scale
+    let r = q * (std.f64.PI / 180.0)
+    let (s, c) = sin_cos_full(r)
+    let out: [u8; 3] = [0, 0, 0]
+    for ch in 0..3u64 {
+        let sv = s * params.cos_d[ch] + c * params.sin_d[ch]
+        let raw = (sv + 1.0) / 2.0
+        let lo = params.range[ch][0]
+        let hi = params.range[ch][1]
+        let clamped = if raw < lo { lo } else if raw > hi { hi } else { raw }
+        // El NaN pasa los dos `clamp` de Rust y da 0 al convertirse.
+        let value = clamped.to_f32()
+        let held = if value < 0.0f32 { 0.0f32 } else if value > 1.0f32 { 1.0f32 } else { value }
+        out[ch] = (held * 255.0f32).round().to_u8()
+    }
+    out
+}

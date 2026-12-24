@@ -1,0 +1,219 @@
+/// Object streams descomprimidos y su caché.
+///
+/// La arena del documento no libera nada hasta cerrarse, así que lo que se guarda aquí va en bloques de `calloc` que se
+/// devuelven con `free` al salir de la caché: la memoria queda acotada por el tope, como con el `Arc` de Rust. Nadie
+/// lee un bloque fuera del cerrojo: quien pide un objeto se lleva una copia de sus bytes, hecha con el cerrojo cogido,
+/// y por eso un desalojo puede liberar en el acto. Se descomprime sin el cerrojo.
+namespace document
+
+/// Lo que la caché pide a C.
+pub shareable extern service Heap {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(at: u64) = "free";
+    fn mutex_destroy(m: u64) -> i32 = "pthread_mutex_destroy";
+    /// El trabajo que reparte `XrefTable.compressed_streams`.
+    @c_symbol("document_streams") fn streams_job() -> std.ffi.CFn<fn(u64) -> u64>;
+    /// Quien recibe los trozos de una malla en `shading`, que no tiene servicio propio: así ninguna raíz cambia.
+    @c_symbol("shading_mesh_chunk") fn mesh_chunk() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Lo que escribe en `needs` quien lee un documento. Una raíz provee
+/// `provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect } { .. } }`:
+/// los tres últimos son los hilos del inflado.
+pub bundle Io = { mem.Sys, std.Unsafe, source.Sys, Heap, inflate.Sys, par.Threads, par.Indirect }
+
+/// Número de objeto y desplazamiento relativo a `first` de una entrada de un object stream.
+@derive(Copy) pub struct Pair { pub num: u32, pub offset: u64 }
+
+/// Un object stream leído y validado. Es de quien lo pide: se libera al soltarlo.
+pub struct ObjStream {
+    pub data: Vec<u8>
+    pub first: u64
+    pub pairs: Vec<Pair>
+}
+
+/// Lo que pesa en la caché.
+pub fn ObjStream.size(s: ObjStream) -> u64 {
+    std.u64.saturating_add(s.data.len(), std.u64.saturating_mul(s.pairs.len(), 16))
+}
+
+/// Copia en `a` los bytes del objeto `index`, que tiene que ser `num`.
+fn cut_object(a: mem.Arena, first: u64, pairs: [Pair], data: [u8], stream_num: u32, index: u32, num: u32) -> [u8] from {} needs { mem.Mem } fails { error.Error } {
+    let idx = index.to_u64()
+    if idx >= pairs.len() { fail .Invalid("índice $index fuera del object stream $stream_num") }
+    if pairs[idx].num != num { fail .Syntax { offset: 0, what: "el object stream tiene otro número de objeto" } }
+    // La carga comprobó que `first + offset` no pasa del final, así que estas sumas no desbordan.
+    let start = first + pairs[idx].offset
+    let end = if idx + 1 < pairs.len() { first + pairs[idx + 1].offset } else { data.len() }
+    if start > end || end > data.len() { fail .Syntax { offset: 0, what: "objeto fuera del object stream" } }
+    a.dup(data[start..end])
+}
+
+// Palabras de la cabecera de la caché; el cerrojo ocupa las ocho primeras.
+priv const C_TOTAL: u64 = 8
+priv const C_COUNT: u64 = 9
+priv const C_BUCKETS_LEN: u64 = 10
+priv const C_BUCKETS: u64 = 11
+priv const C_NEWEST: u64 = 12
+priv const C_OLDEST: u64 = 13
+priv const C_LIMIT: u64 = 14
+priv const C_WORDS: u64 = 16
+
+// Palabras de un bloque. Detrás van las parejas y, después, los datos.
+priv const E_NUM: u64 = 0
+priv const E_SIZE: u64 = 1
+priv const E_CHAIN: u64 = 2
+priv const E_NEWER: u64 = 3
+priv const E_OLDER: u64 = 4
+priv const E_FIRST: u64 = 5
+priv const E_PAIRS: u64 = 6
+priv const E_DATA: u64 = 8
+priv const E_HEADER_BYTES: u64 = 80
+
+@derive(Copy) @repr(C) priv struct RawSlice { addr: u64, len: u64 }
+
+@inline priv fn word(at: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read_at(i) }
+@inline priv fn set_word(at: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write_at(i, v) }
+
+/// Una caché vacía; devuelve su dirección.
+fn cache_open(limit: u64) -> u64 needs { Io } {
+    let h = Heap.calloc(C_WORDS, 8)
+    let buckets = Heap.calloc(64, 8)
+    assert h != 0 && buckets != 0 && mem.Sys.lock_init(h, 0) == 0
+    set_word(h, C_BUCKETS_LEN, 64)
+    set_word(h, C_BUCKETS, buckets)
+    set_word(h, C_LIMIT, limit)
+    h
+}
+
+/// Libera todo. Nadie puede estar usándola.
+fn cache_close(h: u64) needs { Io } {
+    while word(h, C_OLDEST) != 0 { evict(h) }
+    Heap.free(word(h, C_BUCKETS))
+    let _ = Heap.mutex_destroy(h)
+    Heap.free(h)
+}
+
+priv fn lock(h: u64) needs { Io } { let rc = mem.Sys.lock(h); assert rc == 0 }
+priv fn unlock(h: u64) needs { Io } { let rc = mem.Sys.unlock(h); assert rc == 0 }
+
+fn cache_set_limit(h: u64, limit: u64) needs { Io } {
+    lock(h)
+    defer unlock(h)
+    set_word(h, C_LIMIT, limit)
+}
+
+/// Lo que pesan los flujos guardados y cuántos son.
+fn cache_usage(h: u64) -> (u64, u64) needs { Io } {
+    lock(h)
+    defer unlock(h)
+    (word(h, C_TOTAL), word(h, C_COUNT))
+}
+
+priv fn find(h: u64, num: u32) -> u64 needs { std.Unsafe } {
+    let mask = word(h, C_BUCKETS_LEN) - 1
+    let e = word(word(h, C_BUCKETS), num.wrapping_mul(0x9E3779B1).to_u64() & mask)
+    while e != 0 && word(e, E_NUM) != num.to_u64() { e = word(e, E_CHAIN) }
+    e
+}
+
+/// Saca `e` de la lista por antigüedad.
+priv fn unlink(h: u64, e: u64) needs { std.Unsafe } {
+    let newer = word(e, E_NEWER)
+    let older = word(e, E_OLDER)
+    if newer != 0 { set_word(newer, E_OLDER, older) } else { set_word(h, C_NEWEST, older) }
+    if older != 0 { set_word(older, E_NEWER, newer) } else { set_word(h, C_OLDEST, newer) }
+}
+
+/// Pone `e` como el último usado.
+priv fn link_newest(h: u64, e: u64) needs { std.Unsafe } {
+    let top = word(h, C_NEWEST)
+    set_word(e, E_NEWER, 0)
+    set_word(e, E_OLDER, top)
+    if top != 0 { set_word(top, E_NEWER, e) } else { set_word(h, C_OLDEST, e) }
+    set_word(h, C_NEWEST, e)
+}
+
+/// Libera el usado hace más tiempo.
+priv fn evict(h: u64) needs { Io } {
+    let e = word(h, C_OLDEST)
+    unlink(h, e)
+    let mask = word(h, C_BUCKETS_LEN) - 1
+    let buckets = word(h, C_BUCKETS)
+    let slot = word(e, E_NUM).to_u32().wrapping_mul(0x9E3779B1).to_u64() & mask
+    let at = word(buckets, slot)
+    if at == e {
+        set_word(buckets, slot, word(e, E_CHAIN))
+    } else {
+        while word(at, E_CHAIN) != e { at = word(at, E_CHAIN) }
+        set_word(at, E_CHAIN, word(e, E_CHAIN))
+    }
+    set_word(h, C_TOTAL, word(h, C_TOTAL) - word(e, E_SIZE))
+    set_word(h, C_COUNT, word(h, C_COUNT) - 1)
+    Heap.free(e)
+}
+
+priv fn chain(h: u64, e: u64) needs { std.Unsafe } {
+    let mask = word(h, C_BUCKETS_LEN) - 1
+    let buckets = word(h, C_BUCKETS)
+    let slot = word(e, E_NUM).to_u32().wrapping_mul(0x9E3779B1).to_u64() & mask
+    set_word(e, E_CHAIN, word(buckets, slot))
+    set_word(buckets, slot, e)
+}
+
+priv fn grow(h: u64) needs { Io } {
+    let len = word(h, C_BUCKETS_LEN) * 2
+    let buckets = Heap.calloc(len, 8)
+    assert buckets != 0
+    Heap.free(word(h, C_BUCKETS))
+    set_word(h, C_BUCKETS, buckets)
+    set_word(h, C_BUCKETS_LEN, len)
+    let e = word(h, C_NEWEST)
+    while e != 0 {
+        chain(h, e)
+        e = word(e, E_OLDER)
+    }
+}
+
+/// El objeto `index` del flujo `stream_num`, si está guardado: el flujo pasa a ser el último usado.
+fn cached_object(h: u64, a: mem.Arena, stream_num: u32, index: u32, num: u32) -> Option<[u8]> from {} needs { Io } fails { error.Error } {
+    lock(h)
+    defer unlock(h)
+    let e = find(h, stream_num)
+    if e == 0 { return .None }
+    unlink(h, e)
+    link_newest(h, e)
+    let pairs = std.ffi.Ptr.from_raw<[Pair]>(e + 8 * E_PAIRS).read()
+    let data = std.ffi.Ptr.from_raw<[u8]>(e + 8 * E_DATA).read()
+    .Some(cut_object(a, word(e, E_FIRST), pairs, data, stream_num, index, num)?)
+}
+
+/// Guarda `s`, si cabe y nadie lo ha guardado ya, desalojando los usados hace más tiempo.
+fn cache_put(h: u64, stream_num: u32, s: ObjStream) needs { Io } {
+    let size = s.size()
+    lock(h)
+    defer unlock(h)
+    let limit = word(h, C_LIMIT)
+    if size > limit || find(h, stream_num) != 0 { return }
+    while std.u64.saturating_add(word(h, C_TOTAL), size) > limit && word(h, C_COUNT) != 0 { evict(h) }
+    let pair_bytes = std.mem.size_of<Pair>()
+    let data_at = E_HEADER_BYTES + s.pairs.len() * pair_bytes
+    // Sin memoria para guardarlo no pasa nada: se vuelve a descomprimir.
+    let e = Heap.calloc(data_at + s.data.len() + 1, 1)
+    if e == 0 { return }
+    set_word(e, E_NUM, stream_num.to_u64())
+    set_word(e, E_SIZE, size)
+    set_word(e, E_FIRST, s.first)
+    std.ffi.MutPtr.from_raw<RawSlice>(e + 8 * E_PAIRS).write(RawSlice { addr: e + E_HEADER_BYTES, len: s.pairs.len() })
+    std.ffi.MutPtr.from_raw<RawSlice>(e + 8 * E_DATA).write(RawSlice { addr: e + data_at, len: s.data.len() })
+    let pairs = std.ffi.MutPtr.from_raw<Pair>(e + E_HEADER_BYTES)
+    for i in 0..s.pairs.len() { pairs.write_at(i, s.pairs[i]) }
+    if s.data.len() != 0 {
+        let _ = mem.Sys.copy(e + data_at, source.Sys.address(s.data[0..s.data.len()], 0, 0), s.data.len())
+    }
+    if word(h, C_COUNT) >= word(h, C_BUCKETS_LEN) { grow(h) }
+    chain(h, e)
+    link_newest(h, e)
+    set_word(h, C_TOTAL, word(h, C_TOTAL) + size)
+    set_word(h, C_COUNT, word(h, C_COUNT) + 1)
+}

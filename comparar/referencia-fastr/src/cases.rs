@@ -28,6 +28,8 @@ mod memo_scenes;
 mod gen_scene;
 #[path = "images.rs"]
 mod images;
+#[path = "muestras.rs"]
+pub(crate) mod muestras;
 
 /// Tope de todas las imágenes Flate juntas: el de Rust, salvo en los casos `mat`.
 static TOTAL_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(256 << 20);
@@ -53,6 +55,13 @@ mod layers_scenes;
 
 /// Las ramas de `layers` que ha tomado el caso: las marca `build.rs` en la copia de `layers.rs`.
 static MARKS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Veces que se toma cada camino de las figuras giradas, en el orden de `comparar/girado.py` (ver `build.rs`).
+pub(crate) static HITS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+
+pub(crate) fn hit(which: usize) {
+    HITS[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub(crate) fn mark(name: &str) {
     MARKS.lock().unwrap_or_else(|e| e.into_inner()).insert(name.into());
@@ -292,6 +301,8 @@ fn cases(args: &[String]) {
         let (way, seen) = what.split_once(' ').unwrap_or((&what, ""));
         println!("{n} {way} {} {seen}", started.elapsed().as_millis());
     }
+    let hits: Vec<String> = HITS.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed).to_string()).collect();
+    eprintln!("CUENTAS {}", hits.join(" "));
 }
 
 pub fn main() {
@@ -330,6 +341,7 @@ pub fn main() {
             let answer = shrink_cases::stream(&args[1], args[2].parse().unwrap(), args[3].parse().unwrap());
             std::io::stdout().write_all(&answer).unwrap();
         }
+        "muestras" => muestras::run(args[1].parse().unwrap(), args[2].parse().unwrap()),
         "flujo" => flujo_cases::cases(&args[1]),
         "shrink-cut" => shrink_cases::cuts(&args[1]),
         "shrink-sort" => shrink_cases::sorts(&args[1]),

@@ -149,7 +149,6 @@ diferencias y de qué ficheros de Rust cambiaron; no se ha aislado caso por caso
 | `recuperacion` | `gstate/soft_mask.blood` | dar `Broken` (`content/extgstate.rs`) | nadie la da |
 | `recuperacion` | `builder/builder.blood` | `blank_mask` para `Broken` | error «máscara suave dañada» |
 | `recuperacion` | `content/operands.blood` | leer arrays sin `]` o con basura | el error de siempre |
-| `imagenes` | `scene/types.blood` (`AlphaLevels`) | pedir los niveles (`image_masked/levels.rs`) | siempre `none()` |
 | `color` | `color/color.blood` | leer `CalGray`/`CalRGB` como `Calibrated` | espacio de dispositivo |
 | `color` | `function/space.blood` | CMYK medido, `formula_matters`, modo de máscara | resta del negro |
 | `color` | `function/function.blood` | evaluar `Converted` en su modo (`device_formula`) | una sola fórmula |

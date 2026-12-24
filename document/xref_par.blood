@@ -1,0 +1,230 @@
+/// La xref grande en flujo, leída por los mismos hilos que la inflan.
+///
+/// `streamed_xref_run` infla con tres hilos y lee las entradas en uno. Aquí cada hilo lee las del trozo que acaba de
+/// inflar y las deja en su casilla: no hay turno que esperar. Las entradas partidas entre dos trozos se guardan sueltas y
+/// se leen al final.
+///
+/// **Es solo un atajo.** Ante cualquier cosa rara (un flujo dañado o corto, una entrada fuera de rango o que no quepa en
+/// el formato compacto, demasiados object streams) devuelve `.None` y quien llama repite la lectura en orden, que da la
+/// tabla o el error de siempre.
+namespace document
+
+/// Casillas de la tabla de object streams: tantas como números caben en una entrada compacta. La casilla de cada flujo es
+/// su número en la entrada, así que los hilos no reparten números, solo casillas.
+const HOME_SLOTS: u64 = 32768
+/// Casillas que se miran antes de rendirse.
+priv const HOME_PROBES: u64 = 256
+/// Bytes de una entrada como mucho: tres campos de ocho.
+priv const ENTRY_MAX: u64 = 24
+/// Bordes que se guardan: dos por trozo como mucho. Son memoria sin tocar mientras no se usan.
+const SHARDS_MAX: u64 = 65536
+
+/// Parte de una entrada que quedó en el borde de un trozo.
+@derive(Copy) struct Shard { pos: u64, len: u64, bytes: [u8; 24] }
+
+@derive(Copy) struct ParXref {
+    /// Una palabra por entrada; cada una la escribe un solo hilo.
+    out: mem.Raw<u32>
+    count: u64
+    widths: [u64; 3]
+    size: u64
+    /// Object stream más uno, o 0.
+    homes: [Atomic<u64>]
+    /// Entradas que no están ausentes.
+    used: [Atomic<u64>]
+    /// Distinto de cero: hay que leerla en orden.
+    odd: [Atomic<u64>]
+    /// Los bordes de los trozos, cada hilo en la casilla que le da `held`. Si no caben todos, se lee en orden.
+    shards: mem.Raw<Shard>
+    held: [Atomic<u64>]
+}
+
+/// Lee `count` entradas en paralelo. Las casillas quedan en `a`.
+fn parallel_xref_run(a: mem.Arena, fl: inflate.Flate, raw: [u8], widths: [u64; 3], count: u64) -> Option<PackedXref> from {} needs { Io } {
+    let size = widths[0] + widths[1] + widths[2]
+    if fl.threads() <= 1 || size == 0 || size > ENTRY_MAX || count == 0 || count > MAX_DENSE_XREF { return .None }
+    let job = xref_work(a, widths, count)
+    let total = match (try fl.chunks(raw, Heap.xref_job(), job)) { .Ok(n) => n, .Err(_) => 0 }
+    finish_xref(a, job, total)
+}
+
+fn xref_work(a: mem.Arena, widths: [u64; 3], count: u64) -> ParXref from {} needs { mem.Mem } {
+    let out: mem.Raw<u32> = a.raw(count)
+    let shards: mem.Raw<Shard> = a.raw(SHARDS_MAX)
+    let held: [Atomic<u64>] = a.zeroed(1)
+    let homes: [Atomic<u64>] = a.zeroed(HOME_SLOTS)
+    let used: [Atomic<u64>] = a.zeroed(1)
+    let odd: [Atomic<u64>] = a.zeroed(1)
+    ParXref { out, count, widths, size: widths[0] + widths[1] + widths[2], homes, used, odd, shards, held }
+}
+
+/// Con todos los trozos leídos, `total` bytes en suma, lee los bordes y da la tabla.
+fn finish_xref(a: mem.Arena, job: ParXref, total: u64) -> Option<PackedXref> from {} needs { Io } {
+    let ParXref { out, count, size, homes, used, odd, .. } = job
+    let shards = kept_shards(job)
+    if total / size < count || !read_shards(job, mut shards) || odd[0].load(.Relaxed) != 0 {
+        out.discard()
+        return .None
+    }
+    // Las casillas vacías repiten un flujo cualquiera: quien los enumera quita los repetidos y nadie más las mira.
+    let streams: Vec<u32> = Vec.with_capacity(HOME_SLOTS)
+    let some: Option<u32> = .None
+    for i in 0..homes.len() {
+        let key = homes[i].load(.Relaxed)
+        if key != 0 { some = .Some((key - 1).to_u32()); break }
+    }
+    if some is .Some(filler) {
+        for i in 0..homes.len() {
+            let key = homes[i].load(.Relaxed)
+            streams.push(if key != 0 { (key - 1).to_u32() } else { filler })
+        }
+    }
+    .Some(PackedXref { entries: out.view(a, count), streams: a.keep(move streams), count: used[0].load(.Relaxed) })
+}
+
+/// La tabla compacta ya en la arena, sin entradas desbordadas.
+@derive(Copy) struct PackedXref { entries: [u32], streams: [u32], count: u64 }
+
+@c_fn("document_xref") pub fn xref_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { mem.Sys } {
+        let s = inflate.Slice.of(arg)
+        let job = s.context<ParXref>()
+        if job.odd[0].load(.Relaxed) == 0 { read_piece(job, s.pos, s.bytes) }
+    } }
+    1
+}
+
+/// Los bordes guardados, cuando ya no queda nadie escribiendo.
+priv fn kept_shards(job: ParXref) -> Vec<Shard> needs { std.Unsafe } {
+    let n = std.num.min(job.held[0].load(.Relaxed), SHARDS_MAX)
+    let out: Vec<Shard> = Vec.with_capacity(n)
+    for i in 0..n { out.push(job.shards.read(i)) }
+    out
+}
+
+priv fn keep_shard(job: ParXref, pos: u64, bytes: [u8]) needs { std.Unsafe } {
+    if bytes.len() == 0 { return }
+    let s = Shard { pos, len: bytes.len(), bytes: [0; 24] }
+    for i in 0..bytes.len() { s.bytes[i] = bytes[i] }
+    let at = job.held[0].fetch_add(1, .Relaxed)
+    if at < SHARDS_MAX { job.shards.put(at, s) } else { job.odd[0].store(1, .Relaxed) }
+}
+
+/// Las entradas enteras del trozo que empieza en `pos`, y sus dos bordes aparte.
+fn read_piece(job: ParXref, pos: u64, bytes: [u8]) needs { std.Unsafe } {
+    let size = job.size
+    let end = pos + bytes.len()
+    let first = (pos + size - 1) / size
+    let last = end / size
+    if first > last || first * size >= end {
+        // No llega al principio de ninguna entrada: es menor que una, y cae dentro de ella.
+        keep_shard(job, pos, bytes)
+        return
+    }
+    keep_shard(job, pos, bytes[0..first * size - pos])
+    keep_shard(job, last * size, bytes[last * size - pos..bytes.len()])
+    if first >= job.count { return }
+    let to = std.num.min(last, job.count)
+    if !read_whole(job, bytes[first * size - pos..to * size - pos], bytes[first * size - pos..bytes.len()], first) {
+        job.odd[0].store(1, .Relaxed)
+    }
+}
+
+/// Ocho bytes, el primero el de más peso.
+@inline(always)
+priv fn load_be(bytes: [u8], at: u64) -> u64 { std.bytes.load_u64_le(bytes, at).swap_bytes() }
+
+/// Un campo de `width` bytes (de 1 a 8), con ocho legibles desde `at`.
+@inline(always) @overflow(wrap)
+priv fn wide_field(bytes: [u8], at: u64, width: u64, default: u64) -> u64 {
+    if width == 0 { default } else { load_be(bytes, at) >> ((64 - 8 * width) & 63) }
+}
+
+/// Lee las entradas de `bytes` desde la número `from`. `room` es lo mismo con lo que siga en el trozo: deja leer de ocho
+/// en ocho bytes. `false` si alguna no cabe en el formato compacto.
+@overflow(wrap)
+priv fn read_whole(job: ParXref, bytes: [u8], room: [u8], from: u64) -> bool needs { std.Unsafe } {
+    let size = job.size
+    let w0 = job.widths[0]
+    let w1 = job.widths[1]
+    let w2 = job.widths[2]
+    let n = bytes.len() / size
+    let present: u64 = 0
+    // El último campo empieza como mucho en `size` y lee ocho bytes.
+    let fast = if room.len() >= size + 8 { std.num.min(n, (room.len() - size - 8) / size + 1) } else { 0 }
+    for i in 0..n {
+        let at = i * size
+        let ty: u64 = 0
+        let f2: u64 = 0
+        let f3: u64 = 0
+        if i < fast {
+            ty = wide_field(room, at, w0, 1)
+            f2 = wide_field(room, at + w0, w1, 0)
+            f3 = wide_field(room, at + w0 + w1, w2, 0)
+        } else {
+            ty = read_field(room, at, w0, 1)
+            f2 = read_field(room, at + w0, w1, 0)
+            f3 = read_field(room, at + w0 + w1, w2, 0)
+        }
+        let value: u32 = 0
+        if ty == 2 {
+            if f2 >= 0xFFFFFFFF || f3 >= COMPACT_INDEX_LIMIT { return false }
+            let slot = home_of(job.homes, f2)
+            if slot >= HOME_SLOTS { return false }
+            value = ((f3 << 17) | (slot << 2) | 2).to_u32()
+            present += 1
+        } else if ty == 1 {
+            if f3 != 0 || f2 >= COMPACT_OFFSET_LIMIT { return false }
+            value = ((f2 << 2) | 1).to_u32()
+            present += 1
+        } else if ty == 0 {
+            value = 3
+            present += 1
+        }
+        job.out.put(from + i, value)
+    }
+    let _ = job.used[0].fetch_add(present, .Relaxed)
+    true
+}
+
+/// La casilla del object stream `stream`, que se la queda si es la primera vez. `HOME_SLOTS` si no hay sitio cerca.
+@inline @overflow(wrap)
+priv fn home_of(homes: [Atomic<u64>], stream: u64) -> u64 {
+    let key = stream + 1
+    let at = (stream * 0x9E3779B1 >> 16) & (HOME_SLOTS - 1)
+    for _ in 0..HOME_PROBES {
+        let seen = homes[at].load(.Relaxed)
+        if seen == key { return at }
+        if seen == 0 {
+            let (found, won) = homes[at].compare_exchange(0, key, .Relaxed, .Relaxed)
+            // Otro hilo pudo poner aquí el mismo flujo u otro distinto.
+            if won || found == key { return at }
+        }
+        at = (at + 1) & (HOME_SLOTS - 1)
+    }
+    HOME_SLOTS
+}
+
+/// Junta los bordes de los trozos y lee las entradas que formaban. `false` si falta alguno.
+fn read_shards(job: ParXref, mut shards: Vec<Shard>) -> bool needs { Io } {
+    let size = job.size
+    let count = job.count
+    let n = shards.len()
+    std.slice.sort_by_key(mut shards[0..n], |s: Shard| -> u64 { s.pos })
+    let whole: Vec<u8> = Vec.with_capacity(ENTRY_MAX)
+    let ok = true
+    let i: u64 = 0
+    while i < n && ok {
+        let entry = shards[i].pos / size
+        // Lo que sobra tras la última entrada pedida no se mira.
+        if entry >= count { break }
+        whole.clear()
+        while i < n && shards[i].pos == entry * size + whole.len() && whole.len() < size {
+            let s = shards[i]
+            whole.push_bytes(s.bytes[0..s.len])
+            i += 1
+        }
+        ok = whole.len() == size && read_whole(job, whole, whole, entry)
+    }
+    ok
+}

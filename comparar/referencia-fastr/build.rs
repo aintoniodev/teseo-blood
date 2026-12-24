@@ -64,6 +64,48 @@ fn main() {
         ("    crate::render::fast::render_over(&scene, view, base)", "    let done = crate::render::fast::render_over(&scene, view, base);\n    if done.is_some() {\n        crate::render::fast::compare::mark(\"ruta-final\");\n    }\n    done"),
     ]);
 
+    // Cuántas veces se toma cada camino de las figuras giradas (`comparar/girado.py`).
+    const HIT: &str = "crate::render::fast::compare::hit";
+    let count = |file: &str, changes: &[(&str, usize, bool)]| {
+        let path = tree.join(file);
+        let done: Vec<(String, String)> = changes
+            .iter()
+            .map(|&(old, which, after)| {
+                let call = format!("{HIT}({which});");
+                let new = if after { format!("{old}{call}") } else { format!("{call}{old}") };
+                (old.to_string(), new)
+            })
+            .collect();
+        let done: Vec<(&str, &str)> = done.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        patch(&path, &done);
+    };
+    count("render/fast/plan.rs", &[
+        ("    Some(Arc::new(RectStroke {\n        half_width,\n        corner,\n        bands,\n        compact: None,\n        frame,\n    }))", 0, false),
+        ("        spill.finish_compact(rest.path_ref(), half_width, band_count, band_height, height)?;\n", 1, true),
+    ]);
+    count("render/fast/subpixel/framed.rs", &[
+        ("worker.add_hair_quad(&quad(m4, x0, y0, x1, y1), widths);\n", 2, true),
+        ("worker.add_contours(&quad(m4, x0, y0, x1, y1), inner, 1.0);\n", 3, true),
+        ("let outer = cut_contour(m4, rect, r, rings.corner, rings.device_r);\n", 4, true),
+        ("        if !small {\n            return false;\n        }\n", 5, true),
+        ("    worker.ensure_batch_color(color);\n    let m4 = to_subpixels(r);\n    tables.label_pieces", 8, false),
+        ("pub(super) fn draw_tiny_glyphs(\n    worker: &mut Worker,\n    tables: &GlyphBBoxes,\n    items: &[RunGlyph],\n    r: &Matrix,\n    color: [f32; 3],\n) {\n", 9, true),
+    ]);
+    count("render/fast/subpixel/framed/hairline.rs", &[
+        ("            let mut lot = Lot::new(self);\n", 6, true),
+        ("        } else {\n            for side in sides {\n", 7, true),
+    ]);
+    count("render/fast/coverage/sublines.rs", &[
+        ("        let spans = edges.iter().map(|e| (e.ya, e.yb, e.dir));\n", 10, true),
+        ("        let last = if open::right_open(&mut self.events, spans) {\n", 11, true),
+    ]);
+    count("render/fast/coverage.rs", &[
+        ("            if hi < width && open::right_open(&mut self.events, spans) {\n", 12, true),
+    ]);
+    count("render/fast/stroke.rs", &[
+        ("                return;\n            }\n            let delta = cross(u1, u2).atan2", 13, false),
+    ]);
+
     let library = fs::read_to_string(tree.join("lib.rs")).unwrap();
     let mut root: String = library
         .lines()
@@ -134,6 +176,18 @@ fn main() {
         source = source.replace(old, new);
     }
     fs::write(stream, source).unwrap();
+    // El muestreo de imágenes cuenta sus caminos (`muestras.rs`).
+    let tally = |which: u32| format!("crate::render::fast::compare::muestras::tally({which}); ");
+    patch(&tree.join("render/fast/image.rs"), &[
+        ("let (mut total, mut sums) = footprint.sum(bytes, straight);", &format!("if straight {{ {} }} let (mut total, mut sums) = footprint.sum(bytes, straight);", tally(0))),
+        ("(total, sums) = footprint.sum(bytes, false);", &format!("{}(total, sums) = footprint.sum(bytes, false);", tally(1))),
+    ]);
+    patch(&tree.join("render/fast/image_masked.rs"), &[
+        ("let mut sum = accumulate(print, bytes, size, mask, straight);", &format!("if straight {{ {} }} let mut sum = accumulate(print, bytes, size, mask, straight);", tally(2))),
+        ("sum = accumulate(print, bytes, size, mask, false);", &format!("{}sum = accumulate(print, bytes, size, mask, false);", tally(3))),
+        ("let mask = levels::level(", &format!("{}let mask = levels::level(", tally(4))),
+        ("return sample_points(inv", &format!("{}return sample_points(inv", tally(5))),
+    ]);
     // `layers` apunta qué rama toma cada caso.
     patch(&tree.join("render/fast/layers.rs"), &[
         ("return form::render(scene, &inner, ops);", "mark(\"form\"); return form::render(scene, &inner, ops);"),

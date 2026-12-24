@@ -59,11 +59,13 @@ pub const STAT_SORT_RADIX: u64 = 23
 pub const STAT_EVENTS_INSERTION: u64 = 24
 pub const STAT_EVENTS_UNSTABLE: u64 = 25
 pub const STAT_THIN_APPLIED: u64 = 26
-pub const STATS: u64 = 27
+pub const STAT_SUBLINES: u64 = 27
+pub const STAT_RIGHT_OPEN: u64 = 28
+pub const STATS: u64 = 29
 
 @derive(Copy) priv struct Edge { y0: f64, y1: f64, x0: f64, slope: f64, dir: i32, row0: u32, row1: u32, line: u32 }
 
-@derive(Copy) priv struct RowEdge { ya: f64, yb: f64, xa: f64, slope: f64, xmin: f64, xmax: f64, dir: i32, line: u32 }
+@derive(Copy) struct RowEdge { ya: f64, yb: f64, xa: f64, slope: f64, xmin: f64, xmax: f64, dir: i32, line: u32 }
 
 @derive(Copy) priv struct StripLine { x_mid: f64, x0: f64, x1: f64, dir: i32 }
 
@@ -175,7 +177,12 @@ struct Work {
     dense: Dense
     sorter: Sorter
     thin: Thin
-    stats: [u64; 27]
+    stats: [u64; 29]
+    /// El contorno es de un trazo: sus filas densas van por sublíneas.
+    stroke: bool
+    sublines: Sublines
+    /// Alturas donde cambia el giro de una fila densa.
+    events: Vec<OpenEvent>
 }
 
 /// Rasterizador con memoria reutilizable entre figuras: uno por trabajador.
@@ -221,7 +228,10 @@ pub fn Rasterizer.new() -> Rasterizer {
                 selected: Vec.new(), set_aside: 0, first: Vec.new(), clipped: Vec.new(), cell_a: Vec.new()
                 cell_b: Vec.new()
             }
-            stats: [0; 27]
+            stats: [0; 29]
+            stroke: false
+            sublines: Sublines.new()
+            events: Vec.new()
         }
         accum: Accum.new()
         strip: Coverage.new()
@@ -247,6 +257,14 @@ pub fn Rasterizer.fill(mut r: Rasterizer, lines: [Line], even_odd: bool, clip: R
     r.work.rasterize(lines, even_odd, width.to_u64(), height.to_u64(), mut out)
 }
 
+/// Como `fill` con la regla de giro no nulo, para el contorno del trazo de `path`. Si el trazado es corto y pequeño,
+/// sus filas densas van por sublíneas (`sublines_apply`).
+pub fn Rasterizer.fill_stroke(mut r: Rasterizer, path: scene.PathRef, to_device: geom.Matrix, lines: [Line], clip: Region, mut out: Coverage) {
+    r.work.stroke = sublines_apply(path, to_device)
+    r.fill(lines, false, clip, mut out)
+    r.work.stroke = false
+}
+
 /// Indica si `fill_shape` intentará la acumulación de áreas antes que las franjas.
 pub fn wants_accum(lines: [Line], clip: Region) -> bool {
     lines.len() >= MIN_LINES && !clip.is_empty() && !(detect_axis_rect(lines) is .Some(_))
@@ -261,6 +279,15 @@ pub fn Rasterizer.fill_shape(mut r: Rasterizer, lines: [Line], even_odd: bool, c
     if wants_accum(lines, clip) {
         out.clear()
         if r.accum.fill(lines, even_odd, clip, mut out, mut r.work, mut r.strip) { return }
+    }
+    r.fill(lines, even_odd, clip, mut out)
+}
+
+/// `fill_shape` para dibujos que ya son aproximados: ver `Accum.fill_loose`.
+pub fn Rasterizer.fill_loose(mut r: Rasterizer, lines: [Line], even_odd: bool, clip: Region, mut out: Coverage) {
+    if wants_accum(lines, clip) {
+        out.clear()
+        if r.accum.fill_loose(lines, even_odd, clip, mut out, mut r.work, mut r.strip) { return }
     }
     r.fill(lines, even_odd, clip, mut out)
 }
@@ -473,7 +500,7 @@ priv fn Work.rasterize_active(mut w: Work, lines: [Line], even_odd: bool, width:
         }
         let live = w.active.len()
         if live != 0 {
-            if live <= SMALL_EDGES {
+            if live <= SMALL_EDGES || w.stroke {
                 w.row_edges.truncate(0)
                 let active = w.active.view_of()
                 for edge in active {
@@ -483,9 +510,9 @@ priv fn Work.rasterize_active(mut w: Work, lines: [Line], even_odd: bool, width:
                     let xb = edge.x_row + yb * edge.slope
                     w.row_edges.push(RowEdge { ya, yb, xa, slope: edge.slope, xmin: geom.min(xa, xb), xmax: geom.max(xa, xb), dir: edge.dir, line: edge.line })
                 }
-                row_small(w.row_edges.view_of(), mut w.small, row, even_odd, iwidth, mut out, mut w.stats)
+                w.stroke_row(row, even_odd, width, mut out)
             } else {
-                row_dense(w.active.view_of(), mut w.dense, mut w.sorter, mut w.thin, lines, row, even_odd, width, mut out, mut w.stats)
+                row_dense(w.active.view_of(), mut w.dense, mut w.sorter, mut w.thin, mut w.events, lines, row, even_odd, width, mut out, mut w.stats)
             }
         }
         if r + 1 < row_count {
@@ -499,6 +526,16 @@ priv fn Work.rasterize_active(mut w: Work, lines: [Line], even_odd: bool, width:
         }
     }
     w.active.truncate(0)
+}
+
+/// Fila de `row_edges`: la de muchas aristas de un trazo, por sublíneas.
+priv fn Work.stroke_row(mut w: Work, row: u32, even_odd: bool, width: u64, mut out: Coverage) {
+    if w.row_edges.len() <= SMALL_EDGES {
+        row_small(w.row_edges.view_of(), mut w.small, row, even_odd, width.to_i64(), mut out, mut w.stats)
+    } else {
+        w.stats[STAT_SUBLINES] = w.stats[STAT_SUBLINES] + 1
+        w.sublines.row(w.row_edges.view_of(), row, even_odd, width, mut out)
+    }
 }
 
 /// Las figuras moderadas: cada fila con la lista de sus aristas.
@@ -556,15 +593,15 @@ priv fn Work.rasterize_entries(mut w: Work, lines: [Line], even_odd: bool, width
         for slot in start..end {
             push_row_edge(mut w.row_edges, edges[entries[slot].to_u64()], row_f)
         }
-        if w.row_edges.len() <= SMALL_EDGES {
-            row_small(w.row_edges.view_of(), mut w.small, row, even_odd, iwidth, mut out, mut w.stats)
+        if w.row_edges.len() <= SMALL_EDGES || w.stroke {
+            w.stroke_row(row, even_odd, width, mut out)
         } else {
             w.dense_active.truncate(0)
             let row_edges = w.row_edges.view_of()
             for re in row_edges {
                 w.dense_active.push(ActiveEdge { x_row: re.xa - re.ya * re.slope, slope: re.slope, ya: re.ya, yb_rem: re.yb, dir: re.dir, id: 0, line: re.line })
             }
-            row_dense(w.dense_active.view_of(), mut w.dense, mut w.sorter, mut w.thin, lines, row, even_odd, width, mut out, mut w.stats)
+            row_dense(w.dense_active.view_of(), mut w.dense, mut w.sorter, mut w.thin, mut w.events, lines, row, even_odd, width, mut out, mut w.stats)
         }
     }
 }
@@ -752,7 +789,7 @@ priv fn right_side(width_f: f64) -> StripLine { StripLine { x_mid: width_f, x0: 
 
 /// Ordena los sucesos por columna y escribe la fila.
 @overflow(wrap)
-priv fn emit_events(mut events: Vec<SmallEvent>, mut sorted: Vec<SmallEvent>, mut order: Vec<u64>, y: u32, width: i64, mut out: Coverage, mut stats: [u64; 27]) {
+priv fn emit_events(mut events: Vec<SmallEvent>, mut sorted: Vec<SmallEvent>, mut order: Vec<u64>, y: u32, width: i64, mut out: Coverage, mut stats: [u64; 29]) {
     let n = events.len()
     if n > 1 && n <= 48 {
         stats[STAT_EVENTS_INSERTION] += 1
@@ -815,7 +852,7 @@ priv fn walk_events(events: [SmallEvent], y: u32, width: i64, mut out: Coverage)
 
 /// Fila de hasta 64 aristas sin cruces: franjas entre sus extremos, con máscaras de las aristas vivas.
 @overflow(wrap)
-priv fn row_small(edges: [RowEdge], mut s: Small, y: u32, even_odd: bool, width: i64, mut out: Coverage, mut stats: [u64; 27]) {
+priv fn row_small(edges: [RowEdge], mut s: Small, y: u32, even_odd: bool, width: i64, mut out: Coverage, mut stats: [u64; 29]) {
     let edge_count = edges.len()
     if edge_count == 0 || edge_count > SMALL_EDGES {
         if edge_count > 0 { row_small_slow(edges, mut s, y, even_odd, width, mut out, mut stats) }
@@ -959,7 +996,7 @@ priv fn row_small(edges: [RowEdge], mut s: Small, y: u32, even_odd: bool, width:
 
 /// Fila pequeña con cruces: las franjas se parten también en ellos.
 @overflow(wrap)
-priv fn row_small_slow(edges: [RowEdge], mut s: Small, y: u32, even_odd: bool, width: i64, mut out: Coverage, mut stats: [u64; 27]) {
+priv fn row_small_slow(edges: [RowEdge], mut s: Small, y: u32, even_odd: bool, width: i64, mut out: Coverage, mut stats: [u64; 29]) {
     let edge_count = edges.len()
     let most = 2 + 2 * edge_count + edge_count * edge_count / 2
     while s.breaks.len() < most { s.breaks.push(0.0) }

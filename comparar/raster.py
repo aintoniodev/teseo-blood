@@ -422,7 +422,8 @@ BRANCHES = ["rectángulo de ejes", "figura de ≤12 aristas", "moderada (listas 
             "fila pequeña: sucesos", "cruce → lento", "desborde → lento", "lento: celdas", "lento: sucesos", "lento: franja partida",
             "fila densa (>64)", "densa de >8192", "cortes exactos", "cortes rechazados", "franja cortada partida", "sin parciales",
             "franjas de menudas", ">4096: cortes", ">4096: 16 franjas f32", "128 franjas", "orden: inserción", "orden: inestable",
-            "orden: dígitos", "sucesos: inserción", "sucesos: inestable", "finos apartados"]
+            "orden: dígitos", "sucesos: inserción", "sucesos: inestable", "finos apartados",
+            "sublíneas (solo trazos: girado.py)", "fila densa abierta a la derecha"]
 branches = [0] * len(BRANCHES)
 total = different = traps = compared = panics = 0
 

@@ -279,6 +279,9 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
   con la opacidad por `tone.alpha`. En `referencia`, los módulos de `src/render` van todos en el mismo `mod render`.
 - `values`: lectores sueltos de `resources.rs` (`get_optional`, `as_number`…). `color`: `Space.parse(d, a, obj)` y `space.to_rgb(valores)`.
 - `gstate`: `OptionalContent.load`, `parse_soft_mask`, estado gráfico y `MeshBudget.take(d, a, obj, leído)`, ya conectado con `shading`.
+- Máscaras de una imagen: `image/{mask,matte}.blood`. Quien lea varios tramos a la vez da a cada uno sus pesos, `image.Ctx { last: image.LastWeights.open(), ..c }`,
+  y los cierra con `last.close(store)`; sin eso, comparten los del almacén. Un `ImageAlpha` que pueda ir con un color de un píxel (`/SMask`, `/Mask`, plantillas) lleva
+  `store.levels(ancho, alto)`, no `AlphaLevels.none()`: con `none()` se dibuja la máscara entera, que redondea distinto. `comparar/mascaras.py` lo compara todo.
 - `image`: un `Store` por página, que se cierra con ella, y `Ctx { d, a, store, pool }`; `image_size`, `parse_mask`, `decode_image`, `jpx_picture`,
   `stencil_path`. Rust se compara con `referencia-image`, otro programa que compila el árbol entero para llegar a lo privado.
 - `builder`: de una página a su `Scene`. Una `builder.Fonts.open(keep)` por proceso; por página, una arena, un `image.Store` y

@@ -174,8 +174,11 @@ priv fn read_image(c: Ctx, object: syntax.Obj, shrink: Option<Shrink>) -> Shown 
     read_stream(c, found.dict, .Stream(found), shrink)?
 }
 
-priv fn read_stream(c: Ctx, dict: syntax.Dict, input: Input, shrink: Option<Shrink>) -> Shown needs { Io } fails { error.Error } {
+priv fn read_stream(c: Ctx, dict: syntax.Dict, input: Input, asked: Option<Shrink>) -> Shown needs { Io } fails { error.Error } {
     let size = image_size(c, dict)?
+    // Con `/Matte` se lee entera y se reduce al final.
+    let matte = matte_applies(c, dict, size)?
+    let shrink: Option<Shrink> = if matte { .None } else { asked }
     if is_jpx(c, dict)? { return read_jpx(c, dict, input, shrink)? }
     let bits = values.as_integer(values.required(c.d, c.a, dict, b"BitsPerComponent", "Image /BitsPerComponent")?, "BitsPerComponent")?
     let mask = parse_mask(c, dict, input, size, bits, shrink)?
@@ -186,7 +189,10 @@ priv fn read_stream(c: Ctx, dict: syntax.Dict, input: Input, shrink: Option<Shri
     c.store.release_weights(weights)
     let whole: scene.ImageData = data
     if mask is .Some(alpha) {
-        if data is .Rgb(rgb) { whole = .Masked { rgb, alpha } }
+        if data is .Rgb(rgb) {
+            if matte { undo_matte(c, dict, size, rgb, alpha)? }
+            whole = .Masked { rgb, alpha }
+        }
     }
     let shown_size: (u32, u32) = if target is .Some(t) { t } else { size }
     shown(shown_size.0, shown_size.1, whole)
@@ -392,15 +398,182 @@ test "soft_mask_of_another_size_and_depth" {
     } }
 }
 
-priv fn matte_refused() -> bool needs { Io } {
-    let data: [u8; 4] = [128, 128, 128, 128]
-    try { let _ = both(red(b"/SMask 6 0 R"), gray(2, 2, 8, b"/Matte [0 0 0]", data), .None)? } catch { e => return e is .Unsupported(_) }
-    false
+test "soft_mask_with_matte_undoes_the_blend" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+        // Rojo al 50 % sobre fondo negro se guarda como 128.
+        let blended: Vec<u8> = []
+        for i in 0..12u64 { blended.push(if i % 3 == 0 { 128 } else { 0 }) }
+        let half: [u8; 4] = [128, 128, 128, 128]
+        let source = image_object(2, 2, 8, b"/ColorSpace /DeviceRGB /SMask 6 0 R", blended.view_of())
+        let got = both(source, gray(2, 2, 8, b"/Matte [0 0 0]", half), .None)?
+        let first: [u8; 3] = [255, 0, 0]
+        assert got.has_alpha && starts(got.rgb, first)
+    } }
 }
 
-test "soft_mask_with_matte_is_unsupported" {
+test "a_matte_of_another_size_does_not_stop_the_reduction" {
     provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
-        assert matte_refused()
+        let nines: Vec<u8> = Vec.filled(4096, 9u8)
+        let white: [u8; 4] = [255; 4]
+        let got = both(gray(64, 64, 8, b"/SMask 6 0 R", nines.view_of()), gray(2, 2, 8, b"/Matte [0]", white), .Some(Shrink.new((4.0, 4.0), 1.0)))?
+        assert got.width < 64
+    } }
+}
+
+test "a_mask_without_image_mask_is_alpha" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+        let black: [u8; 2] = [0, 0]
+        let bits: [u8; 1] = [0x40]
+        let got = both(gray(2, 1, 8, b"/Mask 6 0 R", black), gray(2, 1, 1, b"", bits), .None)?
+        let shown: [u8; 2] = [0, 255]
+        assert got.has_alpha && !got.replaces && same(got.alpha, shown)
+        let tones: [u8; 2] = [0, 200]
+        let got = both(gray(2, 1, 8, b"/Mask 6 0 R", black), gray(2, 1, 8, b"", tones), .None)?
+        assert same(got.alpha, tones)
+        // De color no se sabe qué tapa: la imagen se omite.
+        let color_mask: [u8; 6] = [0; 6]
+        let failed = try both(gray(2, 1, 8, b"/Mask 6 0 R", black), image_object(2, 1, 8, b"/ColorSpace /DeviceRGB", color_mask), .None)
+        assert failed is .Err(_)
+    } }
+}
+
+/// Una imagen de 64 por 1 cuya mitad izquierda no se ve y guarda el blanco del fondo, reducida.
+priv fn hidden_half_shrunk() -> Shown needs { Io } fails { error.Error } {
+    let a = mem.Arena.open()
+    defer a.close()
+    let store = Store.open()
+    defer store.close()
+    let pool = par.Pool.with_threads(1)
+    defer pool.close()
+    let one = file_of([b"null"])
+    let c = Ctx { d: document.Document.from_bytes(a, move one)?, a, store, pool }
+    let rgb: Vec<u8> = []
+    let alpha: Vec<u8> = []
+    for x in 0..64u64 {
+        let edge: u8 = if x < 33 { 255 } else { 0 }
+        rgb.push(255)
+        rgb.push(edge)
+        rgb.push(edge)
+        alpha.push(255 - edge)
+    }
+    let own = scene.ImageAlpha { width: 64, height: 1, interpolate: false, replaces_soft_mask: true, data: store.keep(move alpha), levels: scene.AlphaLevels.none() }
+    let whole = a.one(scene.ImageSource { width: 64, height: 1, interpolate: false, data: .Masked { rgb: store.keep(move rgb), alpha: own } })
+    let before = store.bytes()
+    let small = a.one(shrunk_masked(c, whole[0], .Some(Shrink.new((2.0, 1.0), 1.0))))
+    // El color entero ya no está.
+    assert store.bytes() == before - 192 + small[0].width.to_u64() * 4
+    shown(small[0].width, small[0].height, small[0].data)
+}
+
+test "lo_escondido_no_tiñe_al_reducir" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+        let small = hidden_half_shrunk()?
+        assert small.width < 64 && small.has_alpha
+        for i in 0..small.width.to_u64() {
+            assert small.alpha[i] == 0 || (small.rgb[i * 3] == 255 && small.rgb[i * 3 + 1] == 0 && small.rgb[i * 3 + 2] == 0)
+        }
+    } }
+}
+
+priv fn unblended(pixel: [u8; 3], matte: f32, alpha: u8) -> [u8; 3] {
+    let out: [u8; 3] = [0; 3]
+    let one: [u8; 1] = [alpha]
+    unblend_row(pixel, one, [matte; 3], mut out)
+    out
+}
+
+test "deshace_la_mezcla_con_el_fondo" {
+    // Rojo 200 al 50 % sobre fondo blanco quedó guardado como 227.
+    let got = unblended([227, 127, 127], 1.0f32, 128)
+    assert got[0] == 199 && got[1] == 0 && got[2] == 0
+    // Sin alfa no divide.
+    let got = unblended([10, 20, 30], 0.0f32, 0)
+    assert got[0] == 10 && got[1] == 20 && got[2] == 30
+}
+
+/// La reducción con pesos, cruce a cruce.
+priv fn weighs(w: u64, h: u64, tw: u64, th: u64) -> bool needs { Io } fails { error.Error } {
+    let store = Store.open()
+    defer store.close()
+    let samples: Vec<u8> = [(i * 89 % 251).to_u8() for i in 0..w * h * 3]
+    // Uno de cada tres píxeles no se ve, y una columna entera tampoco.
+    let alpha: Vec<u8> = [if i % 3 == 0 || i % w < 5 { 0u8 } else { (i * 41 % 256).to_u8() } for i in 0..w * h]
+    let weights = weights_of(store, (w.to_u32(), h.to_u32()), alpha.view_of())?
+    let reducer = AreaReducer.new((w.to_u32(), h.to_u32()), (tw.to_u32(), th.to_u32()), 3)
+    reducer.weighted(.Some(weights))
+    for y in 0..h { reducer.push(samples.view_of()[y * w * 3..(y + 1) * w * 3]) }
+    let want: Vec<u8> = []
+    for v in 0..th {
+        for u in 0..tw {
+            let weight: u64 = 0
+            let weighted: [u64; 3] = [0; 3]
+            let plain: [u64; 3] = [0; 3]
+            for y in 0..h {
+                for x in 0..w {
+                    let area = overlap(x, u, w, tw) * overlap(y, v, h, th)
+                    let a = alpha[y * w + x].to_u64()
+                    let own: u64 = if a == 0 { 0 } else { std.num.max(a >> 4, 1) }
+                    weight += area * own
+                    for k in 0..3u64 {
+                        let value = samples[(y * w + x) * 3 + k].to_u64()
+                        weighted[k] += area * own * value
+                        plain[k] += area * value
+                    }
+                }
+            }
+            let area = w * h
+            for k in 0..3u64 { want.push(if weight == 0 { ((plain[k] + area / 2) / area).to_u8() } else { ((weighted[k] + weight / 2) / weight).to_u8() }) }
+        }
+    }
+    let got = reducer.take()
+    store.release_weights(.Some(weights))
+    same(got, want.view_of())
+}
+
+test "weighted_reduction_matches_the_direct_average" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+        assert weighs(37, 23, 11, 7)?
+        assert weighs(16, 16, 16, 3)?
+        assert weighs(50, 4, 1, 4)?
+    } }
+}
+
+/// Dos tramos a la vez, cada uno con su última máscara: ninguno pisa la del otro ni la del almacén.
+priv fn runs_keep_their_weights() -> bool needs { Io } fails { error.Error } {
+    let a = mem.Arena.open()
+    defer a.close()
+    let store = Store.open()
+    defer store.close()
+    let pool = par.Pool.with_threads(1)
+    defer pool.close()
+    let white: [u8; 4] = [255; 4]
+    let faint: [u8; 4] = [16; 4]
+    let one = red(b"/SMask 7 0 R")
+    let two = red(b"/SMask 8 0 R")
+    let first_mask = gray(2, 2, 8, b"", white)
+    let second_mask = gray(2, 2, 8, b"", faint)
+    let file = file_of([one.view_of(), two.view_of(), first_mask.view_of(), second_mask.view_of()])
+    let d = document.Document.from_bytes(a, move file)?
+    let runs = [LastWeights.open(), LastWeights.open()]
+    let seen: Vec<u8> = []
+    for _turn in 0..2 {
+        for k in 0..2u64 {
+            let c = Ctx { d, a, store, pool, last: runs[k] }
+            let object = d.resolve(a, syntax.ObjRef { num: 5 + k.to_u32(), gen: 0 })?
+            let .Stream(held) = object else { return false }
+            let found = mask_weights(c, held[0].dict, .Stream(held[0]), (2u32, 2u32), 8)?
+            if found is .Some(w) { seen.push(w.row(1, (2, 2)).at(1)) }
+            store.release_weights(found)
+        }
+    }
+    for k in 0..2u64 { runs[k].close(store) }
+    let want: [u8; 4] = [15, 1, 15, 1]
+    same(seen, want)
+}
+
+test "each_run_keeps_the_weights_of_its_mask" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+        assert runs_keep_their_weights()?
     } }
 }
 

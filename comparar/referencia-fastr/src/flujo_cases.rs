@@ -62,4 +62,6 @@ pub fn cases(path: &str) {
         }
         out.flush().unwrap();
     }
+    let hits: Vec<String> = super::HITS.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed).to_string()).collect();
+    eprintln!("CUENTAS {}", hits.join(" "));
 }

@@ -16,24 +16,26 @@ priv const VALIDATE_CHUNK: u64 = 65536
 @derive(Copy) priv struct SharedChain {
     total: u32
     max_num: u32
-    /// Por profundidad: `[nodo, siguiente, página]`.
+    /// Por profundidad: `[nodo, siguiente, página, generación de la página]`. Juntas, porque los nodos llegan en cualquier
+    /// orden y cada uno toca así una sola línea de caché.
     slots: [Atomic<u32>]
-    /// Generación de la página de cada profundidad; casi todas son cero.
-    page_gens: [Atomic<u32>]
+    /// La página de cada profundidad, en la arena del árbol: es lo que queda. La rellena la validación, que va en orden.
+    pages: [Atomic<u32>]
     has_nonzero_gen: [Atomic<u64>]
-    /// Mapa de bits de los números de objeto que son nodos de la cadena.
-    node_marks: [Atomic<u64>]
+    /// Un byte por número de objeto: 1 si es un nodo de la cadena. Un byte, y no un bit, para marcarlo con una escritura
+    /// suelta: con bits los hilos se disputan pocas líneas de caché con operaciones atómicas.
+    node_marks: [Atomic<u8>]
     placed: [Atomic<u64>]
 }
 
-priv fn SharedChain.new(tmp: mem.Arena, total: u32, max_num: u32) -> SharedChain from {} needs { mem.Mem } {
+priv fn SharedChain.new(keep: mem.Arena, tmp: mem.Arena, total: u32, max_num: u32) -> SharedChain from {} needs { mem.Mem } {
     SharedChain {
         total
         max_num
-        slots: tmp.zeroed(total.to_u64() * 3)
-        page_gens: tmp.zeroed(total.to_u64())
+        slots: tmp.zeroed(total.to_u64() * 4)
+        pages: keep.zeroed(total.to_u64())
         has_nonzero_gen: tmp.zeroed(1)
-        node_marks: tmp.zeroed(max_num.to_u64() / 64 + 1)
+        node_marks: tmp.zeroed(max_num.to_u64() + 1)
         placed: tmp.zeroed(1)
     }
 }
@@ -49,30 +51,30 @@ priv fn SharedChain.place(c: SharedChain, num: u32, count: u32, kid0: syntax.Obj
         kid1.num
     } else { 0 }
     let depth = (c.total - count).to_u64()
-    c.slots[depth * 3].store(num, .Relaxed)
-    c.slots[depth * 3 + 1].store(next, .Relaxed)
-    c.slots[depth * 3 + 2].store(kid0.num, .Relaxed)
+    c.slots[depth * 4].store(num, .Relaxed)
+    c.slots[depth * 4 + 1].store(next, .Relaxed)
+    c.slots[depth * 4 + 2].store(kid0.num, .Relaxed)
     if kid0.gen != 0 {
         c.has_nonzero_gen[0].store(1, .Relaxed)
-        c.page_gens[depth].store(kid0.gen.to_u32(), .Relaxed)
+        c.slots[depth * 4 + 3].store(kid0.gen.to_u32(), .Relaxed)
     }
-    let _ = c.node_marks[num.to_u64() / 64].fetch_or(1 << (num.to_u64() % 64), .Relaxed)
+    c.node_marks[num.to_u64()].store(1, .Relaxed)
     true
 }
 
 priv fn SharedChain.is_node(c: SharedChain, num: u32) -> bool {
-    let word = num.to_u64() / 64
-    word < c.node_marks.len() && c.node_marks[word].load(.Relaxed) & (1 << (num.to_u64() % 64)) != 0
+    num.to_u64() < c.node_marks.len() && c.node_marks[num.to_u64()].load(.Relaxed) != 0
 }
 
 /// Cada profundidad tiene nodo y página, la página no es un nodo y el nodo apunta al de la profundidad siguiente (o a
-/// ninguno al final).
+/// ninguno al final). Deja la página en `pages`.
 priv fn SharedChain.valid_at(c: SharedChain, depth: u64) -> bool {
-    let node = c.slots[depth * 3].load(.Relaxed)
-    let next = c.slots[depth * 3 + 1].load(.Relaxed)
-    let page = c.slots[depth * 3 + 2].load(.Relaxed)
+    let node = c.slots[depth * 4].load(.Relaxed)
+    let next = c.slots[depth * 4 + 1].load(.Relaxed)
+    let page = c.slots[depth * 4 + 2].load(.Relaxed)
+    c.pages[depth].store(page, .Relaxed)
     if node == 0 || page == 0 || c.is_node(page) { return false }
-    if depth + 1 < c.total.to_u64() { next == c.slots[(depth + 1) * 3].load(.Relaxed) } else { next == 0 }
+    if depth + 1 < c.total.to_u64() { next == c.slots[(depth + 1) * 4].load(.Relaxed) } else { next == 0 }
 }
 
 @derive(Copy) priv struct ValidateCtx { chain: SharedChain, ok: [Atomic<u64>] }
@@ -178,7 +180,7 @@ fn Probe.finish(p: Probe, keep: mem.Arena) -> ChainProfile from {} needs { mem.M
 /// recorrer en serie.
 @derive(Copy) struct ChainIndex {
     /// Número de objeto de la página de cada profundidad.
-    pages: [u32]
+    pages: [Atomic<u32>]
     /// Sus generaciones; vacío si todas son cero.
     gens: [u32]
     media: [DepthRect]
@@ -238,7 +240,7 @@ fn ChainIndex.build_probed(d: document.Document, keep: mem.Arena, pool: par.Pool
     defer tmp.close()
     let streams = tmp.keep(move listed)
     let start = std.perf.now_ns()
-    let chain = SharedChain.new(tmp, count, d.max_object_number())
+    let chain = SharedChain.new(keep, tmp, count, d.max_object_number())
     let allocated = std.perf.now_ns()
     let threads = std.num.max(pool.threads(), 1)
     let results: mem.Cache<Found> = tmp.cache(threads)
@@ -265,18 +267,16 @@ fn ChainIndex.build_probed(d: document.Document, keep: mem.Arena, pool: par.Pool
     std.slice.sort_by_key(mut all.media[0..all.media.len()], |x: DepthRect| -> u32 { x.depth })
     std.slice.sort_by_key(mut all.crops[0..all.crops.len()], |x: DepthRect| -> u32 { x.depth })
     std.slice.sort_by_key(mut all.rotates[0..all.rotates.len()], |x: DepthRotate| -> u32 { x.depth })
-    let pages: Vec<u32> = Vec.with_capacity(count.to_u64())
-    for depth in 0..count.to_u64() { pages.push(chain.slots[depth * 3 + 2].load(.Relaxed)) }
     let gens: Vec<u32> = []
     if chain.has_nonzero_gen[0].load(.Relaxed) != 0 {
-        for depth in 0..count.to_u64() { gens.push(chain.page_gens[depth].load(.Relaxed)) }
+        for depth in 0..count.to_u64() { gens.push(chain.slots[depth * 4 + 3].load(.Relaxed)) }
     }
     let Gather { media, crops, rotates, resources, .. } = move all
     let by_depth: Vec<DepthObj> = []
     for x in resources.view(tmp) { by_depth.push(x.clone()) }
     std.slice.sort_by_key(mut by_depth[0..by_depth.len()], |x: DepthObj| -> u32 { x.depth })
     .Some(ChainIndex {
-        pages: keep.keep(move pages)
+        pages: chain.pages
         gens: keep.keep(move gens)
         media: keep.keep(move media)
         crops: keep.keep(move crops)
@@ -487,7 +487,7 @@ fn ChainIndex.page_info(c: ChainIndex, d: document.Document, a: mem.Arena, numbe
     if number == 0 || (number - 1).to_u64() >= c.pages.len() { fail .Invalid("página $number fuera de rango") }
     let depth = number - 1
     let gen: u16 = if c.gens.len() > 0 { c.gens[depth.to_u64()].to_u16() } else { 0 }
-    let page_ref = syntax.ObjRef { num: c.pages[depth.to_u64()], gen }
+    let page_ref = syntax.ObjRef { num: c.pages[depth.to_u64()].load(.Relaxed), gen }
     let media_end = upto_rects(c.media, depth)
     let crop_end = upto_rects(c.crops, depth)
     let turn_end = std.slice.partition_point(c.rotates, |x: DepthRotate| -> bool { x.depth <= depth })

@@ -1,0 +1,119 @@
+/// El árbol que no se indexa hasta que hace falta.
+///
+/// Una página cercana a la raíz se alcanza resolviendo unos pocos nodos, y para ella leer todos los object streams del
+/// documento es trabajo perdido. `open_later` no construye nada; cada página se busca primero bajando desde la raíz con un
+/// peaje (`Toll`): tantos object streams distintos y tantos nodos como mucho. Si se agota, se construye el índice de
+/// siempre, una sola vez, y desde entonces lo usan todas.
+///
+/// **Da lo mismo que `open`.** Una página que se alcanza bajando es la que darían los índices. Un error, no siempre: hay
+/// árboles estropeados en los que el índice llega a una página y bajar falla (un número que desborda, por ejemplo). Por eso
+/// un error al bajar, sea del peaje o del documento, no se devuelve: decide el índice.
+namespace pages
+
+/// Object streams distintos que se abren bajando antes de rendirse.
+priv const TOLL_STREAMS: u64 = 12
+/// Nodos que se resuelven bajando antes de rendirse, estén donde estén.
+priv const TOLL_NODES: u64 = 4096
+/// Con menos páginas que estas por delante no se mira si el árbol es una cadena: el peaje basta.
+priv const NEAR: u32 = 64
+
+/// Lo que se puede gastar bajando. `free` no pone tope.
+struct Toll {
+    priv limited: bool
+    priv nodes: u64
+    priv streams: Vec<u32>
+    /// `/Count` del último nodo en que se entró y cuántas veces seguidas apenas ha menguado.
+    priv last: u32
+    priv flat: u32
+}
+
+fn Toll.free() -> Toll { Toll { limited: false, nodes: 0, streams: Vec.new(), last: 0, flat: 0 } }
+fn Toll.limited(count: u32) -> Toll { Toll { limited: true, nodes: 0, streams: Vec.new(), last: count, flat: 0 } }
+
+priv fn Toll.stop(t: Toll) fails { error.Error } {
+    fail .Invalid("peaje agotado")
+}
+
+/// Antes de resolver `r`.
+fn Toll.pay(mut t: Toll, d: document.Document, r: syntax.ObjRef) fails { error.Error } {
+    if !t.limited { return }
+    t.nodes += 1
+    if t.nodes > TOLL_NODES { t.stop()? }
+    let .Some(stream) = d.compressed_stream_of(r) else { return }
+    if t.streams.contains(stream) { return }
+    if t.streams.len() >= TOLL_STREAMS { t.stop()? }
+    t.streams.push(stream)
+}
+
+/// Al entrar en un hijo con `count` páginas, a `remaining` de la que se busca. Dos niveles seguidos que apenas acortan el
+/// árbol, con la página aún lejos, son una cadena: seguir solo gastaría el peaje.
+fn Toll.descend(mut t: Toll, count: u32, remaining: u32) fails { error.Error } {
+    if !t.limited { return }
+    t.flat = if count > t.last / 2 { t.flat + 1 } else { 0 }
+    t.last = count
+    if t.flat >= 2 && remaining > NEAR { t.stop()? }
+}
+
+/// Con qué construir el índice cuando toque. Bits corrientes en la arena del árbol.
+@derive(Copy) struct Later {
+    /// En `mem.Held` lo que lleva trozos: así `Later` no queda prestado de quien lo abrió.
+    priv d: mem.Held<document.Document>
+    priv keep: mem.Arena
+    priv pool: par.Pool
+    priv root: syntax.ObjRef
+    priv count: u32
+    /// Una casilla: el índice ya construido.
+    priv built: mem.Held<mem.Cache<Lookup>>
+    priv turn: mem.Lock
+    /// `pages_later_build`: quien pide una página no tiene por qué proveer `pages.Jobs`.
+    priv build: u64
+}
+
+fn Later.new(d: document.Document, keep: mem.Arena, pool: par.Pool, root: syntax.ObjRef, count: u32) -> Later from {} needs { Open } {
+    let built = keep.hold(keep.one<mem.Cache<Lookup>>(keep.cache(1)))
+    let held = keep.hold(keep.one(d.clone()))
+    Later { d: held, keep, pool, root, count, built, turn: keep.lock(), build: Jobs.later().raw() }
+}
+
+@c_fn("pages_later_build") pub fn later_build(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, Jobs } {
+        let l: Later = std.ffi.Ptr.from_raw<Later>(arg).read()
+        let (lookup, _) = build_lookup(l.d.get()[0], l.keep, l.pool, l.root, l.count)
+        let _ = l.built.get()[0].put(l.keep, 0, lookup)
+    } }
+    1
+}
+
+/// El índice, que construye quien llega primero; los demás lo esperan.
+priv fn Later.found(l: Later) -> Option<Lookup> from {} needs { mem.Mem } { l.built.get()[0].get(0) }
+
+priv fn Later.index(l: Later) -> Lookup from {} needs { document.Io } {
+    if l.found() is .Some(found) { return found }
+    l.turn.acquire()
+    if l.found() is .None {
+        let at = mem.address(l.keep, l.keep.one(l.clone()))
+        let ok = par.Indirect.call(l.build, at) != 0
+        // Un trap al construirlo es también de quien lo pidió.
+        assert ok
+    }
+    l.turn.release()
+    let .Some(found) = l.found() else { return .Chain(ChainIndex.empty(l.keep)) }
+    found
+}
+
+fn Later.is_built(l: Later) -> bool needs { mem.Mem } { l.found() is .Some(_) }
+
+/// La página `number`, ya comprobado que está entre las del árbol.
+fn PageTree.page_later(t: PageTree, l: Later, d: document.Document, a: mem.Arena, number: u32) -> PageInfo from {} needs { document.Io } fails { error.Error } {
+    if l.found() is .None {
+        let scratch = mem.Arena.open()
+        defer scratch.close()
+        let toll = Toll.limited(l.count)
+        let walked = try t.walk_down(d, scratch, number, mut toll)
+        if walked is .Ok(page) { return keep_page(a, page.clone()) }
+    }
+    t.with_lookup(l.index()).page(d, a, number)?
+}
+
+/// Si el índice está ya construido. Un árbol de `open` lo está siempre.
+pub fn PageTree.is_indexed(t: PageTree) -> bool needs { mem.Mem } { t.is_ready() }

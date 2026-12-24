@@ -1,0 +1,613 @@
+/// Una página que es un solo sombreado de la familia cuadrática (`batch/quad.blood`). No viene de Rust.
+///
+/// 1. Baldosas de 32 a 4 píxeles. Se itera un disco que contiene la órbita de todos los píxeles de la baldosa: si sale entero,
+///    todos dan las mismas vueltas; si cae dentro de uno anterior, ninguno sale nunca. No mira solo el borde: acota
+///    cada punto, con el redondeo sumado al radio.
+/// 2. Los píxeles de las baldosas de 4 que quedan sin decidir van a los carriles (`batch/quad_lanes.blood`).
+/// 3. Los que siguen vivos tras muchas vueltas se juntan en una lista que se reparten todos los hilos.
+/// 4. Un color por cada cuenta distinta.
+///
+/// Con trampa, dentro de una baldosa que no sale nunca y se contrae, cada píxel tiene un punto fijo. Se halla por Newton
+/// partiendo del centro, y su residuo acota dónde está la órbita cuando empieza la trampa: ahí salta en la primera vuelta o
+/// no salta nunca. El que cae cerca del umbral se itera.
+///
+/// La cuenta de cada píxel es la de `Function.eval`, así que la imagen es la del camino general, byte a byte, con
+/// cualquier número de hilos.
+namespace mandel
+
+/// Vueltas a las que llega cada hilo con sus propios píxeles; los que siguen se reparten entre todos.
+priv const OWN_LAPS: u32 = 1024
+/// Órbitas de un reparto de la lista común.
+priv const SHARE: u64 = 64
+/// Órbitas que caben en la lista común.
+priv const LATE: u64 = 262144
+/// Mayor cuenta con sitio en la tabla de colores.
+priv const MOST_LAPS: u32 = 65535
+/// Píxeles de la mayor página.
+priv const MOST_PIXELS: u64 = 67108864
+/// Filas de un reparto del color.
+priv const PAINT_ROWS: u64 = 16
+/// Marca de un píxel fuera del dominio.
+priv const OUTSIDE: u32 = 0xffff_ffff
+
+/// Lo que comparten los hilos.
+@derive(Copy) pub struct Sky {
+    compiled: batch.Compiled
+    plan: batch.QuadPlan
+    bounds: batch.Bounds
+    m: geom.Matrix
+    domain: [f64; 4]
+    /// Los dos dominios a la vez: aquí dentro un píxel se pinta y su entrada no se recorta.
+    inner: [f64; 4]
+    /// Lo que puede errar la posición de un píxel en el dominio.
+    blur: f64
+    width: u64
+    height: u64
+    cells: mem.Raw<u32>
+    late: mem.Raw<batch.QuadOrbit>
+    late_len: [std.sync.Atomic<u64>]
+    cursor: [std.sync.Atomic<u64>]
+    /// Color de cada cuenta con un bit de presencia, o cero.
+    colors: [std.sync.Atomic<u32>]
+    /// Distinto de cero si algún color pide el camino general.
+    failed: [std.sync.Atomic<u64>]
+    /// La suma de los `Tally`, para las pruebas.
+    tally: [std.sync.Atomic<u64>]
+    out: std.ffi.MutPtr<u8>
+}
+
+/// Lo de un hilo.
+priv struct Hand {
+    points: Vec<batch.QuadOrbit>
+    alive: Vec<batch.QuadOrbit>
+    tally: Tally = Tally {}
+}
+
+/// Píxeles decididos por discos enteros, por punto fijo y uno a uno, y de estos, los que pasaron a la lista común.
+@derive(Copy) struct Tally { discs: u64 = 0, stars: u64 = 0, single: u64 = 0, late: u64 = 0 }
+
+/// Dibuja la página si la función es de la familia; `.None`, si no.
+fn render_orbits(pool: par.Pool, a: mem.Arena, found: Found, f: batch.BatchFunction, view: surface.View) -> Option<surface.Image>
+    needs { Render } fails { error.Error }
+{
+    let .Some((image, _)) = draw_orbits(pool, a, found, f, view)? else { return .None }
+    .Some(image)
+}
+
+/// Como `render_orbits`, y además por dónde fue cada píxel.
+fn draw_orbits(pool: par.Pool, a: mem.Arena, found: Found, f: batch.BatchFunction, view: surface.View) -> Option<(surface.Image, Tally)>
+    needs { Render } fails { error.Error }
+{
+    let .Some(compiled) = f.compiled else { return .None }
+    let .Some(plan) = compiled[0].quad else { return .None }
+    let last = plan.first.to_u32() + plan.laps()
+    // Con pocas vueltas la página se sobremuestrea: eso lo decide el camino general.
+    if !f.is_escape_iteration() || last > MOST_LAPS || compiled[0].outputs != 3 { return .None }
+    let width = view.width.to_u64()
+    let height = view.height.to_u64()
+    // Las cuentas van en la arena, que tiene 1 GiB por hilo.
+    if height > 0 && width > MOST_PIXELS / height { return .None }
+    let m = found.to_domain
+    let own = compiled[0].domain
+    let blur = 4.0e-15 * (m.a.abs() * width.to_f64() + m.c.abs() * height.to_f64() + m.e.abs()
+        + m.b.abs() * width.to_f64() + m.d.abs() * height.to_f64() + m.f.abs())
+    if !(blur < 1.0e-6) { return .None }
+    let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 255u8)
+    let sky = a.one(Sky {
+        compiled: compiled[0], plan, bounds: plan.quad.bounds(), m, domain: found.domain
+        inner: [
+            geom.max(found.domain[0], own[0][0]), geom.min(found.domain[1], own[0][1])
+            geom.max(found.domain[2], own[1][0]), geom.min(found.domain[3], own[1][1])
+        ]
+        blur, width, height
+        cells: a.raw<u32>(width * height), late: a.raw<batch.QuadOrbit>(std.num.min<u64>(width * height, LATE))
+        late_len: a.zeroed<std.sync.Atomic<u64>>(1), cursor: a.zeroed<std.sync.Atomic<u64>>(1)
+        colors: a.zeroed<std.sync.Atomic<u32>>(last.to_u64() + 1), failed: a.zeroed<std.sync.Atomic<u64>>(1), tally: a.zeroed<std.sync.Atomic<u64>>(4)
+        out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of()))
+    })
+    let none: Vec<std.sync.Atomic<u32>> = []
+    let nothing: Vec<std.sync.Atomic<u64>> = []
+    let g = Grid { params: no_params(m), cells: none.view_of(), width, height, cursor: nothing.view_of() }
+    for stage in 0..3u64 {
+        sky[0].cursor[0].store(0, .Relaxed)
+        let work = sky[0].shares(stage)
+        if work == 0 { continue }
+        pool.share(std.num.max(std.num.min(pool.threads(), work), 1), Jobs.level(), LevelJob { g, level: stage, sky: .Some(sky) })
+    }
+    if sky[0].failed[0].load(.Relaxed) != 0 { return .None }
+    let t = sky[0].tally
+    let tally = Tally { discs: t[0].load(.Relaxed), stars: t[1].load(.Relaxed), single: t[2].load(.Relaxed), late: t[3].load(.Relaxed) }
+    .Some((surface.Image.new(view.width, view.height, move rgb)?, tally))
+}
+
+/// Los de la rejilla, que aquí no se leen.
+priv fn no_params(m: geom.Matrix) -> RenderParams {
+    RenderParams {
+        to_domain: m, domain: [0.0; 4], range: [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], scale: 0.0, cos_d: [0.0; 3], sin_d: [0.0; 3]
+        threshold: 0, width: 0, height: 0
+    }
+}
+
+/// Baldosas de primer nivel que se miran a la vez, de izquierda a derecha.
+priv const TILE: u64 = 32
+
+/// Cuántos repartos tiene cada etapa.
+priv fn Sky.shares(s: Sky, stage: u64) -> u64 {
+    if stage == 0 { return par.parts(s.width, TILE * 4) * par.parts(s.height, TILE) }
+    if stage == 1 { return par.parts(std.num.min<u64>(s.late_len[0].load(.Acquire), s.late.len()), SHARE) }
+    par.parts(s.height, PAINT_ROWS)
+}
+
+/// El trabajo de un hilo en una etapa.
+fn orbit_stage(s: Sky, stage: u64) needs { mem.Mem, libm.Libm, std.Unsafe } {
+    let total = s.shares(stage)
+    let hand = Hand { points: [], alive: [] }
+    loop {
+        let i = s.cursor[0].fetch_add(1, .Relaxed)
+        if i >= total { break }
+        if stage == 0 {
+            let across = par.parts(s.width, TILE * 4)
+            s.tiles(mut hand, i % across * TILE * 4, i / across * TILE)
+            if hand.points.len() >= 1024 { s.flush(mut hand) }
+        } else if stage == 1 {
+            s.finish_late(i * SHARE, std.num.min<u64>((i + 1) * SHARE, std.num.min<u64>(s.late_len[0].load(.Relaxed), s.late.len())))
+        } else {
+            s.paint(i * PAINT_ROWS, std.num.min<u64>((i + 1) * PAINT_ROWS, s.height))
+        }
+    }
+    if stage == 0 {
+        s.flush(mut hand)
+        s.pass_on(mut hand)
+        let t = hand.tally
+        let _ = s.tally[0].fetch_add(t.discs, .Relaxed)
+        let _ = s.tally[1].fetch_add(t.stars, .Relaxed)
+        let _ = s.tally[2].fetch_add(t.single, .Relaxed)
+        let _ = s.tally[3].fetch_add(t.late, .Relaxed)
+    }
+}
+
+@inline(always) priv fn Sky.set(s: Sky, at: u64, count: u32) needs { std.Unsafe } { s.cells.put(at, count) }
+
+/// Anota la cuenta `count` en la baldosa que empieza en `(x, y)`.
+@overflow(wrap)
+priv fn Sky.fill(s: Sky, mut h: Hand, x: u64, y: u64, size: u64, count: u32) needs { std.Unsafe } {
+    let right = std.num.min<u64>(x + size, s.width)
+    let bottom = std.num.min<u64>(y + size, s.height)
+    h.tally.discs += (right - x) * (bottom - y)
+    for row in y..bottom { for col in x..right { s.set(row * s.width + col, count) } }
+}
+
+/// Lo que se sabe de cuatro baldosas.
+priv struct Verdict {
+    /// 0: nada; 1: todos sus píxeles salen a las `n` vueltas; 2: ninguno sale.
+    kind: [u32; 4] = [0; 4]
+    n: [u32; 4] = [0; 4]
+    /// El disco que se cae dentro de sí mismo, tras cuántas vueltas y con qué periodo.
+    x: [f64; 4] = [0.0; 4]
+    y: [f64; 4] = [0.0; 4]
+    r: [f64; 4] = [0.0; 4]
+    period: [u32; 4] = [0; 4]
+}
+
+/// Cuatro baldosas en fila desde `(x, y)`.
+priv fn Sky.tiles(s: Sky, mut h: Hand, x: u64, y: u64) needs { mem.Mem, libm.Libm, std.Unsafe } {
+    s.quad(mut h, [x, x + TILE, x + 2 * TILE, x + 3 * TILE], [y, y, y, y], TILE)
+}
+
+/// Decide cuatro baldosas de lado `size`, o las parte.
+@overflow(wrap)
+priv fn Sky.quad(s: Sky, mut h: Hand, xs: [u64; 4], ys: [u64; 4], size: u64) needs { mem.Mem, libm.Libm, std.Unsafe } {
+    let use: [bool; 4] = [false; 4]
+    let any = false
+    for i in 0..4u64 {
+        if xs[i] >= s.width || ys[i] >= s.height { continue }
+        use[i] = s.within(xs[i], ys[i], size)
+        any = any || use[i]
+    }
+    let v = Verdict {}
+    if any { v = s.discs(xs, ys, size, use) }
+    for i in 0..4u64 {
+        if xs[i] >= s.width || ys[i] >= s.height { continue }
+        if v.kind[i] == 1 {
+            s.fill(mut h, xs[i], ys[i], size, s.plan.first.to_u32() + v.n[i])
+            continue
+        }
+        if v.kind[i] == 2 {
+            if s.plan.trap is .Some(t) {
+                if s.stars(mut h, t, xs[i], ys[i], size, v, i) { continue }
+            } else {
+                s.fill(mut h, xs[i], ys[i], size, s.plan.first.to_u32() + s.plan.laps())
+                continue
+            }
+        }
+        if size > 4 {
+            let half = size / 2
+            s.quad(mut h, [xs[i], xs[i] + half, xs[i], xs[i] + half], [ys[i], ys[i], ys[i] + half, ys[i] + half], half)
+        } else {
+            s.loose(mut h, xs[i], ys[i])
+        }
+    }
+}
+
+/// La baldosa entera está, con holgura, en los dos dominios.
+priv fn Sky.within(s: Sky, x: u64, y: u64, size: u64) -> bool {
+    let side = (size - 1).to_f64()
+    for k in 0..4u64 {
+        let p = s.point(x.to_f64() + 0.5 + (if k & 1 == 0 { 0.0 } else { side }), y.to_f64() + 0.5 + (if k & 2 == 0 { 0.0 } else { side }))
+        if !(p.x >= s.inner[0] + s.blur && p.x <= s.inner[1] - s.blur && p.y >= s.inner[2] + s.blur && p.y <= s.inner[3] - s.blur) { return false }
+    }
+    true
+}
+
+/// La cuenta de `Matrix.apply`.
+@inline(always) @overflow(wrap)
+priv fn Sky.point(s: Sky, x: f64, y: f64) -> geom.Point { geom.Point { x: s.m.a * x + s.m.c * y + s.m.e, y: s.m.b * x + s.m.d * y + s.m.f } }
+
+/// Los píxeles de una baldosa de cuatro que nadie ha decidido.
+@overflow(wrap)
+priv fn Sky.loose(s: Sky, mut h: Hand, x: u64, y: u64) needs { std.Unsafe } {
+    for row in y..std.num.min<u64>(y + 4, s.height) {
+        for col in x..std.num.min<u64>(x + 4, s.width) { s.lone(mut h, col, row) }
+    }
+}
+
+priv fn Sky.lone(s: Sky, mut h: Hand, col: u64, row: u64) needs { std.Unsafe } {
+    let at = row * s.width + col
+    let p = s.point(col.to_f64() + 0.5, row.to_f64() + 0.5)
+    let d = s.domain
+    if !(p.x >= d[0] && p.x <= d[1] && p.y >= d[2] && p.y <= d[3]) {
+        s.set(at, OUTSIDE)
+        return
+    }
+    let own = s.compiled.domain
+    h.tally.single += 1
+    h.points.push(s.plan.orbit(fastclamp(p.x, own[0]), fastclamp(p.y, own[1]), at.to_u32()))
+}
+
+@inline(always) priv fn fastclamp(v: f64, range: [f64; 2]) -> f64 { if v < range[0] { range[0] } else if v > range[1] { range[1] } else { v } }
+
+
+/// Lleva los discos de cuatro baldosas de lado `size` hasta que se sabe algo de cada una o no merece la pena seguir.
+@overflow(wrap)
+priv fn Sky.discs(s: Sky, xs: [u64; 4], ys: [u64; 4], size: u64, use: [bool; 4]) -> Verdict {
+    let v = Verdict {}
+    let p = s.plan
+    let half = (size - 1).to_f64() * 0.5
+    // Lo que se aparta como mucho un píxel del centro, por ejes del dominio.
+    let ex = (s.m.a.abs() + s.m.c.abs()) * half * (1.0 + 1.0e-14) + s.blur
+    let ey = (s.m.b.abs() + s.m.d.abs()) * half * (1.0 + 1.0e-14) + s.blur
+    let far_c = spread(p.cx, p.cy, ex, ey)
+    let far_z = spread(p.x, p.y, ex, ey)
+    let cx: [f64; 4] = [0.0; 4]
+    let cy: [f64; 4] = [0.0; 4]
+    let zx: [f64; 4] = [0.0; 4]
+    let zy: [f64; 4] = [0.0; 4]
+    let extra: [f64; 4] = [0.0; 4]
+    let open: u32 = 0
+    for i in 0..4u64 {
+        if !use[i] { continue }
+        open |= 1 << i.to_u32()
+        let q = s.point(xs[i].to_f64() + 0.5 + half, ys[i].to_f64() + 0.5 + half)
+        cx[i] = p.cx.at(q.x, q.y)
+        cy[i] = p.cy.at(q.x, q.y)
+        zx[i] = p.x.at(q.x, q.y)
+        zy[i] = p.y.at(q.x, q.y)
+        extra[i] = far_c + s.bounds.rounding((cx[i] * cx[i] + cy[i] * cy[i]).sqrt() + far_c)
+    }
+    let q = p.quad
+    let k = std.simd.f64x4.splat(q.k)
+    let stretch = std.simd.f64x4.splat(s.bounds.stretch * (1.0 + 1.0e-14))
+    let inner = std.simd.f64x4.splat(s.bounds.inner)
+    let outer = std.simd.f64x4.splat(s.bounds.outer)
+    let two = std.simd.f64x4.splat(2.0)
+    // El redondeo de esta misma comparación.
+    let snug = std.simd.f64x4.splat(1.0 + 1.0e-14)
+    let c = std.simd.f64x4.from_array(cx)
+    let d = std.simd.f64x4.from_array(cy)
+    let more = std.simd.f64x4.from_array(extra)
+    let x = std.simd.f64x4.from_array(zx)
+    let y = std.simd.f64x4.from_array(zy)
+    let r = std.simd.f64x4.splat(far_z)
+    let hx = x
+    let hy = y
+    let hr = std.simd.f64x4.splat(-1.0)
+    let held: u32 = 0
+    let next: u32 = 0
+    let last = std.num.min<u32>(p.plain, MOST_DISC_LAPS)
+    for i in 0..last + 1 {
+        let x2 = x * x
+        let y2 = y * y
+        let far = std.simd.f64x4.sqrt(x2 + y2)
+        let out = far - r > outer
+        let inside = far + r < inner
+        let dx = x - hx
+        let dy = y - hy
+        let caught = (std.simd.f64x4.sqrt(dx * dx + dy * dy) + r) * snug < hr
+        let gone = out.bitmask() & open
+        if gone != 0 {
+            for l in 0..4u64 { if gone >> l.to_u32() & 1 != 0 { v.kind[l] = 1; v.n[l] = i } }
+        }
+        let kept = caught.bitmask() & inside.bitmask() & open
+        if kept != 0 {
+            for l in 0..4u64 {
+                if kept >> l.to_u32() & 1 == 0 { continue }
+                v.kind[l] = 2
+                v.n[l] = held
+                v.period[l] = i - held
+                v.x[l] = hx.lane(l)
+                v.y[l] = hy.lane(l)
+                v.r[l] = hr.lane(l)
+            }
+        }
+        open &= inside.bitmask() & ~kept & ~gone
+        if open == 0 { break }
+        if i == next {
+            // Un disco algo mayor, para que quepa en él el que vuelva.
+            hx = x
+            hy = y
+            hr = r * std.simd.f64x4.splat(1.05) + std.simd.f64x4.splat(1.0e-9)
+            r = hr
+            held = i
+            next = i + std.num.max<u32>(i / 4, 12)
+        }
+        r = stretch * r * (two * far + r) + more
+        let nx = batch.quad_next_x(q, x2, y2, c)
+        y = batch.quad_next_y(q, x, y, d, k)
+        x = nx
+    }
+    v
+}
+
+/// Vueltas como mucho de los discos de una baldosa.
+priv const MOST_DISC_LAPS: u32 = 400
+
+/// Radio de los valores que toma un par de entradas cuando el píxel se aparta `ex` y `ey` del centro.
+priv fn spread(p: batch.Source, q: batch.Source, ex: f64, ey: f64) -> f64 {
+    let a = if p is .Input(i) { if i == 0 { ex } else { ey } } else { 0.0 }
+    let b = if q is .Input(i) { if i == 0 { ex } else { ey } } else { 0.0 }
+    (a * a + b * b).sqrt() * (1.0 + 1.0e-14)
+}
+
+/// `base` elevado a `n`, por arriba, con `0 <= base < 1`.
+priv fn power_above(base: f64, n: u32) -> f64 {
+    let out: f64 = 1.0
+    let b = base * (1.0 + 1.0e-15)
+    let k = n
+    while k > 0 {
+        if k & 1 != 0 { out = out * b * (1.0 + 1.0e-15) }
+        b = b * b * (1.0 + 1.0e-15)
+        k = k / 2
+    }
+    out
+}
+
+/// La inversa de `1 - DF(x, y)`, por filas, si la hay.
+priv fn newton_matrix(q: batch.Quad, x: f64, y: f64) -> Option<[f64; 4]> {
+    let sd = if q.abs_diff && x * x < y * y { -1.0 } else { 1.0 }
+    let sx = if q.abs_x && x < 0.0 { -1.0 } else { 1.0 }
+    let sy = if q.abs_y && y < 0.0 { -1.0 } else { 1.0 }
+    let a = 1.0 - sd * 2.0 * x
+    let b = sd * 2.0 * y
+    let c = -q.k * sx * sy * y
+    let d = 1.0 - q.k * sx * sy * x
+    let det = a * d - b * c
+    if !(det.abs() > 1.0e-9) { return .None }
+    .Some([d / det, -b / det, -c / det, a / det])
+}
+
+/// Los píxeles de una baldosa cuyas órbitas no salen nunca sin la trampa, si se contraen hacia un punto fijo. Falso si no se
+/// puede decidir aquí. `v`: el disco `D` de la baldosa `i`, que tras una vuelta cae dentro de sí mismo.
+///
+/// En `D`, `|F(z) - F(w)| <= λ·|z - w|` con `λ = 2K·(|centro| + radio)`: si `λ < 1` cada `c` tiene un único punto fijo `z*` en
+/// `D`. Un `z` de `D` con residuo `ρ = |F(z) - z|` está a menos de `ρ/(1 - λ)` de él, y la órbita, tras `m` vueltas en `D`,
+/// a menos de `2·radio·λ^m` más lo que añade el redondeo, y ya no se aleja más.
+@overflow(wrap)
+priv fn Sky.stars(s: Sky, mut h: Hand, t: batch.Trap, x: u64, y: u64, size: u64, v: Verdict, i: u64) -> bool needs { std.Unsafe } {
+    if v.period[i] != 1 { return false }
+    let q = s.plan.quad
+    let ox = v.x[i]
+    let oy = v.y[i]
+    let radius = v.r[i]
+    let rate = 2.0 * s.bounds.stretch * ((ox * ox + oy * oy).sqrt() + radius) * (1.0 + 1.0e-14)
+    if !(rate < 0.985) || v.n[i] > s.plan.plain { return false }
+    let noise = s.bounds.rounding(2.0 * s.bounds.inner)
+    let reach = 1.0 / (1.0 - rate) * (1.0 + 1.0e-14)
+    let away = 2.0 * radius * power_above(rate, s.plan.plain - v.n[i]) + noise * reach
+    let steep = t.steepness() * (1.0 + 1.0e-14)
+    if !(away * steep < 0.02) { return false }
+    // El punto fijo del centro.
+    let half = (size - 1).to_f64() * 0.5
+    let mid = s.point(x.to_f64() + 0.5 + half, y.to_f64() + 0.5 + half)
+    let cx = s.plan.cx.at(mid.x, mid.y)
+    let cy = s.plan.cy.at(mid.x, mid.y)
+    let ax = ox
+    let ay = oy
+    for _ in 0..5u64 {
+        let .Some(j) = newton_matrix(q, ax, ay) else { return false }
+        let (fx, fy) = q.next(ax, ay, cx, cy)
+        let ex = fx - ax
+        let ey = fy - ay
+        ax += j[0] * ex + j[1] * ey
+        ay += j[2] * ex + j[3] * ey
+    }
+    let .Some(j) = newton_matrix(q, ax, ay) else { return false }
+    if !(ax.is_finite() && ay.is_finite()) { return false }
+    let j0 = std.simd.f64x4.splat(j[0])
+    let j1 = std.simd.f64x4.splat(j[1])
+    let j2 = std.simd.f64x4.splat(j[2])
+    let j3 = std.simd.f64x4.splat(j[3])
+    let k = std.simd.f64x4.splat(q.k)
+    let dark = s.plan.first.to_u32() + s.plan.laps()
+    let star = s.plan.first.to_u32() + s.plan.plain
+    let ma = std.simd.f64x4.splat(s.m.a)
+    let mb = std.simd.f64x4.splat(s.m.b)
+    let steps = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+    for row in y..y + size {
+        if row >= s.height { break }
+        let fy = row.to_f64() + 0.5
+        let col = x
+        while col < x + size && col < s.width {
+            let fx = std.simd.f64x4.splat(col.to_f64() + 0.5) + steps
+            // La misma cuenta que `Matrix.apply`.
+            let px = ma * fx + std.simd.f64x4.splat(s.m.c * fy) + std.simd.f64x4.splat(s.m.e)
+            let py = mb * fx + std.simd.f64x4.splat(s.m.d * fy) + std.simd.f64x4.splat(s.m.f)
+            let c = pick_source(s.plan.cx, px, py)
+            let d = pick_source(s.plan.cy, px, py)
+            let dx = c - std.simd.f64x4.splat(cx)
+            let dy = d - std.simd.f64x4.splat(cy)
+            let u = std.simd.f64x4.splat(ax) + (j0 * dx + j1 * dy)
+            let w = std.simd.f64x4.splat(ay) + (j2 * dx + j3 * dy)
+            let gap2 = std.simd.f64x4.splat(0.0)
+            for turn in 0..6u32 {
+                let ex = batch.quad_next_x(q, u * u, w * w, c) - u
+                let ey = batch.quad_next_y(q, u, w, d, k) - w
+                gap2 = ex * ex + ey * ey
+                if turn >= 2 && (gap2 > std.simd.f64x4.splat(1.0e-18)).bitmask() == 0 { break }
+                if turn == 5 { break }
+                u = u + (j0 * ex + j1 * ey)
+                w = w + (j2 * ex + j3 * ey)
+            }
+            let hx = u - std.simd.f64x4.splat(ox)
+            let hy = w - std.simd.f64x4.splat(oy)
+            let near = hx * hx + hy * hy < std.simd.f64x4.splat(radius * radius * (1.0 - 1.0e-13))
+            let off = (std.simd.f64x4.sqrt(gap2) + std.simd.f64x4.splat(noise)) * std.simd.f64x4.splat(reach) + std.simd.f64x4.splat(away)
+            let doubt = off * std.simd.f64x4.splat(steep) + std.simd.f64x4.splat(2.0 * batch.TRAP_DOUBT)
+            let over = t.gap4(u, w)
+            let shot = (near & (over > doubt)).bitmask()
+            let calm = (near & (std.simd.f64x4.splat(0.0) - over > doubt)).bitmask()
+            for l in 0..std.num.min<u64>(4, s.width - col) {
+                let bit: u32 = 1 << l.to_u32()
+                if calm & bit != 0 { s.set(row * s.width + col + l, dark); h.tally.stars += 1 }
+                else if shot & bit != 0 { s.set(row * s.width + col + l, star); h.tally.stars += 1 }
+                else { s.lone(mut h, col + l, row) }
+            }
+            col += 4
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn pick_source(p: batch.Source, x: simd<f64, 4>, y: simd<f64, 4>) -> simd<f64, 4> {
+    match p { .Input(i) => if i == 0 { x } else { y }, .Fixed(v) => std.simd.f64x4.splat(v) }
+}
+
+/// Da las primeras vueltas a los píxeles sueltos de un hilo; los que siguen esperan en `alive`.
+priv fn Sky.flush(s: Sky, mut h: Hand) needs { mem.Mem, libm.Libm, std.Unsafe } {
+    let p = s.plan
+    p.quad.start_orbits(mut h.points[..], std.num.min<u32>(p.plain, batch.QUAD_CUT))
+    for o in h.points {
+        if o.end == batch.QuadEnd.Out { s.set(o.tag.to_u64(), p.count_of(o)) } else { h.alive.push(o) }
+    }
+    h.points.truncate(0)
+    if h.alive.len() >= 1024 { s.pass_on(mut h) }
+}
+
+/// Avanza las órbitas largas de un hilo y pasa a la lista común las que no terminan.
+priv fn Sky.pass_on(s: Sky, mut h: Hand) needs { mem.Mem, libm.Libm, std.Unsafe } {
+    let p = s.plan
+    if p.trap is .None { p.quad.finish_orbits(mut h.alive[..], std.num.min<u32>(p.plain, OWN_LAPS), true) }
+    let kept: u64 = 0
+    for i in 0..h.alive.len() {
+        let o = h.alive[i]
+        if o.end != batch.QuadEnd.Alive || p.trap is .None && o.laps >= p.plain {
+            s.set(o.tag.to_u64(), p.count_of(o))
+        } else {
+            h.alive[kept] = o
+            kept += 1
+        }
+    }
+    h.alive.truncate(kept)
+    if kept == 0 { return }
+    h.tally.late += kept
+    let at = s.late_len[0].fetch_add(kept, .AcqRel)
+    let fits = if at >= s.late.len() { 0 } else { std.num.min<u64>(kept, s.late.len() - at) }
+    for i in 0..fits { s.late.put(at + i, h.alive[i]) }
+    // Las que no caben las termina este hilo.
+    if fits < kept { s.settle(mut h.alive[fits..kept]) }
+    h.alive.truncate(0)
+}
+
+priv fn Sky.settle(s: Sky, mut pts: [batch.QuadOrbit]) needs { libm.Libm, std.Unsafe } {
+    s.plan.resolve(mut pts)
+    for o in pts { s.set(o.tag.to_u64(), s.plan.count_of(o)) }
+}
+
+/// Termina un reparto de la lista común.
+priv fn Sky.finish_late(s: Sky, from: u64, to: u64) needs { libm.Libm, std.Unsafe } {
+    let pts: Vec<batch.QuadOrbit> = Vec.with_capacity(SHARE)
+    for i in from..to { pts.push(s.late.read(i)) }
+    s.settle(mut pts[..])
+}
+
+/// Bit que distingue un color ya calculado del cero.
+priv const KNOWN: u32 = 0x100_0000
+
+/// El color de `count`, o cero si aún no está en la tabla.
+@inline(always)
+priv fn Sky.color(s: Sky, count: u32) -> u32 { if count == OUTSIDE { 0x1ff_ffff } else { s.colors[count.to_u64()].load(.Relaxed) } }
+
+/// Calcula los colores que faltan en `cells[from..to]`. Dos hilos pueden hacer el mismo: da igual, sale lo mismo.
+priv fn Sky.learn(s: Sky, from: u64, to: u64) needs { libm.Libm, std.Unsafe } {
+    let missing: Vec<i32> = []
+    let before: u32 = OUTSIDE
+    for at in from..to {
+        let count = s.cells.read(at)
+        if count == before { continue }
+        before = count
+        if s.color(count) == 0 {
+            // Se marca al apuntarla para no repetirla en este tramo.
+            let seen = false
+            for m in missing { if m == count.to_i32() { seen = true; break } }
+            if !seen { missing.push(count.to_i32()) }
+            if missing.len() == 128 { s.keep_colors(missing[..]); missing.truncate(0) }
+        }
+    }
+    if missing.len() > 0 { s.keep_colors(missing[..]) }
+}
+
+priv fn Sky.keep_colors(s: Sky, counts: [i32]) needs { libm.Libm } {
+    let found: Vec<Option<[f32; 3]>> = Vec.filled(counts.len(), .None)
+    batch.quad_colors(s.compiled, counts, mut found[..])
+    for i in 0..counts.len() {
+        let packed: u32 = KNOWN
+        if found[i] is .Some(c) {
+            for ch in 0..3u64 { packed |= byte_like_canvas(c[ch]).to_u32() << (8 * ch).to_u32() }
+        } else {
+            s.failed[0].store(1, .Relaxed)
+        }
+        s.colors[counts[i].to_u64()].store(packed, .Relaxed)
+    }
+}
+
+/// Como `to_byte` del lienzo rápido con el color a solas y opaco: recorta, multiplica y las mitades suben.
+priv fn byte_like_canvas(v: f32) -> u8 {
+    let x = (if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }) * 255.0f32
+    let whole = x.to_u32()
+    (whole + (if x - whole.to_f32() >= 0.5f32 { 1 } else { 0 })).to_u8()
+}
+
+/// Colorea las filas `top..bottom`.
+@overflow(wrap)
+priv fn Sky.paint(s: Sky, top: u64, bottom: u64) needs { mem.Mem, libm.Libm, std.Unsafe } {
+    for row in top..bottom {
+        let from = row * s.width
+        let to = from + s.width
+        s.learn(from, to)
+        let at = from
+        while at + 8 <= to {
+            let c: [u64; 8] = [0; 8]
+            for l in 0..8u64 { c[l] = (s.color(s.cells.read(at + l)) & 0xff_ffff).to_u64() }
+            let p = std.ffi.MutPtr.from_raw<u64>(s.out.raw() + at * 3)
+            p.write(c[0] | (c[1] << 24) | (c[2] << 48))
+            p.byte_add(8).write((c[2] >> 16) | (c[3] << 8) | (c[4] << 32) | (c[5] << 56))
+            p.byte_add(16).write((c[5] >> 8) | (c[6] << 16) | (c[7] << 40))
+            at += 8
+        }
+        while at < to {
+            let c = s.color(s.cells.read(at))
+            for ch in 0..3u64 { s.out.write_at(at * 3 + ch, (c >> (8 * ch).to_u32() & 255).to_u8()) }
+            at += 1
+        }
+    }
+}

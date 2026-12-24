@@ -29,7 +29,7 @@ nuevo: `Mark`, `alpha_is_shape`, `skipped`, `cut`, `Converted`, `Calibrated`, lo
 | `FunctionKind.Converted`, `Function.converted` | `function/function.blood` |
 | `SoftMaskAction.Broken` | `gstate/soft_mask.blood` |
 | `parse_array` devuelve también «con defectos» | `content/operands.blood` |
-| `par.for_each_job`, con su prueba | `par/pure.blood` |
+| `par.for_each_job` (escribe en su trozo; sustituye a `par.rows`) y `job_len`, con su prueba | `par/pure.blood` |
 | `59endobj` | `syntax/syntax.blood` |
 | Los avisos se leen después de dibujar | `teseo/page.blood` |
 | Los formatos nuevos de volcado | `comparar/{scene,scenedump,interp,content,function,image,charstrings}.blood`, `scene.py` |
@@ -150,7 +150,6 @@ diferencias y de qué ficheros de Rust cambiaron; no se ha aislado caso por caso
 | `recuperacion` | `builder/builder.blood` | `blank_mask` para `Broken` | error «máscara suave dañada» |
 | `recuperacion` | `content/operands.blood` | leer arrays sin `]` o con basura | el error de siempre |
 | `imagenes` | `scene/types.blood` (`AlphaLevels`) | pedir los niveles (`image_masked/levels.rs`) | siempre `none()` |
-| `jpx` | `par/pure.blood` | usar `for_each_job` | nadie la llama |
 | `color` | `color/color.blood` | leer `CalGray`/`CalRGB` como `Calibrated` | espacio de dispositivo |
 | `color` | `function/space.blood` | CMYK medido, `formula_matters`, modo de máscara | resta del negro |
 | `color` | `function/function.blood` | evaluar `Converted` en su modo (`device_formula`) | una sola fórmula |

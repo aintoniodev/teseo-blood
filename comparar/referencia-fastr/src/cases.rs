@@ -9,7 +9,7 @@
 //! - `skip motivo`: Rust no prepara la escena o entra en pánico; los tres registros van vacíos.
 //!
 //! Casos, separados por tabuladores: `pdf RUTA PAGINA LADO`, `gen SEMILLA`, `wide SEMILLA`, `nest SEMILLA`,
-//! `nestx N`, `mesh SEMILLA`, `under SEMILLA`, `sub N`, `capas SEMILLA`.
+//! `nestx N`, `figs SEMILLA`, `figx N`, `figt N`, `mesh SEMILLA`, `under SEMILLA`, `sub N`, `capas SEMILLA`.
 //! `under` es una malla sobre un dibujo: su respuesta completa es la de `mesh::Mesh::render`.
 //! También `memo SEMILLA` y `memo-pdf RUTA PAGINA LADO`; estos dos dejan vacía la respuesta del camino general.
 //!
@@ -35,6 +35,8 @@ static TOTAL_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub(crate) fn total_limit() -> u64 {
     TOTAL_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
+#[path = "shapegen.rs"]
+mod shapegen;
 #[path = "nestgen.rs"]
 mod nestgen;
 #[path = "mesh_scenes.rs"]
@@ -54,6 +56,24 @@ static MARKS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::
 
 pub(crate) fn mark(name: &str) {
     MARKS.lock().unwrap_or_else(|e| e.into_inner()).insert(name.into());
+}
+
+/// Las ramas nuevas del mosaico anidado que alcanza el caso: `build.rs` las apunta en la copia de `nest`.
+pub(crate) static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const HIT_NAMES: [&str; 21] = [
+    "figuras-celda", "figuras-repetida", "figuras-sin-presupuesto", "curvas", "curva-rechazada", "tope-capas-o-bordes",
+    "tope-cortes", "sin-trabajo-o-bytes", "muchos-rectos", "tope-trapecios", "sin-sitio-trapecios", "casilla-mixta",
+    "recorte-trapecios", "recorte-casilla-sin-trabajo", "textura-trapecios", "textura-gastada", "tramo-agotado",
+    "tramo-en-trapecio", "recorte-de-figuras", "recorte-de-figuras-agotado", "escala-mayor",
+];
+
+#[inline]
+pub(crate) fn hit(k: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if HITS.load(Relaxed) & (1 << k) == 0 {
+        HITS.fetch_or(1 << k, Relaxed);
+    }
 }
 
 use super::{band, density, hatch, knockout, layers, mandelbrot, memo, mesh, nest, plan, shrink, stream_image, subpixel};
@@ -205,6 +225,9 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
         "big" => images::big(fields[1].parse::<u64>().unwrap() % images::BIG),
         "nest" => nestgen::case(fields[1].parse().unwrap()),
         "nestx" => nestgen::special(fields[1].parse::<u32>().unwrap() % nestgen::SPECIAL),
+        "figs" => shapegen::case(fields[1].parse().unwrap()),
+        "figx" => shapegen::special(fields[1].parse::<u32>().unwrap() % shapegen::SPECIAL),
+        "figt" => shapegen::limit(fields[1].parse().unwrap()),
         "sub" => sub::case(fields[1].parse().unwrap()),
         "shrink" => shrink_cases::scene(fields[1].parse().unwrap()),
         _ => gen_scene::generated(fields[1].parse().unwrap()),
@@ -223,6 +246,7 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
     }
     let volcado = dumped(scene, view, 1, 0)?;
     MARKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    HITS.store(0, std::sync::atomic::Ordering::Relaxed);
     // En `capas` el oráculo se compara como lo demás: su núcleo es esa función.
     let way = if special_function(scene) && fields[0] != "capas" && !fields[0].starts_with("memo") { "batch" } else { route(scene, view).unwrap_or("general") };
     let full = answer(super::render(scene, view, &Options::default()));
@@ -234,6 +258,8 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
     let drawn = general(scene, view);
     let mut seen: Vec<String> = gen_scene::features(scene).into_iter().chain(marks).collect();
     seen.extend(MARKS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+    let hits = HITS.load(std::sync::atomic::Ordering::Relaxed);
+    seen.extend((0..HIT_NAMES.len()).filter(|k| hits & (1 << k) != 0).map(|k| HIT_NAMES[k].to_string()));
     if let ("fold", Ok(image)) = (fields[0], &drawn) {
         let near = fold::close(&case, image);
         seen.push(if near { "general-cerca-del-exacto" } else { "general-lejos-del-exacto" }.into());

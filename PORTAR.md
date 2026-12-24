@@ -115,7 +115,7 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
 - Los trabajos que usan la arena del documento van en `par.Pool` (hilos propios de 64 MiB), con `each`, `share`, `run` o `start`.
   El trabajo es una `@c_fn` obtenida por `@c_symbol`; el paquete declara su símbolo y `"@indirect"` en `ffi`.
   Hay ejemplos en `comparar/platform.blood`. `t.context<T>()` no comprueba el tipo.
-- Los cálculos puros van en `par.map` y `par.rows`. Un cierre paralelo no puede envolver al del llamador: pásalo tal cual.
+- Los cálculos puros van en `par.map` y `par.for_each_job` (trozos que se escriben; su tamaño, de `par.job_len`). Un cierre paralelo no puede envolver al del llamador: pásalo tal cual.
 - Agrupa los elementos pequeños: reclamarlos de uno en uno fue unas 40 veces más lento.
 - `pool.guard` devuelve `false` si el trabajo falla con un trap, pero solo lo contiene dentro de una biblioteca, no en un ejecutable normal.
   Un trap deja envenenado cualquier `std.sync.Mutex` que tuviera cogido. Entre `start` y `join`, un trap del llamador no espera a los

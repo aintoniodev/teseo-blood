@@ -84,6 +84,45 @@ fn main() {
     source.push_str(&format!("#[path = \"{manifest}/src/cases.rs\"]\npub(crate) mod compare;\n"));
     fs::write(fast, source).unwrap();
 
+    // Qué ramas nuevas de las celdas con figuras alcanza cada caso.
+    let hit = |k: usize| format!("crate::render::fast::compare::hit({k});");
+    let nest = |name: &str| tree.join("render/fast/nest").join(name);
+    let before = |file: &str, k: usize, old: &str| patch(&nest(file), &[(old, &format!("{} {old}", hit(k)))]);
+    let after = |file: &str, k: usize, old: &str| patch(&nest(file), &[(old, &format!("{old} {}", hit(k)))]);
+    before("shapes.rs", 0, "let layout = layout(bbox, &layers, &mut self.work).map(Rc::new);");
+    patch(&nest("shapes.rs"), &[("Some(layout) => layout.clone(),", &format!("Some(layout) => {{ {} layout.clone() }}", hit(1)))]);
+    // La salida de `grid` sin presupuesto solo se toma si queda justo a cero: cuenta la de `model.rs`.
+    patch(&nest("model.rs"), &[(
+        "if !contours.is_empty() && self.layouts.exhausted() {",
+        &format!("if !contours.is_empty() && self.layouts.exhausted() {{ {}", hit(2)),
+    )]);
+    before("shapes.rs", 3, "let bend = |a: Point");
+    after("shapes.rs", 4, "if !steps.is_finite() || steps > MAX_EXCESS * MAX_STEPS {");
+    patch(&nest("model.rs"), &[(
+        "(!(self.figures && heavy)).then_some(())",
+        &format!("if self.figures && heavy {{ {} }} (!(self.figures && heavy)).then_some(())", hit(5)),
+    )]);
+    after("shapes.rs", 6, "            if out.len() > 4 * MAX_EDGES {");
+    after("shapes.rs", 6, "    merge(&mut out, eps);\n    if out.len() > 4 * MAX_EDGES {");
+    patch(&nest("shapes.rs"), &[("*left = rest.unwrap_or(0);", &format!("*left = rest.unwrap_or(0); if rest.is_none() {{ {} }}", hit(7)))]);
+    after("shapes.rs", 8, "slanted = [true; SPLIT];");
+    after("shapes.rs", 9, "if out.trapezoids.len() > MAX_TRAPEZOIDS {");
+    patch(&nest("shapes.rs"), &[("*room = room.checked_sub(1)?;", &format!("if *room == 0 {{ {} }} *room = room.checked_sub(1)?;", hit(10)))]);
+    after("shapes.rs", 11, "out.ranges.push((from, out.trapezoids.len() as u32));");
+    after("area.rs", 12, "let shapes = cell.shapes(index);");
+    after("area.rs", 13, "if !self.spend(1 + (shapes.len() / 4) as u32) {");
+    after("raster.rs", 14, "let whole = Polygon::rectangle(rect);");
+    after("raster.rs", 15, "if work == 0 {");
+    before("eval.rs", 16, "out.fill_row(y, (x, end), to_bytes(cell.mean.map(f64::from)));\n                x = end;");
+    before("eval.rs", 17, "cell.slot_over((ix0, ix1)");
+    patch(&nest("eval.rs"), &[(
+        "crate::render::fast::compare::hit(17); cell.slot_over((ix0, ix1), (iy0, iy1), [min.0, min.1, max.0, max.1], work)?",
+        "{ let over = cell.slot_over((ix0, ix1), (iy0, iy1), [min.0, min.1, max.0, max.1], work)?; if matches!(cell.slots[iy0 * nx + ix0], Slot::Mixed(_)) { crate::render::fast::compare::hit(17); } over }",
+    )]);
+    after("eval.rs", 18, "let limit = FIGURE_WORK.min(*left);");
+    patch(&nest("eval.rs"), &[("*left -= limit - work;", &format!("*left -= limit - work; if work == 0 {{ {} }}", hit(19)))]);
+    patch(&nest("scales.rs"), &[("*seen = Some(scale);", &format!("if seen.is_some() {{ {} }} *seen = Some(scale);", hit(20)))]);
+
     // `materialize_within` queda a la vista, y el tope de todas las imágenes juntas lo pone el caso.
     let stream = tree.join("render/fast/stream_image.rs");
     let mut source = fs::read_to_string(&stream).unwrap();

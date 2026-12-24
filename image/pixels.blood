@@ -386,10 +386,13 @@ pub struct Converter {
     priv table: Vec<u32>
     priv cache: std.Map<CacheKey, u32>
     priv remembered: u64
+    /// Las imágenes CMYK de 8 bits, que son grandes, van por su cuenta: ninguno o uno.
+    priv cmyk: Vec<color.CmykBytes>
+    priv device_formula: bool
 }
 
 priv fn Converter.none() -> Converter {
-    Converter { space: .None, count: 1, low: [0.0; 32], high: [1.0; 32], max: 1.0, mode: MODE_DIRECT, table: [], cache: std.Map.new(), remembered: 0 }
+    Converter { space: .None, count: 1, low: [0.0; 32], high: [1.0; 32], max: 1.0, mode: MODE_DIRECT, table: [], cache: std.Map.new(), remembered: 0, cmyk: [], device_formula: false }
 }
 
 priv fn number(c: Ctx, object: syntax.Obj) -> f64 needs { Io } fails { error.Error } {
@@ -430,14 +433,19 @@ pub fn Converter.new(c: Ctx, dict: syntax.Dict, space: color.Space, bits: u32) -
         MODE_TABLE
     } else if space is .Rgb {
         MODE_RGB
-    } else if space is .Cmyk {
+    } else if space is .Cmyk && bits == 8 {
         MODE_CMYK
     } else {
         MODE_CACHED
     }
     let max = ((1u64 << bits.to_u64()) - 1).to_f64()
     let held: mem.Held<color.Space> = c.a.hold(c.a.one(space.clone()))
-    Converter { space: .Some(held), count, low, high, max, mode, table: move table, cache: std.Map.new(), remembered: 0 }
+    let cmyk: Vec<color.CmykBytes> = []
+    if mode == MODE_CMYK { cmyk.push(color.CmykBytes.new(low[0..count], high[0..count], c.device_formula)) }
+    Converter {
+        space: .Some(held), count, low, high, max, mode, table: move table, cache: std.Map.new(), remembered: 0,
+        cmyk: move cmyk, device_formula: c.device_formula,
+    }
 }
 
 /// `(v * 255.0 + 0.5) as u8`.
@@ -457,6 +465,12 @@ pub fn Converter.bytes_for(c: Converter, samples: u64) -> u64 {
 
 /// Deja en `out`, que mide `bytes_for`, el RGB de una fila de muestras.
 pub fn Converter.write(mut c: Converter, samples: [u16], mut out: [u8]) needs { libm.Libm, mem.Mem } fails { error.Error } {
+    let .Some(held) = c.space else { fail .Unsupported("Image en un color sin tinta") }
+    c.write_as(held.get(), samples, mut out)?
+}
+
+/// `write` con el espacio ya leído, en un trozo de uno: sin la arena, vale en cualquier hilo.
+pub fn Converter.write_as(mut c: Converter, spaces: [color.Space], samples: [u16], mut out: [u8]) needs { libm.Libm } fails { error.Error } {
     let pixels = samples.len() / c.count
     let single = c.mode == MODE_DIRECT && c.count == 1
     let bytes = out.len()
@@ -465,13 +479,13 @@ pub fn Converter.write(mut c: Converter, samples: [u16], mut out: [u8]) needs { 
     } else if c.mode == MODE_RGB {
         c.rgb_row(samples, mut out[0..bytes])
     } else if c.mode == MODE_CMYK {
-        c.cmyk_row(samples, mut out[0..bytes])
+        c.cmyk[0].row(samples, mut out[0..bytes])
     } else if c.mode == MODE_TABLE {
         for x in 0..pixels {
             let slot = samples[x].to_u64()
             let seen: u32 = if slot < c.table.len() { c.table[slot] } else { 0 }
             if seen == 0 {
-                seen = c.convert(samples[x..x + 1])?
+                seen = c.convert(spaces, samples[x..x + 1])?
                 if slot < c.table.len() { c.table[slot] = seen }
             }
             out[3 * x] = (seen >> 16).to_u8()
@@ -492,7 +506,7 @@ pub fn Converter.write(mut c: Converter, samples: [u16], mut out: [u8]) needs { 
                 if c.cache.lookup(packed) is .Some(seen) {
                     found = seen
                 } else {
-                    found = c.convert(pixel)?
+                    found = c.convert(spaces, pixel)?
                     if c.remembered < CACHE_LIMIT {
                         c.cache.insert(packed, found)
                         c.remembered += 1
@@ -552,34 +566,11 @@ priv fn Converter.rgb_row(c: Converter, samples: [u16], mut out: [u8]) {
     }
 }
 
-/// `1 - (tinta + k).min(1)`.
-@inline
-priv fn under(ink: f32, k: f32) -> f32 {
-    let sum = ink + k
-    1.0f32 - (if sum < 1.0f32 { sum } else { 1.0f32 })
-}
-
-@overflow(wrap)
-priv fn Converter.cmyk_row(c: Converter, samples: [u16], mut out: [u8]) {
-    let pixels = out.len() / 3
-    let from = samples[0..pixels * 4]
-    let max = c.max
-    let low = c.low
-    let high = c.high
-    for x in 0..pixels {
-        let k = unit(from[4 * x + 3], low[3], high[3], max)
-        out[3 * x] = byte(under(unit(from[4 * x], low[0], high[0], max), k))
-        out[3 * x + 1] = byte(under(unit(from[4 * x + 1], low[1], high[1], max), k))
-        out[3 * x + 2] = byte(under(unit(from[4 * x + 2], low[2], high[2], max), k))
-    }
-}
-
-priv fn Converter.convert(c: Converter, pixel: [u16]) -> u32 needs { libm.Libm, mem.Mem } fails { error.Error } {
+priv fn Converter.convert(c: Converter, spaces: [color.Space], pixel: [u16]) -> u32 needs { libm.Libm } fails { error.Error } {
     let components: [f64; 32] = [0.0; 32]
     let n = pixel.len()
     for i in 0..n { components[i] = c.low[i] + pixel[i].to_f64() * (c.high[i] - c.low[i]) / c.max }
-    let .Some(held) = c.space else { fail .Unsupported("Image en un color sin tinta") }
-    let space = held.get()[0]
-    let .Some(rgb) = space.to_rgb(components[0..n])? else { fail .Unsupported("Image en un color sin tinta") }
+    let space = spaces[0]
+    let .Some(rgb) = space.to_rgb_as(components[0..n], c.device_formula)? else { fail .Unsupported("Image en un color sin tinta") }
     SEEN | (byte(rgb[0]).to_u32() << 16) | (byte(rgb[1]).to_u32() << 8) | byte(rgb[2]).to_u32()
 }

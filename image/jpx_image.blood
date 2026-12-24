@@ -454,48 +454,123 @@ priv fn convert(c: Ctx, dict: syntax.Dict, picture: Picture, in_data: i64, key: 
         }
         decode_dict = syntax.Dict { entries: c.a.keep(move entries) }
     }
+    let matte = matte_samples(c, dict, picture.space, bits)?
+    // La opacidad del fichero manda sobre la clave.
+    let ranges: Vec<i64> = []
+    if key is .Some(found) {
+        if opacity is .None {
+            if found.len() != components * 2 { fail .Invalid("Image /Mask de color no válida") }
+            ranges = found.clone()
+        }
+    }
+    // Se crea antes de repartir: en los hilos solo se copia, vacío, y ya no puede fallar.
     let converter = Converter.new(c, decode_dict, picture.space, bits.to_u32())?
-    let ycc = !picture.declared && components == 3 && is_sycc(picture.source.header)
     let width = picture.source.width
     let height = picture.source.height
     let pixels = width * height
+    let reading = Reading {
+        width, bits, premultiplied, opacity,
+        ycc: !picture.declared && components == 3 && is_sycc(picture.source.header),
+    }
     let rgb: Vec<u8> = Vec.filled(pixels * 3, 0u8)
     let has_alpha = opacity is .Some(_)
     let alpha: Vec<u8> = if has_alpha { Vec.filled(pixels, 0u8) } else { [] }
-    // La opacidad del fichero manda sobre la clave.
-    let has_keyed = false
-    if key is .Some(ranges) {
-        if opacity is .None {
-            if ranges.len() != components * 2 { fail .Invalid("Image /Mask de color no válida") }
-            has_keyed = true
+    let has_keyed = !ranges.is_empty()
+    let keyed: Vec<u8> = if has_keyed { Vec.filled(pixels, 0u8) } else { [] }
+    let rows = par.job_len(c.pool, height, BAND)
+    // Rust parte los tres planos a la vez; un reparto de Blood solo escribe en uno, así que el alfa va aparte.
+    if opacity is .Some(source) {
+        par.for_each_job(c.pool, mut alpha.slice_mut(0, pixels), width * rows) { i, mut band =>
+            opacity_band(picture.source, source, width, i * rows, mut band)
         }
     }
-    let keyed: Vec<u8> = if has_keyed { Vec.filled(pixels, 0u8) } else { [] }
-    let row: Vec<u16> = Vec.filled(width * components, 0u16)
-    let plane: Vec<u16> = Vec.filled(width, 0u16)
-    let matte = matte_samples(c, dict, picture.space, bits)?
-    let length = width * components
-    for y in 0..height {
-        for k in 0..components {
-            sources[k].row(picture.source, y, bits, mut row.slice_mut(k, length), components)
+    if has_keyed {
+        par.for_each_job(c.pool, mut keyed.slice_mut(0, pixels), width * rows) { i, mut band =>
+            keyed_band(picture.source, sources, reading, ranges, i * rows, mut band)
         }
-        if ycc { ycc_to_rgb(mut row.slice_mut(0, length), bits) }
-        if opacity is .Some(source) {
-            source.row(picture.source, y, 8, mut plane.slice_mut(0, width), 1)
-            for x in 0..width { alpha[y * width + x] = plane[x].to_u8() }
-            if premultiplied {
-                source.row(picture.source, y, bits, mut plane.slice_mut(0, width), 1)
-                unblend(mut row.slice_mut(0, length), plane.view_of(), matte.view_of(), 65535u16 >> (16 - bits))
-            }
+    }
+    // Un error no cruza de hilo: se apunta su banda y se repite aquí.
+    let failed: Vec<Atomic<u64>> = []
+    for _i in 0..par.parts(height, rows) { failed.push(Atomic.new(0u64)) }
+    let marks = failed.view_of()
+    let space = c.a.one(picture.space.clone())
+    par.for_each_job(c.pool, mut rgb.slice_mut(0, pixels * 3), width * 3 * rows) { i, mut band =>
+        if !colour_fits(picture.source, sources, reading, matte, converter, space, i * rows, mut band) { marks[i].store(1, .Release) }
+    }
+    for i in 0..marks.len() {
+        if marks[i].load(.Acquire) != 0 {
+            let (lo, hi) = par.part(height, rows, i)
+            colour_band(picture.source, sources, reading, matte, converter, space, lo, mut rgb.slice_mut(lo * width * 3, hi * width * 3))?
         }
-        if has_keyed {
-            if key is .Some(ranges) {
-                for x in 0..width { keyed[y * width + x] = keyed_alpha(row[x * components..x * components + components], ranges.view_of()) }
-            }
-        }
-        converter.write(row.view_of(), mut rgb.slice_mut(y * width * 3, (y + 1) * width * 3))?
     }
     Samples8 { rgb: move rgb, has_alpha, alpha: move alpha, has_keyed, keyed: move keyed }
+}
+
+/// Filas que convierte un hilo de una vez.
+priv const BAND: u64 = 64
+
+/// Lo común a todas las filas de una imagen.
+@derive(Copy) priv struct Reading {
+    width: u64
+    bits: u8
+    premultiplied: bool
+    opacity: Option<Plan>
+    ycc: bool
+}
+
+/// La fila `y` de los canales de color, en RGB si venía en sYCC.
+priv fn Reading.colours(r: Reading, image: jpx.Decoded, sources: [Plan], y: u64, mut row: [u16]) {
+    let components = sources.len()
+    let length = row.len()
+    for k in 0..components { sources[k].row(image, y, r.bits, mut row[k..length], components) }
+    if r.ycc { ycc_to_rgb(mut row, r.bits) }
+}
+
+/// La opacidad del fichero, en 8 bits, de las filas desde `top`.
+priv fn opacity_band(image: jpx.Decoded, source: Plan, width: u64, top: u64, mut out: [u8]) {
+    let plane: Vec<u16> = Vec.filled(width, 0u16)
+    for line in 0..out.len() / width {
+        source.row(image, top + line, 8, mut plane.slice_mut(0, width), 1)
+        let base = line * width
+        for x in 0..width { out[base + x] = plane[x].to_u8() }
+    }
+}
+
+/// El alfa de la clave de color de las filas desde `top`.
+priv fn keyed_band(image: jpx.Decoded, sources: [Plan], r: Reading, ranges: [i64], top: u64, mut out: [u8]) {
+    let components = sources.len()
+    let row: Vec<u16> = Vec.filled(r.width * components, 0u16)
+    for line in 0..out.len() / r.width {
+        r.colours(image, sources, top + line, mut row.slice_mut(0, row.len()))
+        let base = line * r.width
+        for x in 0..r.width { out[base + x] = keyed_alpha(row[x * components..x * components + components], ranges) }
+    }
+}
+
+/// `colour_band`, diciendo solo si ha salido.
+priv fn colour_fits(image: jpx.Decoded, sources: [Plan], r: Reading, matte: [u16], converter: Converter, space: [color.Space], top: u64, mut out: [u8]) -> bool needs { libm.Libm } {
+    try { colour_band(image, sources, r, matte, converter, space, top, mut out)? } catch { _ => return false }
+    true
+}
+
+/// El RGB de las filas desde `top`, con una copia propia de `blank`, el conversor sin estrenar.
+priv fn colour_band(image: jpx.Decoded, sources: [Plan], r: Reading, matte: [u16], blank: Converter, space: [color.Space], top: u64, mut out: [u8]) needs { libm.Libm } fails { error.Error } {
+    let converter = blank.clone()
+    let width = r.width
+    let length = width * sources.len()
+    let row: Vec<u16> = Vec.filled(length, 0u16)
+    let plane: Vec<u16> = if r.premultiplied { Vec.filled(width, 0u16) } else { [] }
+    for line in 0..out.len() / (width * 3) {
+        let y = top + line
+        r.colours(image, sources, y, mut row.slice_mut(0, length))
+        if r.premultiplied {
+            if r.opacity is .Some(source) {
+                source.row(image, y, r.bits, mut plane.slice_mut(0, width), 1)
+                unblend(mut row.slice_mut(0, length), plane, matte, 65535u16 >> (16 - r.bits))
+            }
+        }
+        converter.write_as(space, row, mut out[line * width * 3..(line + 1) * width * 3])?
+    }
 }
 
 priv fn is_sycc(header: jpx.Header) -> bool {

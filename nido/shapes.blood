@@ -1,0 +1,799 @@
+/// Celdas con figuras que no son rectángulos: polígonos y curvas (`shapes.rs`).
+///
+/// La celda sigue siendo una cuadrícula. Las casillas que un borde inclinado atraviesa llevan sus trapecios exactos (una
+/// caja y, a los lados, hasta dos rectas), con la capa visible según la regla de cada relleno. Salen de cortar la celda
+/// en franjas horizontales en cada vértice y en cada cruce de bordes: dentro de una franja los bordes no se cruzan y el
+/// área es exacta.
+namespace nido
+
+/// Error de aplanado, en píxeles: con 1/160 la cobertura yerra menos de 1/255.
+priv const TOLERANCE: f64 = 0.00625
+/// Tramos en que se aplana como mucho una Bézier.
+priv const MAX_STEPS: f64 = 256.0
+/// Veces `MAX_STEPS` que puede pedir una curva antes de rechazarla.
+priv const MAX_EXCESS: f64 = 3.0
+/// Bordes y capas de una celda, como mucho.
+pub const MAX_EDGES: u64 = 4096
+pub const MAX_LAYERS: u64 = 256
+/// Trapecios de una celda, como mucho.
+priv const MAX_TRAPEZOIDS: u64 = 16384
+/// Bytes que ocupan como mucho las formas de un modelo: las de la caché, con sus claves, y la copia de cada celda.
+priv const MODEL_BYTES: u64 = 134217728
+/// Lo que pesa una celda aparte de sus casillas (tablas de sus ejes).
+priv const CELL_BYTES: u64 = 4096
+/// Casilla, con su pieza y su dueña.
+priv const SLOT_BYTES: u64 = 64
+/// Lo que ocupan en Rust un trapecio y un tramo: de ellos depende qué celdas caben.
+priv const TRAPEZOID_BYTES: u64 = 96
+priv const RANGE_BYTES: u64 = 8
+/// Partes en que se divide cada eje donde hay bordes inclinados. Más fina (32, 64) gasta más en tramos cortos y en
+/// casillas que mirar.
+priv const SPLIT: u64 = 16
+/// Lados rectos por eje que la cuadrícula sigue al pie de la letra.
+priv const MAX_STRAIGHT: u64 = 128
+
+/// Un borde no horizontal: cubre las alturas `[y0, y1]`.
+@derive(Copy) priv struct ShapeEdge {
+    y0: f64
+    y1: f64
+    /// `x = at + slope * y`.
+    at: f64
+    slope: f64
+    wind: i32
+    layer: u32
+}
+
+@inline(always)
+priv fn ShapeEdge.x(e: ShapeEdge, y: f64) -> f64 { e.at + e.slope * y }
+
+/// Trozo de una casilla: la caja `rect` recortada por las rectas `x = at + slope * y` de su izquierda y su derecha, si la
+/// cortan.
+@derive(Copy) pub struct Trapezoid {
+    pub rect: [f64; 4]
+    pub left: Option<[f64; 2]>
+    pub right: Option<[f64; 2]>
+    pub slot: Slot
+}
+
+/// Los trapecios `[from, to)` de una casilla mixta.
+@derive(Copy) pub struct Range { pub from: u32, pub to: u32 }
+
+/// Los trapecios de la casilla mixta `index`.
+@inline
+pub fn Cell.shapes(c: Cell, index: u32) -> [Trapezoid] {
+    let r = c.ranges[index.to_u64()]
+    c.trapezoids[r.from.to_u64()..r.to.to_u64()]
+}
+
+/// El contenido de una caja y hasta dónde llega.
+@derive(Copy) pub struct Over { pub slot: Slot, pub low_x: f64, pub low_y: f64, pub high_x: f64, pub high_y: f64 }
+
+/// El contenido único de la caja `[x0, y0, x1, y1]`, que toca las casillas `ix0..=ix1` × `iy0..=iy1` de una celda con
+/// figuras, y hasta dónde llega. En una casilla mixta vale si la caja cabe en un solo trapecio.
+pub fn Cell.slot_over(
+    c: Cell, ix0: u64, ix1: u64, iy0: u64, iy1: u64, part_of: [f64; 4], mut work: u32,
+) -> Option<Over> {
+    let nx = c.xs.len() - 1
+    let found: Slot = .Solid([0.0f32, 0.0f32, 0.0f32])
+    let any = false
+    let mixed = false
+    for iy in iy0..iy1 + 1 {
+        for ix in ix0..ix1 + 1 {
+            let slot: Slot = c.slots[iy * nx + ix]
+            if slot is .Mixed(k) {
+                mixed = true
+                let part: [f64; 4] = [
+                    geom.max(part_of[0], c.xs[ix]), geom.max(part_of[1], c.ys[iy])
+                    geom.min(part_of[2], c.xs[ix + 1]), geom.min(part_of[3], c.ys[iy + 1])
+                ]
+                let shapes = c.shapes(k)
+                let at: u64 = 0
+                while at < shapes.len() && !shapes[at].holds(part) { at += 1 }
+                let looked = std.num.min(at + 1, shapes.len())
+                let cost = 1 + (looked / 4).to_u32()
+                work = if work < cost { 0u32 } else { work - cost }
+                if at == shapes.len() { return .None }
+                slot = shapes[at].slot
+            }
+            if !any {
+                found = slot
+                any = true
+            }
+            if !found.same(slot) { return .None }
+        }
+    }
+    // Junto a un borde inclinado el tramo no se alarga. Sin él, llega hasta donde la pieza de casillas iguales.
+    if mixed { return .Some(Over { slot: found, low_x: part_of[0], low_y: part_of[1], high_x: part_of[2], high_y: part_of[3] }) }
+    let piece = c.owner[iy0 * nx + ix0]
+    if piece == c.owner[iy1 * nx + ix1] {
+        let r = c.pieces[piece.to_u64()].rect
+        return .Some(Over { slot: found, low_x: r[0], low_y: r[1], high_x: r[2], high_y: r[3] })
+    }
+    .Some(Over { slot: found, low_x: c.xs[ix0], low_y: c.ys[iy0], high_x: c.xs[ix1 + 1], high_y: c.ys[iy1 + 1] })
+}
+
+/// Contornos ya en coordenadas de la celda: los puntos, seguidos, y dónde está cada contorno.
+pub struct Contours { pub points: Vec<geom.Point>, pub spans: Vec<Range> }
+
+pub fn Contours.new() -> Contours { Contours { points: Vec.new(), spans: Vec.new() } }
+
+/// Una capa: sus contornos (`spans[from..to]`) y su regla.
+@derive(Copy) pub struct Outline { pub from: u64, pub to: u64, pub rule: scene.FillRule }
+
+/// La forma de una celda, sin colores: en sus casillas y trapecios, el contenido `Slot.Child(k)` es la capa `k`. Los
+/// niveles de un mosaico anidado suelen repetir las figuras, así que se calcula una vez.
+priv struct Layout {
+    xs: Vec<f64>
+    ys: Vec<f64>
+    slots: Vec<Slot>
+    trapezoids: Vec<Trapezoid>
+    ranges: Vec<Range>
+    /// Parte de la celda que se ve de cada capa.
+    shares: Vec<f64>
+}
+
+priv fn Layout.bytes(l: Layout) -> u64 {
+    CELL_BYTES + l.slots.len() * SLOT_BYTES + l.trapezoids.len() * TRAPEZOID_BYTES + l.ranges.len() * RANGE_BYTES
+}
+
+/// Resta `units` de `left`; si no llegan, lo agota.
+@inline
+priv fn spend_shape(mut left: u64, units: u64) -> bool {
+    if left < units {
+        left = 0
+        return false
+    }
+    left -= units
+    true
+}
+
+/// Las formas ya calculadas y las operaciones que quedan para las demás.
+pub struct Layouts {
+    /// Por geometría, su forma más uno, o 0 si no la tiene. La clave sale del archivo: el mapa va con semilla.
+    priv seen: std.SecureMap<Vec<u8>, u32>
+    priv shapes: Vec<Layout>
+    pub work: u64
+    /// Bytes que quedan por repartir.
+    pub room: u64
+}
+
+pub fn Layouts.new(work: u64) -> Layouts {
+    // Nunca se recorre el mapa: la semilla no llega a la salida.
+    let now = std.perf.now_ns()
+    let seed: [u8; 16] = [0u8; 16]
+    for k in 0..8u64 {
+        seed[k] = ((now >> (8 * k)) & 255).to_u8()
+        seed[8 + k] = ((now.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (8 * k)) & 255).to_u8()
+    }
+    let key = std.crypto.SipKey.from_bytes(seed)
+    Layouts { seen: std.SecureMap.with_key(key), shapes: Vec.new(), work, room: MODEL_BYTES }
+}
+
+/// Si ya no queda para ninguna figura más.
+pub fn Layouts.exhausted(l: Layouts) -> bool { l.work == 0 || l.room == 0 }
+
+/// Cuántas formas distintas se guardan.
+pub fn Layouts.len(l: Layouts) -> u64 { l.seen.len() }
+
+/// La cuadrícula de una celda con figuras.
+pub struct Grid {
+    pub xs: Vec<f64>
+    pub ys: Vec<f64>
+    pub slots: Vec<Slot>
+    /// Trapecios de cada casilla mixta: `Slot.Mixed(k)` son los de `ranges[k]`.
+    pub trapezoids: Vec<Trapezoid>
+    pub ranges: Vec<Range>
+    /// Color medio exacto.
+    pub mean: [f64; 3]
+}
+
+@inline
+priv fn painted(paint: [Slot], slot: Slot) -> Slot {
+    if slot is .Child(layer) { paint[layer.to_u64()] } else { slot }
+}
+
+/// Compila las capas sobre la celda `bbox`. `paint` da el contenido de cada capa y `colors`, su color (el medio, si es un
+/// hijo). `.None` si queda algún hueco sin pintar o no cabe en los topes.
+pub fn Layouts.grid(
+    mut l: Layouts, bbox: geom.Rect, mut contours: Contours, layers: [Outline], paint: [Slot], colors: [[f32; 3]],
+) -> Option<Grid> {
+    if l.exhausted() { return .None }
+    let key = shape_key(bbox, mut contours, layers)
+    let known: Option<u32> = if l.seen.index_of_slice_opt(key.view_of()) is .Some(e) { .Some(l.seen.values_view()[e]) } else { .None }
+    let index: u32 = 0
+    if known is .Some(k) {
+        index = k
+    } else {
+        let made = shape_layout(bbox, contours, layers, mut l.work)
+        // Lo que no cabe no se guarda; el fallo también ocupa su clave.
+        let bytes: u64 = 0
+        if made is .Some(found) { bytes = found.bytes() }
+        if !spend_shape(mut l.room, key.len() + bytes) { return .None }
+        if made is .Some(_) { index = (l.shapes.len() + 1).to_u32() }
+        match move made {
+            .Some(found) => l.shapes.push(move found)
+            .None => {}
+        }
+        l.seen.insert(move key, index)
+    }
+    if index == 0 { return .None }
+    let at = index.to_u64() - 1
+    if !spend_shape(mut l.room, l.shapes[at].bytes()) { return .None }
+    let mean: [f64; 3] = [0.0; 3]
+    for i in 0..std.num.min(l.shapes[at].shares.len(), paint.len()) {
+        let share = l.shapes[at].shares[i]
+        for k in 0..3u64 { mean[k] += share * colors[i][k].to_f64() }
+    }
+    let slots: Vec<Slot> = Vec.with_capacity(l.shapes[at].slots.len())
+    for i in 0..l.shapes[at].slots.len() { slots.push(painted(paint, l.shapes[at].slots[i])) }
+    let trapezoids: Vec<Trapezoid> = Vec.with_capacity(l.shapes[at].trapezoids.len())
+    for i in 0..l.shapes[at].trapezoids.len() {
+        let t = l.shapes[at].trapezoids[i]
+        trapezoids.push(Trapezoid { slot: painted(paint, t.slot), ..t })
+    }
+    .Some(Grid {
+        xs: l.shapes[at].xs.clone(), ys: l.shapes[at].ys.clone(), slots, trapezoids, ranges: l.shapes[at].ranges.clone(), mean
+    })
+}
+
+priv fn push_word(mut out: Vec<u8>, v: u64) {
+    for k in 0..8u64 { out.push(((v >> (8 * k)) & 255).to_u8()) }
+}
+
+/// Orden de dos contornos por los bits de sus puntos; el que se acaba antes, primero.
+priv fn contour_order(points: [geom.Point], a: Range, b: Range) -> std.Ordering {
+    let na = (a.to - a.from).to_u64()
+    let nb = (b.to - b.from).to_u64()
+    for i in 0..std.num.min(na, nb) {
+        let p = points[a.from.to_u64() + i]
+        let q = points[b.from.to_u64() + i]
+        let px = p.x.to_bits()
+        let qx = q.x.to_bits()
+        if px != qx { return if px < qx { std.Ordering.Less } else { std.Ordering.Greater } }
+        let py = p.y.to_bits()
+        let qy = q.y.to_bits()
+        if py != qy { return if py < qy { std.Ordering.Less } else { std.Ordering.Greater } }
+    }
+    if na < nb { std.Ordering.Less } else if na > nb { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+/// La geometría de una celda, igual se escriban en el orden que se escriban los subtrazados de cada capa: para el número
+/// de vueltas es lo mismo. Deja los contornos de cada capa en ese orden.
+priv fn shape_key(bbox: geom.Rect, mut contours: Contours, layers: [Outline]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    push_word(mut out, bbox.x0().to_bits())
+    push_word(mut out, bbox.y0().to_bits())
+    push_word(mut out, bbox.x1().to_bits())
+    push_word(mut out, bbox.y1().to_bits())
+    for layer in layers {
+        let sorted: Vec<Range> = Vec.with_capacity(layer.to - layer.from)
+        for i in layer.from..layer.to { sorted.push(contours.spans[i]) }
+        if sorted.len() > 1 {
+            let points = contours.points.view_of()
+            sorted.sort_by({ x, y => contour_order(points, x, y) })
+        }
+        for i in layer.from..layer.to { contours.spans[i] = sorted[i - layer.from] }
+        push_word(mut out, if layer.rule == .EvenOdd { 1u64 } else { 0u64 })
+        push_word(mut out, layer.to - layer.from)
+        for i in layer.from..layer.to {
+            let span = contours.spans[i]
+            push_word(mut out, (span.to - span.from).to_u64())
+            for k in span.from.to_u64()..span.to.to_u64() {
+                push_word(mut out, contours.points[k].x.to_bits())
+                push_word(mut out, contours.points[k].y.to_bits())
+            }
+        }
+    }
+    out
+}
+
+/// Añade a `out` los contornos de un trazado en las coordenadas de la celda, con las curvas aplanadas a `tolerance`.
+/// `false` si no se puede; lo añadido hasta entonces queda.
+pub fn contours_of(
+    s: scene.Scene, path: scene.PathId, to_node: scene.MatrixId, tolerance: f64, mut out: Contours,
+) -> bool needs { libm.Libm } {
+    if to_node.index() >= s.matrices.len() { return false }
+    let m = s.matrices[to_node.index()]
+    if m.invert() is .None { return false }
+    let base = out.points.len()
+    let first = base
+    let total: u64 = 0
+    let started = false
+    let start = geom.Point { x: 0.0, y: 0.0 }
+    let .Some(data) = s.paths.get(path) else { return false }
+    let segments = data.segments()
+    while segments.next() is .Some(segment) {
+        if total > MAX_EDGES { return false }
+        match segment {
+            .Move(point) => {
+                flush_contour(mut out, mut first)
+                let p = m.apply(point)
+                start = p
+                started = true
+                out.points.push(p)
+            }
+            .Line(point) => {
+                if out.points.len() == first {
+                    if !started { return false }
+                    out.points.push(start)
+                }
+                out.points.push(m.apply(point))
+                total += 1
+            }
+            .Cubic(one, two, end) => {
+                if out.points.len() == first {
+                    if !started { return false }
+                    out.points.push(start)
+                }
+                let from = out.points[out.points.len() - 1]
+                let steps = flatten_cubic(mut out.points, from, m.apply(one), m.apply(two), m.apply(end), tolerance)
+                if steps == 0 { return false }
+                total += steps
+            }
+            .Close => flush_contour(mut out, mut first)
+        }
+    }
+    flush_contour(mut out, mut first)
+    total <= MAX_EDGES
+}
+
+/// Cierra el contorno que empieza en `first`; los de menos de tres puntos no cuentan.
+priv fn flush_contour(mut out: Contours, mut first: u64) {
+    if out.points.len() - first > 2 {
+        out.spans.push(Range { from: first.to_u32(), to: out.points.len().to_u32() })
+        first = out.points.len()
+    } else {
+        out.points.truncate(first)
+    }
+}
+
+/// Aplana la Bézier que sale de `from`; los tramos salen de la cota de Wang. Da los tramos, o 0 si no se puede.
+priv fn flatten_cubic(
+    mut out: Vec<geom.Point>, from: geom.Point, one: geom.Point, two: geom.Point, end: geom.Point, tolerance: f64,
+) -> u64 needs { libm.Libm } {
+    let first = libm.Libm.hypot(from.x - 2.0 * one.x + two.x, from.y - 2.0 * one.y + two.y)
+    let second = libm.Libm.hypot(one.x - 2.0 * two.x + end.x, one.y - 2.0 * two.y + end.y)
+    let worst = geom.max(first, second)
+    let wanted = (0.75 * worst / tolerance).sqrt().ceil()
+    // Recortar de más deja el borde lejos: con hasta `MAX_EXCESS` veces el máximo, el error crece su cuadrado, a 9/160
+    // de píxel como mucho.
+    if !wanted.is_finite() || wanted > MAX_EXCESS * MAX_STEPS { return 0 }
+    let steps = (if wanted < 1.0 { 1.0 } else if wanted > MAX_STEPS { MAX_STEPS } else { wanted }).to_u64()
+    for i in 1..steps + 1 {
+        if i == steps {
+            out.push(end)
+            continue
+        }
+        let t = i.to_f64() / steps.to_f64()
+        let u = 1.0 - t
+        let w0 = u * u * u
+        let w1 = 3.0 * u * u * t
+        let w2 = 3.0 * u * t * t
+        let w3 = t * t * t
+        // La suma de reales de Rust parte de -0.0.
+        let x = -0.0 + w0 * from.x + w1 * one.x + w2 * two.x + w3 * end.x
+        let y = -0.0 + w0 * from.y + w1 * one.y + w2 * two.y + w3 * end.y
+        out.push(geom.Point { x, y })
+    }
+    steps
+}
+
+/// Error de aplanado en unidades de una celda de lado `side` que mide `pixels` píxeles (infinito si no se sabe: 2048). El
+/// tamaño se redondea a la potencia de dos de encima; una curva que así pida demasiados tramos se rechaza.
+pub fn tolerance(side: f64, pixels: f64) -> f64 needs { libm.Libm } {
+    let known = if pixels.is_finite() { pixels } else { 2048.0 }
+    let bounded = if known < 8.0 { 8.0 } else if known > 65536.0 { 65536.0 } else { known }
+    let rounded = libm.Libm.exp2(libm.Libm.log2(bounded).ceil())
+    TOLERANCE * side / rounded
+}
+
+priv fn shape_layout(bbox: geom.Rect, contours: Contours, layers: [Outline], mut work: u64) -> Option<Layout> {
+    if layers.len() > MAX_LAYERS { return .None }
+    let edges = shape_edges(contours, layers)?
+    let size = geom.max(bbox.width(), bbox.height())
+    let eps = 1e-9 * size
+    let xs = shape_cuts(contours, layers, bbox, true)
+    let ys = shape_cuts(contours, layers, bbox, false)
+    let breaks = shape_breaks(edges.view_of(), bbox, ys.view_of(), eps, mut work)?
+    let nx = xs.len() - 1
+    let casillas: Vec<Vec<Trapezoid>> = Vec.with_capacity(nx * (ys.len() - 1))
+    for _i in 0..nx * (ys.len() - 1) { casillas.push(Vec.new()) }
+    let shares: Vec<f64> = std.Vec.filled(layers.len(), 0.0)
+    let area = bbox.width() * bbox.height()
+    let sweep = Sweep { winding: std.Vec.filled(layers.len(), 0i32), active: Vec.new(), keys: Vec.new(), next: 0, eps }
+    let spans: Vec<ShapeSpan> = Vec.new()
+    // Trozos que caben: los de las casillas mixtas y uno por casilla lisa.
+    let room = MAX_TRAPEZOIDS + casillas.len()
+    let row: u64 = 0
+    for k in 0..(if breaks.len() > 1 { breaks.len() - 1 } else { 0u64 }) {
+        let low = breaks[k]
+        let high = breaks[k + 1]
+        while row + 2 < ys.len() && ys[row + 1] <= low + eps { row += 1 }
+        spans.truncate(0)
+        if !sweep.spans(edges.view_of(), layers, bbox, low, high, mut work, mut spans) { return .None }
+        for i in 0..spans.len() {
+            let span = spans[i]
+            if span.slot is .Child(layer) { shares[layer.to_u64()] += (high - low) * span.width / area }
+            if !scatter(span, low, high, xs.view_of(), mut casillas, row * nx, nx, eps, mut work, mut room) { return .None }
+        }
+    }
+    let slots: Vec<Slot> = Vec.with_capacity(casillas.len())
+    let trapezoids: Vec<Trapezoid> = Vec.new()
+    let ranges: Vec<Range> = Vec.new()
+    for index in 0..casillas.len() {
+        let ix = index % nx
+        let iy = index / nx
+        let whole: [f64; 4] = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
+        if casillas[index].len() == 1 && casillas[index][0].covers(whole, eps) {
+            slots.push(casillas[index][0].slot)
+            continue
+        }
+        let from = trapezoids.len().to_u32()
+        for k in 0..casillas[index].len() { trapezoids.push(casillas[index][k]) }
+        if trapezoids.len() > MAX_TRAPEZOIDS { return .None }
+        ranges.push(Range { from, to: trapezoids.len().to_u32() })
+        slots.push(.Mixed((ranges.len() - 1).to_u32()))
+    }
+    .Some(Layout { xs, ys, slots, trapezoids, ranges, shares })
+}
+
+/// Si la caja `[x0, y0, x1, y1]` cae entera dentro.
+@inline(always)
+pub fn Trapezoid.holds(t: Trapezoid, part: [f64; 4]) -> bool {
+    let r = t.rect
+    if !(part[0] >= r[0] && part[1] >= r[1] && part[2] <= r[2] && part[3] <= r[3]) { return false }
+    if t.left is .Some(l) {
+        if !(part[0] >= l[0] + l[1] * part[1] && part[0] >= l[0] + l[1] * part[3]) { return false }
+    }
+    if t.right is .Some(q) {
+        if !(part[2] <= q[0] + q[1] * part[1] && part[2] <= q[0] + q[1] * part[3]) { return false }
+    }
+    true
+}
+
+/// Si la caja seguro que no lo toca.
+@inline(always)
+pub fn Trapezoid.misses(t: Trapezoid, part: [f64; 4]) -> bool {
+    let r = t.rect
+    if part[2] <= r[0] || part[3] <= r[1] || part[0] >= r[2] || part[1] >= r[3] { return true }
+    if t.left is .Some(l) {
+        if part[2] <= l[0] + l[1] * geom.max(part[1], r[1]) && part[2] <= l[0] + l[1] * geom.min(part[3], r[3]) { return true }
+    }
+    if t.right is .Some(q) {
+        if part[0] >= q[0] + q[1] * geom.max(part[1], r[1]) && part[0] >= q[0] + q[1] * geom.min(part[3], r[3]) { return true }
+    }
+    false
+}
+
+priv fn Trapezoid.covers(t: Trapezoid, whole: [f64; 4], eps: f64) -> bool {
+    if t.left is .Some(_) || t.right is .Some(_) { return false }
+    for k in 0..4u64 { if !((t.rect[k] - whole[k]).abs() <= eps) { return false } }
+    true
+}
+
+/// Los bordes de todas las capas, ordenados por donde empiezan.
+priv fn shape_edges(contours: Contours, layers: [Outline]) -> Option<Vec<ShapeEdge>> {
+    let out: Vec<ShapeEdge> = Vec.new()
+    for layer in 0..layers.len() {
+        for c in layers[layer].from..layers[layer].to {
+            let span = contours.spans[c]
+            if span.from == span.to { return .None }
+            let from = contours.points[span.to.to_u64() - 1]
+            for k in span.from.to_u64()..span.to.to_u64() {
+                let to = contours.points[k]
+                if !(to.x.is_finite() && to.y.is_finite()) { return .None }
+                if from.y != to.y {
+                    let slope = (to.x - from.x) / (to.y - from.y)
+                    out.push(ShapeEdge {
+                        y0: geom.min(from.y, to.y)
+                        y1: geom.max(from.y, to.y)
+                        at: from.x - slope * from.y
+                        slope
+                        wind: if to.y > from.y { 1 } else { -1 }
+                        layer: layer.to_u32()
+                    })
+                }
+                from = to
+            }
+        }
+    }
+    // Orden estable por `total_cmp` de `y0`: la posición desempata.
+    let order: Vec<(u64, u64)> = Vec.with_capacity(out.len())
+    for i in 0..out.len() { order.push((ordered(out[i].y0), i)) }
+    order.sort_unstable()
+    let sorted: Vec<ShapeEdge> = Vec.with_capacity(out.len())
+    for i in 0..order.len() {
+        let e = out[order[i].1]
+        if !e.at.is_finite() { return .None }
+        sorted.push(e)
+    }
+    if sorted.len() > MAX_EDGES { return .None }
+    .Some(sorted)
+}
+
+/// `sort_by(f64::total_cmp)`.
+priv fn sort_reals(mut v: Vec<f64>) {
+    let keys: Vec<u64> = Vec.with_capacity(v.len())
+    for i in 0..v.len() { keys.push(ordered(v[i])) }
+    keys.sort_unstable()
+    for i in 0..v.len() { v[i] = unordered(keys[i]) }
+}
+
+/// Cortes de un eje: los bordes de la celda, los lados rectos y, donde hay bordes inclinados, una subdivisión pareja para
+/// que las casillas mixtas sean pocas y con pocos trapecios.
+priv fn shape_cuts(contours: Contours, layers: [Outline], bbox: geom.Rect, horizontal: bool) -> Vec<f64> {
+    let lo = if horizontal { bbox.x0() } else { bbox.y0() }
+    let hi = if horizontal { bbox.x1() } else { bbox.y1() }
+    let straight: Vec<f64> = Vec.new()
+    straight.push(lo)
+    straight.push(hi)
+    let slanted: [bool; 16] = [false; 16]
+    for layer in layers {
+        for c in layer.from..layer.to {
+            let span = contours.spans[c]
+            if span.from == span.to { continue }
+            let from = contours.points[span.to.to_u64() - 1]
+            for k in span.from.to_u64()..span.to.to_u64() {
+                let to = contours.points[k]
+                let a = if horizontal { from.x } else { from.y }
+                let b = if horizontal { to.x } else { to.y }
+                if a == b && a > lo && a < hi {
+                    straight.push(a)
+                } else if from.x != to.x && from.y != to.y {
+                    let first = split_of(geom.min(a, b), lo, hi)
+                    let last = split_of(geom.max(a, b), lo, hi)
+                    for i in first..last + 1 { slanted[i] = true }
+                }
+                from = to
+            }
+        }
+    }
+    sort_reals(mut straight)
+    let kept: u64 = 1
+    for i in 1..straight.len() {
+        if straight[i] != straight[kept - 1] {
+            straight[kept] = straight[i]
+            kept += 1
+        }
+    }
+    straight.truncate(kept)
+    // Demasiados lados rectos no caben: los sobrantes van por trapecios.
+    if straight.len() > MAX_STRAIGHT {
+        straight.truncate(0)
+        straight.push(lo)
+        straight.push(hi)
+        slanted = [true; 16]
+    }
+    let near = 1e-9 * (hi - lo)
+    let step = (hi - lo) / SPLIT.to_f64()
+    for k in 1..SPLIT {
+        let cut = lo + k.to_f64() * step
+        if !(slanted[k] || slanted[k - 1]) { continue }
+        let apart = true
+        for i in 0..straight.len() {
+            if !((straight[i] - cut).abs() > near) {
+                apart = false
+                break
+            }
+        }
+        if apart { straight.push(cut) }
+    }
+    sort_reals(mut straight)
+    straight
+}
+
+/// En cuál de las `SPLIT` partes del eje cae `v`.
+@inline
+priv fn split_of(v: f64, lo: f64, hi: f64) -> u64 {
+    let at = (v - lo) / (hi - lo) * SPLIT.to_f64()
+    let last = SPLIT.to_f64() - 1.0
+    (if at < 0.0 { 0.0 } else if at > last { last } else { at }).to_u64()
+}
+
+/// Ordena las alturas y junta las que distan `eps` o menos.
+priv fn merge_heights(mut out: Vec<f64>, eps: f64) {
+    sort_reals(mut out)
+    if out.len() == 0 { return }
+    let kept: u64 = 1
+    for i in 1..out.len() {
+        if !(out[i] - out[kept - 1] <= eps) {
+            out[kept] = out[i]
+            kept += 1
+        }
+    }
+    out.truncate(kept)
+}
+
+/// Alturas en que se corta la celda: cortes de la cuadrícula, extremos de bordes, cruces entre bordes y cruces con los
+/// lados de la celda.
+priv fn shape_breaks(edges: [ShapeEdge], bbox: geom.Rect, ys: [f64], eps: f64, mut work: u64) -> Option<Vec<f64>> {
+    let lo = bbox.y0()
+    let hi = bbox.y1()
+    let out: Vec<f64> = Vec.with_capacity(ys.len() + 4 * edges.len())
+    for y in ys { out.push(y) }
+    for i in 0..edges.len() {
+        let a = edges[i]
+        if a.y0 > lo && a.y0 < hi { out.push(a.y0) }
+        if a.y1 > lo && a.y1 < hi { out.push(a.y1) }
+        if a.slope != 0.0 {
+            let left = (bbox.x0() - a.at) / a.slope
+            if left > a.y0 && left < a.y1 && left > lo && left < hi { out.push(left) }
+            let right = (bbox.x1() - a.at) / a.slope
+            if right > a.y0 && right < a.y1 && right > lo && right < hi { out.push(right) }
+        }
+        for j in i + 1..edges.len() {
+            let b = edges[j]
+            if !(b.y0 < a.y1) { break }
+            if !spend_shape(mut work, 1) { return .None }
+            let from = geom.max(b.y0, lo)
+            let to = geom.min(geom.min(a.y1, b.y1), hi)
+            let y = (b.at - a.at) / (a.slope - b.slope)
+            if y > from + eps && y < to - eps { out.push(y) }
+        }
+        // Se junta lo repetido de tarde en tarde y se cuenta lo que queda.
+        if out.len() > 8 * MAX_EDGES {
+            merge_heights(mut out, eps)
+            if out.len() > 4 * MAX_EDGES { return .None }
+        }
+    }
+    merge_heights(mut out, eps)
+    if out.len() > 4 * MAX_EDGES || out.len() == 0 { return .None }
+    // El borde de la celda se conserva exacto.
+    out[out.len() - 1] = hi
+    .Some(out)
+}
+
+/// Tramo de una franja con una sola capa visible, entre dos rectas.
+@derive(Copy) pub struct ShapeSpan {
+    pub left: [f64; 2]
+    pub right: [f64; 2]
+    /// Ancho a media altura.
+    pub width: f64
+    pub slot: Slot
+}
+
+priv struct Sweep {
+    winding: Vec<i32>
+    active: Vec<ShapeEdge>
+    /// Por borde activo, su `x` a media altura, ya como clave de orden.
+    keys: Vec<u64>
+    next: u64
+    eps: f64
+}
+
+/// Los tramos de la franja `[low, high]`, de izquierda a derecha.
+priv fn Sweep.spans(
+    mut s: Sweep, edges: [ShapeEdge], layers: [Outline], bbox: geom.Rect, low: f64, high: f64, mut work: u64,
+    mut out: Vec<ShapeSpan>,
+) -> bool {
+    let middle = 0.5 * (low + high)
+    while s.next < edges.len() && edges[s.next].y0 < middle {
+        s.active.push(edges[s.next])
+        s.next += 1
+    }
+    let kept: u64 = 0
+    for i in 0..s.active.len() {
+        let e = s.active[i]
+        if e.y1 > middle {
+            s.active[kept] = e
+            kept += 1
+        }
+    }
+    s.active.truncate(kept)
+    s.keys.truncate(0)
+    // Inserción: estable, como `sort_by`, y los bordes casi siempre llegan ordenados.
+    for i in 0..s.active.len() {
+        let e = s.active[i]
+        let key = ordered(e.x(middle))
+        s.keys.push(key)
+        let at = i
+        while at > 0 && s.keys[at - 1] > key {
+            s.keys[at] = s.keys[at - 1]
+            s.active[at] = s.active[at - 1]
+            at -= 1
+        }
+        s.keys[at] = key
+        s.active[at] = e
+    }
+    if !spend_shape(mut work, 1 + s.active.len() * (1 + layers.len() / 8)) { return false }
+    for i in 0..s.winding.len() { s.winding[i] = 0 }
+    let x0 = bbox.x0()
+    let x1 = bbox.x1()
+    let from = x0
+    let line: [f64; 2] = [x0, 0.0]
+    let n = s.active.len()
+    for i in 0..n + 1 {
+        let edge = if i < n { s.active[i] } else { ShapeEdge { y0: low, y1: high, at: x1, slope: 0.0, wind: 0, layer: 0 } }
+        let at = edge.x(middle)
+        let x = if at < x0 { x0 } else if at > x1 { x1 } else { at }
+        let right: [f64; 2] = if at > x1 { [x1, 0.0] } else if at < x0 { [x0, 0.0] } else { [edge.at, edge.slope] }
+        if x - from > s.eps {
+            let .Some(slot) = s.top(layers) else { return false }
+            let same = false
+            if out.len() > 0 { same = out[out.len() - 1].slot.same(slot) }
+            if same {
+                let last = out.len() - 1
+                let span = out[last]
+                out[last] = ShapeSpan { right, width: span.width + (x - from), ..span }
+            } else {
+                out.push(ShapeSpan { left: line, right, width: x - from, slot })
+            }
+        }
+        from = x
+        line = right
+        s.winding[edge.layer.to_u64()] += edge.wind
+    }
+    true
+}
+
+/// La capa de más arriba que cubre el punto actual.
+priv fn Sweep.top(s: Sweep, layers: [Outline]) -> Option<Slot> {
+    let i = layers.len()
+    while i > 0 {
+        i -= 1
+        let w = s.winding[i]
+        let covered = if layers[i].rule == .NonZero { w != 0 } else { w % 2 != 0 }
+        if covered { return .Some(.Child(i.to_u32())) }
+    }
+    .None
+}
+
+@inline(always)
+priv fn same_line(a: Option<[f64; 2]>, b: Option<[f64; 2]>) -> bool {
+    if a is .Some(p) {
+        if b is .Some(q) { return p[0] == q[0] && p[1] == q[1] }
+        return false
+    }
+    !(b is .Some(_))
+}
+
+/// Reparte un tramo entre las `nx` casillas de su fila, que empiezan en `casillas[base]`.
+pub fn scatter(
+    span: ShapeSpan, low: f64, high: f64, xs: [f64], mut casillas: Vec<Vec<Trapezoid>>, base: u64, nx: u64, eps: f64,
+    mut work: u64, mut room: u64,
+) -> bool {
+    let la = span.left[0] + span.left[1] * low
+    let lb = span.left[0] + span.left[1] * high
+    let ra = span.right[0] + span.right[1] * low
+    let rb = span.right[0] + span.right[1] * high
+    let left_low = geom.min(la, lb)
+    let left_high = geom.max(la, lb)
+    let right_low = geom.min(ra, rb)
+    let right_high = geom.max(ra, rb)
+    let first: u64 = 0
+    while first < xs.len() && xs[first] <= left_low + eps { first += 1 }
+    if first > 0 { first -= 1 }
+    for ix in first..nx {
+        let x0 = xs[ix]
+        let x1 = xs[ix + 1]
+        if x0 >= right_high - eps { break }
+        if !spend_shape(mut work, 1) { return false }
+        let rect: [f64; 4] = [geom.max(x0, left_low), low, geom.min(x1, right_high), high]
+        if rect[2] - rect[0] <= eps { continue }
+        let left: Option<[f64; 2]> = if left_high > rect[0] + eps { .Some(span.left) } else { .None }
+        let right: Option<[f64; 2]> = if right_low < rect[2] - eps { .Some(span.right) } else { .None }
+        let piece = Trapezoid { rect, left, right, slot: span.slot }
+        // Junta con el de la franja de abajo si es la misma figura.
+        let at = base + ix
+        let count = casillas[at].len()
+        let looked: u64 = 0
+        let joined = false
+        while looked < 8 && looked < count {
+            let j = count - 1 - looked
+            let p = casillas[at][j]
+            if p.slot.same(piece.slot) && same_line(p.left, piece.left) && same_line(p.right, piece.right)
+                && p.rect[0] == rect[0] && p.rect[2] == rect[2] && (p.rect[3] - low).abs() <= eps {
+                casillas[at][j].rect[3] = high
+                joined = true
+                break
+            }
+            looked += 1
+        }
+        if !joined {
+            if room == 0 { return false }
+            room -= 1
+            casillas[at].push(piece)
+        }
+    }
+    true
+}

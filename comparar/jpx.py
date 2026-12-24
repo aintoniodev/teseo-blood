@@ -234,6 +234,43 @@ def de_opj(trabajo):
     return salida
 
 
+def de_bandas(trabajo):
+    """Imágenes de más de 64 filas, para que la ondícula se parta en bandas: última banda corta, origen impar y las dos ondículas."""
+    opj = shutil.which("opj_compress")
+    if not opj:
+        return []
+    destino = os.path.join(trabajo, "bandas")
+    if not os.path.isdir(destino):
+        os.makedirs(destino + ".tmp", exist_ok=True)
+        r = random.Random(15)
+        n = 0
+        for alto in (65, 66, 67, 68, 127, 128, 129, 131, 193, 257, 333, 517):
+            for ancho, x0, y0 in ((1, 0, 0), (2, 1, 1), (15, 0, 1), (17, 1, 0), (35, 3, 5), (50, 0, 0)):
+                comps = 3 if n % 5 == 0 else 1
+                bits = 12 if n % 7 == 3 else 8
+                crudo = os.path.join(destino + ".tmp", "in.raw")
+                with open(crudo, "wb") as f:
+                    for _ in range(comps):
+                        f.write(muestras(r, ancho, alto, bits, False, n % 3))
+                niveles = min(1 + n % 4, 1 + min(ancho, alto).bit_length() - 1) or 1
+                args = ["-n", str(max(niveles, 2 if ancho > 1 else 1)), "-d", f"{x0},{y0}"] + (["-I"] if n % 2 else [])
+                ejecuta([opj, "-i", crudo, "-F", f"{ancho},{alto},{comps},{bits},u@" + ":".join(["1x1"] * comps),
+                         "-o", os.path.join(destino + ".tmp", f"b{n:03}.j2k"), *args], timeout=20)
+                n += 1
+        os.unlink(crudo)
+        os.rename(destino + ".tmp", destino)
+    return [open(os.path.join(destino, x), "rb").read() for x in sorted(os.listdir(destino))]
+
+
+def alto_y_niveles(dato):
+    """Las filas que declara `SIZ` y los niveles de `COD`."""
+    i, c = dato.find(b"\xff\x4f\xff\x51"), dato.find(b"\xff\x52")
+    if i < 0 or c < 0 or len(dato) < max(i + 24, c + 10):
+        return 0, 0
+    _, y1, _, y0 = struct.unpack_from(">IIII", dato, i + 8)
+    return y1 - y0, dato[c + 9]
+
+
 # --- casos a mano --------------------------------------------------------------
 
 def caja(tipo, cuerpo, forma=0):
@@ -476,7 +513,7 @@ def arma(grupos, semilla, mutaciones):
 
 # --- comparación ---------------------------------------------------------------
 
-def corre(programa, casos, indices, ruta):
+def corre(programa, casos, indices, ruta, hilos=0):
     """Ejecuta `programa` sobre los casos; si aborta, apunta el caso y sigue con el resto."""
     salida = {}
     pendientes = list(indices)
@@ -486,7 +523,7 @@ def corre(programa, casos, indices, ruta):
                 _, dato, (w, h) = casos[i]
                 f.write(struct.pack("<III", len(dato), w, h) + dato)
         try:
-            r = ejecuta([programa, "jpx", ruta], timeout=600)
+            r = ejecuta([programa, "jpx", ruta], timeout=600, env=dict(os.environ, TESEO_THREADS=str(hilos)) if hilos else None)
         except subprocess.TimeoutExpired as e:
             r = subprocess.CompletedProcess([], -9, e.stdout or b"", b"sin terminar")
         trozos = re.split(rb"(?m)^caso \d+\n", r.stdout)[1:]
@@ -515,7 +552,7 @@ def main():
     os.makedirs(a.trabajo, exist_ok=True)
     inicio = time.time()
     # El mismo directorio que `referencia` (`DIR/release/referencia`): Teseo ya está compilado ahí.
-    grupos = {"pruebas": de_las_pruebas(a.trabajo, os.path.dirname(os.path.dirname(a.rust))), "pdf": de_los_pdf(a.pdf, a.trabajo), "opj": de_opj(a.trabajo)}
+    grupos = {"pruebas": de_las_pruebas(a.trabajo, os.path.dirname(os.path.dirname(a.rust))), "pdf": de_los_pdf(a.pdf, a.trabajo), "opj": de_opj(a.trabajo), "bandas": de_bandas(a.trabajo)}
     print(" ".join(f"{g}: {len(v)} flujos" for g, v in grupos.items()), f"({time.time() - inicio:.0f} s)")
     casos = arma(grupos, a.semilla, a.mutaciones)
     print(len(casos), "casos,", sum(len(d) for _, d, _ in casos) >> 20, "MiB")
@@ -526,10 +563,13 @@ def main():
         t = time.time()
         with cf.ThreadPoolExecutor(a.jobs) as hilos:
             partes = hilos.map(lambda k: corre(programa, casos, tandas[k],
-                                               os.path.join(a.trabajo, f"casos-{nombre}-{k}.bin")), range(len(tandas)))
+                                               os.path.join(a.trabajo, f"casos-{nombre}-{k}.bin"),
+                                               # La salida no depende de los hilos: Blood prueba con todos, 1, 2 y 3.
+                                               (0, 1, 2, 3, 0, 0)[k % 6] if nombre == "blood" else 0), range(len(tandas)))
             resultados[nombre] = {i: s for parte_ in partes for i, s in parte_.items()}
         tiempos[nombre] = time.time() - t
     distintos, abortos, panicos = [], [], []
+    en_bandas = 0
     errores = collections.Counter()
     decodificados = collections.Counter()
     for i, (grupo, dato, quiere) in enumerate(casos):
@@ -544,6 +584,8 @@ def main():
             panicos.append(i)
         if r.endswith(b"ok\n"):
             decodificados[grupo] += 1
+            alto, niveles = alto_y_niveles(dato)
+            en_bandas += alto > 64 and niveles > 0 and quiere == (0, 0)
         texto = r.decode("utf-8", "replace")
         for e in ERRORES:
             if e in texto:
@@ -553,6 +595,7 @@ def main():
     for g in total:
         print(f"  {g}: {total[g]} casos, {decodificados[g]} decodificados")
     print("errores vistos:", len(errores), "de", len(ERRORES), "; sin ver:", [e for e in ERRORES if e not in errores])
+    print(f"{en_bandas} imágenes enteras de más de 64 filas y con ondícula")
     print(f"Rust {tiempos['rust']:.1f} s, Blood {tiempos['blood']:.1f} s, total {time.time() - inicio:.0f} s")
     print(f"{len(casos)} casos, {len(distintos)} diferencias, {len(abortos)} abortos en Blood, {len(panicos)} pánicos en Rust")
     for i in distintos[:8]:
@@ -568,7 +611,7 @@ def main():
                 print("  rust :", x[:300])
                 print("  blood:", y[:300])
                 break
-    sys.exit(1 if distintos or abortos else 0)
+    sys.exit(1 if distintos or abortos or en_bandas < 50 else 0)
 
 
 if __name__ == "__main__":

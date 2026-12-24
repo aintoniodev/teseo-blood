@@ -129,15 +129,90 @@ def functions(r, objects, inputs, comps):
         return add(*type4(r, inputs, comps))
     return r.choice([exp_fn(r, 3 - (comps == 3) * 1), "x", [], None, 3, [exp_fn(r, 1, 1)] * 2])
 
-def color_space(r):
-    k = r.random()
-    if k < 0.62:
+def add_object(objects, d, stream=None):
+    """Añade un objeto (desde el 2) y devuelve su referencia."""
+    objects.append((d, stream))
+    return ref(len(objects) + 1)
+
+def white(r):
+    return r.choice([[0.9505, 1.0, 1.089], [0.9505, 1.0, 1.089], [0.9642, 1, 0.8249], [1, 1, 1], [0.3, 1, 2.5],
+                     [r.uniform(0.2, 1.5), 1, r.uniform(0.2, 1.5)], [0, 0, 0], [1, 0, 1], [-1, 1, 1], [1, 1], "x"])
+
+def calibrated(r, gray):
+    d = {"WhitePoint": white(r)} if r.random() < 0.97 else {}
+    if r.random() < 0.6:
+        g = lambda: r.choice([1, 2.2, 1.8, r.uniform(0.3, 4), 1, 0, -1, "x"])
+        d["Gamma"] = g() if gray else [g() for _ in range(3 if r.random() < 0.95 else 2)]
+    if not gray and r.random() < 0.6:
+        d["Matrix"] = r.choice([[0.4124, 0.2126, 0.0193, 0.3576, 0.7152, 0.1192, 0.1805, 0.0722, 0.9505],
+                                [r.uniform(-1, 2) for _ in range(9)], [1, 0, 0, 0, 1, 0, 0, 0, 1], [1, 2], [NAN] * 9])
+    return d
+
+def base_space(r, objects, deep=False):
+    """Un espacio que puede ser base de índices o alternativa de tinta, y sus componentes."""
+    k = r.randrange(9)
+    if k == 0:
         return "DeviceRGB", 3
-    if k < 0.93:
+    if k == 1:
         return "DeviceGray", 1
-    return r.choice([("CalRGB", 3), ("CalGray", 1), ("G", 1), ("RGB", 3), ([("ICCBased"), {"N": 3}], 3),
-                     (["ICCBased", {"N": 1}], 1), (["ICCBased", {"N": 4}], 3), ("DeviceCMYK", 3), ("Pattern", 3),
-                     (["CalRGB", {}], 3), (["Indexed", "DeviceRGB", 1, b"<000000ffffff>"], 3), (5, 3), ([], 3)])
+    if k == 2:
+        return "DeviceCMYK", 4
+    if k == 3:
+        return ["CalGray", calibrated(r, True)], 1
+    if k == 4:
+        return ["CalRGB", calibrated(r, False)], 3
+    if k == 5:
+        d = {"WhitePoint": white(r)}
+        if r.random() < 0.6:
+            d["Range"] = r.choice([[-100, 100, -100, 100], [-128, 127, -128, 127], [0, 1, 0, 1], [1, 0, 0, 1]])
+        return ["Lab", d], 3
+    if k in (6, 7):
+        n = r.choice([1, 3, 4, 4, 3, 1, 2])
+        d = {"N": n}
+        if r.random() < 0.2:
+            d["Alternate"] = r.choice(["DeviceCMYK", "DeviceRGB", "DeviceGray", "Pattern", "x", 3])
+        return ["ICCBased", add_object(objects, d, b"")], n
+    if deep:
+        return "DeviceCMYK", 4
+    return tint_space(r, objects)
+
+def tint_space(r, objects):
+    alternate, n = base_space(r, objects, True)
+    if r.random() < 0.6:
+        name = r.choice(["Spot", "Spot", "All", "None", "Black", "Cyan"])
+        fn = exp_fn(r, n)
+        return ["Separation", name, alternate, add_object(objects, fn) if r.random() < 0.3 else fn], 1
+    k = r.choice([1, 2, 2, 3, 4, 5, 6])
+    names = [r.choice(["Cyan", "Magenta", "Yellow", "Black", "Spot", "None"]) for _ in range(k)]
+    body = b"{ " + b"add " * (k - 1) + b"%d div " % k
+    for i in range(n):
+        body += (b"dup " if i + 1 < n else b"") + r.choice([b"0.5 mul", b"1 exch sub", b"dup mul"]) + b" "
+        body += b"exch " if i + 1 < n else b""
+    fn = add_object(objects, {"FunctionType": 4, "Domain": [0, 1] * k, "Range": [0, 1] * n}, body + b"}")
+    return ["DeviceN", names, alternate, fn], k
+
+def color_space(r, objects):
+    """El valor de /ColorSpace y cuántos componentes toman sus colores."""
+    k = r.random()
+    if k < 0.3:
+        return "DeviceRGB", 3
+    if k < 0.45:
+        return "DeviceGray", 1
+    if k < 0.55:
+        return "DeviceCMYK", 4
+    if k < 0.7:
+        base, n = base_space(r, objects)
+        hival = r.choice([0, 1, 3, 15, 255, 256, -1])
+        size = max(0, (hival + 1) * n + r.choice([0, 0, 0, 0, -1, 2]))
+        table = bytes(r.randrange(256) for _ in range(min(size, 1600)))
+        lookup = b"<" + table.hex().encode() + b">"
+        if r.random() < 0.2:
+            lookup = add_object(objects, {}, table)
+        return ["Indexed", base, hival, lookup], 1
+    if k < 0.95:
+        return base_space(r, objects) if r.random() < 0.7 else tint_space(r, objects)
+    return r.choice([("G", 1), ("RGB", 3), ("CMYK", 4), ("Pattern", 3), (["Pattern"], 3), (["CalRGB", {}], 3),
+                     (["Indexed", "Pattern", 1, b"<0000>"], 1), (5, 3), ([], 3), (["ICCBased", ref(99)], 3)])
 
 def common(r, comps, d):
     if r.random() < 0.25:
@@ -148,7 +223,7 @@ def common(r, comps, d):
 
 def gradient(r, kind):
     objects = []
-    cs, comps = color_space(r)
+    cs, comps = color_space(r, objects)
     d = {"ShadingType": kind, "ColorSpace": cs}
     if kind == 1:
         if r.random() < 0.6:
@@ -277,7 +352,7 @@ def damage(r, data):
 
 def freeform(r, kind):
     objects = []
-    cs, comps = color_space(r)
+    cs, comps = color_space(r, objects)
     bpc = r.choice([1, 2, 4, 8, 8, 12, 16, 16, 24, 32])
     bpcomp = r.choice([1, 2, 4, 8, 8, 12, 16])
     bpf = r.choice([2, 4, 8, 8])
@@ -285,6 +360,8 @@ def freeform(r, kind):
     with_fn = r.random() < 0.3
     n = 1 if with_fn else comps
     d["Decode"] = decode_array(r, n)
+    if not with_fn and isinstance(cs, list) and cs and cs[0] == "Indexed" and len(d["Decode"]) == 6 and r.random() < 0.8:
+        d["Decode"][4:] = [0, r.choice([cs[2], 255, (1 << bpcomp) - 1])]
     if with_fn:
         d["Function"] = functions(r, objects, 1, comps)
     common(r, comps, d)
@@ -357,7 +434,12 @@ def smooth_grid(r, cols, rows, noise, rough=0.0):
     return bytes(out)
 
 def lattice(r):
-    cs, comps = color_space(r)
+    objects = []
+    cs, comps = color_space(r, objects)
+    with_fn = r.random() < 0.2
+    fn_comps = comps
+    if with_fn:
+        comps = 1
     bpc = r.choice([16] * 8 + [8, 8, 24, 32, 12, 4, 1])
     bpcomp = r.choice([8] * 8 + [16, 16, 4, 12, 1])
     cols = r.choice([2, 3, 8, 9, 10, 16, 17, 33, 40, 65, 130])
@@ -366,6 +448,10 @@ def lattice(r):
         bpc, bpcomp = r.choice([(16, 8), (24, 8), (8, 8), (32, 16), (12, 8)])
     d = {"ShadingType": 5, "ColorSpace": cs, "BitsPerCoordinate": bpc, "BitsPerComponent": bpcomp, "VerticesPerRow": cols}
     d["Decode"] = decode_array(r, comps)
+    if with_fn:
+        d["Function"] = functions(r, objects, 1, fn_comps)
+    if not with_fn and isinstance(cs, list) and cs and cs[0] == "Indexed" and len(d["Decode"]) == 6 and r.random() < 0.8:
+        d["Decode"][4:] = [0, r.choice([cs[2], 255, (1 << bpcomp) - 1])]
     if bpc == 16 and bpcomp == 8 and comps == 3:
         data = smooth_grid(r, cols, rows, r.choice([0, 2, 30]), r.choice([0.0, 0.0, 0.02, 0.5]))
     else:
@@ -385,11 +471,11 @@ def lattice(r):
             del d[key]
         else:
             d[key] = r.choice([0, 1, 3, 33, -1, 2.5, "x", [], 4294967295, 4294967296, 1 << 40])
-    common(r, comps, d)
+    common(r, fn_comps, d)
     stream = filtered(r, d, data, row=cols * 5)
     if r.random() < 0.08:
         stream = damage(r, stream)
-    return pdf([(d, stream)])
+    return pdf([(d, stream)] + objects)
 
 def big_lattice(r, cols, rows, kind, rough=0.0, harm=None):
     d = {"ShadingType": 5, "ColorSpace": "DeviceRGB", "BitsPerCoordinate": 16, "BitsPerComponent": 8,
@@ -561,6 +647,9 @@ def main():
             "diezmado": thin_direct(r, int(500 * s)),
             "geometria": geometry_direct(r, int(1500 * s)),
         }
+        # Parte de los generados se leen como dentro de una máscara de luminosidad.
+        for name in ("degradados", "libres", "reticulas"):
+            groups[name] = [b"D" + c[1:] if r.random() < 0.35 else c for c in groups[name]]
         note = "sin PDF"
         if a.pdf:
             groups["reales"], note = real_cases(r, a.rust, a.pdf, s)
@@ -596,6 +685,7 @@ def main():
         total = bad = panics = lines = size = 0
         kinds = collections.Counter()
         errors = collections.Counter()
+        paths = collections.Counter()
         clock = collections.defaultdict(lambda: [0.0, 0.0])
         with cf.ThreadPoolExecutor(a.jobs) as ex:
             for (group, path, batch), ((cb, ob, eb), (cr, orr, er)), spent in ex.map(run, files):
@@ -606,6 +696,17 @@ def main():
                 size += len(orr)
                 panics += orr.count(b"PANIC\n")
                 kinds.update(re.findall(rb"^(store [DPC]|F |A |R |room )", orr, re.M))
+                for c, out in zip(batch, split.split(orr)[1:]):
+                    space = re.search(rb"/ColorSpace (?:\[)?/?(\w+)", c)
+                    if c[:1] not in (b"P", b"D") or not space:
+                        continue
+                    shade = re.search(rb"/ShadingType (\d)", c)
+                    if shade and re.search(rb"^bg", out, re.M):
+                        paths[space[1].decode(), shade[1].decode()] += 1
+                        if c[:1] == b"D":
+                            paths["en mascara", shade[1].decode()] += 1
+                        if re.search(rb"^fm 1", out, re.M):
+                            paths["fm 1", shade[1].decode()] += 1
                 errors.update(re.sub(rb"\d+", b"#", x[:60]) for x in re.findall(rb"(?:^|budget=\d+ )E ([^\n]*)", orr, re.M))
                 if ob == orr and cb == 0 and cr == 0:
                     continue
@@ -613,6 +714,11 @@ def main():
                 wrong = [i for i in range(len(batch)) if i >= len(x) or i >= len(y) or x[i] != y[i]]
                 bad += max(len(wrong), 1)
                 print(f"DISTINTO {group} salida {cb}/{cr}: {len(wrong)} casos, primero {wrong[:8]}")
+                # Con SHADING_DETALLE, la primera línea distinta de cada caso.
+                for i in wrong if os.environ.get("SHADING_DETALLE") else []:
+                    u, v = (x[i] if i < len(x) else b"").split(b"\n"), (y[i] if i < len(y) else b"").split(b"\n")
+                    j = next((j for j in range(min(len(u), len(v))) if u[j] != v[j]), min(len(u), len(v)))
+                    print("    CASO", (u[j:j + 1] or [b""])[0][:100], "|", (v[j:j + 1] or [b""])[0][:60])
                 if wrong:
                     i = wrong[0]
                     saved = os.path.join(tempfile.gettempdir(), "shading-distinto-%s" % group)
@@ -629,6 +735,13 @@ def main():
                           eb[-600:], "\n  rust ", v[max(0, k - 80):k + 120], er[-600:])
         print("  " + note)
         print("  " + ", ".join(f"{k.decode().strip()}: {v}" for k, v in sorted(kinds.items())))
+        by_space = collections.defaultdict(dict)
+        for (space, shade), n in sorted(paths.items()):
+            by_space[space][shade] = n
+        print("  leídos por espacio y ShadingType: " + "; ".join(
+            k + " " + " ".join(f"{t}:{n}" for t, n in v.items()) for k, v in by_space.items()))
+        for text in ("malla sin funci", "espacio sin tintas", "Background no coincide", "espacio alternativo"):
+            print(f"  '{text}': {sum(v for k, v in errors.items() if text.encode() in k)}")
         print("  errores: %d de %d textos" % (sum(errors.values()), len(errors)))
         if os.environ.get("SHADING_DETALLE"):
             for k, v in errors.most_common():

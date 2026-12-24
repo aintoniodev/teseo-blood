@@ -96,6 +96,14 @@ class Kit:
                   "Idx": "[/Indexed /DeviceRGB 3 <ff000000ff000000ff808080>]", "Pat": "/Pattern", "PatA": "[/Pattern]",
                   "PatRGB": "[/Pattern /DeviceRGB]", "PatSep": "[/Pattern [/Separation /T /DeviceRGB %s]]" % FN2, "PatG": "[/Pattern /DeviceGray]",
                   "Gray": "/DeviceGray", "SpaceBad": "[/Nada 3]", "SpaceNum": "7", "SpaceEmpty": "[]", "SpaceLost": "999 0 R"}
+        icc4 = pdf.stream("/N 4", b"no es un perfil")
+        cmyk_table = "".join("%02x" % v for v in r.randbytes(16))
+        devk = pdf.stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", "{ 2 copy }")
+        spaces.update({"CMYK": "/DeviceCMYK", "Icc4": "[/ICCBased %s]" % icc4, "IdxC": "[/Indexed /DeviceCMYK 3 <%s>]" % cmyk_table,
+                       "CalM": "[/CalRGB << /WhitePoint [0.95 1 1.09] /Gamma [1.8 2 %s] /Matrix [0.41 0.21 0.02 0.36 0.72 0.12 0.18 0.07 0.95] >>]" % r.choice(["1", "2.4", "-1"]),
+                       "CalG2": "[/CalGray << /WhitePoint %s /Gamma %s >>]" % (r.choice(["[0.95 1 1.09]", "[1 1 1]", "[0 1 1]"]), r.choice(["1.8", "1", "0"])),
+                       "DevK": "[/DeviceN [/C /M] /DeviceCMYK %s]" % devk, "PatK": "[/Pattern /DeviceCMYK]",
+                       "IccAlt": "[/ICCBased %s]" % pdf.stream("/N 4 /Alternate /DeviceRGB", b"x")})
         if r.random() < .3: spaces["DefaultRGB"] = "[/ICCBased %s]" % icc
         # Fuentes
         square = "%d 0 obj"
@@ -121,8 +129,27 @@ class Kit:
                     "S3": pdf.add("<< /ShadingType 3 /ColorSpace /DeviceGray /Coords [50 50 0 60 70 80] /Function %s /Extend [true true] /BBox [10 10 90 120] >>" % FN1),
                     "S5": pdf.stream("/ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /VerticesPerRow 4 /Decode [0 200 0 200 0 1 0 1 0 1]", mesh),
                     "ShadeBad": "<< /ShadingType 9 /ColorSpace /DeviceRGB >>", "ShadeNum": "5", "ShadeLost": "999 0 R"}
+        fn = lambda c0, c1: "<< /FunctionType 2 /Domain [0 1] /C0 [%s] /C1 [%s] /N 1 >>" % (c0, c1)
+        quad = lambda n: " ".join(self.r.choice(["0", "1", "0.5", "%.3f" % self.r.random()]) for _ in range(n))
+        mesh_head = "/BitsPerCoordinate 8 /BitsPerComponent 8 "
+        points = [(10, 10), (190, 20), (30, 180), (170, 190)]
+        cmesh = b"".join(bytes(xy) + r.randbytes(4) for xy in points)
+        fmesh = b"".join(bytes([0]) + bytes(xy) + r.randbytes(1) for xy in points[:3]) + bytes([2]) + bytes(points[3]) + r.randbytes(1)
+        smesh = b"".join(bytes(xy) + r.randbytes(1) for xy in points)
+        shadings.update({
+            "K2": pdf.add("<< /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [0 0 200 50] /Function %s /Extend [true true] /Background [%s] >>" % (fn(quad(4), quad(4)), quad(4))),
+            "K1": "<< /ShadingType 1 /ColorSpace /DeviceCMYK /Domain [0 1 0 1] /Matrix [100 0 0 100 20 20] /Function %s >>" % pdf.stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", "{ 2 copy }"),
+            "K3": "<< /ShadingType 3 /ColorSpace %s /Coords [50 50 0 60 70 80] /Function %s >>" % (spaces["Lab"], fn("0 -40 50", "100 40 -50")),
+            "Cal2": "<< /ShadingType 2 /ColorSpace %s /Coords [0 0 200 0] /Function %s >>" % (spaces["CalM"], fn(quad(3), quad(3))),
+            "Sep2": "<< /ShadingType 2 /ColorSpace %s /Coords [0 0 0 200] /Function %s /Extend [true true] >>" % (spaces["Sep"], fn("0", "1")),
+            "K5": pdf.stream("/ShadingType 5 /ColorSpace /DeviceCMYK /VerticesPerRow 2 /Decode [0 200 0 200 0 1 0 1 0 1 0 1] " + mesh_head, cmesh),
+            "K4": pdf.stream("/ShadingType 4 /ColorSpace /DeviceCMYK /BitsPerFlag 8 /Decode [0 200 0 200 0 1 0 1 0 1 0 1] " + mesh_head,
+                             b"".join(bytes([0]) + bytes(xy) + r.randbytes(4) for xy in points[:3])),
+            "I4m": pdf.stream("/ShadingType 4 /ColorSpace %s /BitsPerFlag 8 /Decode [0 200 0 200 0 255] " % spaces["Idx"] + mesh_head, fmesh),
+            "Sep5": pdf.stream("/ShadingType 5 /ColorSpace %s /VerticesPerRow 2 /Decode [0 200 0 200 0 1] " % spaces["Sep"] + mesh_head, smesh),
+            "ShadeBad5": pdf.stream("/ShadingType 5 /ColorSpace [/DeviceN [/a /b /c /d /e] /DeviceGray %s] /VerticesPerRow 2 /Decode [0 200 0 200 0 1 0 1 0 1 0 1 0 1] " % pdf.stream("/FunctionType 4 /Domain [0 1 0 1 0 1 0 1 0 1] /Range [0 1]", "{ pop pop pop pop }") + mesh_head, cmesh)})
         # Formularios, primero reservados: se nombran unos a otros.
-        numbers = {k: pdf.reserve() for k in ("X1", "X2", "X3", "X4", "X5", "X6", "Loop", "Loop2", "Soft1", "Soft2", "FormFlat", "Own")}
+        numbers = {k: pdf.reserve() for k in ("X1", "X2", "X3", "X4", "X5", "X6", "Loop", "Loop2", "Soft1", "Soft2", "SoftK", "FormFlat", "Own")}
         ref = {k: "%d 0 R" % v for k, v in numbers.items()}
         forms = dict(ref)
         # Imágenes
@@ -145,6 +172,9 @@ class Kit:
                   "ImgBadInterp": pdf.stream(head % (2, 2, 8) + " /ColorSpace /DeviceGray /Interpolate 7", b"abcd"), "ImgBadNoBpc": pdf.stream("/Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray", b"abcd"), "ImgBadIsMask": pdf.stream(head % (2, 2, 8) + " /ImageMask 7", b"abcd"),
                   "ImgBadHuge": pdf.stream(head % (70000, 70000, 8) + " /ColorSpace /DeviceRGB", b"abcd"), "MaskBadHuge": pdf.stream(head % (70000, 70000, 1) + " /ImageMask true", b"abcd"), "ImgBadNone": pdf.stream(head % (2, 2, 8) + " /ColorSpace " + spaces["SepNone"], b"abcd"),
                   "MaskBadBusy": pdf.stream(head % (4000, 4000, 1) + " /ImageMask true", b"\xaa" * 2_000_000, True), "ImgBadJpx": pdf.stream("/Subtype /Image /Width 2 /Height 2 /Filter /JPXDecode", b"no"), "ImgBadJpeg": pdf.stream(head % (2, 2, 8) + " /ColorSpace /DeviceRGB /Filter /DCTDecode", b"no"),
+                  "IK": pdf.stream(head % (5, 4, 8) + " /ColorSpace /DeviceCMYK", r.randbytes(80)),
+                  "IKm": pdf.stream(head % (6, 5, 8) + " /ColorSpace /DeviceCMYK /SMask " + alpha + " /Decode [1 0 1 0 1 0 1 0]", r.randbytes(120), True),
+                  "IK4": pdf.stream(head % (5, 4, 4) + " /ColorSpace /DeviceCMYK", r.randbytes(40)), "IKi": pdf.stream(head % (4, 4, 8) + " /ColorSpace " + spaces["IdxC"], bytes(i % 4 for i in range(16))),
                   "PS": pdf.stream("/Subtype /PS", b"x"), "XNo": pdf.stream("", b"x"), "XNum": pdf.stream("/Subtype 7", b"x"), "XDict": pdf.add("<< /Subtype /Form >>"),
                   "XLost": "999 0 R", "XInt": "4", "FormOff": pdf.stream("/Subtype /Form /BBox [0 0 9 9] /OC " + hidden, "f junk")}
         # Estados
@@ -158,6 +188,8 @@ class Kit:
                   "GBadP": "/SMask << /S /Luminosity /G %s >>" % pdf.add("<< /A 1 >>"), "GBadQ": "/SMask << /S /Luminosity /G %s /BC [0] >>" % pdf.stream("/Subtype /Form /BBox [0 0 9 9]", "f"),
                   "GBadR": "/SMask << /S /Luminosity /G %s /BC [1] >>" % pdf.stream("/Subtype /Form /BBox [0 0 9 9] /Group << /S /Transparency /CS [/Separation /None /DeviceRGB %s] >>" % FN2, "f"), "GBadS": soft("Luminosity", "Soft1", "/TR 7"), "GBadT": soft("Alpha", "Loop"), "GBadU": soft("Alpha", "Own"),
                   "GBadL": "/LJ 1.5", "GBadM": "/ML /A", "GBadN": "/D [[1 (a)] 0]", "GBadO": "/ca -2 /CA 7"}
+        states.update({"GK": soft("Luminosity", "SoftK"), "GK2": soft("Luminosity", "SoftK", "/BC [0 0 0 %s]" % r.choice("01")), "GK3": soft("Alpha", "SoftK"),
+                       "GK4": soft("Luminosity", "Soft1", "/TR " + pdf.add("<< /FunctionType 2 /Domain [0 1] /C0 [0 1] /C1 [1 0] /N 1 >>"))})
         states = {k: "<< %s >>" % v for k, v in states.items()}
         states.update({"GLost": "999 0 R", "GNum": "5"})
         # Patrones
@@ -169,6 +201,10 @@ class Kit:
                     "PatBad6": "9", "PatLost": "999 0 R", "PatBad7": pdf.stream(cell % (1, "9 (x)", "9", "9"), "f"), "PatBad8": pdf.stream(cell % (1, "9 9", "9", "9"), "junk"), "PatBad9": "<< /PatternType 2 /Shading %s /ExtGState << /AIS true >> >>" % shadings["S2"],
                     "PatBadA": pdf.add("<< /PatternType 1 /PaintType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 >>"), "PatBadB": "<< /PatternType 1 /PaintType 1 >>",
                     "PatBadC": "<< /PatternType 2 /Shading %s /Matrix [1 2 3] >>" % shadings["S2"], "PatBadD": pdf.add("<< /PatternType 2 /Shading %s /Matrix [1 2 3 4 5 1%s.] >>" % (shadings["S2"], "0" * 400)), "PatNoRes": pdf.stream(cell % (1, "10 10", "10", "10"), "0 1 0 rg 1 1 3 3 re f"), "PatNoStep": pdf.stream("/PatternType 1 /PaintType 1 /BBox [0 0 5 5]", "f")}
+        patterns.update({"PK": "<< /PatternType 2 /Shading %s >>" % shadings["K2"], "PK5": "<< /PatternType 2 /Matrix [0.5 0 0 0.5 3 4] /Shading %s >>" % shadings["K5"],
+                         "PKs": pdf.add("<< /PatternType 2 /Shading %s /ExtGState << /ca 0.5 /CA 0.7 /BM /Screen >> >>" % shadings["K2"]),
+                         "PKc": pdf.stream(cell % (2, "10 10", "10", "10") + " /Resources << >>", "2 2 6 6 re f"),
+                         "PKm": "<< /PatternType 2 /Shading %s /ExtGState << %s >> >>" % (shadings["K2"], soft("Luminosity", "SoftK"))})
         self.names = {"ColorSpace": list(spaces), "Font": list(fonts), "Shading": list(shadings), "ExtGState": list(states), "Pattern": list(patterns), "XObject": list(forms) + list(images), "Properties": ["Off", "On", "Mix", "PropLost"]}
         listed = {"ColorSpace": spaces, "Font": fonts, "Shading": shadings, "ExtGState": states, "Pattern": patterns, "XObject": {**forms, **images}, "Properties": {"Off": hidden, "On": shown, "Mix": member, "PropLost": "999 0 R"}}
         self.resources = pdf.add("<< %s >>" % " ".join("/%s << %s >>" % (k, " ".join("/%s %s" % kv for kv in v.items())) for k, v in listed.items()))
@@ -185,6 +221,8 @@ class Kit:
         form("Loop", "/BBox [0 0 9 9]" + whole, "/Loop2 Do"); form("Loop2", "/BBox [0 0 9 9]" + whole, "0 0 1 1 re f /Loop Do")
         form("Soft1", "/BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceRGB >>" + whole, "0.5 g 0 0 100 100 re f")
         form("Soft2", "/BBox [0 0 150 150] /Matrix [1 0 0.2 1 5 0] /Group << /S /Transparency /CS /DeviceGray /I true >>" + whole, "0.8 g 20 20 60 60 re f " + self.content(2, deep=2))
+        form("SoftK", "/BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceCMYK >>" + whole,
+             "0 0 0 1 k 0 0 50 50 re f q 40 0 0 40 50 50 cm /IK Do /IKm Do Q /K2 sh /S2 sh /CMYK cs 0.2 0.4 0.6 0.8 scn 60 0 20 20 re f /Pattern cs /PK scn 90 0 20 20 re f /IdxC cs 2 scn 120 0 20 20 re f /Sep cs 0.7 scn 150 0 20 20 re f BI /W 2 /H 1 /BPC 8 /CS /CMYK /F /AHx ID 000000ff00ff0000> EI")
         form("FormFlat", "/BBox [0 0 0 0]", "0 0 5 5 re f"); form("Own", "/BBox [0 0 99 99] /Resources 7", "f")
         self.annots = self.appearances()
     def appearances(self):
@@ -247,7 +285,7 @@ class Kit:
         if k < .55: return " ".join(self.unit() for _ in range(3)) + r.choice([" rg", " RG"])
         if k < .65: return " ".join(self.unit() for _ in range(4)) + r.choice([" k", " K"])
         cs, op = r.choice([("cs", r.choice(["sc", "scn"])), ("CS", r.choice(["SC", "SCN"]))])
-        n, name = r.choice([(1, "/Sep"), (2, "/DevN"), (3, "/Icc"), (3, "/Lab"), (1, "/Idx"), (3, "/Cal"), (1, "/SepNone"), (3, "/DeviceRGB"), (4, "/DeviceCMYK"), (1, "/DeviceGray"), (1, "/CalG"), (0, "/Pattern"), (0, "/PatA"), (3, "/PatRGB"), (1, "/PatSep"), (0, "/Pattern"), (0, "/Pattern")])
+        n, name = r.choice([(1, "/Sep"), (2, "/DevN"), (3, "/Icc"), (3, "/Lab"), (1, "/Idx"), (3, "/Cal"), (1, "/SepNone"), (3, "/DeviceRGB"), (4, "/DeviceCMYK"), (1, "/DeviceGray"), (1, "/CalG"), (0, "/Pattern"), (0, "/PatA"), (3, "/PatRGB"), (1, "/PatSep"), (0, "/Pattern"), (0, "/Pattern"), (4, "/CMYK"), (4, "/Icc4"), (1, "/IdxC"), (3, "/CalM"), (1, "/CalG2"), (2, "/DevK"), (4, "/PatK")])
         if r.random() < .05: n += r.choice([1, -1, 3])
         if name.startswith("/Pat"):
             pattern = r.choice(["/P2"]) if n > 0 and r.random() < .7 else self.name("Pattern")
@@ -308,7 +346,8 @@ def directed(kit):
         pages += ["5 5 m 1 2 3 4 5 6 %s 0 0 9 9 re f" % op, "q %s Q" % op, "BX zz %s EX 1 2 m" % op, "/OC /Off BDC 1 2 3 4 5 6 %s EMC" % op]
     for kind, use in (("Font", "BT %s 9 Tf (h) Tj (abcABC f) Tj [(ab) -200 (e)] TJ (g) Tj (h) Tj ET"), ("XObject", "0.5 0 0 rg %s Do %s Do"), ("ExtGState", "%s gs 0 0 9 9 re B BT /T1 9 Tf (A) Tj ET"),
                       ("Pattern", "/Pattern cs %s scn 0 0 50 50 re f"), ("Pattern", "/Pattern CS %s SCN 0 0 50 50 re S"), ("Pattern", "/PatRGB cs 1 0 0.5 %s scn 0 0 50 50 re f 0 1 0 %s scn 0 0 50 50 re B"),
-                      ("Pattern", "/Pattern cs %s scn BT /T1 9 Tf (A) Tj /T5 9 Tf (abc) Tj ET"), ("Pattern", "/Pattern cs %s scn 50 0 0 50 0 0 cm /M1 Do BI /W 8 /H 1 /IM true ID \xa5 EI"),
+                      ("Pattern", "/Pattern cs %s scn BT /T1 9 Tf (A) Tj /T5 9 Tf (abc) Tj ET"), ("Pattern", "/Pattern CS %s SCN 4 w BT /T1 20 Tf 1 Tr 9 9 Td (Ab) Tj 2 Tr (c) Tj ET 9 9 m 80 9 l 0 w S"),
+                      ("ExtGState", "%s gs 0 0 0 1 k 0 0 99 99 re f /K2 sh /IK Do q 30 0 0 30 0 0 cm /IKm Do Q /Pattern cs /PK scn 0 0 40 40 re f /S2 sh BT /T1 9 Tf (A) Tj ET"), ("Pattern", "/Pattern cs %s scn 50 0 0 50 0 0 cm /M1 Do BI /W 8 /H 1 /IM true ID \xa5 EI"),
                       ("Shading", "%s sh q 2 0 0 2 0 0 cm %s sh Q"), ("ColorSpace", "%s cs 0 0 9 9 re f 1 scn f 1 0 0 scn f %s CS 0 0 1 1 re S"), ("Properties", "/OC %s BDC 0 0 1 1 re f EMC 0 0 2 2 re f")):
         for name in kit.names[kind] + ["NoHay"]:
             pages.append(use.replace("%s", "/" + name))

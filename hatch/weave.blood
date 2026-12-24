@@ -1,0 +1,178 @@
+/// El modelo de `center` por familias en vez de por cruces: primero la tinta de cada familia en toda la fila y después
+/// la composición de las tres, de ocho en ocho píxeles.
+///
+/// Da los mismos bytes que `Center.render_row`. La composición hace las mismas cuentas en el mismo orden; un hueco lleva
+/// tinta 0, que deja el píxel como estaba. Lo que cambia es cómo se busca el primer píxel detrás de un borde: sale de
+/// una resta y solo se comprueba con la cuenta de `center` cuando cae a menos de `NEAR` de un píxel entero.
+namespace hatch
+
+/// Un borde en el orden en que lo cruza una fila: `at` es el borde entre `nx` y `ink` la tinta que hay detrás.
+@derive(Copy) pub struct Turn { pub at: f64, pub edge: f64, pub ink: f32 }
+
+/// Por debajo de esto la fila va casi paralela a la familia y la división pierde cifras: se busca como en `center`.
+priv const FLAT: f64 = 1e-3
+/// Con `|nx| >= FLAT` y una página de menos de 2³² píxeles de diagonal, el cociente y el valor de `center` discrepan en
+/// menos de 1e-5 píxeles para los bordes que caen dentro de la fila: son restas de números de menos de 2³²/FLAT con
+/// error relativo 2⁻⁵³ (4,8e-4 en el peor caso, 1e-8 en una página de 10.000 píxeles).
+priv const NEAR: f64 = 1e-3
+/// Píxeles que escribe de una vez cada tramo.
+priv const STEP: u64 = 8
+
+/// Los bordes de las franjas, que vienen de menor a mayor y sin pisarse. Donde dos se tocan hay un solo cambio de tinta.
+fn turns_of(nx: f64, bands: Vec<Stripe>) -> Vec<Turn> {
+    let n = bands.len()
+    let out: Vec<Turn> = Vec.with_capacity(2 * n)
+    for i in 0..n {
+        if nx >= 0.0 {
+            let s = bands[i]
+            out.push(Turn { at: s.lo / nx, edge: s.lo, ink: s.ink })
+            if i + 1 == n || bands[i + 1].lo != s.hi { out.push(Turn { at: s.hi / nx, edge: s.hi, ink: 0.0f32 }) }
+        } else {
+            let k = n - 1 - i
+            let s = bands[k]
+            out.push(Turn { at: s.hi / nx, edge: s.hi, ink: s.ink })
+            if k == 0 || bands[k - 1].hi != s.lo { out.push(Turn { at: s.lo / nx, edge: s.lo, ink: 0.0f32 }) }
+        }
+    }
+    out
+}
+
+fn common_tint(bands: Vec<Stripe>) -> Option<[f32; 3]> {
+    if bands.len() == 0 { return .None }
+    let first = bands[0].color
+    for i in 1..bands.len() {
+        let c = bands[i].color
+        if c[0] != first[0] || c[1] != first[1] || c[2] != first[2] { return .None }
+    }
+    .Some(first)
+}
+
+/// La memoria de un hilo: la tinta de cada familia en la fila.
+pub struct Weaver { priv ink: Vec<f32> }
+
+pub fn Weaver.new() -> Weaver { Weaver { ink: Vec.new() } }
+
+/// Como `Center.render_row`. Escribe hasta dos bytes más allá del último píxel.
+pub fn Weaver.render_row(mut w: Weaver, c: Center, row: u64, mut out: [u8], base: u64) {
+    let n = std.num.min(c.lanes.len(), MAX_FAMILIES)
+    let tints: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+    for k in 0..n {
+        let .Some(tint) = c.lanes[k].tint else {
+            c.render_row(row, mut out, base)
+            return
+        }
+        tints[k] = tint
+    }
+    let stride = c.width + 2 * STEP
+    if w.ink.len() < stride * MAX_FAMILIES { w.ink = std.Vec.filled(stride * MAX_FAMILIES, 0.0f32) }
+    let y = row.to_f64() + 0.5
+    for k in 0..n { lay_ink(c.lanes[k], y, c.width, mut w.ink, k * stride) }
+    blend_inks(w.ink.view_of(), stride, n, tints, c.width, mut out, base)
+}
+
+/// Cuántos bordes deja atrás la fila antes de su primer píxel.
+priv fn passed_turns(turns: [Turn], up: bool, w0: f64) -> u64 { partition(turns.len(), { i => crossed(up, w0, turns[i].edge) }) }
+
+/// La tinta de la familia en cada píxel de la fila, desde `out[base]`. Escribe hasta `STEP` números de más.
+@overflow(wrap)
+priv fn lay_ink(lane: Lane, y: f64, width: u64, mut out: [f32], base: u64) {
+    let nx = lane.nx
+    let w0 = 0.5 * nx + y * lane.ny
+    if !(nx.abs() >= FLAT) {
+        lay_flat(lane, w0, width, mut out, base)
+        return
+    }
+    let up = nx > 0.0
+    let turns = lane.turns
+    let n = turns.len()
+    let k = passed_turns(turns, up, w0)
+    let ink = if k == 0 { 0.0f32 } else { turns[k - 1].ink }
+    let shift = w0 / nx
+    let x: u64 = 0
+    while x < width {
+        let next = width
+        let after = 0.0f32
+        if k < n {
+            let turn = turns[k]
+            let t = turn.at - shift
+            let up_to = t.ceil()
+            let over = up_to - t
+            // Con NaN o infinito, por el camino comprobado.
+            let first = if over > NEAR && over < 1.0 - NEAR { up_to.to_u64() } else { first_crossed(up, w0, nx, turn.edge, up_to, width) }
+            next = std.num.min(std.num.max(first, x), width)
+            after = turn.ink
+        }
+        let tone = std.simd.f32x8.splat(ink)
+        let at = x
+        loop {
+            std.simd.f32x8.store_slice(tone, mut out, base + at)
+            at += STEP
+            if at >= next { break }
+        }
+        x = next
+        ink = after
+        k += 1
+    }
+}
+
+/// El primer píxel detrás del borde, o `width`: parte de `guess` y anda hasta que la cuenta de `center` lo confirma.
+@cold @overflow(wrap)
+priv fn first_crossed(up: bool, w0: f64, nx: f64, edge: f64, guess: f64, width: u64) -> u64 {
+    // El NaN y los negativos dan 0.
+    let next = std.num.min(guess.to_u64(), width)
+    while next > 0 && crossed(up, w0 + (next - 1).to_f64() * nx, edge) { next -= 1 }
+    while next < width && !crossed(up, w0 + next.to_f64() * nx, edge) { next += 1 }
+    next
+}
+
+/// `lay_ink` con el cursor de `center`, para las familias casi paralelas a la fila.
+priv fn lay_flat(lane: Lane, w0: f64, width: u64, mut out: [f32], base: u64) {
+    let place = settle(lane, Place { w0, index: 0, active: false, next: width }, 0, width)
+    let x: u64 = 0
+    while x < width {
+        let ink = if place.active { lane.bands[place.index].ink } else { 0.0f32 }
+        let to = std.num.min(place.next, width)
+        while x < to {
+            out[base + x] = ink
+            x += 1
+        }
+        if x < width { place = settle(lane, place, x, width) }
+    }
+}
+
+/// Compone las familias en el orden en que se pintan, sobre blanco.
+@overflow(wrap)
+priv fn blend_inks(ink: [f32], stride: u64, n: u64, tints: [[f32; 3]; 3], width: u64, mut out: [u8], base: u64) {
+    let one = std.simd.f32x8.splat(1.0f32)
+    let scale = std.simd.f32x8.splat(255.0f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let x: u64 = 0
+    while x < width {
+        let r = one
+        let g = one
+        let b = one
+        for k in 0..n {
+            let t = std.simd.f32x8.load_slice(ink, k * stride + x)
+            let rest = one - t
+            r = r * rest + t * std.simd.f32x8.splat(tints[k][0])
+            g = g * rest + t * std.simd.f32x8.splat(tints[k][1])
+            b = b * rest + t * std.simd.f32x8.splat(tints[k][2])
+        }
+        let rs = std.simd.f32x8.to_array(r * scale + half)
+        let gs = std.simd.f32x8.to_array(g * scale + half)
+        let bs = std.simd.f32x8.to_array(b * scale + half)
+        let words: [u32; 8] = [0; 8]
+        for i in 0..8u64 { words[i] = rs[i].to_u8().to_u32() | (gs[i].to_u8().to_u32() << 8) | (bs[i].to_u8().to_u32() << 16) }
+        let at = base + x * 3
+        if x + STEP <= width {
+            // De dos en dos píxeles: los dos bytes que sobran los pisa la pareja siguiente.
+            std.bytes.store_u64_le_slice(mut out, at, words[0].to_u64() | (words[1].to_u64() << 24))
+            std.bytes.store_u64_le_slice(mut out, at + 6, words[2].to_u64() | (words[3].to_u64() << 24))
+            std.bytes.store_u64_le_slice(mut out, at + 12, words[4].to_u64() | (words[5].to_u64() << 24))
+            std.bytes.store_u64_le_slice(mut out, at + 18, words[6].to_u64() | (words[7].to_u64() << 24))
+        } else {
+            for i in 0..width - x { std.bytes.store_u32_le_slice(mut out, at + i * 3, words[i]) }
+        }
+        x += STEP
+    }
+}

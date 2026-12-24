@@ -1,0 +1,202 @@
+/// El recorrido de `sweep.blood` frente al de antes, que miraba cada nodo con `node_of`.
+namespace pages
+
+/// Busca cada `/Kids` de `data` y coloca el nodo que lo lleva. Devuelve si todos valen y cuántos ha colocado.
+priv fn scan_reference(d: document.Document, keep: mem.Arena, scratch: mem.Arena, chain: SharedChain, stream_num: u32, incremental: bool, data: [u8], pairs: [Pair32], first: u64, mut gathered: Gather) -> (bool, u64) needs { document.Io } {
+    let placed: u64 = 0
+    let pair_idx: u64 = 0
+    let parsed = false
+    let last_parsed: u64 = 0
+    let pos = std.num.min(first, data.len())
+    while next_kids(data, pos, data.len()) is .Some(slash) {
+        pos = slash + 5
+        if slash < first { return (false, placed) }
+        let relative = slash - first
+        while pair_idx + 1 < pairs.len() && pairs[pair_idx + 1].offset.to_u64() <= relative { pair_idx += 1 }
+        if pair_idx >= pairs.len() { return (false, placed) }
+        // Un segundo `/Kids` del mismo objeto no dice nada nuevo.
+        if parsed && last_parsed == pair_idx { continue }
+        let start = first + pairs[pair_idx].offset.to_u64()
+        let end = if pair_idx + 1 < pairs.len() { first + pairs[pair_idx + 1].offset.to_u64() } else { data.len() }
+        if start > end || end > data.len() || slash < start || slash >= end { return (false, placed) }
+        let acc = node_of(scratch, data[start..end])
+        parsed = true
+        last_parsed = pair_idx
+        let num = pairs[pair_idx].num
+        if !acc.has_kids { continue }
+        if acc.bad || acc.kids_len == 0 || acc.kids_len > 2 { return (false, placed) }
+        if incremental && d.authoritative_compressed_location(num) != .Some((stream_num, pair_idx.to_u32())) { continue }
+        let .Some(count) = acc.count else { return (false, placed) }
+        if count == 0 || count > chain.total { return (false, placed) }
+        let depth = chain.total - count
+        if !chain.place(num, count, acc.kid0, acc.kid1, acc.kids_len) { return (false, placed) }
+        placed += 1
+        if acc.media is .Some(rect) { gathered.media.push(DepthRect { depth, rect }) }
+        if acc.crop is .Some(rect) { gathered.crops.push(DepthRect { depth, rect }) }
+        if acc.rotate is .Some(rotate) { gathered.rotates.push(DepthRotate { depth, rotate }) }
+        // El valor apunta al búfer del hilo y a la arena de paso: se copia entero.
+        if acc.resources is .Some(value) { gather_resources(keep, mut gathered, depth, value.clone()) }
+    }
+    (true, placed)
+}
+
+
+priv fn plain_number(mut g: Lcg, mut out: Vec<u8>, below: u64) {
+    if g.below(300) == 0 { pick_number(mut g, mut out) } else { push_decimal(mut out, g.below(below)) }
+}
+
+/// Un objeto: casi siempre un nodo corriente o una hoja, y a veces uno raro.
+priv fn sweep_object(mut g: Lcg, mut out: Vec<u8>, total: u64) {
+    let kind = g.below(16)
+    if kind == 0 {
+        let odd = random_node(mut g)
+        out.push_bytes(odd.view_of())
+        return
+    }
+    let gap: [u8] = if g.below(2) == 0 { b"" } else if g.below(2) == 0 { b" " } else { b"\n" }
+    out.push_bytes(b"<<")
+    if kind < 8 {
+        let order = g.below(6)
+        for k in 0..3u64 {
+            let what = (order % 3 + k * (1 + order / 3)) % 3
+            out.push_bytes(gap)
+            if what == 0 {
+                out.push_bytes(b"/Kids")
+                if g.below(2) == 0 { out.push(' ') }
+                out.push('[')
+                plain_number(mut g, mut out, total)
+                out.push_bytes(b" 0 R ")
+                plain_number(mut g, mut out, total)
+                out.push_bytes(if g.below(40) == 0 { b" 0 R 3 0 R]" } else if g.below(40) == 0 { b" 1 R]" } else { b" 0 R]" })
+            } else if what == 1 {
+                out.push_bytes(if g.below(60) == 0 { b"/Counter " } else { b"/Count " })
+                plain_number(mut g, mut out, total)
+            } else {
+                pick(mut g, mut out, [b"/Type/Pages", b"/Type /Pages", b"/Parent 12 0 R", b"/Type/Pages/Parent 7 0 R", b"/Metadata 4 0 R", b"/Rotate 90", b"/Type/Pages/Kidsy 1/Parent 123456 0 R/Foo(largo, largo, largo, largo, largo, largo, largo)"])
+            }
+        }
+    } else {
+        pick(mut g, mut out, [b"/Type/Page/Contents 5 0 R", b"/Title(uno)/Next 4 0 R", b"/Type /Page /MediaBox [0 0 30 30]", b""])
+    }
+    out.push_bytes(gap)
+    out.push_bytes(b">>")
+    if g.below(3) != 0 { out.push('\n') }
+}
+
+priv fn same_chain(x: SharedChain, y: SharedChain) -> bool {
+    for i in 0..x.slots.len() { if x.slots[i].load(.Relaxed) != y.slots[i].load(.Relaxed) { return false } }
+    for i in 0..x.node_marks.len() { if x.node_marks[i].load(.Relaxed) != y.node_marks[i].load(.Relaxed) { return false } }
+    x.has_nonzero_gen[0].load(.Relaxed) == y.has_nonzero_gen[0].load(.Relaxed)
+}
+
+priv fn new_gather(a: mem.Arena) -> Gather { Gather { media: [], crops: [], rotates: [], resources: mem.List.new(), at: a } }
+
+test "sweep places what the old scan placed" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, Jobs } {
+        let a = mem.Arena.open()
+        defer a.close()
+        let (nodes, leaves, resources) = shuffled_chain_numbers(300)
+        let specs = chain_specs(a, 300, nodes[0..nodes.len()], leaves[0..leaves.len()], resources)
+        let (d, _tree) = chain_document(a, specs)?
+        let g = Lcg { s: 0x5177 }
+        let whole: u64 = 0
+        let glanced: u64 = 0
+        let total_nodes: u64 = 0
+        for _round in 0..6000 {
+            let b = mem.Arena.open()
+            let head = g.below(3) * 5
+            let data: Vec<u8> = []
+            for _i in 0..head { data.push('9') }
+            let pairs: Vec<Pair32> = []
+            for _i in 0..g.below(24) {
+                pairs.push(Pair32 { num: g.below(1000).to_u32(), offset: (data.len() - head).to_u32() })
+                sweep_object(mut g, mut data, 1000)
+            }
+            // Un índice que no cuadra con los objetos.
+            if pairs.len() > 0 && g.below(12) == 0 {
+                let i = g.below(pairs.len())
+                pairs[i].offset += g.below(40).to_u32()
+                for k in i..pairs.len() { if k > 0 && pairs[k].offset < pairs[k - 1].offset { pairs[k].offset = pairs[k - 1].offset } }
+            }
+            if g.below(12) == 0 { data.truncate(g.below(data.len() + 1)) }
+            let x = SharedChain.new(b, b, 1000, 1000)
+            let y = SharedChain.new(b, b, 1000, 1000)
+            let gx = new_gather(b)
+            let gy = new_gather(b)
+            let first = std.num.min(head, data.len())
+            let (ok, placed) = scan_reference(d.clone(), b, b, x, 1, false, data.view_of(), pairs.view_of(), first, mut gx)
+            let (ok2, placed2) = sweep_nodes(d.clone(), b, b, y, 1, false, data.view_of(), pairs.view_of(), first, mut gy)
+            assert ok == ok2 && placed == placed2
+            assert same_chain(x, y)
+            assert gx.media.len() == gy.media.len() && gx.crops.len() == gy.crops.len() && gx.rotates.len() == gy.rotates.len()
+            assert gx.resources.view(b).len() == gy.resources.view(b).len()
+            if ok { whole += 1 }
+            total_nodes += placed
+            for i in 0..pairs.len() {
+                let start = first + pairs[i].offset.to_u64()
+                let end = if i + 1 < pairs.len() { first + pairs[i + 1].offset.to_u64() } else { data.len() }
+                if start > end || end > data.len() { continue }
+                let .Some(slash) = next_kids(data.view_of(), start, end) else { continue }
+                let .Some(node) = glance(data.view_of(), start, end, slash) else { continue }
+                glanced += 1
+                let acc = parse_node_object(b, data[start..end])
+                assert !acc.bad && acc.kids_len == 2 && acc.kid0 == syntax.ObjRef { num: node.kid0, gen: 0 } && acc.kid1 == syntax.ObjRef { num: node.kid1, gen: 0 }
+                assert acc.count == .Some(node.count) && acc.media is .None && acc.crop is .None && acc.rotate is .None && acc.resources is .None
+            }
+            b.close()
+        }
+        assert whole > 500 && total_nodes > 5000 && glanced > 5000
+    } }
+}
+
+test "swept pairs match the plain reader" {
+    let g = Lcg { s: 0xbeef }
+    let fast: Vec<Pair32> = []
+    let plain: Vec<Pair32> = []
+    let accepted: u64 = 0
+    for _round in 0..100000 {
+        let count = g.below(9)
+        let header: Vec<u8> = []
+        pick(mut g, mut header, [b"", b"", b"", b" ", b"%x\n"])
+        let offset: u64 = 0
+        let odd = if g.below(2) == 0 { 400u64 } else { 30 }
+        for i in 0..count * 2 {
+            if g.below(odd) == 0 {
+                pick(mut g, mut header, [b"+5", b"3.0", b"a", b"4294967296", b"12345678", b"9999999", b"-1", b"007", b"0000000"])
+            } else if i % 2 == 0 {
+                push_decimal(mut header, g.below(10000000))
+            } else {
+                offset += g.below(300)
+                push_decimal(mut header, offset)
+            }
+            if g.below(odd) == 0 { pick(mut g, mut header, [b"  ", b"\n", b"\r\n", b"\t", b"%c\n", b"\0", b"", b":"]) } else { header.push(' ') }
+        }
+        let bytes = header.view_of()
+        let total = bytes.len() + g.below(3000)
+        let asked = if g.below(10) == 0 { g.below(12) } else { count }
+        let ok = parse_pairs_fast(bytes, asked, bytes.len(), total, mut plain)
+        assert sweep_pairs(bytes, asked, bytes.len(), total, mut fast) == ok
+        if !ok { continue }
+        accepted += 1
+        assert fast.len() == plain.len()
+        for i in 0..fast.len() { assert fast[i].num == plain[i].num && fast[i].offset == plain[i].offset }
+    }
+    assert accepted > 20000
+}
+
+test "pair_at matches a linear search" {
+    let g = Lcg { s: 3 }
+    for _round in 0..20000 {
+        let pairs: Vec<Pair32> = []
+        let offset: u32 = 0
+        for _i in 0..1 + g.below(40) {
+            pairs.push(Pair32 { num: 1, offset })
+            offset += g.below(4).to_u32()
+        }
+        let from = g.below(pairs.len())
+        let relative = g.below(offset.to_u64() + 3)
+        let i = from
+        while i + 1 < pairs.len() && pairs[i + 1].offset.to_u64() <= relative { i += 1 }
+        assert pair_at(pairs.view_of(), from, relative) == i
+    }
+}

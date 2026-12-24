@@ -1,0 +1,330 @@
+/// Programas tipo 4 largos, rectos y de enteros: el color solo depende de la celda entera de cada entrada, así que se
+/// calcula una vez por celda, de `STRAIGHT_LANES` en `STRAIGHT_LANES`. Portado de `src/function/straight.rs`.
+///
+/// Vale cualquier forma que empiece truncando las coordenadas. El tramo de enteros se compila (`straight_compile.blood`);
+/// lo que venga detrás del primer operador que no lo es se ejecuta con el intérprete, celda a celda.
+namespace batch
+
+/// Con programas más cortos el camino general ya es rápido.
+priv const STRAIGHT_MIN_INSTRUCTIONS: u64 = 2000
+/// Instrucciones que puede tener el resto, que va celda a celda.
+pub const MAX_TAIL: u64 = 2000
+/// Con más celdas la tabla de colores ocupa demasiado.
+priv const STRAIGHT_MAX_CELLS: u64 = 4194304
+/// Celdas recientes en las que se busca la de un punto.
+priv const STRAIGHT_LOOKBACK: u64 = 8
+
+/// Colores de todas las celdas, por filas de la primera entrada.
+@derive(Copy) pub struct StraightTable { pub low: [i32; 2], pub width: u64, pub colors: [Option<[f32; 3]>] }
+
+/// Lo que hace falta para calcular celdas: trozos que leen todos los hilos.
+@derive(Copy) priv struct StraightCode {
+    code: [Ins]
+    registers: u64
+    /// La pila con la que empieza el resto.
+    exit: [Slot]
+    tail: [function.Instr]
+    range: [[f64; 2]]
+}
+
+/// Programa largo de enteros reconocido. Es `Copy` y vive en la arena.
+@derive(Copy) pub struct Straight {
+    /// Un trozo de uno.
+    priv program: [StraightCode]
+    priv domain: [[f64; 2]; 2]
+    /// Compartida entre los sombreados con la misma función. Es el `OnceLock` de Rust: `gate` hace que solo uno la
+    /// calcule y quien llega mientras tanto la espera.
+    priv table: mem.Cache<StraightTable>
+    priv gate: mem.Lock
+    priv arena: mem.Arena
+}
+
+/// La reconoce (un trozo de uno), o `.None` si el programa debe seguir otro camino.
+pub fn Straight.recognize(a: mem.Arena, f: function.Function) -> Option<[Straight]> from { f } needs { mem.Mem } {
+    let .Type4 { program, inputs, outputs, domain, range } = f.kind else { return .None }
+    if inputs != 2 || outputs != 3 { return .None }
+    let bounds = [[domain[0][0], domain[0][1]], [domain[1][0], domain[1][1]]]
+    for i in 0..2u64 {
+        if bounds[i][0] < 0.0 || bounds[i][1] >= std.i32.MAX.to_f64() { return .None }
+    }
+    if program.instr_count() < STRAIGHT_MIN_INSTRUCTIONS { return .None }
+    let flat = program.flat_range(0, program.segment_count())
+    let end: u64 = 0
+    while end < flat.len() && straight_knows(flat[end]) { end += 1 }
+    if end < STRAIGHT_MIN_INSTRUCTIONS || flat.len() - end > MAX_TAIL { return .None }
+    let tail: Vec<function.Instr> = Vec.with_capacity(flat.len() - end)
+    for i in end..flat.len() {
+        match flat[i] {
+            .Jump(_) | .JumpIfFalse(_) => return .None
+            other => tail.push(other)
+        }
+    }
+    let compiler = Straightener.new([
+        [bounds[0][0].to_i64(), bounds[0][1].to_i64()],
+        [bounds[1][0].to_i64(), bounds[1][1].to_i64()],
+    ])
+    for i in 0..end { if !compiler.step(flat[i]) { return .None } }
+    for i in 0..compiler.stack.len() {
+        match compiler.stack[i] {
+            .Input(_) | .Whole(_) => return .None
+            _ => {}
+        }
+    }
+    let registers = compiler.uses.len()
+    // `keep` y no `dup`: el compilador no deja devolver, dentro de un `struct`, la copia de un `Vec` local.
+    let Straightener { code: compiled, stack: left, .. } = move compiler
+    let code = a.keep(move compiled)
+    let exit = a.keep(move left)
+    let rest = a.keep(move tail)
+    .Some(a.one(Straight {
+        program: a.one(StraightCode { code: code, registers, exit: exit, tail: rest, range }),
+        domain: bounds,
+        table: a.cache(1),
+        gate: a.lock(),
+        arena: a,
+    }))
+}
+
+/// Color de la celda del carril `lane`: `picked` tiene, por hueco de la pila, los carriles de su registro.
+priv fn StraightCode.finish(p: StraightCode, picked: [i32], lane: u64, mut stack: [function.Value]) -> Option<[f32; 3]>
+    needs { libm.Libm }
+{
+    let exit = p.exit
+    for k in 0..exit.len() {
+        stack[k] = .Int(match exit[k] {
+            .Reg(_, _, _) => picked[k * STRAIGHT_LANES + lane]
+            .Const(v) => v
+            .Input(_) | .Whole(_) => return .None
+        })
+    }
+    let output = [0.0f64; 3]
+    try {
+        let top = function.run_code(p.tail, mut stack, exit.len())?
+        function.finish_type4(stack, top, 3, p.range, mut output)?
+    } catch { _ => return .None }
+    .Some([output[0].to_f32(), output[1].to_f32(), output[2].to_f32()])
+}
+
+/// Lo que un hilo reutiliza de un bloque de celdas al siguiente.
+priv struct StraightScratch {
+    registers: Vec<[i32; 64]>
+    picked: Vec<i32>
+}
+
+priv fn StraightCode.scratch(p: StraightCode) -> StraightScratch {
+    StraightScratch {
+        registers: Vec.filled(p.registers, [0i32; 64])
+        picked: Vec.filled(p.exit.len() * STRAIGHT_LANES, 0i32)
+    }
+}
+
+/// Color de las celdas `(first[i], second[i])`, las `out.len()` primeras.
+priv fn StraightCode.cells(p: StraightCode, mut s: StraightScratch, first: [i32; 64], second: [i32; 64],
+    mut out: [Option<[f32; 3]>]) needs { libm.Libm }
+{
+    s.registers[0] = first
+    s.registers[1] = second
+    run_straight(p.code, mut s.registers[0..p.registers])
+    let exit = p.exit
+    for k in 0..exit.len() {
+        if exit[k] is .Reg(r, _, _) {
+            let lanes = s.registers[r.to_u64()]
+            let _ = std.slice.copy_from(mut s.picked[k * STRAIGHT_LANES..(k + 1) * STRAIGHT_LANES], lanes[..])
+        }
+    }
+    let stack = [function.Value.Int(0); 256]
+    let picked = s.picked.view_of()
+    for lane in 0..out.len() { out[lane] = p.finish(picked, lane, mut stack) }
+}
+
+priv fn Straight.cell(s: Straight, input: u64, value: f64) -> i32 {
+    let lo = s.domain[input][0]
+    let hi = s.domain[input][1]
+    (if value < lo { lo } else if value > hi { hi } else { value }).to_i32()
+}
+
+/// Color de cada punto de `flat` (dos coordenadas por punto).
+pub fn Straight.eval_flat(s: Straight, flat: [f64], mut out: [Option<[f32; 3]>]) needs { libm.Libm } {
+    let count = std.num.min<u64>(flat.len() / 2, out.len())
+    if s.table.get(0) is .Some(table) {
+        for i in 0..count {
+            let x = flat[2 * i]
+            let y = flat[2 * i + 1]
+            out[i] = if x.is_nan() || y.is_nan() {
+                .None
+            } else {
+                let column = (s.cell(0, x) - table.low[0]).to_u64()
+                let row = (s.cell(1, y) - table.low[1]).to_u64()
+                table.colors[row * table.width + column]
+            }
+        }
+        return
+    }
+    let scratch = s.program[0].scratch()
+    let at: u64 = 0
+    while at < count {
+        let n = std.num.min<u64>(STRAIGHT_LANES, count - at)
+        // El último bloque escribe también los huecos sin punto, como en Rust.
+        let to = std.num.min<u64>(at + STRAIGHT_LANES, out.len())
+        s.block(mut scratch, flat[2 * at..2 * (at + n)], mut out[at..to])
+        at += STRAIGHT_LANES
+    }
+}
+
+/// Hasta `STRAIGHT_LANES` puntos, calculando una vez las celdas repetidas.
+priv fn Straight.block(s: Straight, mut scratch: StraightScratch, points: [f64], mut out: [Option<[f32; 3]>]) needs { libm.Libm } {
+    let first: [i32; 64] = [0i32; 64]
+    let second: [i32; 64] = [0i32; 64]
+    let cell_of: [u64; 64] = [64u64; 64]
+    let count: u64 = 0
+    for slot in 0..points.len() / 2 {
+        let x = points[2 * slot]
+        let y = points[2 * slot + 1]
+        if x.is_nan() || y.is_nan() { continue }
+        let a = s.cell(0, x)
+        let b = s.cell(1, y)
+        let seen: u64 = 64
+        let c = count
+        let lowest = if count > STRAIGHT_LOOKBACK { count - STRAIGHT_LOOKBACK } else { 0 }
+        while c > lowest {
+            c -= 1
+            if first[c] == a && second[c] == b {
+                seen = c
+                break
+            }
+        }
+        if seen == 64 {
+            first[count] = a
+            second[count] = b
+            seen = count
+            count += 1
+        }
+        cell_of[slot] = seen
+    }
+    let colors: [Option<[f32; 3]>; 64] = [.None; 64]
+    s.program[0].cells(mut scratch, first, second, mut colors[0..count])
+    for slot in 0..out.len() {
+        let c = cell_of[slot]
+        out[slot] = if c < count { colors[c] } else { .None }
+    }
+}
+
+/// Para el comparador: registros, instrucciones, huecos de la pila al acabar e instrucciones del resto.
+pub fn Straight.shape(s: Straight) -> [u64; 4] {
+    let p = s.program[0]
+    [p.registers, p.code.len(), p.exit.len(), p.tail.len()]
+}
+
+pub fn Straight.has_table(s: Straight) -> bool { !(s.table.get(0) is .None) }
+
+priv fn Straight.span(s: Straight, input: u64) -> (i32, u64) {
+    let lo = s.domain[input][0].to_i32()
+    let hi = s.domain[input][1].to_i32()
+    (lo, (hi - lo).to_u64() + 1)
+}
+
+/// Celdas de la tabla, si sale más barata que calcular las de `samples` puntos que se van a pintar.
+pub fn Straight.wanted(s: Straight, samples: u64) -> Option<u64> {
+    let (_, width) = s.span(0)
+    let (_, height) = s.span(1)
+    let cells = width.saturating_mul(height)
+    if cells <= std.num.min<u64>(STRAIGHT_MAX_CELLS, samples) { .Some(cells) } else { .None }
+}
+
+/// Si `other` calcula lo mismo: entonces se puede usar en su lugar, con su programa y su tabla.
+pub fn Straight.same(s: Straight, other: Straight) -> bool {
+    let mine = s.program[0]
+    let theirs = other.program[0]
+    same_domain(s.domain, other.domain) && mine.range.len() == theirs.range.len()
+        && same_ranges(mine.range, theirs.range) && mine.exit == theirs.exit && same_tail(mine.tail, theirs.tail)
+        && mine.code == theirs.code
+}
+
+/// Calcula todas las celdas, repartidas entre `threads` hilos de `pool`, contando este.
+pub fn Straight.fill(s: Straight, pool: par.Pool, threads: u64) needs { mem.Mem, par.Threads, par.Indirect, std.Unsafe, TableSys } {
+    if s.table.get(0) is .Some(_) { return }
+    s.gate.acquire()
+    defer s.gate.release()
+    if s.table.get(0) is .Some(_) { return }
+    let (low_a, width) = s.span(0)
+    let (low_b, height) = s.span(1)
+    let cells = width * height
+    let colors: Vec<Option<[f32; 3]>> = Vec.filled(cells, .None)
+    let blocks = par.parts(cells, STRAIGHT_LANES)
+    let next = s.arena.zeroed<Atomic<u64>>(1)
+    let job = StraightJob {
+        program: s.program[0], low_a, low_b, width, cells, blocks,
+        next, out: mem.address(s.arena, colors.view_of()),
+    }
+    pool.share(std.num.min<u64>(std.num.max(threads, 1), blocks), TableSys.straight_job(), job)
+    let _ = s.table.put(s.arena, 0, StraightTable { low: [low_a, low_b], width, colors: s.arena.keep(move colors) })
+}
+
+/// Lo que leen los hilos que calculan la tabla. `next` es el siguiente bloque sin repartir (un trozo de uno) y `out`, la
+/// dirección de los colores.
+@derive(Copy) priv struct StraightJob {
+    program: StraightCode
+    low_a: i32
+    low_b: i32
+    width: u64
+    cells: u64
+    blocks: u64
+    next: [Atomic<u64>]
+    out: u64
+}
+
+@c_fn("batch_straight_cells") pub fn straight_cells_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { libm.Libm } { straight_blocks(par.Task.of(arg).context<StraightJob>()) } }
+    1
+}
+
+/// Calcula bloques de `STRAIGHT_LANES` celdas hasta que no quedan.
+priv fn straight_blocks(job: StraightJob) needs { libm.Libm, std.Unsafe } {
+    let out = std.ffi.MutPtr.from_raw<Option<[f32; 3]>>(job.out)
+    let scratch = job.program.scratch()
+    let colors: [Option<[f32; 3]>; 64] = [.None; 64]
+    loop {
+        let block = job.next[0].fetch_add(1, .Relaxed)
+        if block >= job.blocks { return }
+        let first: [i32; 64] = [0i32; 64]
+        let second: [i32; 64] = [0i32; 64]
+        for i in 0..STRAIGHT_LANES {
+            let at = block * STRAIGHT_LANES + i
+            first[i] = job.low_a.wrapping_add((at % job.width).to_i32())
+            second[i] = job.low_b.wrapping_add((at / job.width).to_i32())
+        }
+        let from = block * STRAIGHT_LANES
+        let count = std.num.min<u64>(STRAIGHT_LANES, job.cells - from)
+        job.program.cells(mut scratch, first, second, mut colors[0..count])
+        for i in 0..count { out.write_at(from + i, colors[i]) }
+    }
+}
+
+priv fn same_domain(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> bool {
+    a[0][0] == b[0][0] && a[0][1] == b[0][1] && a[1][0] == b[1][0] && a[1][1] == b[1][1]
+}
+
+/// Los trozos tienen el mismo largo.
+pub fn same_ranges(a: [[f64; 2]], b: [[f64; 2]]) -> bool {
+    for i in 0..a.len() {
+        if !(a[i][0] == b[i][0] && a[i][1] == b[i][1]) { return false }
+    }
+    true
+}
+
+/// El `==` de dos restos de programa, como el de Rust: los reales con `==`.
+pub fn same_tail(a: [function.Instr], b: [function.Instr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match a[i] {
+            .PushInt(x) => { if b[i] is .PushInt(y) { x == y } else { false } }
+            .PushReal(x) => { if b[i] is .PushReal(y) { x == y } else { false } }
+            .PushBool(x) => { if b[i] is .PushBool(y) { x == y } else { false } }
+            .Op(x) => { if b[i] is .Op(y) { x == y } else { false } }
+            .Jump(x) => { if b[i] is .Jump(y) { x == y } else { false } }
+            .JumpIfFalse(x) => { if b[i] is .JumpIfFalse(y) { x == y } else { false } }
+        }
+        if !same { return false }
+    }
+    true
+}

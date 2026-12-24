@@ -56,6 +56,16 @@ fn main() {
         append(&batch.join(format!("{name}.rs")), &more);
     }
 
+    // Lo privado que mira `batch_compare`.
+    append(
+        &tree.join("function/straight.rs"),
+        "impl Straight {\n    pub(crate) fn probe_shape(&self) -> [usize; 4] {\n        [self.registers, self.code.len(), self.exit.len(), self.tail.len()]\n    }\n    pub(crate) fn probe_table(&self) -> bool {\n        self.table.get().is_some()\n    }\n}\n",
+    );
+    append(
+        &tree.join("function/rounds.rs"),
+        "impl Rounds {\n    pub(crate) fn probe_table(&self) -> bool {\n        self.states.get().is_some()\n    }\n}\n",
+    );
+
     println!("cargo:rerun-if-changed={TESEO}/src");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=build.rs");

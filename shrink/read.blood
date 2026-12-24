@@ -1,0 +1,691 @@
+/// Lector rápido de un contenido hecho solo de recortes encadenados y de rellenos que cubren la página, por trozos
+/// independientes.
+///
+/// Da lo mismo que `builder` y `Collector` para lo que acepta, y renuncia (`ok` falso) ante cualquier otra cosa: un
+/// operador que no esté en la lista, un operando que no toque, una cadena con escapes, un número largo, un relleno que no
+/// cubra la página, un `Q` que devuelva otro recorte… Quien llama sigue entonces por el camino de siempre.
+///
+/// **Por qué valen los trozos.** Un trozo acaba tras el primer relleno (`f`, `F`, `f*`) que termina en su frontera o
+/// después. El siguiente empieza donde un simple barrido encuentra las letras de un relleno, que podría caer dentro de una
+/// cadena o de un comentario: por eso `join` exige que ese sitio sea justo donde acabó de verdad el anterior, y el primero
+/// empieza en el principio. Tras un relleno no quedan ni operandos ni trazado; lo que sí se hereda son el color ya pintado
+/// (se apunta cuántos recortes lo esperan), el espacio de color (sin saberlo, `sc` renuncia), la matriz (cada trozo tiene
+/// que acabar con la inicial) y los `q` abiertos (un `Q` sin pareja solo vale si detrás no hay nada).
+namespace shrink
+
+/// Lo que acepta el contenido fuera de sus bytes.
+@derive(Copy) pub struct Rules {
+    pub view: surface.View
+    /// `/DeviceRGB` y `/DeviceGray` no están redefinidos en los recursos.
+    pub plain_spaces: bool
+}
+
+/// Un trozo leído.
+pub struct Chapter {
+    links: Links
+    pub ok: bool
+    /// Dónde empezó y dónde acabó de verdad.
+    pub start: u64
+    pub end: u64
+    /// Recortes del principio cuyo color es el último del trozo anterior.
+    waiting: u64
+    painted: bool
+    last: [f32; 3]
+    /// Recortes tras el último relleno: no los usa nadie si no hay más.
+    loose: u64
+}
+
+pub fn Chapter.count(c: Chapter) -> u64 { c.links.clips.len() }
+
+priv const WHITE: u8 = 1
+priv const DIGIT: u8 = 2
+priv const LETTER: u8 = 3
+priv const DELIMITER: u8 = 4
+
+/// Clase de cada byte; 0 es lo que no se acepta. `'`, `"` y `*` no empiezan ninguna pieza de las que se aceptan.
+priv const KIND: [u8; 256] = [
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 4, 0, 0, 4, 4, 0, 2, 0, 2, 2, 4,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 4, 0, 4, 0,
+    0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 0, 4, 0, 0,
+    0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 0, 4, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+priv const TENS: [f64; 8] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0]
+
+@inline(always)
+priv fn breaks(b: u8) -> bool {
+    let k = KIND[b]
+    k == WHITE || k == DELIMITER
+}
+
+/// El primer sitio desde `from` y antes de `to` donde acaba lo que parece un relleno, o `to`.
+fn next_fill(data: [u8], from: u64, to: u64) -> u64 {
+    let n = std.num.min(data.len(), to)
+    let p = if from < 3 { 3 } else { from }
+    while p < n {
+        if breaks(data[p]) {
+            let c = data[p - 1]
+            if (c == 'f' || c == 'F') && breaks(data[p - 2]) { return p }
+            if c == '*' && data[p - 2] == 'f' && breaks(data[p - 3]) { return p }
+        }
+        p += 1
+    }
+    n
+}
+
+/// Un número y dónde acaba; `end` es 0 si no es de los que se leen aquí.
+@derive(Copy) priv struct Read { value: f64, end: u64 }
+
+/// Lee de una vez hasta ocho cifras con `load` de ocho bytes. Lo mismo que `content.scan_number` cuando este da `Exact`:
+/// la mantisa entera entre una potencia de diez.
+@inline(always) @overflow(wrap)
+priv fn number(data: [u8], pos: u64) -> Read {
+    let n = data.len()
+    if pos + 18 > n { return number_slowly(data, pos) }
+    let first = data[pos]
+    let negative = first == '-'
+    let at = pos + (if negative || first == '+' { 1 } else { 0 })
+    let zeros: u64 = 0x3030303030303030
+    let w = std.bytes.load_u64_le(data, at) ^ zeros
+    let m = ((w + 0x7676767676767676) | w) & 0x8080808080808080
+    if m == 0 { return number_slowly(data, pos) }
+    let i = std.u64.trailing_zeros(m) >> 3
+    let whole = w & ((1u64 << (i << 3)) - 1)
+    let p = at + i
+    if data[p] == '.' {
+        let v = std.bytes.load_u64_le(data, p + 1) ^ zeros
+        let k = ((v + 0x7676767676767676) | v) & 0x8080808080808080
+        if k == 0 { return number_slowly(data, pos) }
+        let j = std.u64.trailing_zeros(k) >> 3
+        let count = i + j
+        if count == 0 || count > 8 { return number_slowly(data, pos) }
+        let end = p + 1 + j
+        if !breaks(data[end]) { return Read { value: 0.0, end: 0 } }
+        let digits = whole | ((v & ((1u64 << (j << 3)) - 1)) << (i << 3))
+        let value = eight(digits << (64 - (count << 3))).to_f64() / TENS[j & 7]
+        return Read { value: if negative { -value } else { value }, end }
+    }
+    if i == 0 || !breaks(data[p]) { return Read { value: 0.0, end: 0 } }
+    let value = eight(whole << (64 - (i << 3))).to_f64()
+    Read { value: if negative { -value } else { value }, end: p }
+}
+
+/// Ocho cifras, la primera en el byte más bajo.
+@inline(always) @overflow(wrap)
+priv fn eight(word: u64) -> u64 {
+    let a = (word * 10 + (word >> 8)) & 0x00FF00FF00FF00FF
+    let b = (a * 100 + (a >> 16)) & 0x0000FFFF0000FFFF
+    (b * 10000 + (b >> 32)) & 0xFFFFFFFF
+}
+
+priv const TENS_LONG: [f64; 16] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+/// Cifra a cifra, para los largos y el final del contenido.
+@inline(never)
+priv fn number_slowly(data: [u8], pos: u64) -> Read {
+    let none = Read { value: 0.0, end: 0 }
+    let n = data.len()
+    let p = pos
+    let negative = data[p] == '-'
+    if negative || data[p] == '+' { p += 1 }
+    let mantissa: u64 = 0
+    let digits: u64 = 0
+    let after: u64 = 0
+    let dotted = false
+    while p < n && !breaks(data[p]) {
+        let c = data[p]
+        if c == '.' && !dotted { dotted = true }
+        else if c >= '0' && c <= '9' {
+            digits += 1
+            if digits > 15 { return none }
+            mantissa = mantissa * 10 + (c - '0').to_u64()
+            if dotted { after += 1 }
+        } else { return none }
+        p += 1
+    }
+    if digits == 0 { return none }
+    let value = if after == 0 { mantissa.to_f64() } else { mantissa.to_f64() / TENS_LONG[after] }
+    Read { value: if negative { -value } else { value }, end: p }
+}
+
+/// Salta un nombre sin escapes, desde su `/`; 0 si no lo es.
+priv fn skip_name(data: [u8], pos: u64) -> u64 {
+    let p = pos + 1
+    while p < data.len() && !breaks(data[p]) {
+        if data[p] == '#' { return 0 }
+        p += 1
+    }
+    p
+}
+
+/// Salta un diccionario de nombres, números y cadenas sencillas, desde su `<<`; 0 si trae otra cosa.
+priv fn skip_plain_dict(data: [u8], pos: u64) -> u64 {
+    let n = data.len()
+    let p = pos + 2
+    let depth: u64 = 1
+    while p < n {
+        let c = data[p]
+        if KIND[c] == WHITE { p += 1 }
+        else if c == '/' {
+            p = skip_name(data, p)
+            if p == 0 { return 0 }
+        } else if c == '(' {
+            p += 1
+            while p < n && data[p] != ')' {
+                if data[p] == '\\' || data[p] == '(' || data[p] == '\n' || data[p] == '\r' { return 0 }
+                p += 1
+            }
+            if p >= n { return 0 }
+            p += 1
+        } else if c == '<' {
+            if p + 1 >= n || data[p + 1] != '<' { return 0 }
+            depth += 1
+            p += 2
+        } else if c == '>' {
+            if p + 1 >= n || data[p + 1] != '>' { return 0 }
+            depth -= 1
+            p += 2
+            if depth == 0 { return p }
+        } else if KIND[c] == DIGIT {
+            p = number_slowly(data, p).end
+            if p == 0 { return 0 }
+        } else { return 0 }
+    }
+    0
+}
+
+/// Espacio de color del relleno.
+@derive(Copy, Eq) priv enum Space { Unknown, Gray, Rgb }
+
+@derive(Copy) priv struct Kept { m: geom.Matrix, known: bool, color: [f32; 3], space: Space, clips: u64 }
+
+/// El estado del trozo entre operadores.
+priv struct Reader {
+    rules: Rules
+    m: geom.Matrix
+    /// `false` si el color es el que dejó el trozo anterior.
+    known: bool
+    color: [f32; 3]
+    space: Space
+    path: scene.PathBuilder
+    has_path: bool
+    path_m: geom.Matrix
+    current: Option<geom.Point>
+    start: geom.Point
+    nonzero: bool
+    evenodd: bool
+    stack: Vec<Kept>
+    /// El último relleno que cubría la página: suelen ser todos el mismo.
+    cover: [f64; 4]
+    cover_m: geom.Matrix
+    covered: bool
+    corners: Vec<geom.Point>
+    out: Chapter
+}
+
+@inline(always) priv fn same(a: geom.Matrix, b: geom.Matrix) -> bool { a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.e == b.e && a.f == b.f }
+
+@inline(always) priv fn unit_of(v: f64) -> f32 { (if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }).to_f32() }
+
+@inline
+priv fn Reader.begin(mut r: Reader) {
+    if r.has_path { return }
+    r.has_path = true
+    r.path_m = r.m
+}
+
+priv fn Reader.clear_path(mut r: Reader) {
+    r.path.clear()
+    r.has_path = false
+    r.current = .None
+    r.nonzero = false
+    r.evenodd = false
+}
+
+priv fn Reader.close(mut r: Reader) {
+    if !r.has_path { return }
+    r.path.close()
+    r.current = .Some(r.start)
+}
+
+/// Si el trazado, relleno, cubre todos los puntos en los que se muestrea la página.
+priv fn Reader.covers(mut r: Reader) -> bool needs { libm.Libm } {
+    let p = r.path.points.view_of()
+    if p.len() == 4 && r.covered && r.path.verbs.len() == 5 && same(r.path_m, r.cover_m) {
+        // `re` recién hecho: las otras dos esquinas salen de estas.
+        if r.path.verbs[1] == scene.VERB_LINE && r.path.verbs[2] == scene.VERB_LINE && r.path.verbs[3] == scene.VERB_LINE && r.path.verbs[4] == scene.VERB_CLOSE
+            && p[0].x == r.cover[0] && p[0].y == r.cover[1] && p[2].x == r.cover[2] && p[2].y == r.cover[3]
+            && p[1].x == p[2].x && p[1].y == p[0].y && p[3].x == p[0].x && p[3].y == p[2].y { return true }
+    }
+    let to_device = r.path_m.then(r.rules.view.page_to_pixel)
+    if to_device.invert() is .None { return false }
+    let .Some(shape) = rect_of(r.path.path_ref(), to_device) else { return false }
+    let h = r.rules.view.height.to_f64()
+    if !contains(shape, 0.0, r.rules.view.width.to_f32(), 0.125, h - 0.125) { return false }
+    if p.len() == 4 && r.path.verbs.len() == 5 {
+        r.cover = [p[0].x, p[0].y, p[2].x, p[2].y]
+        r.cover_m = r.path_m
+        r.covered = true
+    }
+    true
+}
+
+/// Vértices en píxeles de un solo contorno de rectas, o nada.
+priv fn Reader.outline(mut r: Reader, to_device: geom.Matrix) {
+    r.corners.truncate(0)
+    let n = r.path.verbs.len()
+    if n < 4 || r.path.verbs[0] != scene.VERB_MOVE { return }
+    for i in 1..n {
+        let v = r.path.verbs[i]
+        if v != scene.VERB_LINE && !(v == scene.VERB_CLOSE && i == n - 1) { return }
+    }
+    for i in 0..r.path.points.len() { r.corners.push(to_device.apply(r.path.points[i])) }
+}
+
+priv fn Reader.clip(mut r: Reader, rule: scene.FillRule, used: [std.sync.Atomic<u64>]) -> bool needs { libm.Libm } {
+    // Un recorte cuenta como un lado más: el tope también acota lo que ocupan.
+    if used[0].fetch_add(1, .Relaxed) > MAX_EDGES { return false }
+    let to_device = r.path_m.then(r.rules.view.page_to_pixel)
+    let shape = shape_of(r.path.path_ref(), scene.PathId.of(0), to_device, rule, mut r.out.links.outlines, used)
+    if shape is .Polygon(_) { r.outline(to_device) } else { r.corners.truncate(0) }
+    if !r.out.painted { r.out.waiting += 1 }
+    r.out.loose += 1
+    r.out.links.push(shape, r.out.last, r.corners.view_of())
+}
+
+/// `f` o `n`.
+priv fn Reader.finish(mut r: Reader, fills: bool, used: [std.sync.Atomic<u64>]) -> bool needs { libm.Libm } {
+    let empty = r.path.verbs.len() == 0
+    if fills && !empty {
+        if !r.known || !r.covers() { return false }
+        r.out.last = r.color
+        r.out.painted = true
+        r.out.loose = 0
+    }
+    if r.nonzero || r.evenodd {
+        if empty { return false }
+        if r.nonzero && !r.clip(.NonZero, used) { return false }
+        if r.evenodd && !r.clip(.EvenOdd, used) { return false }
+    }
+    r.clear_path()
+    true
+}
+
+priv fn Reader.paint(mut r: Reader, space: Space, color: [f32; 3]) {
+    r.space = space
+    r.color = color
+    r.known = true
+}
+
+@inline(always) priv fn at2(v: [f64; 8], count: u64, back: u64) -> geom.Point { geom.Point { x: v[(count - back - 2) & 7], y: v[(count - back - 1) & 7] } }
+
+/// Lee un trozo de `data` desde `start`, que está justo detrás de un relleno o en el principio, hasta el primer relleno
+/// que acabe en `goal` o después. `used` cuenta los lados de toda la página.
+///
+/// Renuncia si pasada la frontera no hay ningún relleno en `REACH` bytes: sin ese tope, un contenido cuyos rellenos están
+/// todos dentro de comentarios haría que cada trozo leyera hasta el final.
+pub fn read_chapter(rules: Rules, data: [u8], start: u64, goal: u64, used: [std.sync.Atomic<u64>]) -> Chapter needs { libm.Libm } {
+    let one = geom.Matrix.identity()
+    let r = Reader {
+        rules, m: one, known: start == 0, color: [0.0; 3], space: if start == 0 { .Gray } else { .Unknown }
+        path: scene.PathBuilder.new(), has_path: false, path_m: one, current: .None, start: geom.Point.new(0.0, 0.0), nonzero: false, evenodd: false
+        stack: [], cover: [0.0; 4], cover_m: one, covered: false, corners: []
+        out: Chapter { links: Links.new(rules.view), ok: false, start, end: start, waiting: 0, painted: false, last: [1.0; 3], loose: 0 }
+    }
+    // En el principio no hay nada que esperar: el papel es blanco.
+    if start == 0 { r.out.painted = true }
+    // Un relleno pegado al corte podría ser otra cosa a medias.
+    let seen = if goal < data.len() && data.len() - goal > REACH { goal + REACH } else { data.len() }
+    r.out.ok = r.run(data[0..seen], goal, used) && (seen == data.len() || r.out.end < seen)
+    if !same(r.m, one) && r.out.end < data.len() { r.out.ok = false }
+    r.out.links.seal()
+    let Reader { out, .. } = move r
+    out
+}
+
+priv fn Reader.run(mut r: Reader, data: [u8], goal: u64, used: [std.sync.Atomic<u64>]) -> bool needs { libm.Libm } {
+    let n = data.len()
+    let pos = r.out.start
+    let v: [f64; 8] = [0.0; 8]
+    let count: u64 = 0
+    // Nombres y diccionarios apilados, y el último nombre.
+    let names: u64 = 0
+    let dicts: u64 = 0
+    let name: [u8] = data[0..0]
+    let tag: [u8] = data[0..0]
+    loop {
+        while pos < n && KIND[data[pos]] == WHITE { pos += 1 }
+        if pos >= n { break }
+        let kind = KIND[data[pos]]
+        if kind == DIGIT {
+            let read = number(data, pos)
+            if read.end == 0 { return false }
+            v[count & 7] = read.value
+            count += 1
+            pos = read.end
+            continue
+        }
+        if kind == DELIMITER {
+            let c = data[pos]
+            if c == '/' {
+                let end = skip_name(data, pos)
+                if end == 0 { return false }
+                tag = name
+                name = data[pos + 1..end]
+                names += 1
+                pos = end
+            } else if c == '<' {
+                if pos + 1 >= n || data[pos + 1] != '<' { return false }
+                pos = skip_plain_dict(data, pos)
+                if pos == 0 { return false }
+                dicts += 1
+            } else if c == '%' {
+                while pos < n && data[pos] != '\n' && data[pos] != '\r' { pos += 1 }
+            } else { return false }
+            continue
+        }
+        if kind != LETTER { return false }
+        // Las letras del operador, hasta tres, en una palabra.
+        let word: u32 = data[pos].to_u32()
+        pos += 1
+        if pos < n && !breaks(data[pos]) {
+            word = word << 8 | data[pos].to_u32()
+            pos += 1
+            if pos < n && !breaks(data[pos]) {
+                word = word << 8 | data[pos].to_u32()
+                pos += 1
+                if pos < n && !breaks(data[pos]) { return false }
+            }
+        }
+        if names + dicts == 0 {
+            // Solo números delante.
+            if word == 0x6c {
+                if count < 2 || r.current is .None { return false }
+                let p = at2(v, count, 0)
+                r.begin()
+                r.path.line_to(p)
+                r.current = .Some(p)
+            } else if word == 0x63 {
+                if count < 6 || r.current is .None { return false }
+                let p = at2(v, count, 0)
+                r.begin()
+                r.path.curve_to(at2(v, count, 4), at2(v, count, 2), p)
+                r.current = .Some(p)
+            } else if word == 0x76 {
+                let .Some(from) = r.current else { return false }
+                if count < 4 { return false }
+                let p = at2(v, count, 0)
+                r.begin()
+                r.path.curve_to(from, at2(v, count, 2), p)
+                r.current = .Some(p)
+            } else if word == 0x79 {
+                if count < 4 || r.current is .None { return false }
+                let p = at2(v, count, 0)
+                r.begin()
+                r.path.curve_to(at2(v, count, 2), p, p)
+                r.current = .Some(p)
+            } else if word == 0x6d {
+                if count < 2 { return false }
+                let p = at2(v, count, 0)
+                r.begin()
+                r.path.move_to(p)
+                r.start = p
+                r.current = .Some(p)
+            } else if word == 0x7265 {
+                if count < 4 { return false }
+                let p = at2(v, count, 2)
+                let size = at2(v, count, 0)
+                r.begin()
+                r.path.move_to(p)
+                r.path.line_to(geom.Point.new(p.x + size.x, p.y))
+                r.path.line_to(geom.Point.new(p.x + size.x, p.y + size.y))
+                r.path.line_to(geom.Point.new(p.x, p.y + size.y))
+                r.path.close()
+                r.start = p
+                r.current = .Some(p)
+            } else if word == 0x68 {
+                r.close()
+            } else if word == 0x57 {
+                r.nonzero = true
+            } else if word == 0x572a {
+                r.evenodd = true
+            } else if word == 0x6e {
+                if !r.finish(false, used) { return false }
+            } else if word == 0x66 || word == 0x46 || word == 0x662a {
+                if !r.finish(true, used) { return false }
+                if pos >= goal {
+                    r.out.end = pos
+                    return true
+                }
+            } else if word == 0x7267 {
+                if count < 3 { return false }
+                r.paint(.Rgb, [unit_of(v[(count - 3) & 7]), unit_of(v[(count - 2) & 7]), unit_of(v[(count - 1) & 7])])
+            } else if word == 0x67 {
+                if count < 1 { return false }
+                let g = unit_of(v[(count - 1) & 7])
+                r.paint(.Gray, [g, g, g])
+            } else if word == 0x7363 || word == 0x73636e {
+                match r.space {
+                    .Unknown => return false
+                    .Gray => {
+                        if count < 1 { return false }
+                        let g = unit_of(v[(count - 1) & 7])
+                        r.paint(.Gray, [g, g, g])
+                    }
+                    .Rgb => {
+                        if count < 3 { return false }
+                        r.paint(.Rgb, [unit_of(v[(count - 3) & 7]), unit_of(v[(count - 2) & 7]), unit_of(v[(count - 1) & 7])])
+                    }
+                }
+            } else if word == 0x71 {
+                if r.stack.len() >= 4096 { return false }
+                r.stack.push(Kept { m: r.m, known: r.known, color: r.color, space: r.space, clips: r.out.links.clips.len() })
+            } else if word == 0x51 {
+                if r.stack.try_pop() is .Some(s) {
+                    if s.clips != r.out.links.clips.len() { return r.only_ends(data, pos) }
+                    r.m = s.m
+                    r.known = s.known
+                    r.color = s.color
+                    r.space = s.space
+                } else if r.out.start != 0 { return r.only_ends(data, pos) }
+            } else if word == 0x636d {
+                if count < 6 { return false }
+                let ab = at2(v, count, 4)
+                let cd = at2(v, count, 2)
+                let ef = at2(v, count, 0)
+                r.m = geom.Matrix.new(ab.x, ab.y, cd.x, cd.y, ef.x, ef.y).then(r.m)
+            } else if word == 0x454d43 {
+                // `EMC`: sin capas ocultas, no cambia nada.
+            } else if word == 0x77 || word == 0x4d || word == 0x69 {
+                if count < 1 { return false }
+            } else { return false }
+        } else if word == 0x7269 || word == 0x424d43 {
+            // `ri` y `BMC`.
+            if names != 1 || dicts != 0 || count != 0 { return false }
+        } else if word == 0x424443 {
+            // `BDC`. Con `/OC` podría ser una capa oculta.
+            if count != 0 { return false }
+            let own = if dicts == 1 && names == 1 { name } else if dicts == 0 && names == 2 { tag } else { return false }
+            if own == b"OC" { return false }
+        } else if word == 0x6373 {
+            if names != 1 || dicts != 0 || count != 0 || !r.rules.plain_spaces { return false }
+            if name == b"DeviceRGB" { r.paint(.Rgb, [0.0; 3]) }
+            else if name == b"DeviceGray" { r.paint(.Gray, [0.0; 3]) }
+            else { return false }
+        } else { return false }
+        count = 0
+        names = 0
+        dicts = 0
+    }
+    r.out.end = n
+    true
+}
+
+/// Tras un `Q` que devuelve lo que no se sabe: vale si lo que queda no dibuja nada.
+priv fn Reader.only_ends(mut r: Reader, data: [u8], from: u64) -> bool {
+    let p = from
+    let n = data.len()
+    while p < n {
+        let c = data[p]
+        if KIND[c] != WHITE && c != 'Q' { return false }
+        p += 1
+    }
+    r.out.end = n
+    true
+}
+
+/// Lo que se lee como mucho pasada la frontera de un trozo.
+priv const REACH: u64 = 1048576
+/// Bytes de cada trozo.
+priv const CHAPTER: u64 = 262144
+
+@derive(Copy) priv struct ChapterJob {
+    rules: Rules
+    data: [u8]
+    size: u64
+    /// Lados de la página, y si algún trozo ha renunciado.
+    used: [std.sync.Atomic<u64>]
+    stop: [std.sync.Atomic<u64>]
+    out: [std.sync.Mutex<Vec<Chapter>>]
+}
+
+@c_fn("shrink_chapters") pub fn chapters_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { libm.Libm } {
+        let t = par.Task.of(arg)
+        let job = t.context<ChapterJob>()
+        while t.next() is .Some(index) {
+            if job.stop[0].load(.Relaxed) != 0 { continue }
+            let goal = (index + 1) * job.size
+            let start = if index == 0 { 0 } else { next_fill(job.data, index * job.size, goal) }
+            // Sin rellenos entre las dos fronteras, el trozo anterior llega hasta el siguiente.
+            if start >= goal || (index != 0 && start >= job.data.len()) { continue }
+            let made = read_chapter(job.rules, job.data, start, goal, job.used)
+            if !made.ok { job.stop[0].store(1, .Relaxed) }
+            let held: Vec<Chapter> = []
+            held.push(move made)
+            job.out[index].with { mut slot => std.mem.swap(mut slot, mut held) }
+        }
+    } }
+    1
+}
+
+/// Una página leída.
+pub struct Book { chapters: Vec<Chapter>, last: [f32; 3] }
+
+/// Lee el contenido entero, con los flujos ya juntos. `.None` si no es de los que se aceptan.
+pub fn read_book(pool: par.Pool, rules: Rules, data: [u8]) -> Option<Book> needs { Render } { read_book_by(pool, rules, data, CHAPTER) }
+
+/// Lo mismo con trozos de `size` bytes, para las pruebas.
+pub fn read_book_by(pool: par.Pool, rules: Rules, data: [u8], size: u64) -> Option<Book> needs { Render } {
+    let count = par.parts(data.len(), size)
+    if count == 0 { return .None }
+    let stop: Vec<std.sync.Atomic<u64>> = Vec.new()
+    stop.push(std.sync.Atomic.new(0u64))
+    let used: Vec<std.sync.Atomic<u64>> = Vec.new()
+    used.push(std.sync.Atomic.new(0u64))
+    let cells: Vec<std.sync.Mutex<Vec<Chapter>>> = Vec.new_linear()
+    for _ in 0..count {
+        let none: Vec<Chapter> = []
+        cells.push_linear(std.sync.Mutex.new(move none))
+    }
+    pool.each(count, Jobs.chapters(), ChapterJob { rules, data, size, used: used.view_of(), stop: stop.view_of(), out: cells.view_of() })
+    let chapters: Vec<Chapter> = Vec.with_capacity(count)
+    for m in move cells {
+        let slot = std.sync.Mutex.into_inner(move m)
+        if slot.try_pop() is .Some(c) { chapters.push(move c) }
+    }
+    let flag = stop.view_of()
+    if flag[0].load(.Relaxed) != 0 || chapters.len() == 0 { return .None }
+    join(move chapters, data.len())
+}
+
+/// Encadena los trozos si cada uno empieza donde acabó el anterior.
+///
+/// Los que no tenían ningún relleno en lo suyo no están: el anterior tuvo que seguir hasta el siguiente que sí, o hasta el
+/// final, y si no es así falla la comprobación.
+priv fn join(move chapters: Vec<Chapter>, len: u64) -> Option<Book> {
+    let last: [f32; 3] = [1.0; 3]
+    let at: u64 = 0
+    let clips: u64 = 0
+    let loose: u64 = 0
+    // Como `Collector`, que mira el primer bloque: sin recortes en él no es una página de estas.
+    if chapters[0].links.clips.len() == 0 { return .None }
+    for i in 0..chapters.len() {
+        if !chapters[i].ok || chapters[i].start != at { return .None }
+        at = chapters[i].end
+        for k in 0..chapters[i].waiting { chapters[i].links.colors[k] = last }
+        if chapters[i].painted {
+            last = chapters[i].last
+            loose = chapters[i].loose
+        } else { loose += chapters[i].links.clips.len() }
+        clips += chapters[i].links.clips.len()
+    }
+    // Un recorte sin relleno detrás no lo usa nadie; `draw_chain` lo aplicaría.
+    if at != len || loose != 0 || clips < MIN_CLIPS { return .None }
+    .Some(Book { chapters, last })
+}
+
+@derive(Copy) priv struct ChainJob {
+    parts: [LinksView]
+    last: [f32; 3]
+    width: u64
+    height: u64
+    overflow: [std.sync.Atomic<u64>]
+    out: [std.sync.Mutex<Vec<Vec<u8>>>]
+}
+
+@c_fn("shrink_chain") pub fn chain_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { libm.Libm } {
+        let t = par.Task.of(arg)
+        let job = t.context<ChainJob>()
+        while t.next() is .Some(index) {
+            if job.overflow[0].load(.Relaxed) != 0 { continue }
+            let top = index * BAND_ROWS
+            let size = job.width * std.num.min(BAND_ROWS, job.height - top) * 3
+            let rows: Vec<u8> = std.Vec.filled(size, 255u8)
+            if !draw_chain(job.parts, job.last, top, job.width, mut rows.slice_mut(0, size)) { job.overflow[0].store(1, .Relaxed) }
+            let held: Vec<Vec<u8>> = []
+            held.push(move rows)
+            job.out[index].with { mut slot => std.mem.swap(mut slot, mut held) }
+        }
+    } }
+    1
+}
+
+/// Dibuja lo leído. `.None` si una banda se pasa de los topes.
+pub fn Book.render(b: Book, pool: par.Pool, view: surface.View) -> Option<surface.Image> needs { Render } {
+    let w = view.width.to_u64()
+    let h = view.height.to_u64()
+    if w == 0 || h == 0 { return .None }
+    let parts: Vec<LinksView> = Vec.with_capacity(b.chapters.len())
+    for i in 0..b.chapters.len() { parts.push(b.chapters[i].links.view()) }
+    let bands = par.parts(h, BAND_ROWS)
+    let overflow: Vec<std.sync.Atomic<u64>> = Vec.new()
+    overflow.push(std.sync.Atomic.new(0u64))
+    let cells: Vec<std.sync.Mutex<Vec<Vec<u8>>>> = Vec.new_linear()
+    for _ in 0..bands {
+        let none: Vec<Vec<u8>> = []
+        cells.push_linear(std.sync.Mutex.new(move none))
+    }
+    pool.each(bands, Jobs.chain(), ChainJob { parts: parts.view_of(), last: b.last, width: w, height: h, overflow: overflow.view_of(), out: cells.view_of() })
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for m in move cells {
+        let slot = std.sync.Mutex.into_inner(move m)
+        if slot.try_pop() is .Some(rows) { rgb.push_bytes(rows.view_of()) }
+    }
+    let flag = overflow.view_of()
+    if flag[0].load(.Relaxed) != 0 { return .None }
+    image_of(view.width, view.height, move rgb)
+}

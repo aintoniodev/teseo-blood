@@ -828,6 +828,27 @@ GLYPHS = [b".notdef", b"space", b"A", b"a", b"Aacute", b"Euro", b"fi", b"fl", b"
           b"quotesingle", b"zcaron", b"radicalex", b"arrowvertex", b"universal", b"hyphen", b"periodcentered", b"mu", b"Delta"]
 VALUES = [0.0, -0.0, 1.0, 2.0, 4.0, 32.0, 34.0, 64.0, 70.0, 96.0, 262144.0, 400.0, 500.0, 600.0, 700.0, 900.0, -12.0, 250.5,
           1e30, -1e30, 4294967296.0, float("inf"), float("-inf"), float("nan"), -1.0, 3.9, 5e-324]
+NARROW = [b"ArialNarrow", b"ArialNarrow,Bold", b"ArialNarrow-BoldItalic", b"Impact", b"RobotoCondensed-Bold", b"Univers-Cond",
+          b"HelveticaNeue-CondensedBold", b"Helvetica-Narrow", b"Helvetica-Condensed", b"Times-Condensed", b"SymbolNarrow",
+          b"Courier-Condensed", b"ABCDEF+Arial-BoldMT", b"Arial-Black", b"Helvetica-Heavy", b"Wingdings-Narrow", b"MyriadPro-BoldCond"]
+STRETCHES = [b"Condensed", b"SemiCondensed", b"UltraCondensed", b"ExtraCondensed", b"Normal", b"Expanded", b"", b"condensed",
+             b"Condense", b"CondensedX"]
+FACE_NAMES = [b"space", b"A", b"a", b"Aacute", b"g", b"ampersand", b"at", b"Euro", b"fi", b"emdash", b".notdef", b"uni0416",
+              b"afii10017", b"Zcaron", b"nada", b"", b"A.sc", b"quotedblleft", b"Lslash", b"Ntilde", b"zero"]
+
+
+def face_cases(r):
+    """Las ocho fuentes incluidas, una a una: cada carácter, cada nombre y glifos que no existen."""
+    out = []
+    for face in range(8):
+        codes = list(range(0, 0x500)) + list(range(0x1E00, 0x2200)) + list(range(0x2200, 0x2600, 3)) + list(range(0xF000, 0xF100, 5))
+        codes += [0xFB00, 0xFB01, 0xFB02, 0xFFFD, 0xFFFF, 0x10000, 0x10FFFF, 0xFFFFFFFF]
+        gids = [0, 1, 2, 5, 100, 300, 350, 400, 700, 2000, 65535] + [r.randrange(65536) for _ in range(20)]
+        body = bytes([face]) + struct.pack("<I", len(codes)) + struct.pack("<%dI" % len(codes), *codes)
+        body += struct.pack("<H", len(gids)) + struct.pack("<%dH" % len(gids), *gids)
+        body += struct.pack("<H", len(FACE_NAMES)) + b"".join(short(n) for n in FACE_NAMES)
+        out.append(case(b"G", body))
+    return out
 
 
 def substitute_case(r):
@@ -835,12 +856,20 @@ def substitute_case(r):
     if r.random() < 0.1:
         base = mutate(r, base, 2)
     has = r.random() < 0.95
+    if r.random() < 0.3:
+        base = r.choice(NARROW)
     body = short(base) + bytes([has])
     for present, pool in ((0.6, VALUES + [float(r.getrandbits(20))]), (0.4, VALUES), (0.3, VALUES), (0.2, VALUES)):
         if r.random() < present:
             body += b"\x01" + struct.pack("<d", r.choice(pool))
         else:
             body += b"\x00"
+    # `FontStretch`: no está, es un nombre o no lo es.
+    k = r.random()
+    if k < 0.3:
+        body += b"\x01" + short(r.choice(STRETCHES))
+    else:
+        body += b"\x02" if k < 0.35 else b"\x00"
     differences = []
     if r.random() < 0.5:
         for _ in range(r.randint(1, 30)):
@@ -958,7 +987,8 @@ def build(a):
     broken += [font_case(x, [b"A"]) for x in (b"", b"\x01", b"\x01\0", b"\x01\0\x04", b"\x01\0\x04\x01", b"%!", b"\x80", b"\x80\x01\xff\xff\xff\xff", b"eexec", b"OTTO", b"\0\1\0\0", b"true", b"ttcf", b"\x02\0\x04\x01")]
     groups["rotas"] = broken
 
-    groups["sustitutas"] = [substitute_case(r) for _ in range(scale(350))]
+    groups["caras"] = face_cases(r)
+    groups["sustitutas"] = [substitute_case(r) for _ in range(scale(600))]
     maps = [u_case(r, c) for c in cmaps]
     maps += [u_case(r, mutate(r, r.choice(cmaps), r.choice((1, 3, 10)))) for _ in range(scale(200)) if cmaps]
     maps += [u_case(r, make_cmap(r)) for _ in range(scale(1500))]
@@ -969,7 +999,7 @@ def build(a):
     return groups, len(fonts), len(cmaps)
 
 
-MARK = re.compile(rb"(?m)^#(\d+) ([FTUS])\n")
+MARK = re.compile(rb"(?m)^#(\d+) ([FTUSG])\n")
 
 
 def run(binary, cases, folder, tag):
@@ -1015,6 +1045,7 @@ def main():
     t0 = time.time()
     groups, nfonts, ncmaps = build(a)
     total = bad = lines = errors = size = deaths = 0
+    taken = dict.fromkeys(("estrechas", "negras", "con remates", "glifo propio", "glifo de repuesto"), 0)
     kept = None
     with tempfile.TemporaryDirectory(prefix="charstrings") as folder:
         for name, cases in groups.items():
@@ -1038,6 +1069,12 @@ def main():
                             with open(os.path.join(kept, "%s-%d.case" % (name, i)), "wb") as h:
                                 h.write(c)
             got = [x for x in ro if x is not None]
+            for x in got:
+                for m in re.finditer(rb"(?m)^F \d+ \d+ \d+ (\d+) \d+ (\d+) (\d+)$", x):
+                    for key, group in (("con remates", 1), ("estrechas", 2), ("negras", 3)):
+                        taken[key] += m.group(group) == b"1"
+                taken["glifo propio"] += len(re.findall(rb"(?m)^(?:c \d+ \S+|g \d+) G\d+ ", x))
+                taken["glifo de repuesto"] += len(re.findall(rb"(?m)^(?:c \d+ \S+|g \d+) S\d+ ", x))
             n = sum(x.count(b"\n") for x in got)
             print("%-11s %5d casos, %8d lineas, %d distintos, %d+%d abortos (blood+rust), %.0f s" % (name, len(cases), n, wrong, len(bd), len(rd), time.time() - t0))
             total += len(cases)
@@ -1049,7 +1086,11 @@ def main():
         print("casos guardados en", kept)
     print("%d casos (%d programas y %d CMap de los PDF), %d lineas, %d lineas de error, %.0f MB, %d abortos en los dos, %d distintos, %.0f s"
           % (total, nfonts, ncmaps, lines, errors, size / 1e6, deaths, bad, time.time() - t0))
-    raise SystemExit(bad != 0)
+    print("caminos:", ", ".join("%s %d" % kv for kv in taken.items()))
+    missing = [k for k, v in taken.items() if not v]
+    if missing:
+        print("SIN EJERCITAR:", ", ".join(missing))
+    raise SystemExit(bad != 0 or bool(missing))
 
 
 main()

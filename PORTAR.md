@@ -191,6 +191,8 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
 - `std.f32.min` cuesta unas 8 instrucciones; `if v < 1.0 { v } else { 1.0 }` da lo mismo, también con NaN.
 - Cuenta las imágenes de un solo color de una comparación: coinciden sin probar nada. Para un plan B que ninguna escena alcanza, baja su tope en los dos.
 - Con `v: Vec<Vec<[T; N]>>`, leer `v[i][j][k]` copia el arreglo entero cada vez: `let w = v[i]` y luego `w[j][k]`. Hacía a `sombra_type1` 2,3 veces más lento.
+- Una estructura con un tramo cuyo elemento lleva tramos (`Substitute` con `[Faces]`) hace que otro paquete que solo la alcanza por su
+  contexto dé `view_escapes` en una función que no ha cambiado. Se busca revirtiendo paquetes en copias, y se arregla con `mem.Held` en el campo.
 - Un campo con trozos dentro de trozos deja prestado `..otra` (`LenderKilled`): guárdalo como `mem.Held<T>`. Un campo nuevo con valor por defecto no rompe a los demás.
 - `--emit staticlib` rechaza paquetes con opciones `Link` (`gpu` pide `-lobjc`): se construye una copia sin esa línea, con su propio almacén, no el del original.
 - Solo una biblioteca contiene los traps. Tras uno, reabre lo que pueda tener un cerrojo cogido. Cada arena reserva 32 GiB de direcciones y caben unas 4.000.

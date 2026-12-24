@@ -444,6 +444,15 @@ fn substitute(o: &mut Vec<u8>, body: &[u8]) {
             descriptor.insert(key, Obj::Real(f64::from_bits(r.u64())));
         }
     }
+    match r.u8() {
+        1 => {
+            descriptor.insert(&b"FontStretch"[..], Obj::Name(r.short().into()));
+        }
+        2 => {
+            descriptor.insert(&b"FontStretch"[..], Obj::Int(1));
+        }
+        _ => {}
+    }
     dict.insert(&b"FontDescriptor"[..], Obj::Dict(std::sync::Arc::new(descriptor)));
     let present = r.u8() != 0;
     let encoding = match r.u8() {
@@ -466,6 +475,67 @@ fn substitute(o: &mut Vec<u8>, body: &[u8]) {
         differences,
     };
     standard::dump(o, &doc, &dict);
+}
+
+/// Una de las fuentes incluidas: cada carácter, cada glifo pedido y cada nombre.
+fn faces(o: &mut Vec<u8>, body: &[u8]) {
+    use fonts::included::{Faces, Gid};
+    fn gid_text(o: &mut Vec<u8>, gid: Gid) {
+        match gid {
+            Gid::Main(g) => write!(o, " G{g}").unwrap(),
+            Gid::Spare(g) => write!(o, " S{g}").unwrap(),
+        }
+    }
+    fn glyph(o: &mut Vec<u8>, faces: &Faces, gid: Gid) {
+        gid_text(o, gid);
+        write!(o, " {:x}", faces.advance(gid).to_bits()).unwrap();
+        match faces.outline(gid) {
+            Ok((p, bold, italic)) => {
+                write!(o, " {} {}", u8::from(bold), u8::from(italic)).unwrap();
+                path(o, &p);
+            }
+            Err(e) => write!(o, " E {e}").unwrap(),
+        }
+    }
+    let mut r = Reader(body);
+    let which = r.u8();
+    let faces = match which {
+        0 => Faces::plain(),
+        1..5 => Faces::serif((which - 1) & 2 != 0, (which - 1) & 1 != 0),
+        5 => Faces::sans_bold(),
+        _ => Faces::condensed(which == 7),
+    };
+    let faces = match faces {
+        Ok(faces) => faces,
+        Err(e) => return writeln!(o, "E {e}").unwrap(),
+    };
+    for _ in 0..r.u32() {
+        let unicode = r.u32();
+        let Some(gid) = faces.by_unicode(unicode) else {
+            continue;
+        };
+        write!(o, "g {unicode}").unwrap();
+        glyph(o, &faces, gid);
+        o.push(b'\n');
+    }
+    for _ in 0..r.u16() {
+        let gid = r.u16();
+        o.extend(b"i");
+        glyph(o, &faces, Gid::Main(gid));
+        o.push(b'\n');
+        o.extend(b"s");
+        glyph(o, &faces, Gid::Spare(gid));
+        o.push(b'\n');
+    }
+    for i in 0..r.u16() {
+        let name = r.short();
+        write!(o, "n {i}").unwrap();
+        match faces.by_name(name) {
+            Some(gid) => gid_text(o, gid),
+            None => o.extend(b" -"),
+        }
+        o.push(b'\n');
+    }
 }
 
 /// Para medir: lee el programa una vez y saca todos sus contornos `reps` veces.
@@ -517,6 +587,7 @@ pub fn cases(file: &str) {
             b'T' => tables(&mut o),
             b'U' => unicode_map(&mut o, body),
             b'S' => substitute(&mut o, body),
+            b'G' => faces(&mut o, body),
             b'B' => bench(&mut o, body),
             _ => panic!("clase desconocida"),
         }

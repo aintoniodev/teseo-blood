@@ -8,7 +8,8 @@ todos los hilos. Cuando Rust coge una aceleración que aún no está portada, la
 con el nombre de la aceleración, y se compara igualmente la segunda.
 
 Las entradas son páginas del corpus de la arena a dos tamaños (solo se leen), copias truncadas y alteradas de algunas y
-escenas generadas, muchas no válidas. `img`, `mat`, `exa` (en modo exacto) y `big` son las imágenes Flate: páginas enteras, `materialize` con
+escenas generadas, muchas no válidas. `tabla` son axiales y radiales con tabla de color y `pareja`, rellenos y trazos
+translúcidos en grupo knockout; sus señas cuentan cada camino (`--solo tabla`, `--solo pareja`). `img`, `mat`, `exa` (en modo exacto) y `big` son las imágenes Flate: páginas enteras, `materialize` con
 topes pequeños y los topes de verdad; con un hilo se comparan con Rust también con un hilo, que infla en serie y da
 otros textos de error. Sin más es una muestra de alrededor de un minuto en un equipo libre. `--todo` recorre todas las páginas
 del corpus y muchas más escenas; `--parte K/N` hace una de cada `N`, para repartirlo. `--solo` deja los casos cuyo nombre
@@ -157,6 +158,13 @@ def casos(rust, tmp, todo):
     for seed in range(1, 6001 if todo else 201):
         if todo or seed not in NEST_LENTAS:
             out.append(("nest %d" % seed, "nest\t%d" % seed))
+    # La tabla de color de axiales y radiales, y los `B` translúcidos por bandas.
+    for seed in range(1, 6001 if todo else 301):
+        out.append(("tabla %d" % seed, "tabla\t%d" % seed))
+    for seed in range(1, 3001 if todo else 101):
+        out.append(("tabla-cmyk %d" % seed, "tabla-cmyk\t%d" % seed))
+    for seed in range(1, 6001 if todo else 301):
+        out.append(("pareja %d" % seed, "pareja\t%d" % seed))
     # El camino de subpíxeles: los 16 temas de `sub.rs`, unas 20.000 operaciones cada uno.
     # De entrada, dos rondas de temas, los 16 rechazos y los cinco lados del umbral.
     subs = list(range(640)) if todo else sorted(set(range(32)) | {10 + 16 * k for k in range(16)} | {14 + 16 * k for k in range(5)})

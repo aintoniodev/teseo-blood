@@ -1,0 +1,598 @@
+/// Lo vivo de una banda en bloques de cuatro tramos de la misma fila de píxeles, y las cuentas de una tanda de recortes
+/// sobre ellos.
+///
+/// Una tanda se aplica en dos pasos. Primero se calculan, bloque a bloque, los extremos que deja cada recorte (`chords` y
+/// `slices`), sin tocar nada: si alguno se sale de lo sencillo (un tramo que muere o se parte, un círculo que podría
+/// contenerlo todo), la tanda se corta justo antes. Después `settle` suma en los píxeles lo que sale.
+///
+/// **Por qué el orden de las sumas es el de siempre.** Un píxel recibe en orden de recorte y, dentro de él, de subfila y de
+/// `x`. Dos bloques no comparten píxeles salvo que compartan fila, y entonces van recorte a recorte (`shares`). Dentro de un
+/// bloque se va recorte a recorte y carril a carril, en los dos lados por separado solo si no llegan al mismo píxel. Sumar
+/// un trozo de largo cero no cambia nada: ningún píxel vale `-0.0`.
+namespace shrink
+
+/// Un extremo que no recorta: lo que llevan los carriles sin tramo.
+priv const AWAY: f32 = 1e30
+
+/// Hasta cuatro tramos vivos, los primeros carriles, de la fila de píxeles que empieza en `base`. Los carriles que sobran
+/// repiten la altura del último y están vacíos, con extremos que ningún recorte mueve.
+@derive(Copy) struct Quad {
+    y: simd<f32, 4>
+    /// Las mismas alturas desde la primera subfila de la banda, `subfila / 4`.
+    down: simd<f32, 4>
+    lo: simd<f32, 4>
+    hi: simd<f32, 4>
+    row: [u32; 4]
+    count: u32
+    base: u32
+    /// La altura del primero y la del último.
+    top: f32
+    bottom: f32
+    /// Hay otro bloque de la misma fila.
+    shares: bool
+}
+
+/// Junta tramos, que llegan en orden, en bloques.
+struct Packer { blocks: Vec<Quad>, y: [f32; 4], lo: [f32; 4], hi: [f32; 4], row: [u32; 4], count: u64 }
+
+fn Packer.on(move blocks: Vec<Quad>) -> Packer {
+    blocks.truncate(0)
+    Packer { blocks, y: [0.0; 4], lo: [0.0; 4], hi: [0.0; 4], row: [0; 4], count: 0 }
+}
+
+fn Packer.push(mut p: Packer, y: f32, row: u32, lo: f32, hi: f32, width: u64) {
+    if p.count == 4 || (p.count != 0 && p.row[0] / 4 != row / 4) { p.flush(width) }
+    let k = p.count
+    p.y[k] = y
+    p.lo[k] = lo
+    p.hi[k] = hi
+    p.row[k] = row
+    p.count = k + 1
+}
+
+fn Packer.flush(mut p: Packer, width: u64) {
+    let n = p.count
+    if n == 0 { return }
+    for k in n..4 {
+        p.y[k] = p.y[n - 1]
+        p.row[k] = p.row[n - 1]
+        p.lo[k] = AWAY
+        p.hi[k] = -AWAY
+    }
+    let base = ((p.row[0] / 4).to_u64() * width).to_u32()
+    let shares = false
+    let last = p.blocks.len()
+    if last != 0 && p.blocks[last - 1].base == base {
+        p.blocks[last - 1].shares = true
+        shares = true
+    }
+    let down = std.simd.f32x4.from_array([p.row[0].to_f32() * 0.25, p.row[1].to_f32() * 0.25, p.row[2].to_f32() * 0.25, p.row[3].to_f32() * 0.25])
+    p.blocks.push(Quad {
+        y: std.simd.f32x4.from_array(p.y), down, lo: std.simd.f32x4.from_array(p.lo), hi: std.simd.f32x4.from_array(p.hi)
+        row: p.row, count: n.to_u32(), base, top: p.y[0], bottom: p.y[n - 1], shares
+    })
+    p.count = 0
+}
+
+@inline(always) priv fn larger(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a > b, a, b) }
+@inline(always) priv fn smaller(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a < b, a, b) }
+@inline(always) priv fn all_of(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+/// Un bloque que la tanda puede tocar. Con polígonos, `sides` son los lados que pueden contar, `near` los vértices a la
+/// altura del bloque y `turns` las vueltas que dan los demás lados, que son las mismas en toda la tanda.
+@derive(Copy) struct Touched { at: u32, sides: u64, near: u64, turns: simd<i32, 4> }
+
+/// Si un tramo se sale del disco de centro `(cx, cy)` y radio al cuadrado `r2`.
+@inline(always)
+fn Quad.leaves(b: Quad, cx: f32, cy: f32, r2: f32) -> bool {
+    let a = b.lo - all_of(cx)
+    let h = b.hi - all_of(cx)
+    let dy = b.y - all_of(cy)
+    ((b.lo < b.hi) & !(larger(a * a, h * h) + dy * dy < all_of(r2))).any()
+}
+
+/// Un lado del polígono de referencia, de arriba abajo.
+@derive(Copy) struct Side {
+    top: f32
+    bottom: f32
+    /// Dónde está en `top`.
+    x: f32
+    slope: f32
+    /// Su caja a lo ancho.
+    left: f32
+    right: f32
+    /// Lo que se corre a lo ancho al subir o bajar `drift`. Uno casi horizontal toca, como mucho, toda su caja.
+    lean: f32
+    dir: i32
+    /// La altura del vértice en el que empieza.
+    corner: f32
+}
+
+fn Side.between(p: geom.Point, q: geom.Point, drift: f32) -> Side {
+    let px = p.x.to_f32()
+    let py = p.y.to_f32()
+    let qx = q.x.to_f32()
+    let qy = q.y.to_f32()
+    let falls = qy > py
+    let x = if falls { px } else { qx }
+    let end = if falls { qx } else { px }
+    let top = if falls { py } else { qy }
+    let bottom = if falls { qy } else { py }
+    let tall = bottom - top
+    let slope = if tall > 0.0 { (end - x) / tall } else { 0.0 }
+    Side {
+        top, bottom, x, slope, left: if x < end { x } else { end }, right: if x < end { end } else { x }
+        lean: if tall > 0.0625 { slope.abs() * drift } else { AWAY }, dir: if falls { 1 } else { -1 }, corner: py
+    }
+}
+
+/// Las vueltas que da el lado a cada tramo.
+@inline(always)
+priv fn Side.turns(s: Side, b: Quad, x: simd<f32, 4>) -> simd<i32, 4> {
+    let here = (b.y >= all_of(s.top)) & (b.y < all_of(s.bottom)) & (x <= b.lo)
+    std.simd.i32x4.select(here, std.simd.i32x4.splat(s.dir), std.simd.i32x4.splat(0))
+}
+
+@inline(always) priv fn Side.at(s: Side, b: Quad) -> simd<f32, 4> { all_of(s.x) + (b.y - all_of(s.top)) * all_of(s.slope) }
+
+/// Los lados que, engordados, llegan a las alturas de `top` a `bottom`; los demás no cuentan en ningún bloque de esas.
+@overflow(wrap)
+fn sides_between(sides: [Side], top: f32, bottom: f32, drift: f32) -> u64 {
+    let found: u64 = 0
+    for q in 0..std.num.min(sides.len(), 64) {
+        found |= if sides[q].bottom < top - drift || sides[q].top > bottom + drift { 0 } else { 1u64 << q.to_u32() }
+    }
+    found
+}
+
+/// Si los polígonos que se apartan de `sides` menos de `drift` pueden tocar el bloque, y con qué lados. `around` son los que
+/// llegan a su banda.
+///
+/// Un lado que no toca ningún tramo ni engordado da siempre las mismas vueltas, salvo que un tramo esté a la altura de uno
+/// de sus vértices: ahí la vuelta puede pasar a su vecino, y si el vecino cuenta tiene que contar él también.
+@overflow(wrap)
+fn Quad.reached(b: Quad, at: u32, sides: [Side], around: u64, even_odd: bool, drift: f32, mut out: Vec<Touched>) {
+    let zero = std.simd.i32x4.splat(0)
+    let live = b.lo < b.hi
+    let turns = zero
+    let hits = std.simd.boolx4.splat(false)
+    let met: u64 = 0
+    let near: u64 = 0
+    let above = b.top - drift
+    let below = b.bottom + drift
+    let n = sides.len()
+    let coming = around
+    while coming != 0 {
+        let q = std.u64.trailing_zeros(coming)
+        coming &= coming - 1
+        let s = sides[q]
+        if s.bottom < above || s.top > below { continue }
+        // El vértice es uno de los extremos del lado: si está a la altura del bloque, el lado llega a ella.
+        if s.corner >= above && s.corner <= below { near |= 1u64 << q }
+        let x = s.at(b)
+        let close = (b.y >= all_of(s.top - drift)) & (b.y <= all_of(s.bottom + drift))
+        let from = larger(x - all_of(s.lean), all_of(s.left)) - all_of(drift)
+        let to = smaller(x + all_of(s.lean), all_of(s.right)) + all_of(drift)
+        let touch = live & close & !((to < b.lo) | (from > b.hi))
+        if touch.any() { met |= 1u64 << q }
+        hits = hits | touch
+        turns = turns + s.turns(b, x)
+    }
+    let inside = if even_odd { (turns & std.simd.i32x4.splat(1)) != zero } else { turns != zero }
+    if !(live & (hits | !inside)).any() { return }
+    if met != 0 {
+        let all = if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 }
+        loop {
+            // El vértice `q` es el final del lado `q - 1`.
+            let shared = met & near
+            let before = ((shared >> 1) | (shared << (n - 1))) & all
+            let after = ((met << 1) | (met >> (n - 1))) & all & near
+            let more = met | before | after
+            if more == met { break }
+            met = more
+        }
+        let left = met
+        while left != 0 {
+            let s = sides[std.u64.trailing_zeros(left)]
+            left &= left - 1
+            if s.bottom < above || s.top > below { continue }
+            turns = turns - s.turns(b, s.at(b))
+        }
+    }
+    out.push(Touched { at, sides: met, near, turns })
+}
+
+/// Los extremos que deja cada recorte en cada bloque tocado: los del bloque `t` van en `t * GROUP..`.
+struct Moves { low: Vec<simd<f32, 4>>, high: Vec<simd<f32, 4>> }
+
+fn Moves.new() -> Moves { Moves { low: [], high: [] } }
+
+fn Moves.fit(mut m: Moves, blocks: u64) {
+    while m.low.len() < blocks * GROUP {
+        m.low.push(all_of(0.0))
+        m.high.push(all_of(0.0))
+    }
+}
+
+/// Los extremos con los círculos `clips`, y cuántos de ellos valen. `split`: con las cuentas de `Multi`; si no, con las de
+/// `Simple`.
+///
+/// `clip_simple` no recorta nada si el círculo contiene la caja de lo vivo, aunque el redondeo de `f32` diga que sí. Si un
+/// extremo de un tramo que cambia no está dentro, tampoco la esquina de la caja más lejana, que está más lejos a lo ancho y
+/// a lo alto: las mismas operaciones dan un número igual o mayor. El recorte para el que no se encuentra uno así no vale.
+@overflow(wrap)
+fn chords(clips: [Shape], split: bool, first_y: f64, blocks: [Quad], touched: [Touched], mut m: Moves) -> u64 {
+    let n = clips.len()
+    if n > GROUP { return 0 }
+    let x: [f32; 16] = [0.0; 16]
+    let r2: [f32; 16] = [0.0; 16]
+    let base: [f32; 16] = [0.0; 16]
+    for c in 0..n {
+        let .Circle { cx, cy, r } = clips[c] else { return 0 }
+        x[c] = cx.to_f32()
+        r2[c] = (r * r).to_f32()
+        base[c] = if split { -cy.to_f32() } else { (first_y - cy).to_f32() }
+    }
+    let zero = all_of(0.0)
+    let sure: u32 = 0
+    let doubt: u32 = 0
+    for t in 0..touched.len() {
+        let b = blocks[touched[t].at.to_u64()]
+        let live = b.lo < b.hi
+        let heights = if split { b.y } else { b.down }
+        let lo = b.lo
+        let hi = b.hi
+        let at = t * GROUP
+        for c in 0..n {
+            let dy = heights + all_of(base[c])
+            let square = all_of(r2[c]) - dy * dy
+            let half = std.simd.f32x4.sqrt(larger(square, zero))
+            let a = larger(all_of(x[c]) - half, lo)
+            let h = smaller(all_of(x[c]) + half, hi)
+            if (live & !((a < h) & (square > zero))).any() {
+                n = c
+                break
+            }
+            let bit = 1u32 << c.to_u32()
+            if sure & bit == 0 {
+                let moved = ((a > lo) | (h < hi)).bitmask()
+                if moved != 0 {
+                    if clips[c].holds(b, lo, hi, std.u32.trailing_zeros(moved).to_u64()) { doubt |= bit } else { sure |= bit }
+                }
+            }
+            m.low[at + c] = a
+            m.high[at + c] = h
+            lo = a
+            hi = h
+        }
+    }
+    doubt &= ~sure
+    if doubt != 0 { std.num.min(n, std.u32.trailing_zeros(doubt).to_u64()) } else { n }
+}
+
+/// Si el círculo contiene los dos extremos del carril `k`.
+priv fn Shape.holds(s: Shape, b: Quad, lo: simd<f32, 4>, hi: simd<f32, 4>, k: u64) -> bool {
+    let .Circle { cx, cy, r } = s else { return true }
+    let dx = geom.max((cx - std.simd.f32x4.lane(lo, k).to_f64()).abs(), (std.simd.f32x4.lane(hi, k).to_f64() - cx).abs())
+    let dy = (std.simd.f32x4.lane(b.y, k).to_f64() - cy).abs()
+    dx * dx + dy * dy < r * r
+}
+
+/// Los polígonos de una tanda. El lado `q` del recorte `c` son los lados recortados a la página
+/// `starts[c] + parts[c * (n + 1) + q]` hasta el que empieza el siguiente, con `n` lados por polígono.
+@derive(Copy) struct Slices {
+    edges: [Edge]
+    parts: [u8]
+    sides: [Side]
+    starts: [u32; 16]
+    /// El sentido de los lados por los que se entra yendo hacia la derecha.
+    sense: i32
+    /// Lados que ningún polígono de la tanda tiene cerca del borde de la página: son un solo lado en todos.
+    whole: u64
+}
+
+@inline(always) priv fn Edge.across(e: Edge, y: simd<f32, 4>) -> simd<f32, 4> { all_of(e.x0) + (y - all_of(e.y0)) * all_of(e.slope) }
+
+/// Los extremos que dejan los `n` primeros polígonos en un bloque, y cuántos de ellos valen: los que dejan un solo trozo en
+/// cada tramo, a una vuelta justa.
+@overflow(wrap)
+fn Slices.cut(s: Slices, b: Quad, t: Touched, count: u64, mut low: [simd<f32, 4>], mut high: [simd<f32, 4>]) -> u64 {
+    let n = s.sides.len()
+    if low.len() < 16 || high.len() < 16 || count > 16 { return 0 }
+    let zero = std.simd.i32x4.splat(0)
+    let one = std.simd.i32x4.splat(1)
+    let live = b.lo < b.hi
+    // A una vuelta se está dentro con las dos reglas.
+    let turns = if s.sense > 0 { t.turns } else { zero - t.turns }
+    let picks: [u64; 64] = [0; 64]
+    let used: u64 = 0
+    let left = t.sides
+    while left != 0 && used < 64 {
+        picks[used] = std.u64.trailing_zeros(left)
+        used += 1
+        left &= left - 1
+    }
+    // Los lados con un vértice a la altura del bloque: no todos los tramos los cruzan.
+    let all = if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 }
+    let ends = t.near | (((t.near >> 1) | (t.near << (n - 1))) & all)
+    if used <= 2 && t.sides & ends == 0 && t.sides & ~s.whole == 0 {
+        let enter = n
+        let leave = n
+        let plain = true
+        for u in 0..used {
+            if s.sides[picks[u]].dir == s.sense {
+                plain = plain && enter == n
+                enter = picks[u]
+            } else {
+                plain = plain && leave == n
+                leave = picks[u]
+            }
+        }
+        let start = std.simd.i32x4.splat(if enter == n { 1 } else { 0 })
+        if plain && !(live & (turns != start)).any() {
+            let lo = b.lo
+            let hi = b.hi
+            for c in 0..count {
+                let from = c * (n + 1)
+                if enter != n { lo = larger(s.edges[(s.starts[c] + s.parts[from + enter].to_u32()).to_u64()].across(b.y), lo) }
+                if leave != n { hi = smaller(s.edges[(s.starts[c] + s.parts[from + leave].to_u32()).to_u64()].across(b.y), hi) }
+                low[c] = lo
+                high[c] = hi
+            }
+            // Los extremos solo se acercan: si al final queda algo, quedaba en todos.
+            if !(live & !(lo < hi)).any() { return count }
+        }
+    }
+    let lo = b.lo
+    let hi = b.hi
+    for c in 0..count {
+        let from = c * (n + 1)
+        let start = s.starts[c].to_u64()
+        let a = lo
+        let h = hi
+        let wound = turns
+        let enters = zero
+        let leaves = zero
+        for u in 0..used {
+            let q = picks[u]
+            for i in start + s.parts[from + q].to_u64()..start + s.parts[from + q + 1].to_u64() {
+                let e = s.edges[i]
+                let x = e.across(b.y)
+                let here = (b.y >= all_of(e.y0)) & (b.y < all_of(e.y1))
+                let before = here & (x <= lo)
+                let within = here & (x > lo) & (x < hi)
+                if e.dir == s.sense {
+                    wound = wound + std.simd.i32x4.select(before, one, zero)
+                    enters = enters + std.simd.i32x4.select(within, one, zero)
+                    a = larger(std.simd.f32x4.select(within, x, lo), a)
+                } else {
+                    wound = wound - std.simd.i32x4.select(before, one, zero)
+                    leaves = leaves + std.simd.i32x4.select(within, one, zero)
+                    h = smaller(std.simd.f32x4.select(within, x, hi), h)
+                }
+            }
+        }
+        // Con una entrada y una salida, la entrada va antes: si no, sería otro número de trozos.
+        if (live & ((wound + enters != one) | (enters > one) | (leaves > one) | !(a < h))).any() { return c }
+        low[c] = a
+        high[c] = h
+        lo = a
+        hi = h
+    }
+    count
+}
+
+@inline(always) priv fn dab(mut sums: [[f32; 4]], at: u64, tint: simd<f32, 4>, len: f32) {
+    sums[at] = std.simd.f32x4.to_array(std.simd.f32x4.from_array(sums[at]) + tint * all_of(len))
+}
+
+/// Los cuatro trozos de `d` en un mismo píxel, en orden.
+@inline(always) priv fn four_dabs(s: simd<f32, 4>, tint: simd<f32, 4>, d: simd<f32, 4>) -> simd<f32, 4> {
+    s + tint * all_of(std.simd.f32x4.lane(d, 0)) + tint * all_of(std.simd.f32x4.lane(d, 1)) + tint * all_of(std.simd.f32x4.lane(d, 2)) + tint * all_of(std.simd.f32x4.lane(d, 3))
+}
+
+@inline(always) priv fn rgb_of(tint: simd<f32, 4>) -> [f32; 3] {
+    let v = std.simd.f32x4.to_array(tint)
+    [v[0], v[1], v[2]]
+}
+
+/// Dónde está cada extremo de un bloque: su píxel y hasta dónde llega. Los carriles que sobran no se mueven: suman cero en
+/// el del primero.
+priv struct Cells { at: [u64; 4], edge: [f32; 4] }
+
+@inline(always) priv fn Cells.together(c: Cells) -> bool { c.at[0] == c.at[1] && c.at[0] == c.at[2] && c.at[0] == c.at[3] }
+
+/// Los píxeles de `x`, sin pasar de la columna `last`; `edge` es su borde derecho con `right` y el izquierdo sin él.
+priv fn cells_of(b: Quad, x: simd<f32, 4>, last: u32, right: bool) -> Cells {
+    let v = std.simd.f32x4.to_array(x)
+    let away: f32 = if right { AWAY * 2.0 } else { -AWAY * 2.0 }
+    let c = Cells { at: [0; 4], edge: [away; 4] }
+    for k in 0..4u64 {
+        if k < b.count.to_u64() {
+            let column = std.num.min(v[k].to_u32(), last)
+            c.at[k] = b.base.to_u64() + column.to_u64()
+            c.edge[k] = (if right { column + 1 } else { column }).to_f32()
+        } else { c.at[k] = c.at[0] }
+    }
+    c
+}
+
+/// Suma lo que cada recorte quita por la izquierda. Los trozos son mucho más finos que un píxel: mientras ningún extremo
+/// salga del suyo, son cuatro sumas.
+@overflow(wrap)
+priv fn shave_low(mut sums: [[f32; 4]], width: u64, b: Quad, low: [simd<f32, 4>], tints: [simd<f32, 4>]) -> simd<f32, 4> {
+    let n = std.num.min(low.len(), tints.len())
+    let count = b.count.to_u64()
+    let one = all_of(1.0)
+    let last = (width - 1).to_u32()
+    let lo = b.lo
+    let cells = cells_of(b, lo, last, true)
+    let c: u64 = 0
+    while c < n {
+        let limit = std.simd.f32x4.from_array(cells.edge)
+        let at = cells.at
+        let a = low[c]
+        if cells.together() {
+            let s = std.simd.f32x4.from_array(sums[at[0]])
+            while !(a >= limit).any() {
+                s = four_dabs(s, tints[c], a - lo)
+                lo = a
+                c += 1
+                if c == n { break }
+                a = low[c]
+            }
+            sums[at[0]] = std.simd.f32x4.to_array(s)
+        } else {
+            while !(a >= limit).any() {
+                let d = a - lo
+                dab(mut sums, at[0], tints[c], std.simd.f32x4.lane(d, 0))
+                dab(mut sums, at[1], tints[c], std.simd.f32x4.lane(d, 1))
+                dab(mut sums, at[2], tints[c], std.simd.f32x4.lane(d, 2))
+                dab(mut sums, at[3], tints[c], std.simd.f32x4.lane(d, 3))
+                lo = a
+                c += 1
+                if c == n { break }
+                a = low[c]
+            }
+        }
+        if c == n { break }
+        // Alguno pasa de píxel: al de al lado son dos trozos.
+        if (a >= limit + one).any() {
+            let to = std.simd.f32x4.to_array(a)
+            let from = std.simd.f32x4.to_array(lo)
+            for k in 0..count { add_span(mut sums, width, b.row[k].to_u64(), from[k], to[k], rgb_of(tints[c])) }
+            cells = cells_of(b, a, last, true)
+        } else {
+            let crosses = (a >= limit).bitmask()
+            let first = std.simd.f32x4.to_array(smaller(a, limit) - lo)
+            let rest = std.simd.f32x4.to_array(a - limit)
+            for k in 0..count {
+                dab(mut sums, at[k], tints[c], first[k])
+                if crosses >> k.to_u32() & 1 != 0 {
+                    dab(mut sums, at[k] + 1, tints[c], rest[k])
+                    cells.at[k] = at[k] + 1
+                    cells.edge[k] = cells.edge[k] + 1.0
+                }
+            }
+            for k in count..4 { cells.at[k] = cells.at[0] }
+        }
+        lo = a
+        c += 1
+    }
+    lo
+}
+
+/// Lo mismo por la derecha. El píxel de un extremo es en el que `add_span` pone un trozo que acaba en él, que nunca pasa de
+/// la última columna.
+@overflow(wrap)
+priv fn shave_high(mut sums: [[f32; 4]], width: u64, b: Quad, high: [simd<f32, 4>], tints: [simd<f32, 4>]) -> simd<f32, 4> {
+    let n = std.num.min(high.len(), tints.len())
+    let count = b.count.to_u64()
+    let one = all_of(1.0)
+    let last = (width - 1).to_u32()
+    let hi = b.hi
+    let cells = cells_of(b, hi, last, false)
+    let c: u64 = 0
+    while c < n {
+        let limit = std.simd.f32x4.from_array(cells.edge)
+        let at = cells.at
+        let h = high[c]
+        if cells.together() {
+            let s = std.simd.f32x4.from_array(sums[at[0]])
+            while !(h < limit).any() {
+                s = four_dabs(s, tints[c], hi - h)
+                hi = h
+                c += 1
+                if c == n { break }
+                h = high[c]
+            }
+            sums[at[0]] = std.simd.f32x4.to_array(s)
+        } else {
+            while !(h < limit).any() {
+                let d = hi - h
+                dab(mut sums, at[0], tints[c], std.simd.f32x4.lane(d, 0))
+                dab(mut sums, at[1], tints[c], std.simd.f32x4.lane(d, 1))
+                dab(mut sums, at[2], tints[c], std.simd.f32x4.lane(d, 2))
+                dab(mut sums, at[3], tints[c], std.simd.f32x4.lane(d, 3))
+                hi = h
+                c += 1
+                if c == n { break }
+                h = high[c]
+            }
+        }
+        if c == n { break }
+        if (h < limit - one).any() {
+            let to = std.simd.f32x4.to_array(hi)
+            let from = std.simd.f32x4.to_array(h)
+            for k in 0..count { add_span(mut sums, width, b.row[k].to_u64(), from[k], to[k], rgb_of(tints[c])) }
+            cells = cells_of(b, h, last, false)
+        } else {
+            let crosses = (h < limit).bitmask()
+            let first = std.simd.f32x4.to_array(limit - h)
+            let rest = std.simd.f32x4.to_array(hi - larger(h, limit))
+            for k in 0..count {
+                if crosses >> k.to_u32() & 1 != 0 {
+                    dab(mut sums, at[k] - 1, tints[c], first[k])
+                    cells.at[k] = at[k] - 1
+                    cells.edge[k] = cells.edge[k] - 1.0
+                }
+                dab(mut sums, at[k], tints[c], rest[k])
+            }
+            for k in count..4 { cells.at[k] = cells.at[0] }
+        }
+        hi = h
+        c += 1
+    }
+    hi
+}
+
+/// Por los dos lados a la vez, cuando pueden llegar al mismo píxel.
+priv fn shave_both(mut sums: [[f32; 4]], width: u64, b: Quad, low: [simd<f32, 4>], high: [simd<f32, 4>], tints: [simd<f32, 4>]) {
+    let lo = std.simd.f32x4.to_array(b.lo)
+    let hi = std.simd.f32x4.to_array(b.hi)
+    for c in 0..tints.len() {
+        let a = std.simd.f32x4.to_array(low[c])
+        let h = std.simd.f32x4.to_array(high[c])
+        for k in 0..b.count.to_u64() {
+            add_span(mut sums, width, b.row[k].to_u64(), lo[k], a[k], rgb_of(tints[c]))
+            add_span(mut sums, width, b.row[k].to_u64(), h[k], hi[k], rgb_of(tints[c]))
+        }
+        lo = a
+        hi = h
+    }
+}
+
+/// Suma lo que quitan unos recortes seguidos en un bloque y deja sus extremos.
+@inline
+fn Quad.settle(mut b: Quad, mut sums: [[f32; 4]], width: u64, low: [simd<f32, 4>], high: [simd<f32, 4>], tints: [simd<f32, 4>]) {
+    let n = tints.len()
+    if n == 0 || low.len() < n || high.len() < n { return }
+    let a = low[n - 1]
+    let h = high[n - 1]
+    let left = (a > b.lo).any()
+    let right = (h < b.hi).any()
+    if left && right {
+        // Lo de la izquierda llega hasta la columna de su extremo final; lo de la derecha empieza en la del suyo.
+        let from = std.simd.f32x4.to_array(a)
+        let to = std.simd.f32x4.to_array(h)
+        let last: u32 = 0
+        let first = (width - 1).to_u32()
+        for k in 0..b.count.to_u64() {
+            last = std.num.max(last, from[k].to_u32())
+            first = std.num.min(first, to[k].to_u32())
+        }
+        if last < first {
+            let lo = shave_low(mut sums, width, b, low[0..n], tints)
+            b.hi = shave_high(mut sums, width, b, high[0..n], tints)
+            b.lo = lo
+            return
+        }
+        shave_both(mut sums, width, b, low, high, tints)
+        b.lo = a
+        b.hi = h
+    } else if left {
+        b.lo = shave_low(mut sums, width, b, low[0..n], tints)
+    } else if right {
+        b.hi = shave_high(mut sums, width, b, high[0..n], tints)
+    }
+}

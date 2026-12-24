@@ -24,11 +24,74 @@ pub fn last_filter_is(c: Ctx, dict: syntax.Dict, name: [u8]) -> bool needs { Io 
     filters.full_name(found) == name
 }
 
+/// Bytes en los que se busca la cabecera de un JPEG con filtros delante.
+priv const JPEG_HEADER: u64 = 1048576
+
+/// Las medidas que dice la cabecera del JPEG, si la imagen es uno legible.
+pub fn jpeg_size(c: Ctx, dict: syntax.Dict, input: Input) -> Option<(u32, u32)> needs { Io } fails { error.Error } {
+    if !is_dct(c, dict)? { return .None }
+    let found: Option<(u32, u32)> = .None
+    try { found = header_size(c, dict, input)? } catch { _e => {} }
+    found
+}
+
+priv fn header_size(c: Ctx, dict: syntax.Dict, input: Input) -> Option<(u32, u32)> needs { Io } fails { error.Error } {
+    // La cabecera está al principio: los filtros de delante no se deshacen enteros dos veces.
+    let coded = coded_data_capped(c, dict, input, filters.Cap.truncated(JPEG_HEADER))?
+    let decoder = jpeg.Decoder.new(coded.data())?
+    let width = decoder.width()
+    let height = decoder.height()
+    if width > 4294967295 || height > 4294967295 { return .None }
+    .Some((width.to_u32(), height.to_u32()))
+}
+
 /// Lee una imagen de `size` a RGB; con `target`, reducida a ese tamaño mientras se lee, pesando el color por
 /// `weights` si tiene máscara. Los pesos siguen siendo de quien los pasa.
 pub fn decode_image(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64, target: Option<(u32, u32)>, weights: Option<Weights>) -> scene.ImageData from {} needs { Io } fails { error.Error } {
-    let rgb = read_plane(c, dict, input, size, bits, 3, target, weights)?
-    .Rgb(c.store.keep(move rgb))
+    if target is .Some(reduced) {
+        if bits == 1 && weights is .None {
+            if bilevel(c, dict, input, size, reduced)? is .Some(rgb) { return .Rgb(c.store.keep(move rgb)) }
+        }
+        let rgb = read_plane(c, dict, input, size, bits, 3, target, weights)?
+        return .Rgb(c.store.keep(move rgb))
+    }
+    let pixels = size.0.to_u64() * size.1.to_u64()
+    if pixels > jpeg.MAX_PIXELS { fail .Invalid("imagen demasiado grande") }
+    // Entera se llena ya donde se quedará.
+    let room = c.store.room(pixels * 3)
+    let read = try plane_rows(c, dict, input, size, bits, false, 3, PlaneSink.placed(room))
+    if read is .Err(e) {
+        room.discard()
+        fail e
+    }
+    .Rgb(c.store.seal(room))
+}
+
+priv fn is_gray_space(c: Ctx, dict: syntax.Dict) -> bool needs { Io } fails { error.Error } {
+    color.Space.parse(c.d, c.a, values.required(c.d, c.a, dict, b"ColorSpace", "Image /ColorSpace")?)? is .Gray
+}
+
+/// La reducción de una imagen gris de 1 bit sin expandir sus muestras; `.None` si no es una.
+priv fn bilevel(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> needs { Io } fails { error.Error } {
+    if !is_gray_space(c, dict)? || is_dct(c, dict)? { return .None }
+    if size.0.to_u64() * size.1.to_u64() > MOST_SOURCE_PIXELS { fail .Invalid("imagen demasiado grande") }
+    let converter = Converter.new(c, dict, .Gray, 1)?
+    let levels = ((converter.convert([color.Space.Gray], [0u16])? >> 16).to_u8(), (converter.convert([color.Space.Gray], [1u16])? >> 16).to_u8())
+    let reducer = BitReducer.new(size, target, levels, 3)
+    let row_bytes = (size.0.to_u64() + 7) / 8
+    let height = size.1.to_u64()
+    let doc: document.Document = c.d
+    let arena: mem.Arena = c.a
+    let chain = filters.parse(arena, dict, { obj => doc.deref(arena, obj)? })?
+    if !stream_bits(chain, input.raw(c)?, row_bytes, height, mut reducer)? {
+        let data = packed_samples(c, dict, input, row_bytes, height)?
+        for y in 0..height { reducer.push(data[y * row_bytes..(y + 1) * row_bytes]) }
+    }
+    .Some(reducer.finish())
+}
+
+priv fn stream_bits(chain: [filters.Filter], raw: [u8], row_bytes: u64, height: u64, mut reducer: BitReducer) -> bool fails { error.Error } {
+    filters.for_each_row(chain, raw, row_bytes, height, { packed => reducer.push(packed) })?
 }
 
 /// Como `decode_image`, quedándose con las `channels` primeras componentes de cada píxel RGB: con una, el plano de alfa
@@ -57,32 +120,41 @@ pub struct PlaneSink {
     priv reducer: AreaReducer
     priv weights: WeightsBuilder
     priv expected: u64
+    priv room: Room
 }
 
 priv const SINK_PLANE: u8 = 0
 priv const SINK_REDUCED: u8 = 1
 priv const SINK_WEIGHTS: u8 = 2
+priv const SINK_ROOM: u8 = 3
 
 /// Un plano entero de `expected` bytes.
 pub fn PlaneSink.plane(expected: u64) -> PlaneSink {
-    PlaneSink { kind: SINK_PLANE, data: [], reducer: AreaReducer.none(), weights: WeightsBuilder.none(), expected }
+    PlaneSink { kind: SINK_PLANE, data: [], reducer: AreaReducer.none(), weights: WeightsBuilder.none(), expected, room: Room.none() }
+}
+
+/// Un plano entero que se llena en `room`, que sigue siendo de quien lo pidió.
+priv fn PlaneSink.placed(room: Room) -> PlaneSink {
+    PlaneSink { kind: SINK_ROOM, data: [], reducer: AreaReducer.none(), weights: WeightsBuilder.none(), expected: 0, room }
 }
 
 pub fn PlaneSink.reduced(size: (u32, u32), target: (u32, u32), channels: u64) -> PlaneSink {
-    PlaneSink { kind: SINK_REDUCED, data: [], reducer: AreaReducer.new(size, target, channels), weights: WeightsBuilder.none(), expected: 0 }
+    PlaneSink { kind: SINK_REDUCED, data: [], reducer: AreaReducer.new(size, target, channels), weights: WeightsBuilder.none(), expected: 0, room: Room.none() }
 }
 
 pub fn PlaneSink.weighing(move builder: WeightsBuilder) -> PlaneSink {
-    PlaneSink { kind: SINK_WEIGHTS, data: [], reducer: AreaReducer.none(), weights: move builder, expected: 0 }
+    PlaneSink { kind: SINK_WEIGHTS, data: [], reducer: AreaReducer.none(), weights: move builder, expected: 0, room: Room.none() }
 }
 
-pub fn PlaneSink.push(mut s: PlaneSink, line: [u8]) needs { std.Unsafe } {
+pub fn PlaneSink.push(mut s: PlaneSink, line: [u8]) needs { mem.Mem } {
     if s.kind == SINK_REDUCED {
         s.reducer.push(line)
     } else if s.kind == SINK_PLANE {
         // Se reserva con la primera fila: las muestras ya se han comprobado.
         if s.data.len() == 0 { s.data.reserve(s.expected) }
         s.data.push_bytes(line)
+    } else if s.kind == SINK_ROOM {
+        s.room.push(line)
     } else {
         s.weights.push(line)
     }
@@ -91,6 +163,8 @@ pub fn PlaneSink.push(mut s: PlaneSink, line: [u8]) needs { std.Unsafe } {
 /// El plano, entero o reducido.
 pub fn PlaneSink.finish(mut s: PlaneSink) -> Vec<u8> {
     if s.kind == SINK_REDUCED { return s.reducer.take() }
+    // Las filas que no hayan llegado quedan a cero.
+    if s.data.len() != 0 && s.data.len() < s.expected { s.data.resize_u8(s.expected, 0u8) }
     std.mem.replace(mut s.data, [])
 }
 
@@ -263,7 +337,7 @@ priv fn packed_samples(c: Ctx, dict: syntax.Dict, input: Input, row_bytes: u64, 
 }
 
 @overflow(wrap)
-priv fn unpack(row: [u8], bits: u64, mut samples: [u16]) {
+fn unpack(row: [u8], bits: u64, mut samples: [u16]) {
     let n = samples.len()
     if bits == 8 {
         let count = std.num.min(n, row.len())
@@ -273,12 +347,31 @@ priv fn unpack(row: [u8], bits: u64, mut samples: [u16]) {
         let count = std.num.min(n, row.len() / 2)
         let from = row[0..count * 2]
         for i in 0..count { samples[i] = (from[2 * i].to_u16() << 8) | from[2 * i + 1].to_u16() }
+    } else if bits == 1 {
+        unpack_packed(row, 1, mut samples[0..n])
+    } else if bits == 2 {
+        unpack_packed(row, 2, mut samples[0..n])
     } else {
-        let mask = (1u8 << bits.to_u8()) - 1
-        for i in 0..n {
-            let shift = 8 - bits - (i * bits) % 8
-            samples[i] = ((row[i * bits / 8] >> shift.to_u8()) & mask).to_u16()
-        }
+        unpack_packed(row, 4, mut samples[0..n])
+    }
+}
+
+/// Muestras de menos de un byte, de la más alta a la más baja de cada uno.
+@inline(always)
+@overflow(wrap)
+priv fn unpack_packed(row: [u8], bits: u32, mut samples: [u16]) {
+    let mask = (1u32 << bits) - 1
+    let each = (8 / bits).to_u64()
+    let n = samples.len()
+    let whole = std.num.min(n / each, row.len())
+    let from = row[0..whole]
+    for b in 0..whole {
+        let byte = from[b].to_u32()
+        for i in 0..each { samples[b * each + i] = ((byte >> (8 - bits - i.to_u32() * bits)) & mask).to_u16() }
+    }
+    if whole < row.len() {
+        let byte = row[whole].to_u32()
+        for i in 0..n - whole * each { samples[whole * each + i] = ((byte >> (8 - bits - i.to_u32() * bits)) & mask).to_u16() }
     }
 }
 
@@ -313,6 +406,11 @@ pub fn Coded.data(c: Coded) -> [u8] { if c.prefixed { c.owned.view_of() } else {
 
 /// Aplica los filtros anteriores al de imagen (DCT o JPX) y devuelve sus datos y `/ColorTransform`.
 pub fn coded_data(c: Ctx, dict: syntax.Dict, input: Input) -> Coded from { input } needs { Io } fails { error.Error } {
+    coded_data_capped(c, dict, input, filters.Cap.strict(filters.STREAM_LIMIT))?
+}
+
+/// Lo mismo, con `cap` para lo que den los filtros de delante.
+priv fn coded_data_capped(c: Ctx, dict: syntax.Dict, input: Input, cap: filters.Cap) -> Coded from { input } needs { Io } fails { error.Error } {
     let filter = values.get_optional(c.d, c.a, dict, b"Filter")?
     let prefix: [syntax.Obj] = []
     if filter is .Some(found) {
@@ -342,11 +440,11 @@ pub fn coded_data(c: Ctx, dict: syntax.Dict, input: Input) -> Coded from { input
     // Quita a los datos del fichero los filtros de delante del de imagen.
     let raw = input.raw(c)?
     if prefix.len() == 0 { return Coded { raw, owned: [], prefixed: false, transform } }
-    let owned = apply_prefix(c, dict, raw, prefix, previous)?
+    let owned = apply_prefix(c, dict, raw, prefix, previous, cap)?
     Coded { raw, owned: move owned, prefixed: true, transform }
 }
 
-priv fn apply_prefix(c: Ctx, dict: syntax.Dict, raw: [u8], prefix: [syntax.Obj], parameters: syntax.Obj) -> Vec<u8> needs { Io } fails { error.Error } {
+priv fn apply_prefix(c: Ctx, dict: syntax.Dict, raw: [u8], prefix: [syntax.Obj], parameters: syntax.Obj, cap: filters.Cap) -> Vec<u8> needs { Io } fails { error.Error } {
     let entries: Vec<syntax.Entry> = Vec.with_capacity(dict.len() + 2)
     for e in dict.entries {
         if e.key != b"Filter" && e.key != b"DecodeParms" { entries.push(e.clone()) }
@@ -357,7 +455,7 @@ priv fn apply_prefix(c: Ctx, dict: syntax.Dict, raw: [u8], prefix: [syntax.Obj],
     let doc: document.Document = c.d
     let arena: mem.Arena = c.a
     let chain = filters.parse(arena, partial, { obj => doc.deref(arena, obj)? })?
-    filters.decode(chain, raw, filters.Cap.strict(filters.STREAM_LIMIT))?
+    filters.decode(chain, raw, cap)?
 }
 
 // De muestras enteras a RGB pasando por `/Decode` y el espacio de color.

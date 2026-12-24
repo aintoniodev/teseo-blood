@@ -9,7 +9,7 @@
 //! - `skip motivo`: Rust no prepara la escena o entra en pánico; los tres registros van vacíos.
 //!
 //! Casos, separados por tabuladores: `pdf RUTA PAGINA LADO`, `gen SEMILLA`, `wide SEMILLA`, `nest SEMILLA`,
-//! `nestx N`, `figs SEMILLA`, `figx N`, `figt N`, `mesh SEMILLA`, `under SEMILLA`, `sub N`, `capas SEMILLA`.
+//! `nestx N`, `figs SEMILLA`, `figx N`, `figt N`, `tabla SEMILLA`, `tabla-cmyk SEMILLA`, `pareja SEMILLA` (`ramp_scenes.rs`), `mesh SEMILLA`, `under SEMILLA`, `sub N`, `capas SEMILLA`.
 //! `under` es una malla sobre un dibujo: su respuesta completa es la de `mesh::Mesh::render`.
 //! También `memo SEMILLA` y `memo-pdf RUTA PAGINA LADO`; estos dos dejan vacía la respuesta del camino general.
 //!
@@ -43,6 +43,8 @@ mod shapegen;
 mod nestgen;
 #[path = "mesh_scenes.rs"]
 mod mesh_scenes;
+#[path = "ramp_scenes.rs"]
+mod ramp_scenes;
 #[path = "sub.rs"]
 mod sub;
 #[path = "shrink_cases.rs"]
@@ -57,10 +59,10 @@ mod layers_scenes;
 static MARKS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Veces que se toma cada camino de las figuras giradas, en el orden de `comparar/girado.py` (ver `build.rs`).
-pub(crate) static HITS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+pub(crate) static TURNS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
-pub(crate) fn hit(which: usize) {
-    HITS[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn turn(which: usize) {
+    TURNS[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn mark(name: &str) {
@@ -68,7 +70,7 @@ pub(crate) fn mark(name: &str) {
 }
 
 /// Las ramas nuevas del mosaico anidado que alcanza el caso: `build.rs` las apunta en la copia de `nest`.
-pub(crate) static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static BRANCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 const HIT_NAMES: [&str; 21] = [
     "figuras-celda", "figuras-repetida", "figuras-sin-presupuesto", "curvas", "curva-rechazada", "tope-capas-o-bordes",
@@ -78,10 +80,10 @@ const HIT_NAMES: [&str; 21] = [
 ];
 
 #[inline]
-pub(crate) fn hit(k: usize) {
+pub(crate) fn branch(k: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    if HITS.load(Relaxed) & (1 << k) == 0 {
-        HITS.fetch_or(1 << k, Relaxed);
+    if BRANCHES.load(Relaxed) & (1 << k) == 0 {
+        BRANCHES.fetch_or(1 << k, Relaxed);
     }
 }
 
@@ -270,6 +272,8 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
         "figs" => shapegen::case(fields[1].parse().unwrap()),
         "figx" => shapegen::special(fields[1].parse::<u32>().unwrap() % shapegen::SPECIAL),
         "figt" => shapegen::limit(fields[1].parse().unwrap()),
+        "tabla" | "tabla-cmyk" => ramp_scenes::table(fields[1].parse().unwrap(), fields[0] == "tabla-cmyk"),
+        "pareja" => ramp_scenes::pair(fields[1].parse().unwrap()),
         "sub" => sub::case(fields[1].parse().unwrap()),
         "shrink" => shrink_cases::scene(fields[1].parse().unwrap()),
         _ => gen_scene::generated(fields[1].parse().unwrap()),
@@ -288,9 +292,9 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
     }
     let volcado = dumped(scene, view, 1, 0)?;
     MARKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    BRANCHES.store(0, std::sync::atomic::Ordering::Relaxed);
     // En `capas` el oráculo se compara como lo demás: su núcleo es esa función.
-    let way = if special_function(scene) && fields[0] != "capas" && !fields[0].starts_with("memo") { "batch" } else { route(scene, view).unwrap_or("general") };
+    let way = if special_function(scene) && fields[0] != "capas" && !fields[0].starts_with("tabla") && !fields[0].starts_with("memo") { "batch" } else { route(scene, view).unwrap_or("general") };
     let full = drawn_answer(scene, super::render(scene, view, &Options::default()));
     // Las de grupos repetidos solo se comparan enteras: por el camino general algunas tardan segundos.
     if fields[0].starts_with("memo") {
@@ -300,7 +304,7 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
     let drawn = general(scene, view);
     let mut seen: Vec<String> = gen_scene::features(scene).into_iter().chain(marks).collect();
     seen.extend(MARKS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
-    let hits = HITS.load(std::sync::atomic::Ordering::Relaxed);
+    let hits = BRANCHES.load(std::sync::atomic::Ordering::Relaxed);
     seen.extend((0..HIT_NAMES.len()).filter(|k| hits & (1 << k) != 0).map(|k| HIT_NAMES[k].to_string()));
     if let ("fold", Ok(image)) = (fields[0], &drawn) {
         let near = fold::close(&case, image);
@@ -334,7 +338,7 @@ fn cases(args: &[String]) {
         let (way, seen) = what.split_once(' ').unwrap_or((&what, ""));
         println!("{n} {way} {} {seen}", started.elapsed().as_millis());
     }
-    let hits: Vec<String> = HITS.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed).to_string()).collect();
+    let hits: Vec<String> = TURNS.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed).to_string()).collect();
     eprintln!("CUENTAS {}", hits.join(" "));
 }
 

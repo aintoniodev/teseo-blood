@@ -1,0 +1,237 @@
+/// Preparar un bloque de la página en flujo en el hilo que lo interpreta. Portado de `src/render/fast/stream/measure.rs`.
+///
+/// La entrega es en serie, y de lo que prepara casi nada depende de los bloques anteriores: solo los trazos (su estilo puede
+/// ser heredado) y la operación que continúa el trazado abierto. Todo lo demás se mide al interpretar; la entrega completa
+/// esas operaciones y las mete en el reparto por bandas (`flujo/prepare.blood`).
+///
+/// Está aquí y no en `flujo` porque lo llama `directo`, que no puede depender de él.
+namespace fastr
+
+/// Entradas del reparto por bandas que se admiten en un bloque medido al interpretar. Hay hasta 8 bloques adelantados a la
+/// vez: con este tope suman 64 MiB como mucho. Uno que las pase lo prepara la entrega, de uno en uno.
+priv const MAX_BLOCK_ENTRIES: u64 = 2097152
+/// Puntos como mucho de un relleno dibujado en flujo.
+priv const MAX_FILL_POINTS: u64 = 16384
+
+/// Lo que necesita preparar una operación además de la escena. No cambia de un bloque a otro; las tablas viven en la arena
+/// de la página.
+@derive(Copy) pub struct Measurer { pub view: surface.View, pub glyphs: GlyphTables, pub layout: Layout }
+
+/// Las operaciones de cada banda, seguidas y en orden, y dónde empieza cada una.
+pub struct Routes { pub offsets: Vec<u32>, pub ops: Vec<u32> }
+
+/// Un bloque medido al interpretarlo, a falta de las operaciones `late`, que se repartieron como vacías.
+pub struct Measured {
+    pub boxes: Vec<raster.Region>
+    pub routes: Routes
+    /// Índices, en orden, de lo que solo se sabe al entregar.
+    pub late: Vec<u32>
+}
+
+/// Si lo medido sigue valiendo para estas operaciones: al casar el estado se quitan las que pintaban un trazado que no
+/// existía.
+pub fn Measured.fits(m: Measured, ops: u64) -> bool { m.boxes.len() == ops }
+
+pub fn scene_is_simple(s: scene.Scene) -> bool {
+    if s.nodes.len() != 1 || s.clips.len() != 0 { return false }
+    if !(s.nodes[0].group is .None) || !(s.nodes[0].bbox is .None) { return false }
+    for state in s.states {
+        if !(state.clip is .None) || state.blend != .Normal || state.fill_alpha != 1.0f32 || state.stroke_alpha != 1.0f32 || !(state.soft_mask is .None) {
+            return false
+        }
+    }
+    for paint in s.paints { if !(paint is .Rgb(_)) { return false } }
+    true
+}
+
+/// Las bandas `first..end` que toca una caja; ninguna si está vacía.
+@derive(Copy) priv struct Rows { first: u64, end: u64 }
+
+@inline
+priv fn rows_of(b: raster.Region, at: Layout) -> Rows {
+    let none = Rows { first: 0, end: 0 }
+    if b.is_empty() { return none }
+    let first = std.num.max(b.y0, 0).to_u64() / at.height
+    let last = std.num.min((std.num.max(b.y1, 1).to_u64() - 1) / at.height, at.count - 1)
+    if first > last { return none }
+    Rows { first, end: last + 1 }
+}
+
+/// Reparte las cajas por bandas. `.None` si las entradas no caben en 32 bits.
+pub fn route_bands(boxes: [raster.Region], at: Layout) -> Option<Routes> {
+    let ends: Vec<u32> = std.Vec.filled(at.count + 1, 0u32)
+    let total: u64 = 0
+    for b in boxes {
+        let rows = rows_of(b, at)
+        total += rows.end - rows.first
+        if total > 4294967295 { return .None }
+        for band in rows.first..rows.end { ends[band + 1] += 1 }
+    }
+    for band in 0..at.count { ends[band + 1] += ends[band] }
+    let offsets = ends.clone()
+    let placed: Vec<u32> = std.Vec.filled(total, 0u32)
+    for i in 0..boxes.len() {
+        let rows = rows_of(boxes[i], at)
+        for band in rows.first..rows.end {
+            placed[ends[band].to_u64()] = i.to_u32()
+            ends[band] += 1
+        }
+    }
+    .Some(Routes { offsets, ops: placed })
+}
+
+/// Entradas que ocupa el reparto de `boxes`: una por banda que toca cada una.
+priv fn band_entries(boxes: [raster.Region], at: Layout) -> u64 {
+    let total: u64 = 0
+    for b in boxes {
+        let rows = rows_of(b, at)
+        total = total.saturating_add(rows.end - rows.first)
+    }
+    total
+}
+
+/// La caja de un relleno o de unos glifos. `.None` si no se puede dibujar en flujo, y para cualquier otra operación. Con
+/// `over`, el trazado que sustituye a uno de la escena.
+pub fn Measurer.plan_plain(t: Measurer, s: scene.Scene, op: scene.Op, over: Option<PathOverride>) -> Option<raster.Region> {
+    match op {
+        .Fill { path, to_node, .. } => {
+            if !invertible(s.matrices[to_node.index()]) { return .None }
+            let data = s.paths.get(path)
+            if over is .Some(o) { if o.id == path { data = .Some(o.path) } }
+            let .Some(found) = data else { return .None }
+            // Cada banda recorre el trazado entero: un relleno enorme cuesta mucho más aquí que en el camino general.
+            let segments = found.segments()
+            if segments.next() is .None || found.point_count() > MAX_FILL_POINTS { return .None }
+        }
+        .Glyphs { run, .. } => {
+            if run.index() >= s.runs.len() || !invertible(s.runs[run.index()].to_node) { return .None }
+        }
+        _ => return .None
+    }
+    .Some(simple_op_box(t.glyphs, t.view, s, op, over))
+}
+
+/// Mide un bloque recién interpretado. `prior` es el trazado que continúa el de los bloques anteriores, que aún no se conoce.
+/// `.None` si algo no se puede dibujar en flujo o si el reparto es demasiado grande: entonces lo prepara la entrega.
+pub fn Measurer.measure(t: Measurer, s: scene.Scene, ops: [scene.Op], prior: Option<scene.PathId>) -> Option<Measured> {
+    if !scene_is_simple(s) { return .None }
+    let boxes: Vec<raster.Region> = Vec.with_capacity(ops.len())
+    let late: Vec<u32> = []
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let waits = match op {
+            .Stroke { .. } => true
+            .Fill { path, .. } => if prior is .Some(open) { path == open } else { false }
+            _ => false
+        }
+        if waits {
+            late.push(i.to_u32())
+            boxes.push(raster.Region { x0: 0, y0: 0, x1: 0, y1: 0 })
+            continue
+        }
+        let .Some(box) = t.plan_plain(s, op, .None) else { return .None }
+        boxes.push(box)
+    }
+    // Antes de reservar nada: en una página alta, muchas figuras grandes dan miles de millones de entradas.
+    if band_entries(boxes.view_of(), t.layout) > MAX_BLOCK_ENTRIES { return .None }
+    let .Some(routes) = route_bands(boxes.view_of(), t.layout) else { return .None }
+    .Some(Measured { boxes, routes, late })
+}
+
+/// El reparto de lo medido con las cajas de `late` ya puestas en `boxes`.
+pub fn Measured.reroute(mut m: Measured, at: Layout) -> bool {
+    if m.late.len() == 0 { return true }
+    let extra: Vec<raster.Region> = Vec.with_capacity(m.late.len())
+    for i in 0..m.late.len() { extra.push(m.boxes[m.late[i].to_u64()]) }
+    let total = m.routes.ops.len().saturating_add(band_entries(extra.view_of(), at))
+    if total > MAX_BLOCK_ENTRIES {
+        // Insertar tendría a la vez el reparto viejo, el nuevo y las listas de lo insertado: se suelta lo viejo y se reparte
+        // entero.
+        m.routes.ops = []
+        let .Some(all) = route_bands(m.boxes.view_of(), at) else { return false }
+        m.routes = all
+        return true
+    }
+    let .Some(added) = route_bands(extra.view_of(), at) else { return false }
+    m.routes = splice_bands(m.routes, m.late.view_of(), added)
+    true
+}
+
+/// El reparto `old` más las operaciones `late`, cada una en su sitio del orden de pintado. `added` es el reparto de solo
+/// ellas, por su posición en `late`.
+priv fn splice_bands(old: Routes, late: [u32], added: Routes) -> Routes {
+    let ops: Vec<u32> = std.Vec.filled(old.ops.len() + added.ops.len(), 0u32)
+    let offsets: Vec<u32> = Vec.with_capacity(old.offsets.len())
+    offsets.push(0u32)
+    let before = old.ops.view_of()
+    let to: u64 = 0
+    for band in 0..old.offsets.len() - 1 {
+        let from = old.offsets[band].to_u64()
+        let end = old.offsets[band + 1].to_u64()
+        for k in added.offsets[band].to_u64()..added.offsets[band + 1].to_u64() {
+            let index = late[added.ops[k].to_u64()]
+            let cut = first_after(before, from, end, index)
+            copy_indices(mut ops, to, before[from..cut])
+            to += cut - from
+            from = cut
+            ops[to] = index
+            to += 1
+        }
+        copy_indices(mut ops, to, before[from..end])
+        to += end - from
+        offsets.push(to.to_u32())
+    }
+    Routes { offsets, ops }
+}
+
+/// Primera posición de `from..end` cuyo índice no va antes que `index`; están en orden.
+priv fn first_after(ops: [u32], from: u64, end: u64, index: u32) -> u64 {
+    let lo = from
+    let hi = end
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ops[mid] < index { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@inline
+priv fn copy_indices(mut out: Vec<u32>, to: u64, from: [u32]) {
+    if from.len() != 0 { let _ = std.slice.copy_from(mut out[to..to + from.len()], from) }
+}
+
+test "splicing late ops gives the same routing as routing everything" {
+    let at = Layout { count: 5, height: 8, view_width: 9u32, view_height: 40u32 }
+    let seed: u64 = 7
+    let spliced: u64 = 0
+    for _ in 0..200u64 {
+        seed = roll(seed)
+        let count = (seed >> 33) % 30
+        let boxes: Vec<raster.Region> = []
+        let early: Vec<raster.Region> = []
+        let late: Vec<u32> = []
+        for i in 0..count {
+            seed = roll(seed)
+            let top = ((seed >> 33) % 50).to_i32() - 5
+            seed = roll(seed)
+            let box = raster.Region { x0: 0, y0: top, x1: 9, y1: top + ((seed >> 33) % 20).to_i32() }
+            seed = roll(seed)
+            boxes.push(box)
+            if (seed >> 33) % 4 == 0 {
+                late.push(i.to_u32())
+                early.push(raster.Region { x0: 0, y0: 0, x1: 9, y1: 0 })
+            } else { early.push(box) }
+        }
+        let .Some(routes) = route_bands(early.view_of(), at) else { assert false; return }
+        let .Some(whole) = route_bands(boxes.view_of(), at) else { assert false; return }
+        if routes.ops.len() != whole.ops.len() { spliced += 1 }
+        let m = Measured { boxes: boxes.clone(), routes, late }
+        assert m.reroute(at)
+        assert m.routes.offsets.view_of() == whole.offsets.view_of()
+        assert m.routes.ops.view_of() == whole.ops.view_of()
+    }
+    assert spliced > 100
+}
+
+@overflow(wrap)
+priv fn roll(seed: u64) -> u64 { seed * 6364136223846793005 + 1 }

@@ -431,6 +431,12 @@ fn plain_case(o: &mut Out, doc: &Document, dict: &Dict, stream: &crate::syntax::
     }
     // Con `/SMask`, la lectura entera: ahí se deshace el `/Matte` y se reduce después.
     whole_case(o, doc, dict, stream, shrinks(size, huge));
+    o.extend_from_slice(b" jpeg");
+    match pixels::jpeg_size(doc, dict, input) {
+        Ok(Some((w, h))) => write!(o, "={w}x{h}").unwrap(),
+        Ok(None) => o.extend_from_slice(b"=no"),
+        Err(e) => failed(o, e),
+    }
     o.extend_from_slice(b" plane");
     match pixels::decode_plane(doc, dict, input, (size, bits, None), 1) {
         Ok(plane) => bytes(o, &plane),

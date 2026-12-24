@@ -1,0 +1,153 @@
+/// La fuente del sistema que se llama como la que pide el PDF. Una fuente sin incrustar se dibuja con la suya si está
+/// instalada (el descriptor solo sirve para imitarla cuando falta: ISO 32000-1, 9.8.1) y con las incluidas si no.
+///
+/// Rust no lo hace: sustituye siempre. Se busca por el nombre del fichero (`Times New Roman Bold.ttf`), sin abrir las
+/// demás, y solo en ficheros de una fuente: las colecciones (`Helvetica.ttc`) no dicen cuál es cada una.
+namespace pdffonts
+
+/// Un código que la fuente del sistema no tiene.
+priv const NO_GLYPH: u32 = 0xffffffff
+
+/// Un fichero de fuente: su nombre reducido, su ruta y el programa si ya se ha leído.
+@derive(Copy) struct Installed { key: mem.Held<u8>, path: mem.Held<u8>, face: mem.Once<mem.Held<Program>> }
+
+priv fn ends(text: [u8], tail: [u8]) -> bool { text.len() >= tail.len() && text[text.len() - tail.len()..text.len()] == tail }
+
+priv fn push_reduced(mut out: Vec<u8>, part: [u8]) {
+    for b in part {
+        if b == ' ' || b == '-' || b == '_' || b == ',' { continue }
+        out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+}
+
+/// Un nombre de fuente en minúsculas y sin separadores, prefijo de subconjunto ni las marcas de PostScript y Monotype:
+/// `ABCDEF+TimesNewRomanPS-BoldMT`, `TimesNewRoman,Bold` y `Times New Roman Bold` dan lo mismo.
+priv fn reduced(name: [u8]) -> Vec<u8> {
+    let start: u64 = if name.len() > 7 && name[6] == '+' { 7 } else { 0 }
+    let cut = start
+    while cut < name.len() && name[cut] != ',' && name[cut] != '-' { cut += 1 }
+    let out: Vec<u8> = Vec.with_capacity(name.len())
+    push_reduced(mut out, name[start..cut])
+    if ends(out.view_of(), b"mt") { out.truncate(out.len() - 2) }
+    if ends(out.view_of(), b"ps") { out.truncate(out.len() - 2) }
+    push_reduced(mut out, name[cut..name.len()])
+    if cut < name.len() && ends(out.view_of(), b"mt") { out.truncate(out.len() - 2) }
+    if ends(out.view_of(), b"regular") { out.truncate(out.len() - 7) }
+    out
+}
+
+/// Las estándar de texto van con las fuentes incluidas, sin mirar el disco.
+priv fn is_included(key: [u8]) -> bool {
+    if std.bytes.starts_with(key, b"timesnew") || std.bytes.starts_with(key, b"couriernew") { return false }
+    std.bytes.starts_with(key, b"helvetica") || std.bytes.starts_with(key, b"times") || std.bytes.starts_with(key, b"courier")
+}
+
+/// Apunta los ficheros de fuente de `dir` y sus subcarpetas; `left` son las entradas que quedan por mirar.
+priv fn gather(a: mem.Arena, dir: str, depth: u64, mut left: u64, mut out: Vec<Installed>) needs { mem.Mem, std.sys.Fs } {
+    let names: Vec<str> = []
+    let folders: Vec<str> = []
+    try {
+        let listing = std.sys.Fs.list_lossless(dir)?
+        for i in 0..listing.entries.len() {
+            if left == 0 { break }
+            left -= 1
+            let name = listing.entries[i].name.clone()
+            let bytes: [u8] = name
+            if listing.entries[i].kind is .Dir { folders.push(name.clone()) }
+            else if ends(bytes, b".ttf") || ends(bytes, b".otf") { names.push(name.clone()) }
+        }
+    } catch { _ => return }
+    // El orden del directorio no está fijado.
+    names.sort_by_key({ f => f.clone() })
+    folders.sort_by_key({ f => f.clone() })
+    for i in 0..names.len() {
+        let bytes: [u8] = names[i]
+        let key = reduced(bytes[0..bytes.len() - 4])
+        let path = join(dir, names[i])
+        let whole: [u8] = path
+        out.push(Installed { key: a.hold(a.keep(move key)), path: a.hold(a.dup(whole)), face: a.once() })
+    }
+    if depth == 0 { return }
+    for i in 0..folders.len() { gather(a, join(dir, folders[i]), depth - 1, mut left, mut out) }
+}
+
+fn System.installed(s: System, a: mem.Arena) -> mem.Held<Installed> needs { mem.Mem, std.sys.Fs } {
+    let out: Vec<Installed> = []
+    let left = MAX_ENTRIES
+    for root in s.roots { gather(a, std.text.from_utf8_lossy(root), DEPTH, mut left, mut out) }
+    a.hold(a.keep(move out))
+}
+
+/// El programa de la fuente del sistema con ese nombre, como tramo de uno; vacío si no está o no se puede leer.
+fn Shared.named(shared: Shared, name: [u8]) -> [Program] from {} needs { pdffonts.Io } {
+    let a = shared.a
+    let key = reduced(name)
+    let none: mem.Held<Program> = a.hold(a.keep(Vec<Program>.new()))
+    if key.is_empty() || shared.system.roots.is_empty() || is_included(key.view_of()) { return none.get() }
+    let system = shared.system
+    let list = system.names.get_or(a, { => system.installed(a) }).get()
+    for found in list {
+        if found.key.get() == key.view_of() { return found.face.get_or(a, { => read_face(a, found.path.get()) }).get() }
+    }
+    none.get()
+}
+
+/// Una fuente simple dibujada con la del sistema que se llama igual. Lo que esa no tenga sale de la sustituida, que da
+/// también los avances.
+@derive(Copy) pub struct NamedFont {
+    priv face: [Program]
+    /// El glifo de cada código, o `NO_GLYPH`.
+    priv gids: [u32]
+    priv base: mem.Held<font.Substitute>
+}
+
+/// El glifo de un código en la fuente del sistema: por el carácter de su nombre, por el nombre y, si la fuente trae su
+/// propia codificación (Symbol, ZapfDingbats), por el código.
+priv fn named_gid(a: mem.Arena, face: Program, encoding: font.Encoding, own_codes: bool, code: u8) -> u32 needs { mem.Mem } {
+    let .Some(cmaps) = cmaps_of(face) else { return NO_GLYPH }
+    let found: Option<u16> = .None
+    if encoding.name(a, code) is .Some(name) {
+        if name == b".notdef" { return NO_GLYPH }
+        try { std.bytes.validate_utf8(name)? } catch { _ => return NO_GLYPH }
+        if font.name_to_unicode(name) is .Some(u) { found = mapped(cmaps.unicode, u) }
+        if found is .None && face is .TrueType(f) { found = f[0].post_names.get(name) }
+    } else if own_codes {
+        found = mapped(cmaps.symbol, 0xf000 + code.to_u32())
+        if found is .None { found = mapped(cmaps.mac, code.to_u32()) }
+    }
+    let .Some(g) = found else { return NO_GLYPH }
+    if g == 0 { NO_GLYPH } else { g.to_u32() }
+}
+
+/// `encoding` es la que usa la sustituida: la suya, no la de texto, si la fuente es de símbolos.
+fn NamedFont.new(a: mem.Arena, face: [Program], encoding: font.Encoding, own_codes: bool, base: [font.Substitute]) -> NamedFont
+    from {} needs { mem.Mem }
+{
+    let gids: Vec<u32> = Vec.with_capacity(256)
+    for i in 0..256 { gids.push(named_gid(a, face[0], encoding, own_codes, i.to_u8())) }
+    NamedFont { face: a.hold(face).get(), gids: a.keep(move gids), base: a.hold(base) }
+}
+
+fn NamedFont.has(n: NamedFont, code: u64) -> bool { code < n.gids.len() && n.gids[code] != NO_GLYPH }
+
+/// Si el código no está ni en la del sistema ni en la incluida.
+fn NamedFont.is_missing(n: NamedFont, code: u64) -> bool needs { mem.Mem } { !n.has(code) && n.base.get()[0].is_missing(code) }
+
+fn NamedFont.advance(n: NamedFont, code: u64) -> f64 needs { mem.Mem } { n.base.get()[0].advance(code) }
+
+fn NamedFont.outline(n: NamedFont, shared: Shared, code: u64) -> scene.PathData needs { pdffonts.Io } fails { error.Error } {
+    if n.has(code) {
+        // La de verdad ya trae su negrita y su cursiva.
+        if drawn(shared, n.face[0], n.gids[code].to_u64()) is .Some(found) { return fit(move found, n.advance(code), false, false) }
+    }
+    substitute_outline(shared, n.base.get()[0], code)?
+}
+
+/// El carácter en la fuente del sistema con el nombre de la que falta, si lo tiene.
+priv fn named_character(shared: Shared, named: [Program], unicode: u32) -> Option<Drawn> needs { pdffonts.Io } {
+    if named.is_empty() { return .None }
+    let .Some(cmaps) = cmaps_of(named[0]) else { return .None }
+    let .Some(gid) = mapped(cmaps.unicode, unicode) else { return .None }
+    if gid == 0 { return .None }
+    drawn(shared, named[0], gid.to_u64())
+}

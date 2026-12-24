@@ -18,6 +18,8 @@ namespace directo
     standard: builder.StandardCodes
     /// 256 si la fuente va incrustada; si no, ninguno.
     codes: [fastr.CodeEntry]
+    /// La anterior de su cubo, más uno; 0 si no hay.
+    next: u64
 }
 
 @derive(Copy) priv struct SpaceEntry { name: [u8], space: gstate.DeviceSpace }
@@ -25,6 +27,8 @@ namespace directo
 /// Fuentes distintas que admite una página, y espacios de color que se recuerdan.
 priv const MAX_FONT_ENTRIES: u64 = 1048576
 priv const MAX_SPACE_ENTRIES: u64 = 1024
+/// Cubos del índice de nombres: una página puede tener miles de fuentes.
+priv const NAME_BUCKETS: u64 = 4096
 
 /// Se lee sin cerrojo; lo que falta se lee con él.
 @derive(Copy) struct Res {
@@ -34,16 +38,45 @@ priv const MAX_SPACE_ENTRIES: u64 = 1024
     lock: mem.Lock
     fonts: mem.Cache<mem.Held<FontEntry>>
     font_count: [std.sync.Atomic<u64>]
+    /// La última fuente de cada cubo de nombres, más uno.
+    names: [std.sync.Atomic<u64>]
     spaces: mem.Cache<mem.Held<SpaceEntry>>
     space_count: [std.sync.Atomic<u64>]
+    /// Matriz real tras el último bloque aceptado: la que se supone al empezar los siguientes. Con el plano dentro de
+    /// `q … cm`, suponer la identidad obliga a repetir en serie todos los bloques que trazan. Son los bits de sus seis
+    /// números, sin cerrojo: una matriz leída a medias es una suposición más, que se comprueba igual.
+    ctm_hint: [std.sync.Atomic<u64>]
 }
 
 fn Res.open(c: builder.Context, page: pages.PageInfo, store: fastr.FontStore) -> mem.Held<Res> needs { mem.Mem } {
     let a = c.a
+    let hint: [std.sync.Atomic<u64>] = a.zeroed(6)
+    store_matrix(hint, geom.Matrix.identity())
     a.hold(a.one(Res {
         c, page: builder.PageResources.open(c, page.resources), store, lock: a.lock(), fonts: a.cache(MAX_FONT_ENTRIES)
-        font_count: a.zeroed(1), spaces: a.cache(MAX_SPACE_ENTRIES), space_count: a.zeroed(1)
+        font_count: a.zeroed(1), names: a.zeroed(NAME_BUCKETS), spaces: a.cache(MAX_SPACE_ENTRIES), space_count: a.zeroed(1), ctm_hint: hint
     }))
+}
+
+priv fn store_matrix(to: [std.sync.Atomic<u64>], m: geom.Matrix) {
+    let row = [m.a, m.b, m.c, m.d, m.e, m.f]
+    for i in 0..6u64 { to[i].store(row[i].to_bits(), .Relaxed) }
+}
+
+/// La matriz que se supone al empezar un bloque.
+fn Res.hinted_ctm(r: Res) -> geom.Matrix {
+    let row: [f64; 6] = [0.0; 6]
+    for i in 0..6u64 { row[i] = std.f64.from_bits(r.ctm_hint[i].load(.Relaxed)) }
+    geom.Matrix.new(row[0], row[1], row[2], row[3], row[4], row[5])
+}
+
+fn Res.hint_ctm(r: Res, ctm: geom.Matrix) { store_matrix(r.ctm_hint, ctm) }
+
+@overflow(wrap)
+priv fn bucket_of(name: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in name { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    (h ^ (h >> 32)) & (NAME_BUCKETS - 1)
 }
 
 /// Cuántas fuentes hay leídas.
@@ -51,38 +84,45 @@ fn Res.count(r: Res) -> u64 { r.font_count[0].load(.Acquire) }
 
 fn Res.entry(r: Res, id: u32) -> Option<mem.Held<FontEntry>> { r.fonts.get(id.to_u64()) }
 
-priv fn Res.find_font(r: Res, name: [u8]) -> u32 needs { mem.Mem } {
-    for i in 0..r.font_count[0].load(.Acquire) { if r.fonts.get(i) is .Some(e) { if e.get()[0].name == name { return i.to_u32() } } }
+priv fn Res.find_font(r: Res, name: [u8], bucket: u64) -> u32 needs { mem.Mem } {
+    let at = r.names[bucket].load(.Acquire)
+    while at != 0 {
+        let .Some(e) = r.fonts.get(at - 1) else { return NO_FONT }
+        if e.get()[0].name == name { return (at - 1).to_u32() }
+        at = e.get()[0].next
+    }
     NO_FONT
 }
 
 /// Fuente del recurso `name` (ya decodificado).
 fn Res.font(r: Res, name: [u8]) -> u32 needs { builder.Io } fails { Fail } {
-    let known = r.find_font(name)
+    let bucket = bucket_of(name)
+    let known = r.find_font(name, bucket)
     if known != NO_FONT { return known }
     r.lock.acquire()
     defer r.lock.release()
     // Otro hilo pudo leerla mientras se esperaba el cerrojo.
-    let again = r.find_font(name)
+    let again = r.find_font(name, bucket)
     if again != NO_FONT { return again }
     let at = r.font_count[0].load(.Relaxed)
     if at >= MAX_FONT_ENTRIES { fail .Unsupported }
-    let entry = read_entry(r, name, at)?
+    let entry = read_entry(r, name, at, r.names[bucket].load(.Relaxed))?
     let _ = r.fonts.put(r.c.a, at, entry)
     r.font_count[0].store(at + 1, .Release)
+    r.names[bucket].store(at + 1, .Release)
     at.to_u32()
 }
 
-priv fn read_entry(r: Res, name: [u8], at: u64) -> mem.Held<FontEntry> needs { builder.Io } fails { Fail } {
+priv fn read_entry(r: Res, name: [u8], at: u64, next: u64) -> mem.Held<FontEntry> needs { builder.Io } fails { Fail } {
     let a = r.c.a
     try {
         let found = r.page.font(name)?
         let standard = a.hold(a.one(r.c.fonts.standard_codes(found.get()[0].standard_encoding)?))
-        return finish_entry(r, a.hold(a.dup(name)), found, standard, at)?
+        return finish_entry(r, a.hold(a.dup(name)), found, standard, at, next)?
     } catch { _ => fail .Unsupported }
 }
 
-priv fn finish_entry(r: Res, name: mem.Held<u8>, found: mem.Held<builder.PageFont>, standard: mem.Held<builder.StandardCodes>, at: u64) -> mem.Held<FontEntry> needs { mem.Mem } fails { Fail } {
+priv fn finish_entry(r: Res, name: mem.Held<u8>, found: mem.Held<builder.PageFont>, standard: mem.Held<builder.StandardCodes>, at: u64, next: u64) -> mem.Held<FontEntry> needs { mem.Mem } fails { Fail } {
     let a = r.c.a
     let codes = a.hold(a.keep(Vec.new()))
     if found.get()[0].embedded.len() != 0 {
@@ -90,7 +130,7 @@ priv fn finish_entry(r: Res, name: mem.Held<u8>, found: mem.Held<builder.PageFon
         let .Some(own) = r.store.register(at, found.get()[0].embedded[0]) else { fail .Unsupported }
         codes = a.hold(own)
     }
-    a.hold(a.one(FontEntry { name: name.get(), first_char: found.get()[0].first_char, widths: found.get()[0].widths, standard: standard.get()[0], codes: codes.get() }))
+    a.hold(a.one(FontEntry { name: name.get(), first_char: found.get()[0].first_char, widths: found.get()[0].widths, standard: standard.get()[0], codes: codes.get(), next }))
 }
 
 /// Si el glifo de una fuente del PDF tiene tinta; lo prepara la primera vez.

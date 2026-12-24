@@ -1,7 +1,7 @@
 """Compara con Rust las páginas de contenido enorme: la escena que se construye mientras se infla el contenido y el dibujo en
 flujo, por tamaños, por ajustes y con los hilos entorpecidos a propósito.
 
-    python3 -I comparar/flujo.py BLOOD REFERENCIA REFERENCIA-INTERP [--todo] [--solo escenas|ajustes|paginas|arena|hostil|caidas]
+    python3 -I comparar/flujo.py BLOOD REFERENCIA REFERENCIA-INTERP [--todo] [--solo escenas|medidas|tablas|ajustes|paginas|arena|hostil|caidas]
                                  [--lado N] [--semilla N] [--parte I/N] [--caso NOMBRE]
 
 BLOOD es `comparar` compilado; las referencias, `comparar/referencia-fastr` y `comparar/referencia-interp`. Se comparan los bytes
@@ -12,7 +12,7 @@ dice nada en CALLADO segundos y lo cuenta como cuelgue. `--parte I/N` corre solo
 
 Se compara también por dónde fue cada página: el camino que la dibujó y, en el flujo, si la respuesta es del lector directo, si pintó
 encima un final y cuántos bloques repitió. En serie y con hilos no se repiten los mismos bloques, tampoco en Rust: uno se compara con
-uno, y varios con varios. Cada PDF pequeño va por el lector general, por el directo con los bloques de siempre y por el directo con
+uno, y varios con varios, sin mirar cuántos, que cambia de una vez a otra. Cada PDF pequeño va por el lector general, por el directo con los bloques de siempre y por el directo con
 bloques pequeños y permiso para dejar un final desde el primer byte.
 """
 import collections
@@ -20,6 +20,7 @@ import concurrent.futures
 import hashlib
 import os
 import random
+import re
 import select
 import shutil
 import subprocess
@@ -672,16 +673,27 @@ def distinto(rust, blood):
     return "Rust %s | Blood %s" % (resumen(rust), resumen(blood))
 
 
+def sin_repetidos(x):
+    """La respuesta sin el número de bloques repetidos, que va al final de la cabecera."""
+    cabeza, salto, datos = x.partition(b"\n")
+    return re.sub(rb" repetidos=\d+$", b"", cabeza) + salto + datos
+
+
 class Cuenta:
     def __init__(self):
-        self.hechas, self.fallos, self.carreras = 0, [], 0
+        self.hechas, self.fallos, self.carreras, self.repartos = 0, [], 0, 0
 
-    def compara(self, nombre, rust, blood, roto=False):
+    def compara(self, nombre, rust, blood, roto=False, hilos=1):
         """`roto`: contenido que no se acaba de inflar, leído con varios hilos. Ahí cuántos bloques se miran antes de parar, y si se dice
         que no se sabe leer o que se paró, depende de qué hilo llegue antes, también de una vez a otra en Rust. Que ninguno dibuje, no."""
         self.hechas += 1
         if roto and rust != blood and rust.startswith(b"N ") and blood.startswith(b"N "):
             self.carreras += 1
+            return
+        # La matriz que se supone en un bloque es la que dejó el último aceptado en ese momento: con hilos, cuántos se repiten depende de
+        # la carrera, también en Rust de una vez a otra. Todo lo demás (imagen, camino y final) tiene que ser igual.
+        if hilos > 1 and rust != blood and sin_repetidos(rust) == sin_repetidos(blood):
+            self.repartos += 1
             return
         # Si muere la referencia, la muerte de los dos no es una coincidencia.
         if rust != blood or rust.startswith((b"MUERTE", b"FALTA")):
@@ -737,7 +749,7 @@ def ajustes(b, cuenta, todo, semilla, tmp, _lado):
                 cuenta.falla("%s: Rust no da lo mismo con 1 y con 8 hilos" % lote[k][1])
         for (i, v), x in zip(pasos, blood + mas):
             k, p = pares[i]
-            cuenta.compara("ajustes «%s» modo=%s bloque=%d cola=%d hilos=%d retrasos=%d/%d pausas=%d" % (lote[k][1], *p[:3], *v), (uno if v[0] == 1 else varios)[i], x, lote[k][7] and v[0] > 1)
+            cuenta.compara("ajustes «%s» modo=%s bloque=%d cola=%d hilos=%d retrasos=%d/%d pausas=%d" % (lote[k][1], *p[:3], *v), (uno if v[0] == 1 else varios)[i], x, lote[k][7] and v[0] > 1, v[0])
         for p in paths:
             os.remove(p)
     print("ajustes: %d PDF; rutas de Rust con 1 y con 8 hilos: %s" % (len(casos), "; ".join("%s: %d" % x for x in sorted(rutas.items()))))
@@ -858,7 +870,130 @@ def caidas(b, cuenta, todo, semilla, tmp, _lado):
     print("caídas: " + p.stdout.strip())
 
 
-PARTES = (("escenas", escenas), ("ajustes", ajustes), ("hostil", hostil), ("paginas", paginas), ("arena", arena), ("caidas", caidas))
+def corta(texto):
+    return comprime(texto, 1)
+
+
+def casos_medidas(todo, semilla):
+    """(nombre, Pdf, lado, operación que hace de trazado abierto): contenidos medidos como un solo bloque."""
+    r = random.Random(semilla + 5)
+    out = []
+    formas = (op_rect, op_poligono, op_curva, op_trazo, op_marco, op_letras, op_q)
+    for v in range(60 if todo else 24):
+        for cuales in (formas, (op_rect, op_letras), (op_trazo, op_marco), (op_rect, op_trazo)):
+            texto = junta(mezcla(r, r.choice([1, 5, 60, 900]), cuales))
+            out.append(("mezcla %d" % v, Pdf([corta(texto)], recursos=FUENTES), r.choice([9, 90, 200, 992, 4000]), r.choice([0, 1, 2, 7])))
+    caja = "0 0 200 200 re f\n"
+    ancho = "3 w 0 0 m 200 200 l S\n"
+    grande = lambda texto, prior=0: out.append(("alta", Pdf([corta(texto)], recursos=FUENTES), 4000, prior))
+    # 250 bandas: 8388 cajas enteras llenan el tope y una más lo pasa.
+    for cajas, trazos, prior in ((8388, 0, 0), (8389, 0, 0), (8389, 0, 1), (8388, 1, 0), (8387, 1, 0), (6000, 3000, 0), (100, 9000, 0)):
+        grande(caja * cajas + ancho * trazos, prior)
+        grande(ancho * trazos + caja * cajas, prior)
+    puntos = lambda k: "0 0 m " + "".join("%d %d l " % (i % 200, i * 7 % 200) for i in range(k - 1)) + "f\n"
+    for nombre, texto in (("recorte", "0 0 50 50 re W n " + caja), ("translúcido", "/A gs " + caja), ("sin inversa", "q 1 0 0 0 0 0 cm 0 0 9 9 re f Q " + caja),
+                          ("trazo sin inversa", "q 1 0 0 0 0 0 cm 0 0 9 9 re S Q " + caja), ("nada", "n"), ("relleno enorme", puntos(16384)), ("relleno que no cabe", puntos(16385)),
+                          ("trazo enorme", puntos(16385).replace("f", "S")), ("fuera", "900 900 9 9 re f -90 -90 9 9 re f " + caja), ("sin alto", "0 0 m 9 0 l f " + caja), ("roto", "0 0 9 re f")):
+        for prior in (0, 1):
+            out.append((nombre, Pdf([corta(texto)], recursos=FUENTES + " /ExtGState << /A << /ca 0.5 >> >>"), 200, prior))
+    return out
+
+
+def medidas(b, cuenta, todo, semilla, tmp, _lado):
+    """Lo que se mide al interpretar y cómo lo completa la entrega: cajas y reparto, uno a uno."""
+    veces = collections.Counter()
+    casos = casos_medidas(todo, semilla)[b.parte::b.partes]
+    lineas = []
+    for k, (_, pdf, lado, prior) in enumerate(casos):
+        path = os.path.join(tmp, "m%d.pdf" % k)
+        pdf.escribe(path)
+        lineas.append("\t".join(map(str, (path, 1, lado, "m", 1, prior, 0, 0, 0, 0, 0, 0))))
+    rust, blood = a_la_vez([(x, lineas, tmp, entorno()) for x in (b.fastr, b.blood)])
+    for (nombre, _, lado, prior), x, y in zip(casos, rust, blood):
+        cuenta.compara("medida «%s» lado=%d abierto=%d" % (nombre, lado, prior), x, y)
+        texto = x.decode("utf-8", "replace")
+        if not texto.startswith("N medida"):
+            veces["error"] += 1
+            continue
+        medida, entrega, entera = [dict(c.split("=") for c in t.split() if "=" in c) for t in texto.split(" / ")]
+        if medida.get("medida") == "no":
+            veces["la prepara la entrega" if "cajas" in entera else "no va en flujo"] += 1
+        elif medida["tarde"] == "0":
+            veces["medida entera"] += 1
+        elif "cajas" not in entrega:
+            veces["falla al completar"] += 1
+        else:
+            veces["reparto entero" if int(entrega["entradas"]) > 1 << 21 else "inserta"] += 1
+        # Rust consigo mismo: completar tiene que dar lo de prepararlo entero.
+        if entrega != entera:
+            cuenta.falla("medida «%s»: en Rust completar no da lo mismo" % nombre)
+    print("medidas: %d contenidos; en Rust: %s" % (len(casos), "; ".join("%s: %d" % x for x in sorted(veces.items()))))
+    if b.partes == 1:
+        for camino, al_menos in (("inserta", 40), ("reparto entero", 4), ("medida entera", 10), ("la prepara la entrega", 1), ("no va en flujo", 3), ("falla al completar", 1), ("error", 1)):
+            if veces[camino] < al_menos:
+                cuenta.falla("medidas: los casos ya no prueban «%s»: %d" % (camino, veces[camino]))
+
+
+def casos_tablas(todo, semilla):
+    """(nombre, Pdf, lado): sombreados de tipo 1 con funciones que cifran celdas enteras, y otras que no."""
+    r = random.Random(semilla + 6)
+    out = []
+
+    def cifra(clave):
+        return "{ cvi exch cvi %s add %d add 4095 and 4095 div dup dup }" % ("dup pop " * 1200, clave)
+
+    def suave(clave):
+        return "{ 101 div exch 101 div %d 9 div }" % (clave % 9)
+
+    # Las tablas que caben en la página: 2048 x 2048 celdas la llenan, y dos de 1501 x 1501 no caben juntas.
+    for celdas, claves in ((2047, (1, 2)), (2047, (1, 1)), (1500, (1, 2, 1, 3)), (1500, (1, 1, 2)), (1400, (1, 2, 3)), (2048, (1,)), (1023, (1, 2, 3, 4, 5, 1))):
+        dominio, cabe = "[0 %d 0 %d]" % (celdas, celdas), 200 / celdas
+        objetos = {}
+        for k, clave in enumerate(claves):
+            objetos[30 + 2 * k] = ("/FunctionType 4 /Domain %s /Range [0 1 0 1 0 1]" % dominio, cifra(clave).encode())
+            objetos[31 + 2 * k] = "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain %s /Matrix [%s 0 0 %s 0 0] /Function %d 0 R >>" % (dominio, n(cabe * 1.01), n(cabe * 1.01), 30 + 2 * k)
+        out.append(("tope %d %s" % (celdas, claves), Pdf([corta("\n".join("q %d 0 200 200 re W n /S%d sh Q" % (30 * k, k) for k in range(len(claves))))],
+                                                       recursos="/Shading << %s >>" % " ".join("/S%d %d 0 R" % (k, 31 + 2 * k) for k in range(len(claves))), objetos=objetos), 517))
+
+    for v in range(40 if todo else 14):
+        lado = r.choice([101, 200, 517, 992])
+        celdas = r.choice([20, 101, 101, 300, 1500, 2047])
+        objetos, nombres, texto = {}, [], []
+        for k in range(r.randrange(1, 6)):
+            clave = r.choice([1, 2, 3])
+            dominio = "[0 %d 0 %d]" % (celdas, celdas)
+            cuerpo = (cifra if r.random() < .8 else suave)(clave).encode()
+            objetos[4 + 2 * k] = ("/FunctionType 4 /Domain %s /Range [0 1 0 1 0 1]" % dominio, cuerpo)
+            escala = r.choice([200 / celdas, 200 / celdas, 40 / celdas, 3 / celdas, 1])
+            giro = r.choice([0, 0, .2, -escala * .5])
+            matriz = "[%s %s %s %s %s %s]" % tuple(n(x) for x in (escala, giro, -giro, escala, r.uniform(-20, 60), r.uniform(-20, 60)))
+            objetos[5 + 2 * k] = "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain %s /Matrix %s /Function %d 0 R %s >>" % (dominio, matriz, 4 + 2 * k, r.choice(["", "", "/BBox [10 10 90 90]"]))
+            nombres.append("/S%d %d 0 R" % (k, 5 + 2 * k))
+            texto += [r.choice(["/S%d sh" % k, "q 10 10 60 50 re W n /S%d sh Q" % k, "q .5 0 0 .5 9 9 cm /S%d sh Q /S%d sh" % (k, k), ""])]
+        out.append(("tablas %d" % v, Pdf([corta("\n".join(texto) or "n")], recursos="/Shading << %s >>" % " ".join(nombres), objetos=objetos), lado))
+    return out
+
+
+def tablas(b, cuenta, todo, semilla, tmp, _lado):
+    """Qué sombreados calculan sus celdas de antemano, y el dibujo que sale."""
+    veces = collections.Counter()
+    casos = casos_tablas(todo, semilla)[b.parte::b.partes]
+    lineas = []
+    for k, (_, pdf, lado) in enumerate(casos):
+        path = os.path.join(tmp, "t%d.pdf" % k)
+        pdf.escribe(path)
+        lineas.append("\t".join(map(str, (path, 1, lado, "t", 0, 0, 0, 0, 0, 0, 0, 0))))
+    rust, blood = a_la_vez([(x, lineas, tmp, entorno()) for x in (b.fastr, b.blood)])
+    for (nombre, _, lado), x, y in zip(casos, rust, blood):
+        cuenta.compara("%s lado=%d" % (nombre, lado), x, y)
+        for campo in x.decode("utf-8", "replace").split()[3:]:
+            veces["con tabla" if campo.endswith(":si") else "sin pintar" if campo.startswith("0:") else "sin tabla"] += 1
+    print("tablas: %d PDF; sombreados en Rust: %s" % (len(casos), "; ".join("%s: %d" % x for x in sorted(veces.items()))))
+    if b.partes == 1 and (veces["con tabla"] < 5 or veces["sin tabla"] < 5):
+        cuenta.falla("tablas: los casos ya no prueban las dos cosas: %s" % dict(veces))
+
+
+PARTES = (("escenas", escenas), ("medidas", medidas), ("tablas", tablas), ("ajustes", ajustes), ("hostil", hostil), ("paginas", paginas), ("arena", arena), ("caidas", caidas))
 
 
 def main():
@@ -890,7 +1025,7 @@ def main():
                 sys.stdout.flush()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    print("flujo: %d comparaciones, %d diferencias, %d carreras con el Flate estropeado" % (cuenta.hechas, len(cuenta.fallos), cuenta.carreras))
+    print("flujo: %d comparaciones, %d diferencias, %d carreras con el Flate estropeado, %d con otro reparto" % (cuenta.hechas, len(cuenta.fallos), cuenta.carreras, cuenta.repartos))
     sys.exit(1 if cuenta.fallos else 0)
 
 

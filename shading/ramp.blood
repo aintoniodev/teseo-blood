@@ -1,0 +1,229 @@
+/// Tabla densa del color de un sombreado axial o radial frente al parámetro (`shading/ramp.rs`).
+///
+/// Con 64 muestras por píxel, evaluar la función en cada una cuesta miles de instrucciones. La tabla guarda `STEPS`
+/// tramos y solo interpola los que se apartan de la función, en su punto medio, menos de `TOLERANCE`; en los demás
+/// (saltos, picos, curvas cerradas) la función se evalúa de verdad.
+namespace shading
+
+/// Tramos de la tabla, y los de la fina para las funciones con muchos tramos que no se pueden interpolar (muestreadas con
+/// más muestras que tramos).
+priv const STEPS: u64 = 1024
+priv const FINE_STEPS: u64 = 8192
+/// Medio nivel de 8 bits.
+priv const TOLERANCE: f32 = 0.5f32 / 255.0f32
+/// Parte del dominio que un píxel puede abarcar para resolverse con un color.
+priv const PIXEL_SPAN: f64 = 1.0 / 128.0
+
+/// Los tramos de una tabla.
+@derive(Copy) pub struct RampTable {
+    priv low: f64
+    /// Tramos por unidad del parámetro.
+    priv scale: f64
+    priv nodes: [[f32; 3]]
+    priv smooth: [bool]
+}
+
+/// Lo que hace falta para afinar después la tabla de una función opaca, de la que no se conocen todos los cortes.
+@derive(Copy) priv struct Opaque {
+    cuts: mem.Held<f64>
+    /// La de `FINE_STEPS`, si algún píxel la pide.
+    fine: mem.Once<mem.Held<RampTable>>
+}
+
+@derive(Copy) pub struct Ramp { priv table: mem.Held<RampTable>, priv opaque: Option<Opaque> }
+
+/// La tabla de un sombreado axial o radial; `.None` en los demás o si el dominio de `t` es un punto. Vive en `a`.
+pub fn Ramp.new(a: mem.Arena, shade: Shading, b: batch.BatchFunction) -> Option<Ramp> needs { mem.Mem, libm.Libm } {
+    let ends: [f64; 2] = [0.0; 2]
+    let program: [function.Function] = match shade.kind {
+        .Axial { domain, function, .. } => {
+            ends = domain
+            function
+        }
+        .Radial { domain, function, .. } => {
+            ends = domain
+            function
+        }
+        .FunctionBased { .. } | .LatticeMesh { .. } => return .None
+    }
+    let low = geom.min(ends[0], ends[1])
+    let high = geom.max(ends[0], ends[1])
+    if high <= low || !(high - low).is_finite() { return .None }
+    // Con más cortes que tramos la tabla no serviría.
+    let .Some(found) = program[0].cuts(low, high, FINE_STEPS) else { return .None }
+    let function.Cuts { at, opaque } = move found
+    let cuts = a.hold(a.keep(move at))
+    let table = RampTable.build(a, b, low, high, STEPS, cuts)
+    if table.get()[0].rough() > STEPS / 8 { table = RampTable.build(a, b, low, high, FINE_STEPS, cuts) }
+    .Some(Ramp { table, opaque: if opaque { .Some(Opaque { cuts, fine: a.once() }) } else { .None } })
+}
+
+/// La tabla que vale donde un píxel abarca al menos `step` en `t`, si hay alguna. De una función opaca no se sabe qué hay
+/// entre muestras, así que un tramo no puede medir más de un píxel. Solo depende de `step`: el dibujo no cambia con el
+/// orden de las bandas.
+pub fn Ramp.select(r: Ramp, a: mem.Arena, b: batch.BatchFunction, step: f64) -> Option<mem.Held<RampTable>> needs { mem.Mem, libm.Libm } {
+    let .Some(opaque) = r.opaque else { return .Some(r.table) }
+    let table = r.table.get()[0]
+    if step * table.scale >= 1.0 { return .Some(r.table) }
+    let steps = table.smooth.len()
+    let resolved = step * table.scale * (FINE_STEPS / steps).to_f64() >= 1.0
+    if steps >= FINE_STEPS || !resolved { return .None }
+    let high = table.low + steps.to_f64() / table.scale
+    .Some(opaque.fine.get_or(a, { => RampTable.build(a, b, table.low, high, FINE_STEPS, opaque.cuts) }))
+}
+
+/// Muestrea la función en `steps` tramos y la prueba en los cortes.
+priv fn RampTable.build(a: mem.Arena, b: batch.BatchFunction, low: f64, high: f64, steps: u64, cuts: mem.Held<f64>) -> mem.Held<RampTable>
+    needs { mem.Mem, libm.Libm }
+{
+    // Los pares son los nodos y los impares, los puntos medios.
+    let ts: Vec<f64> = Vec.with_capacity(2 * steps + 1)
+    for i in 0..2 * steps + 1 { ts.push(low + (high - low) * (i.to_f64() / (2 * steps).to_f64())) }
+    let colors: Vec<Option<[f32; 3]>> = std.Vec.filled(ts.len(), .None)
+    b.eval_flat(ts[..], mut colors[..])
+    let nodes: Vec<[f32; 3]> = Vec.with_capacity(steps + 1)
+    for i in 0..steps + 1 { nodes.push(colors[2 * i] ?? [0.0f32; 3]) }
+    let smooth: Vec<bool> = Vec.with_capacity(steps)
+    for i in 0..steps { smooth.push(halfway(colors[2 * i], colors[2 * i + 1], colors[2 * i + 2])) }
+    let scale = steps.to_f64() / (high - low)
+    probe(b, low, scale, nodes[..], mut smooth, cuts.get())
+    a.hold(a.one(RampTable { low, scale, nodes: a.keep(move nodes), smooth: a.keep(move smooth) }))
+}
+
+/// Si el punto medio del tramo está en la recta de sus nodos.
+priv fn halfway(from: Option<[f32; 3]>, middle: Option<[f32; 3]>, to: Option<[f32; 3]>) -> bool {
+    let .Some(a) = from else { return false }
+    let .Some(m) = middle else { return false }
+    let .Some(b) = to else { return false }
+    for k in 0..3u64 { if !(((a[k] + b[k]) * 0.5f32 - m[k]).abs() <= TOLERANCE) { return false } }
+    true
+}
+
+/// Prueba la función a los dos lados de cada corte: una franja más estrecha que medio tramo no toca ningún nodo ni punto
+/// medio.
+priv fn probe(b: batch.BatchFunction, low: f64, scale: f64, nodes: [[f32; 3]], mut smooth: Vec<bool>, cuts: [f64]) needs { mem.Mem, libm.Libm } {
+    if cuts.len() == 0 { return }
+    let before = 1e-9 / scale
+    let ts: Vec<f64> = Vec.with_capacity(cuts.len() * 2)
+    for c in cuts {
+        ts.push(c - before)
+        ts.push(c)
+    }
+    let colors: Vec<Option<[f32; 3]>> = std.Vec.filled(ts.len(), .None)
+    b.eval_flat(ts[..], mut colors[..])
+    for n in 0..ts.len() {
+        let x = geom.max((ts[n] - low) * scale, 0.0)
+        let i = std.num.min(x.to_u64(), smooth.len() - 1)
+        let .Some(c) = colors[n] else {
+            smooth[i] = false
+            continue
+        }
+        let on = between(nodes, i, (x - i.to_f64()).to_f32())
+        for k in 0..3u64 { if !((on[k] - c[k]).abs() <= TOLERANCE) { smooth[i] = false } }
+    }
+}
+
+/// El color a `f` tramos del nodo `i`.
+@inline
+priv fn between(nodes: [[f32; 3]], i: u64, f: f32) -> [f32; 3] {
+    let a = nodes[i]
+    let b = nodes[i + 1]
+    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
+}
+
+/// Tramos que no se pueden interpolar.
+priv fn RampTable.rough(r: RampTable) -> u64 {
+    let n: u64 = 0
+    for s in r.smooth { if !s { n += 1 } }
+    n
+}
+
+/// El color interpolado en `t`, o `.None` donde hay que evaluar la función.
+@inline
+priv fn RampTable.at(r: RampTable, t: f64) -> Option<[f32; 3]> {
+    let x = (t - r.low) * r.scale
+    if !(x >= 0.0 && x <= r.smooth.len().to_f64()) { return .None }
+    let i = std.num.min(x.to_u64(), r.smooth.len() - 1)
+    if !r.smooth[i] { return .None }
+    .Some(between(r.nodes, i, (x - i.to_f64()).to_f32()))
+}
+
+/// El color medio de un píxel a partir de `t` en sus cuatro esquinas y su centro, o `.None` si hay que tomar todas las
+/// muestras. Vale cuando `t` es casi lineal en el píxel y el color casi lineal en `t`.
+priv fn RampTable.average(r: RampTable, t: [f64; 5]) -> Option<[f32; 3]> {
+    let low = geom.min(geom.min(geom.min(t[0], t[1]), geom.min(t[2], t[3])), t[4])
+    let high = geom.max(geom.max(geom.max(t[0], t[1]), geom.max(t[2], t[3])), t[4])
+    let corners = (t[0] + t[1] + t[2] + t[3]) * 0.25
+    // En el vértice de un radial `t` se dobla y las esquinas no bastan.
+    if (corners - t[4]).abs() * r.scale > 0.5 { return .None }
+    let end = r.smooth.len() - 1
+    let first = std.num.min(((low - r.low) * r.scale).to_u64(), end).saturating_sub(1)
+    let last = std.num.min(std.num.min(((high - r.low) * r.scale).to_u64(), end) + 1, end)
+    let span = (r.smooth.len().to_f64() * PIXEL_SPAN).to_u64()
+    if last - first > span { return .None }
+    for s in r.smooth[first..last + 1] { if !s { return .None } }
+    let nodes = r.nodes[first..last + 2]
+    let from = nodes[0]
+    let to = nodes[nodes.len() - 1]
+    let per_node = 1.0f32 / (nodes.len() - 1).to_f32()
+    for i in 0..nodes.len() {
+        let f = i.to_f32() * per_node
+        let node = nodes[i]
+        for k in 0..3u64 { if !((from[k] + (to[k] - from[k]) * f - node[k]).abs() <= TOLERANCE) { return .None } }
+    }
+    r.at((corners + 2.0 * t[4]) / 3.0)
+}
+
+/// Cuánto cambia `t` como poco de un píxel al siguiente en la dirección en que más cambia, con `inverse` del dispositivo al
+/// sombreado.
+pub fn Shading.pixel_step(s: Shading, inverse: geom.Matrix) -> f64 needs { libm.Libm } {
+    let m = inverse
+    match s.kind {
+        .Axial { coords, domain, .. } => {
+            let dx = coords[2] - coords[0]
+            let dy = coords[3] - coords[1]
+            let gradient = libm.Libm.hypot(m.a * dx + m.b * dy, m.c * dx + m.d * dy)
+            gradient / (dx * dx + dy * dy) * (domain[1] - domain[0]).abs()
+        }
+        .Radial { coords, domain, .. } => {
+            let reach = libm.Libm.hypot(coords[3] - coords[0], coords[4] - coords[1]) + (coords[5] - coords[2]).abs()
+            // Cota inferior del menor estiramiento de la matriz.
+            let pixel = (m.a * m.d - m.b * m.c).abs() / (m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d).sqrt()
+            pixel / reach * (domain[1] - domain[0]).abs()
+        }
+        .FunctionBased { .. } | .LatticeMesh { .. } => 0.0
+    }
+}
+
+/// El color del píxel de esquinas y centro `points`, si basta uno.
+pub fn Shading.ramp_pixel(s: Shading, ramp: RampTable, points: [geom.Point; 5]) -> Option<[f32; 3]> {
+    let t: [f64; 5] = [0.0; 5]
+    for i in 0..5u64 {
+        let .Some(at) = s.parameter(points[i]) else { return .None }
+        t[i] = at
+    }
+    ramp.average(t)
+}
+
+/// Como `colors_at` en un sombreado axial o radial, con su tabla. Devuelve los puntos en que evaluó la función.
+pub fn Shading.ramp_colors_at(s: Shading, ramp: RampTable, b: batch.BatchFunction, points: [geom.Point], mut out: [Option<[f32; 3]>]) -> u64
+    needs { mem.Mem, libm.Libm }
+{
+    let rest: Vec<f64> = Vec.new()
+    let indices: Vec<u64> = Vec.new()
+    for i in 0..points.len() {
+        out[i] = .None
+        let .Some(t) = s.parameter(points[i]) else { continue }
+        if ramp.at(t) is .Some(color) {
+            out[i] = .Some(color)
+        } else {
+            rest.push(t)
+            indices.push(i)
+        }
+    }
+    if rest.len() == 0 { return 0 }
+    let colors: Vec<Option<[f32; 3]>> = std.Vec.filled(rest.len(), .None)
+    b.eval_flat(rest[..], mut colors[..])
+    for k in 0..indices.len() { out[indices[k]] = colors[k] }
+    rest.len()
+}

@@ -609,9 +609,9 @@ def read_blocks(text):
         if line.startswith(b"# "): case, key = int(line[2:]), None
         elif case is not None and (line.startswith(b"p ") or line.startswith((b"open E", b"tree E"))):
             key = (case, int(line.split(b" ")[1]) if line.startswith(b"p ") else 0)
-            out[key] = line
-        elif key is not None and line: out[key] += b"\n" + line
-    return out, case
+            out[key] = [line]
+        elif key is not None and line: out[key].append(line)
+    return {k: b"\n".join(lines) for k, lines in out.items()}, case
 
 def spans(pages):
     out = []
@@ -685,8 +685,12 @@ class Cuts:
         image = pdf.stream("/Type /XObject /Subtype /Image /Width 3 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceRGB", bytes(range(18)))
         self.resources = pdf.add("<< /Font << %s >> /ColorSpace << /Sep [/Separation /T /DeviceRGB %s] /No [/Separation /None /DeviceRGB %s] /PR [/Pattern /DeviceRGB] >> "
             "/ExtGState << /G1 << /LW 3 /ca 0.5 >> /G2 << /BM /Multiply /CA 0.3 >> /G3 << /SMask << /S /Luminosity /G %s >> >> /G4 << /SMask /None /ca 1 /CA 1 /BM /Normal >> >> "
-            "/Pattern << /P1 %s /P2 %s /S1 << /PatternType 2 /Shading %s /Matrix [0.5 0 0 0.5 3 4] >> /S2 << /PatternType 2 /Shading %s >> >> /Shading << /H %s >> /XObject << /F %s /I %s >> >>" % (
-            " ".join("/%s %s" % kv for kv in fonts.items()), FN2, FN2, mask, pdf.stream(cell % 1, "1 0 0 rg 1 1 5 5 re f"), pdf.stream(cell % 2, "1 1 5 5 re f"), plain, shade, plain, form, image))
+            "/Pattern << /P1 %s /P2 %s /P3 %s /P4 %s /Rota %s /S1 << /PatternType 2 /Shading %s /Matrix [0.5 0 0 0.5 3 4] >> /S2 << /PatternType 2 /Shading %s >> >> /Shading << /H %s >> /XObject << /F %s /I %s >> >>" % (
+            " ".join("/%s %s" % kv for kv in fonts.items()), FN2, FN2, mask, pdf.stream(cell % 1, "1 0 0 rg 1 1 5 5 re f"), pdf.stream(cell % 2, "1 1 5 5 re f"),
+            # Celdas con recursos propios, que solo están en el trozo que elige el patrón, y una sin tamaño, que no se puede leer.
+            pdf.stream((cell % 1).replace("/Resources << >>", "/Resources << /XObject << /Mia %s >> /ExtGState << /Z << /ca 0.5 >> >> >>" % form), "/Z gs /Mia Do 0 1 0 rg 2 2 3 3 re B"),
+            pdf.stream((cell % 2).replace("/Resources << >>", "/Resources << /Font << /Suya %s >> >>" % fonts["T"]), "BT /Suya 5 Tf (ab) Tj ET"),
+            pdf.stream("/PatternType 1 /PaintType 1 /TilingType 1 /XStep 9 /YStep 9 /Resources << >>", "0 0 1 1 re f"), plain, shade, plain, form, image))
         self.shades = ["/S1"]
     def n(self): return self.r.choice([str(self.r.randint(0, 99)), "%.*f" % (self.r.randint(1, 4), self.r.uniform(-9, 99)), ".5", "-3", "0"])
     def ns(self, k): return " ".join(self.n() for _ in range(k))
@@ -702,8 +706,13 @@ class Cuts:
                                      "3 4 Td", "3 -4 TD", "T*", "1 0 0 1 5 6 Tm", "2 Tc", "1 Tw", "80 Tz", "11 TL", "3 Ts", "3 Tr", "0 Tr", "BT /A 7 Tf 5 5 Td %s Tj ET" % self.text()])
         if k < .97: return r.choice(["% comentario con re Q f\n", "/Tag << /K [(x)] /V 1 >> BDC", "EMC", "/A BMC", "/A MP", "BX", "EX", "BX nada EX", "BX %s re f EX" % self.ns(4), "/Perceptual ri"])
         if not wild: return "f"
-        return r.choice(["/G1 gs", "/G2 gs", "/G3 gs", "/G4 gs", "/F Do", "/I Do", "/H sh", "/Pattern cs /P1 scn", "/PR cs 1 0 0 /P2 scn", "/Pattern CS /P1 SCN", "/Pattern cs %s scn" % r.choice(self.shades), "/Pattern CS %s SCN" % r.choice(self.shades),
+        return r.choice(["/G1 gs", "/G2 gs", "/G3 gs", "/G4 gs", "/F Do", "/I Do", "/H sh", "/Pattern cs /P1 scn", "/PR cs 1 0 0 /P2 scn", "/Pattern cs /P3 scn", "/PR cs 0 0 1 /P4 scn", "/Pattern CS /P3 SCN", "/Pattern CS /P1 SCN", "/Pattern cs %s scn" % r.choice(self.shades), "/Pattern CS %s SCN" % r.choice(self.shades),
                          "/No cs", "1 Tr", "7 Tr", "/T 8 Tf (AB) Tj", "junk", "/A 5 Tf 2 Tr (a) Tj", "] f", "(", "1 2 f 0.0.1 w", ">>", "d1", "l"])
+    def damaged(self):
+        """Lo que se salta: piezas rotas, nombres que faltan, operandos de menos y cierres sueltos, también a mitad de un trazado."""
+        r = self.r
+        return r.choice(["]", ">>", ")", "[1 2 ) ] 0 d", "[(a) >> (b)] TJ", "/No gs", "/No Do", "/No sh", "/No cs", "/Pattern cs /No scn", "/Pattern cs /Rota scn", "/Pattern CS /Rota SCN", "/NoHay 9 Tf",
+                         "1 2 re", "3 l", "(a) 4 l", "1 m", "zz", "1 w (a) w", "<4z> Tj", "1.2.3 w", "1 2 3 cm", "/G9 gs", "q 0 0 5 5 re 7 l W n", "3 J 9 9 re W n", "<< /A 1 >> BDC", "{ }"])
     def balanced(self):
         """Como el contenido de verdad: cada figura en su `q … Q` y los trazados completos."""
         r = self.r
@@ -732,6 +741,9 @@ class Cuts:
         r = self.r; kind = r.random(); count = r.randint(1, 45)
         if kind < .2: steps = [self.balanced() for _ in range(count)]
         elif kind < .3: steps = [self.step(True) for _ in range(count)]
+        elif kind < .5:
+            steps = self.valid(count, True)
+            for _ in range(r.randint(1, 4)): steps.insert(r.randrange(len(steps) + 1), self.damaged())
         else: steps = self.valid(count, kind > .6)
         # Un patrón de sombreado que pasa de un trozo a otro rehecho hace entrar en pánico a Rust, y entonces se compara con su
         # camino en serie. `d1` a trozos solo quita el color hasta el corte, en los dos: ahí la serie no serviría.

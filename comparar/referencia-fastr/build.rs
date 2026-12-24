@@ -31,6 +31,22 @@ impl Memo {
     }
 }
 "#;
+const SAMPLED: &str = r#"
+impl Function {
+    /// Muestreada de una entrada y ocho bits.
+    pub(crate) fn sampled_for_compare(size: usize, outputs: usize, data: Vec<u8>) -> Self {
+        Function::from_extended(Extended::Sampled(Sampled {
+            domain: vec![(0.0, 1.0)],
+            range: vec![(0.0, 1.0); outputs],
+            size: vec![size],
+            bits: 8,
+            encode: vec![(0.0, size as f64 - 1.0)],
+            decode: vec![(0.0, 1.0); outputs],
+            data,
+        }))
+    }
+}
+"#;
 /// Cambia trozos de un archivo de la copia; cada uno tiene que estar una sola vez.
 fn patch(path: &Path, changes: &[(&str, &str)]) {
     let mut source = fs::read_to_string(path).unwrap();
@@ -38,6 +54,57 @@ fn patch(path: &Path, changes: &[(&str, &str)]) {
         assert_eq!(source.matches(old).count(), 1, "{old}");
         source = source.replacen(old, new, 1);
     }
+    fs::write(path, source).unwrap();
+}
+
+const MEASURE_SAID: &str = r#"
+pub(super) fn said(boxes: &[Region], offsets: &[u32], ops: &[u32]) -> String {
+    let mut h = 14695981039346656037u64;
+    let mut mix = |v: u64| h = (h ^ v).wrapping_mul(1099511628211);
+    for b in boxes { for v in [b.x0, b.y0, b.x1, b.y1] { mix(i64::from(v) as u64) } }
+    offsets.iter().chain(ops).for_each(|&v| mix(u64::from(v)));
+    format!("cajas={} entradas={} suma={h}", boxes.len(), ops.len())
+}
+impl Measured {
+    pub(super) fn said(&self) -> String {
+        format!("medida: tarde={} {}", self.late.len(), said(&self.layout.boxes, &self.layout.band_offsets, &self.layout.band_ops))
+    }
+}
+"#;
+
+const STREAM_SAID: &str = r#"
+pub(crate) fn said_measure(scene: Scene, ops: Vec<Op>, view: &View, glyph_bbox: &GlyphBBoxes, prior: Option<PathId>) -> String {
+    use crate::content::parallel::Measure;
+    let layout = BandLayout { height: SIMPLE_BAND_HEIGHT, count: (view.height as usize).div_ceil(SIMPLE_BAND_HEIGHT) };
+    let measurer = Measurer { view, glyph_bbox, layout };
+    let measured = measurer.measure(&scene, &ops, prior);
+    let mut out = measured.as_ref().map_or("medida=no".to_string(), Measured::said);
+    let done = match measured {
+        Some(m) => measurer.complete(m, &scene, &ops, None, None),
+        None => measurer.plan_all(&scene, &ops, None, None),
+    };
+    for (label, done) in [("entrega", done), ("sin medir", measurer.plan_all(&scene, &ops, None, None))] {
+        out += &format!(" / {label}: ");
+        out += &done.map_or("no".to_string(), |k| format!("rejillas={} {}", k.strokes.iter().flatten().count(), measure::said(&k.boxes, &k.band_offsets, &k.band_ops)));
+    }
+    out
+}
+"#;
+
+const TABLES_SAID: &str = r#"
+pub(super) fn said(plan: &Plan, scene: &Scene) -> String {
+    let mut out = format!("tablas alto={}", plan.band_height);
+    for (n, batch) in samples(plan, scene).iter().zip(&plan.batches) {
+        out += &format!(" {n}:{}", if batch.as_ref().is_some_and(BatchFunction::has_table) { "si" } else { "no" });
+    }
+    out
+}
+"#;
+
+/// Añade `text` al final de un archivo de la copia.
+fn append(path: &Path, text: &str) {
+    let mut source = fs::read_to_string(path).unwrap();
+    source.push_str(text);
     fs::write(path, source).unwrap();
 }
 
@@ -65,7 +132,7 @@ fn main() {
     ]);
 
     // Cuántas veces se toma cada camino de las figuras giradas (`comparar/girado.py`).
-    const HIT: &str = "crate::render::fast::compare::hit";
+    const HIT: &str = "crate::render::fast::compare::turn";
     let count = |file: &str, changes: &[(&str, usize, bool)]| {
         let path = tree.join(file);
         let done: Vec<(String, String)> = changes
@@ -105,6 +172,13 @@ fn main() {
     count("render/fast/stroke.rs", &[
         ("                return;\n            }\n            let delta = cross(u1, u2).atan2", 13, false),
     ]);
+    // Lo medido de un bloque y las tablas de los sombreados, para los modos `m` y `t`.
+    append(&tree.join("render/fast/stream/measure.rs"), MEASURE_SAID);
+    append(&tree.join("render/fast/stream.rs"), STREAM_SAID);
+    append(&tree.join("render/fast/tables.rs"), TABLES_SAID);
+    patch(&tree.join("function/batch/mod.rs"), &[("    #[cfg(test)]\n    pub(crate) fn has_table", "    pub(crate) fn has_table")]);
+    patch(&tree.join("function/rounds.rs"), &[("    #[cfg(test)]\n    pub(crate) fn has_table", "    pub(crate) fn has_table")]);
+    patch(&tree.join("function/straight.rs"), &[("    #[cfg(test)]\n    pub(crate) fn has_table", "    pub(crate) fn has_table")]);
 
     let library = fs::read_to_string(tree.join("lib.rs")).unwrap();
     let mut root: String = library
@@ -127,7 +201,7 @@ fn main() {
     fs::write(fast, source).unwrap();
 
     // Qué ramas nuevas de las celdas con figuras alcanza cada caso.
-    let hit = |k: usize| format!("crate::render::fast::compare::hit({k});");
+    let hit = |k: usize| format!("crate::render::fast::compare::branch({k});");
     let nest = |name: &str| tree.join("render/fast/nest").join(name);
     let before = |file: &str, k: usize, old: &str| patch(&nest(file), &[(old, &format!("{} {old}", hit(k)))]);
     let after = |file: &str, k: usize, old: &str| patch(&nest(file), &[(old, &format!("{old} {}", hit(k)))]);
@@ -158,8 +232,8 @@ fn main() {
     before("eval.rs", 16, "out.fill_row(y, (x, end), to_bytes(cell.mean.map(f64::from)));\n                x = end;");
     before("eval.rs", 17, "cell.slot_over((ix0, ix1)");
     patch(&nest("eval.rs"), &[(
-        "crate::render::fast::compare::hit(17); cell.slot_over((ix0, ix1), (iy0, iy1), [min.0, min.1, max.0, max.1], work)?",
-        "{ let over = cell.slot_over((ix0, ix1), (iy0, iy1), [min.0, min.1, max.0, max.1], work)?; if matches!(cell.slots[iy0 * nx + ix0], Slot::Mixed(_)) { crate::render::fast::compare::hit(17); } over }",
+        "crate::render::fast::compare::branch(17); cell.slot_over((ix0, ix1), (iy0, iy1), [min.0, min.1, max.0, max.1], work)?",
+        "{ let over = cell.slot_over((ix0, ix1), (iy0, iy1), [min.0, min.1, max.0, max.1], work)?; if matches!(cell.slots[iy0 * nx + ix0], Slot::Mixed(_)) { crate::render::fast::compare::branch(17); } over }",
     )]);
     after("eval.rs", 18, "let limit = FIGURE_WORK.min(*left);");
     patch(&nest("eval.rs"), &[("*left -= limit - work;", &format!("*left -= limit - work; if work == 0 {{ {} }}", hit(19)))]);
@@ -220,6 +294,27 @@ fn main() {
     patch(&tree.join("render/fast/layers/form.rs"), &[
         ("return Ok(Some(found.render()));", "crate::render::fast::compare::mark(\"form-trama-sola\"); return Ok(Some(found.render()));"),
         ("    peel(scene, view, ops)\n}", "    crate::render::fast::compare::mark(\"form-partida\");\n    peel(scene, view, ops)\n}"),
+    ]);
+    // Constructores de funciones que Teseo solo enseña a sus pruebas, y qué hace la tabla de color con cada píxel.
+    let extended = tree.join("function/extended.rs");
+    patch(&extended, &[("#[cfg(test)]\nimpl Function {\n", "impl Function {\n")]);
+    let mut source = fs::read_to_string(&extended).unwrap();
+    source.push_str(SAMPLED);
+    fs::write(&extended, source).unwrap();
+    patch(&tree.join("shading/ramp.rs"), &[
+        ("        let cuts = function.cuts(low, high, FINE_STEPS)?;", "        let cuts = function.cuts(low, high, FINE_STEPS);\n        mark(if cuts.is_some() { \"tabla\" } else { \"tabla-demasiados-cortes\" });\n        let cuts = cuts?;"),
+        ("            ramp = at(FINE_STEPS);", "            mark(\"tabla-de-8192\");\n            ramp = at(FINE_STEPS);"),
+        ("resolved).then(|| {", "resolved).then(|| {\n            mark(\"tabla-opaca-afinada\");"),
+        ("        let resolved = step", "        mark(\"tabla-opaca-corta\");\n        let resolved = step"),
+        ("        ramp.average(t)", "        let one = ramp.average(t);\n        mark(if one.is_some() { \"pixel-de-un-color\" } else { \"pixel-con-muestras\" });\n        one"),
+        ("        if rest.is_empty() {", "        mark(if rest.is_empty() { \"muestras-de-la-tabla\" } else { \"muestras-evaluadas\" });\n        if rest.is_empty() {"),
+        ("use super::{Shading, ShadingKind};", "use super::{Shading, ShadingKind};\nuse crate::render::fast::compare::mark;"),
+    ]);
+    // Las páginas knockout por bandas y las que acaban en el exacto.
+    patch(&tree.join("render/fast/knockout.rs"), &[
+        ("        match render_pairs(scene, view) {", "        super::compare::mark(\"parejas-por-bandas\");\n        match render_pairs(scene, view) {"),
+        ("            Err(Error::Unsupported(why)) if why == \"grupo knockout\" => {}", "            Err(Error::Unsupported(why)) if why == \"grupo knockout\" => super::compare::mark(\"parejas-devueltas-al-exacto\"),"),
+        ("    let options = Options {", "    super::compare::mark(\"knockout-exacto\");\n    let options = Options {"),
     ]);
     // Las escenas de mallas montan almacenes compactos, y `shading` solo enseña su constructor a sus pruebas.
     let shading = tree.join("shading.rs");

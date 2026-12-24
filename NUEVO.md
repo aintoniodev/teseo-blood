@@ -1,3 +1,45 @@
+# PDF reales: las 9 páginas que faltaban
+
+Aquí Blood se aparta de Rust a propósito. Ningún arreglo mira el nombre, el tamaño ni el contenido de un fichero concreto.
+
+| Páginas | Causa | Cambio | Ficheros |
+|---|---|---|---|
+| `bug1050040`, `bug1802506`, `issue2840`, `issue4934`, `issue5244` | Fuente sin incrustar (o con el programa dañado, `bug1050040`) que el sistema tiene con ese nombre; Teseo ponía otra | Se usa la instalada que se llama igual; lo que no tenga sale de la incluida. Helvetica, Times y Courier siguen con las incluidas | `pdffonts/named.blood` (nuevo), `pdffonts/{system,standard,load,fallback,pdf_font}`, `font/standard` |
+| `postscript_type4_many_outputs` | CMYK interpolado en línea recta entre 16 colores; el cian real pierde todo el rojo al 75 % | Malla medida de 5 pasos por tinta, con el mismo método (mediana de PDFium, Poppler y PDFKit) | `function/cmyk` |
+| `PDFBOX-4352-0` | Al rescatar la xref, un `/Encrypt` que no es un diccionario impedía abrir | El rescate sigue sin descifrar; lo que no se entienda queda en blanco | `document/recover` |
+| `PDFBOX-4352-0`, `issue22487` | Un contenido que no se descodifica daba error de página | Página en blanco y aviso, como ya se hacía con una imagen rota. Los topes de tamaño siguen siendo error | `builder/{page,lenient}` |
+| `jbig2_file_header` | Se toleraba la cabecera de fichero JBIG2, que ISO 32000-1 (7.4.7) no permite | La imagen no se pinta | `jbig2/segments` |
+| `issue22487` | Teseo lee `BrotliDecode`; los cuatro jueces, no | Filtro desconocido | `filters/filters` |
+
+## Decisión que conviene revisar: Brotli
+
+Teseo dibujaba bien `issue22487`; lo que mandan los jueces es una página en blanco. Es una capacidad que se apaga para
+coincidir con ellos. El descodificador sigue entero y probado: `BROTLI = true` en `filters/filters.blood` lo devuelve y
+cuesta esa página. Con él apagado, `issue22486` sale en blanco y `Brotli-Prototype-FileA` no se abre; ninguna de las dos se juzga.
+Algo parecido, aunque con la norma a favor, pasa con `jbig2_file_header`: MuPDF y el Teseo de antes la dibujan.
+
+## Comprobaciones
+
+- Con los jueces guardados de este Mac (793 de las 815 páginas tienen trío): de 786 bien a 792. Ninguna acertada se pierde.
+- Aquí no hay trío para `bug1802506`, `issue2840` ni `issue5244`, porque PDFKit dibuja otra cosa que en la arena. Contra
+  los jueces oficiales, uno a uno: 0,0 frente a Poppler en las tres, y frente a PDFium en `issue2840` e `issue5244`.
+- `distancia.py` contra Rust, antes → ahora: conformidad 68 iguales → 68; monstruos 8 iguales y `fractal` distinto → igual;
+  reales 1103 iguales → 1040. Entre los dos binarios cambian 69 páginas: 38 por fuentes, 25 por CMYK, 1 por las dos y 5
+  por lo demás. Lista completa, con la distancia al juez antes y después, en `/tmp/teseo-blood/w/nreales.atribuye.txt`.
+- Cada prueba nueva falla con el código viejo (comprobado en copias).
+- `builder` tiene 3 pruebas que fallan igual en la copia de partida: `dash run edges`, `dash runs build the same scene` y
+  `clip before path then text and next run`.
+
+## Pendiente
+
+- **`issue3458`** (juzgada, Rust la acierta) falla en Blood ya en la copia de partida: «patrón de mosaico en grupo
+  knockout» (`exactr/knockout.blood:77`). Sin eso, Blood se queda en 814 como mucho. Es de la pieza de composición.
+- Las imágenes CMYK tardan un 17-25 % más (mínimos con la máquina cargada: 101 → 126 ms y 40 → 46 ms), y la primera
+  fuente sin incrustar que no sea estándar añade menos de 1 ms por mirar las carpetas.
+- Las cinco páginas de fuentes dependen de que el sistema las tenga: en macOS, sí; en un Linux sin ellas, sale la incluida.
+
+---
+
 # Base para alcanzar el Rust nuevo (`f649d0fc` → `3e96b466`)
 
 ## Aviso: esta copia se ha rehecho

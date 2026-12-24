@@ -1,0 +1,124 @@
+/// Qué sombreados de celdas enteras calculan sus colores de antemano. Las tablas de una página comparten un presupuesto; se
+/// reparte en el orden de los sombreados, sin depender de los hilos, y los que no caben se calculan por bloques según se
+/// pintan. Portado de `src/render/fast/tables.rs`.
+namespace fastr
+
+/// Celdas que suman como mucho las tablas de una página (64 MB de colores).
+pub const PAGE_CELLS: u64 = 4194304
+/// Muestras que puede pedir un píxel que no se muestrea una sola vez: medido, unas 100.
+priv const SAMPLES: u64 = 100
+
+/// Los sombreados del plan, con sus tablas ya calculadas.
+fn precompute_tables(t: Tools, a: mem.Arena, p: Plan, s: scene.Scene) -> [ShadeFn] from {} needs { Render } {
+    let samples = table_samples(p, s)
+    a.hold(allot(t, a, p.batches, samples.view_of(), p.width.to_u64() * p.height.to_u64(), PAGE_CELLS)).get()
+}
+
+/// Píxeles de `lo..hi` que caen entre `from` y `to`.
+priv fn side(lo: i32, hi: i32, from: f64, to: f64) -> u64 {
+    geom.max(geom.min(to, hi.to_f64()).ceil() - geom.max(from, lo.to_f64()).floor(), 0.0).to_u64()
+}
+
+/// Puntos que pedirá cada sombreado de tipo 1: los píxeles de cada vez que se pinta, dentro de su dominio, por las muestras
+/// de cada uno.
+pub fn table_samples(p: Plan, s: scene.Scene) -> Vec<u64> {
+    let out: Vec<u64> = std.Vec.filled(p.batches.len(), 0u64)
+    for i in 0..p.steps.len() {
+        let .Draw { op, ctx, .. } = p.steps[i] else { continue }
+        let .Shade { shading, to_node, .. } = op else { continue }
+        if shading.index() >= s.shadings.len() { continue }
+        let .FunctionBased { domain, matrix, .. } = s.shadings[shading.index()].kind else { continue }
+        let to_device = s.matrices[to_node.index()].then(p.contexts[ctx.to_u64()].node_to_device)
+        let .Some(from_device) = to_device.invert() else { continue }
+        let .Some(from_matrix) = matrix.invert() else { continue }
+        let once = samples_once(p.batches[shading.index()], from_device.then(from_matrix))
+        let painted = geom.Rect.new(domain[0], domain[2], domain[1], domain[3]).transform_bbox(matrix.then(to_device))
+        let r = p.boxes[i]
+        let area = side(r.x0, r.x1, painted.x0(), painted.x1()).saturating_mul(side(r.y0, r.y1, painted.y0(), painted.y1()))
+        let count = area.saturating_mul(if once { 1 } else { SAMPLES })
+        out[shading.index()] = out[shading.index()].saturating_add(count)
+    }
+    out
+}
+
+/// El primero de cada función y lo que piden entre todos los suyos.
+@derive(Copy) priv struct First { at: u64, total: u64 }
+
+/// Junta los sombreados que calculan lo mismo y da tabla, por orden, a los que la quieren y caben en `budget`.
+priv fn allot(t: Tools, a: mem.Arena, batches: [ShadeFn], samples: [u64], pixels: u64, budget: u64) -> [ShadeFn] from { batches } needs { Render } {
+    let out: mem.List<ShadeFn> = mem.List.new()
+    let firsts: Vec<First> = []
+    for i in 0..batches.len() {
+        let twin: Option<u64> = .None
+        if batches[i].cipher {
+            for k in 0..firsts.len() {
+                if batches[i].sharing(a, batches[firsts[k].at]) is .Some(shared) {
+                    out.push(a, shared)
+                    twin = .Some(k)
+                    break
+                }
+            }
+            if twin is .Some(k) { firsts[k].total = firsts[k].total.saturating_add(samples[i]) } else { firsts.push(First { at: i, total: samples[i] }) }
+        }
+        if twin is .None { out.push(a, batches[i]) }
+    }
+    let left = budget
+    for first in firsts {
+        let .Some(cells) = batches[first.at].table_cells(first.total, pixels) else { continue }
+        if cells > left { continue }
+        left -= cells
+        batches[first.at].fill_table(t, pixels)
+    }
+    out.view(a)
+}
+
+/// Una función larga de enteros con dominio de 101 × 101 celdas.
+priv fn keyed(a: mem.Arena, key: str) -> ShadeFn from {} needs { Render } fails { error.Error } {
+    let source: Vec<u8> = []
+    source.push_bytes("{ cvi exch cvi ")
+    for _ in 0..1200u64 { source.push_bytes("dup pop ") }
+    source.push_bytes("add ")
+    source.push_bytes(key)
+    source.push_bytes(" add 4095 and 4095 div dup dup }")
+    let domain: [[f64; 2]; 2] = [[0.0, 100.0]; 2]
+    let range: [[f64; 2]; 3] = [[0.0, 1.0]; 3]
+    let program = a.one(function.Function.from_type4(a, a.dup(source.view_of()), a.dup(domain[0..2]), a.dup(range[0..3]))?)
+    a.hold(a.one(ShadeFn.of(a, program))).get()[0]
+}
+
+/// Cuáles tienen tabla tras repartir `budget` entre las funciones `keys`, si cada una pide `samples` puntos.
+priv fn with_tables(keys: [str], samples: u64, budget: u64) -> Vec<bool> needs { Render } {
+    let a = mem.Arena.open()
+    defer a.close()
+    let pool = par.Pool.with_threads(4)
+    defer pool.close()
+    let out: Vec<bool> = []
+    try {
+        let batches: mem.List<ShadeFn> = mem.List.new()
+        for key in keys { batches.push(a, keyed(a, key)?) }
+        let asked: Vec<u64> = std.Vec.filled(keys.len(), samples)
+        for f in allot(Tools.of(pool), a, batches.view(a), asked.view_of(), 10201, budget) { out.push(f.has_table()) }
+    } catch { _ => assert false }
+    out
+}
+
+test "the page budget is shared in order" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let keys: [str; 4] = ["1", "2", "1", "3"]
+        // El tercero usa la del primero; para el cuarto no queda.
+        let got = with_tables(keys[0..4], 10201, 2 * 10201)
+        assert got.len() == 4 && got[0] && got[1] && got[2] && !got[3]
+    } }
+}
+
+// Con pocos puntos que pintar no sale a cuenta calcular todas las celdas, salvo que entre varios sombreados de la misma
+// función las pidan.
+test "a table needs enough points to pay for itself" {
+    provide { std.Unsafe } { provide { mem.Sys, libm.Libm, par.Threads, par.Indirect, inflate.Sys, source.Sys, filters.PredictorJobs, gpu.Metal, batch.TableSys, mandel.Jobs, density.Jobs, shrink.Jobs, hatch.Jobs, exactr.Jobs, Jobs } {
+        let keys: [str; 2] = ["1", "1"]
+        let one = with_tables(keys[0..1], 1, PAGE_CELLS)
+        assert one.len() == 1 && !one[0]
+        let two = with_tables(keys[0..2], 10201 / 2 + 1, PAGE_CELLS)
+        assert two.len() == 2 && two[0] && two[1]
+    } }
+}

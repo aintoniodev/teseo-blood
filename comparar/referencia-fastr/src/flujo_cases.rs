@@ -24,6 +24,11 @@ fn draw(f: &[&str]) -> Result<(Option<Image>, String), Error> {
         let way = if image.is_none() { "entera".into() } else { ways().unwrap_or_else(|| "recortes".into()) };
         return Ok((image, way));
     }
+    if f[3] == "m" || f[3] == "t" {
+        let scene = crate::content::build_scene(&doc, &page)?;
+        let said = if f[3] == "m" { measure(scene, &view, num(5))? } else { super::super::tables::said(&super::super::plan::prepare(&scene, &view, super::super::plan::BAND_HEIGHT)?, &scene) };
+        return Ok((None, said));
+    }
     let mut raws: Vec<&[u8]> = Vec::new();
     for reference in &page.contents {
         let found = doc.resolve(*reference)?;
@@ -35,6 +40,17 @@ fn draw(f: &[&str]) -> Result<(Option<Image>, String), Error> {
     let redone = crate::content::last_stream_phases().redone;
     let way = if direct { format!("directo final={} repetidos={redone}", u8::from(ways().is_some_and(|w| w.contains("final")))) } else { "general".into() };
     Ok((image, way))
+}
+
+/// Todo el contenido medido como un bloque y completado como en la entrega.
+fn measure(mut scene: crate::scene::Scene, view: &View, prior: usize) -> Result<String, Error> {
+    let glyph_bbox = super::super::glyphs::GlyphBBoxes::all_winansi(true)?;
+    let ops = std::mem::take(&mut scene.nodes[0].ops);
+    let open = prior.checked_sub(1).and_then(|i| ops.get(i)).and_then(|op| match *op {
+        crate::scene::Op::Fill { path, .. } | crate::scene::Op::Stroke { path, .. } => Some(path),
+        _ => None,
+    });
+    Ok(super::super::stream::said_measure(scene, ops, view, &glyph_bbox, open))
 }
 
 /// Lo que apuntan `fast.rs`, `stream.rs` y `tail.rs` (ver `build.rs`).
@@ -62,6 +78,6 @@ pub fn cases(path: &str) {
         }
         out.flush().unwrap();
     }
-    let hits: Vec<String> = super::HITS.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed).to_string()).collect();
+    let hits: Vec<String> = super::TURNS.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed).to_string()).collect();
     eprintln!("CUENTAS {}", hits.join(" "));
 }

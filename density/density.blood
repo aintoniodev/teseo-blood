@@ -66,8 +66,9 @@ pub fn Worker.new() -> Worker { Worker { sign: 0, needles: 0, hidden: 0, loops: 
 pub struct Density {
     pub width: u32
     pub height: u32
-    /// Cobertura de cada píxel, de 0 a `UNION_FULL`.
-    pub levels: Vec<u16>
+    /// Cobertura de las agujas empinadas y de las tumbadas en cada píxel, de 0 a `full`.
+    pub covered: Covered
+    pub full: u32
     pub exact: Exact
     pub color: [f32; 3]
 }
@@ -93,12 +94,19 @@ pub fn recognize_ops(pool: par.Pool, s: scene.Scene, ops: [scene.Op], clip: Opti
     let parts: Vec<LoopsView> = Vec.new()
     for i in 0..loops.len() { parts.push(loops[i].view()) }
     let .Some(exact) = resolve(pool, parts.view_of(), grid) else { return .None }
+    let fits = grid.width <= MAX_SIDE && grid.height <= MAX_SIDE
+    let .Some(covered) = (if fits { cover_single(pool, parts.view_of(), grid) } else { cover_wide(pool, parts.view_of(), grid) }) else { return .None }
+    let full = if fits { SINGLE_FULL } else { UNION_FULL }
+    .Some(Density { width: view.width, height: view.height, covered, full, exact, color: fill.color })
+}
+
+/// La unión con tres líneas en todos los píxeles, para páginas de lado mayor que `MAX_SIDE`.
+pub fn cover_wide(pool: par.Pool, loops: [LoopsView], grid: Grid) -> Option<Covered> needs { par.Par, Jobs } {
     let families = Families.new()
     for i in 0..loops.len() {
-        if !families.add(loops[i].needles.view_of(), grid) { return .None }
+        if !families.add(loops[i].needles, grid) { return .None }
     }
-    let levels = families.cover(pool, grid)
-    .Some(Density { width: view.width, height: view.height, levels, exact, color: fill.color })
+    .Some(families.cover(pool, grid))
 }
 
 /// `false` si algún punto queda fuera de lo que el corte en `f32` resuelve.
@@ -439,12 +447,22 @@ priv fn over(color: [f32; 3], c: f32, below: [u8; 3]) -> u32 {
 @derive(Copy) pub struct PaintJob {
     pub width: u64
     pub height: u64
-    pub levels: [u16]
+    pub steep: [std.sync.Atomic<u64>]
+    pub turned: [std.sync.Atomic<u64>]
+    pub full: u32
     pub exact: ExactView
     pub color: [f32; 3]
     pub table: [u32]
     pub sheet: paper.Paper
     pub out: std.ffi.MutPtr<u64>
+}
+
+/// Las dos familias se cruzan en ángulo y se combinan como independientes.
+@inline(always) @overflow(wrap)
+priv fn level_at(job: PaintJob, x: u64, y: u64) -> u32 {
+    let h = stored(job.steep, y * job.width + x)
+    let v = stored(job.turned, x * job.height + y)
+    if job.full == SINGLE_FULL { h + v - (h * v + SINGLE_FULL / 2) / SINGLE_FULL } else { h + v - (h * v + job.full / 2) / job.full }
 }
 
 /// Pinta la banda de filas `index`.
@@ -453,12 +471,11 @@ pub fn paint_band(job: PaintJob, index: u64) needs { std.Unsafe } {
     let top = index * BAND
     let bottom = std.num.min(top + BAND, job.height)
     let rows = bottom - top
-    let levels = job.levels[top * width..bottom * width]
     let band: Vec<u8> = std.Vec.filled(rows * width * 3, 0u8)
     let flat = job.sheet.uniform() is .Some(_)
-    let full = UNION_FULL.to_f32()
+    let full = job.full.to_f32()
     for i in 0..rows * width {
-        let level = levels[i]
+        let level = level_at(job, i % width, top + i / width)
         let color = if flat {
             job.table[level.to_u64()]
         } else {
@@ -523,11 +540,11 @@ pub fn Density.render(d: Density, pool: par.Pool, a: mem.Arena) -> surface.Image
 pub fn Density.render_over(d: Density, pool: par.Pool, a: mem.Arena, sheet: paper.Paper) -> surface.Image
     needs { mem.Mem, par.Par, libm.Libm, Jobs } fails { error.Error }
 {
-    let steps = UNION_FULL.to_u64() + 1
+    let steps = d.full.to_u64() + 1
     let table: Vec<u32> = std.Vec.filled(steps, 0u32)
     if sheet.uniform() is .Some(back) {
         for i in 0..steps {
-            let c = i.to_f32() / UNION_FULL.to_f32()
+            let c = i.to_f32() / d.full.to_f32()
             let color: u32 = 0
             for ch in 0..3u64 {
                 color |= byte_of((back[ch] * (1.0f32 - c) + c * d.color[ch]) * 255.0f32 + 0.5f32) << (ch.to_u32() * 8)
@@ -540,14 +557,15 @@ pub fn Density.render_over(d: Density, pool: par.Pool, a: mem.Arena, sheet: pape
     let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
     let out = std.ffi.MutPtr.from_raw<u64>(mem.address(a, rgb.view_of()))
     let job = PaintJob {
-        width, height, levels: d.levels.view_of(), exact: d.exact.view(), color: d.color, table: table.view_of(), sheet, out
+        width, height, steep: d.covered.steep.view_of(), turned: d.covered.flat.view_of(), full: d.full, exact: d.exact.view(), color: d.color, table: table.view_of(), sheet, out
     }
     pool.each(par.parts(height, BAND), Jobs.paint(), job)
     surface.Image.new(d.width, d.height, move rgb)?
 }
 
-/// Lo que dibuja la entrada `density_draw`: baldosas exactas o bandas de la unión.
-@derive(Copy) pub enum Drawing { Tiles(DrawJob), Union(UnionJob) }
+/// Lo que hace la entrada `density_draw`: baldosas exactas, bandas de la unión, o preparar las agujas y marcar sus bandas con una
+/// línea por fila.
+@derive(Copy) pub enum Drawing { Tiles(DrawJob), Union(UnionJob), Prepare(PrepareJob), Strips(StripJob) }
 
 /// Los trabajos que se reparten.
 pub shareable extern service Jobs {
@@ -580,6 +598,11 @@ pub shareable extern service Jobs {
         match t.context<Drawing>() {
             .Tiles(job) => while t.next() is .Some(piece) { draw(job, piece) }
             .Union(job) => while t.next() is .Some(band) { union_band(job, band) }
+            .Prepare(job) => prepare(job, t)
+            .Strips(job) => {
+                let desk = Desk.new()
+                while t.next() is .Some(piece) { strip(job, mut desk, piece) }
+            }
         }
     }
     1

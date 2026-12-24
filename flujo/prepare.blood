@@ -1,64 +1,11 @@
 /// Un bloque aceptado, listo para que lo dibujen las bandas. Portado de `prepare_chunk` y `PathSpill` de
-/// `src/render/fast/stream.rs`.
+/// `src/render/fast/stream.rs`, y de la mitad de `stream/measure.rs` que necesita lo real; la otra está en
+/// `fastr/measure.blood`.
 namespace flujo
 
-/// Puntos como mucho de un relleno dibujado en flujo.
-priv const MAX_FILL_POINTS: u64 = 16384
 /// Puntos del trazado abierto a partir de los que sus subtrazados completos se leen ya como rejilla de rectángulos, en vez
 /// de guardarlos.
 priv const SPILL_POINTS: u64 = 65536
-
-/// Lo que no cambia de un bloque a otro. Las tablas viven en la arena de la página.
-@derive(Copy) struct Target { view: surface.View, glyphs: fastr.GlyphTables, layout: fastr.Layout }
-
-priv fn scene_is_simple(s: scene.Scene) -> bool {
-    if s.nodes.len() != 1 || s.clips.len() != 0 { return false }
-    if !(s.nodes[0].group is .None) || !(s.nodes[0].bbox is .None) { return false }
-    for state in s.states {
-        if !(state.clip is .None) || state.blend != .Normal || state.fill_alpha != 1.0f32 || state.stroke_alpha != 1.0f32 || !(state.soft_mask is .None) {
-            return false
-        }
-    }
-    for paint in s.paints { if !(paint is .Rgb(_)) { return false } }
-    true
-}
-
-/// Las bandas `first..end` que toca una caja; ninguna si está vacía.
-@derive(Copy) priv struct Rows { first: u64, end: u64 }
-
-priv fn rows_of(b: raster.Region, at: fastr.Layout) -> Rows {
-    let none = Rows { first: 0, end: 0 }
-    if b.is_empty() { return none }
-    let first = std.num.max(b.y0, 0).to_u64() / at.height
-    let last = std.num.min((std.num.max(b.y1, 1).to_u64() - 1) / at.height, at.count - 1)
-    if first > last { return none }
-    Rows { first, end: last + 1 }
-}
-
-/// Las operaciones de cada banda, seguidas y en orden, y dónde empieza cada una.
-@derive(Copy) priv struct Routed { offsets: [u32], ops: [u32] }
-
-priv fn route_bands(a: mem.Arena, boxes: [raster.Region], at: fastr.Layout) -> Option<Routed> from {} needs { mem.Mem } {
-    let ends: Vec<u32> = std.Vec.filled(at.count + 1, 0u32)
-    let total: u64 = 0
-    for b in boxes {
-        let rows = rows_of(b, at)
-        total += rows.end - rows.first
-        if total > 4294967295 { return .None }
-        for band in rows.first..rows.end { ends[band + 1] += 1 }
-    }
-    for band in 0..at.count { ends[band + 1] += ends[band] }
-    let offsets = a.keep(ends.clone())
-    let placed: Vec<u32> = std.Vec.filled(total, 0u32)
-    for i in 0..boxes.len() {
-        let rows = rows_of(boxes[i], at)
-        for band in rows.first..rows.end {
-            placed[ends[band].to_u64()] = i.to_u32()
-            ends[band] += 1
-        }
-    }
-    .Some(Routed { offsets, ops: a.keep(move placed) })
-}
 
 /// Un trazo preparado: su rejilla, si lo es, y si su caja es la página entera.
 @derive(Copy) priv struct Pen { fast: Option<fastr.RectStroke>, whole_page: bool }
@@ -67,7 +14,7 @@ priv fn route_bands(a: mem.Arena, boxes: [raster.Region], at: fastr.Layout) -> O
 /// trazador general en su lugar del orden de pintado. De `prefix` se lleva los rectángulos ya leídos de su trazado, si es el
 /// abierto; el trazador general no los ve, así que con alguno pendiente no se usa. `.None` si no se puede dibujar en flujo.
 priv fn prepare_stroke(
-    a: mem.Arena, t: Target, s: scene.Scene, op: scene.Op, id: scene.PathId, over: Option<fastr.PathOverride>, mut prefix: Vec<fastr.GridSpill>,
+    a: mem.Arena, t: fastr.Measurer, s: scene.Scene, op: scene.Op, id: scene.PathId, over: Option<fastr.PathOverride>, mut prefix: Vec<fastr.GridSpill>,
 ) -> Option<Pen> from {} needs { mem.Mem } {
     let pending = prefix.len() != 0
     let own: Option<scene.PathRef> = .None
@@ -87,54 +34,80 @@ priv fn prepare_stroke(
     if fastr.general_stroke_fits(data) { .Some(Pen { fast: .None, whole_page: false }) } else { .None }
 }
 
+/// Lo que se reúne al preparar las operaciones de un bloque.
+@derive(Copy) priv struct Block { a: mem.Arena, t: fastr.Measurer, scene: scene.Scene, ops: [scene.Op], over: Option<fastr.PathOverride> }
+
+/// Plan de la operación `i`: su caja en píxeles y, si es un trazo con rejilla rápida, la rejilla, en `strokes`. `.None` si no se
+/// puede dibujar en flujo. En `prefix`, ninguna o una: la rejilla ya leída del trazado que seguía abierto.
+priv fn plan_op(b: Block, i: u64, mut prefix: Vec<fastr.GridSpill>, mut strokes: mem.List<fastr.RectStroke>) -> Option<raster.Region> needs { mem.Mem } {
+    let op = b.ops[i]
+    match op {
+        .Fill { path, .. } => if b.over is .Some(o) { if o.id == path && prefix.len() != 0 { return .None } }
+        .Stroke { path, to_node, .. } => {
+            if !fastr.invertible(b.scene.matrices[to_node.index()]) { return .None }
+            let .Some(pen) = prepare_stroke(b.a, b.t, b.scene, op, path, b.over, mut prefix) else { return .None }
+            if pen.fast is .Some(fast) { strokes.push(b.a, fastr.RectStroke { step: i.to_u32(), ..fast }) }
+            if pen.whole_page { return .Some(raster.Region { x0: 0, y0: 0, x1: b.t.view.width.to_i32(), y1: b.t.view.height.to_i32() }) }
+            return .Some(fastr.simple_op_box(b.t.glyphs, b.t.view, b.scene, op, b.over))
+        }
+        _ => {}
+    }
+    b.t.plan_plain(b.scene, op, b.over)
+}
+
+/// El plan de un bloque entero, con todo lo real ya a la vista.
+priv fn plan_all(b: Block, mut prefix: Vec<fastr.GridSpill>, mut strokes: mem.List<fastr.RectStroke>) -> Option<fastr.Measured> needs { mem.Mem } {
+    if !fastr.scene_is_simple(b.scene) { return .None }
+    let boxes: Vec<raster.Region> = Vec.with_capacity(b.ops.len())
+    for i in 0..b.ops.len() {
+        let .Some(box) = plan_op(b, i, mut prefix, mut strokes) else { return .None }
+        boxes.push(box)
+    }
+    let .Some(routes) = fastr.route_bands(boxes.view_of(), b.t.layout) else { return .None }
+    .Some(fastr.Measured { boxes, routes, late: [] })
+}
+
+/// Completa lo medido al interpretar con las operaciones que faltaban. `false` si alguna no se puede dibujar en flujo.
+priv fn complete(b: Block, mut m: fastr.Measured, mut prefix: Vec<fastr.GridSpill>, mut strokes: mem.List<fastr.RectStroke>) -> bool needs { mem.Mem } {
+    for k in 0..m.late.len() {
+        let i = m.late[k].to_u64()
+        let .Some(box) = plan_op(b, i, mut prefix, mut strokes) else { return false }
+        m.boxes[i] = box
+    }
+    m.reroute(b.t.layout)
+}
+
 /// Prepara un bloque en su propia arena, `a`: las cajas de sus operaciones, sus rejillas y el reparto por bandas. En `prefix`,
-/// ninguna o una: la rejilla ya leída del trazado que seguía abierto. `.None` si algo no se puede dibujar en flujo.
-fn prepare_chunk(a: mem.Arena, t: Target, b: builder.Shared, move prefix: Vec<fastr.GridSpill>) -> Option<mem.Held<fastr.StreamChunk>> needs { fastr.Draw } {
+/// ninguna o una: la rejilla ya leída del trazado que seguía abierto. En `measured`, ninguno o uno: lo que se midió al
+/// interpretarlo; entonces solo se calcula lo que faltaba. `.None` si algo no se puede dibujar en flujo.
+fn prepare_chunk(
+    a: mem.Arena, t: fastr.Measurer, b: builder.Shared, move prefix: Vec<fastr.GridSpill>, move measured: Vec<fastr.Measured>,
+) -> Option<mem.Held<fastr.StreamChunk>> needs { fastr.Draw } {
     let before = prefix
-    let s = b.scene
-    if !scene_is_simple(s) { return .None }
+    let known = measured
     let over: Option<fastr.PathOverride> = .None
     if b.joined is .Some(id) { over = .Some(fastr.PathOverride { id, path: b.joined_path }) }
-    let boxes: Vec<raster.Region> = Vec.with_capacity(b.ops.len())
-    let strokes = mem.List.new<fastr.RectStroke>()
-    for i in 0..b.ops.len() {
-        let op = b.ops[i]
-        match op {
-            .Fill { path, to_node, .. } => {
-                if !fastr.invertible(s.matrices[to_node.index()]) { return .None }
-                let data = s.paths.get(path)
-                if over is .Some(o) {
-                    if o.id == path {
-                        if before.len() != 0 { return .None }
-                        data = .Some(o.path)
-                    }
-                }
-                let .Some(found) = data else { return .None }
-                // Cada banda recorre el trazado entero: un relleno enorme cuesta mucho más aquí que en el camino general.
-                let segments = found.segments()
-                if segments.next() is .None || found.point_count() > MAX_FILL_POINTS { return .None }
-            }
-            .Stroke { path, to_node, .. } => {
-                if !fastr.invertible(s.matrices[to_node.index()]) { return .None }
-                let .Some(pen) = prepare_stroke(a, t, s, op, path, over, mut before) else { return .None }
-                if pen.fast is .Some(fast) { strokes.push(a, fastr.RectStroke { step: i.to_u32(), ..fast }) }
-                if pen.whole_page {
-                    boxes.push(raster.Region { x0: 0, y0: 0, x1: t.view.width.to_i32(), y1: t.view.height.to_i32() })
-                    continue
-                }
-            }
-            .Glyphs { run, .. } => {
-                if run.index() >= s.runs.len() || !fastr.invertible(s.runs[run.index()].to_node) { return .None }
-            }
-            _ => return .None
-        }
-        boxes.push(fastr.simple_op_box(t.glyphs, t.view, s, op, over))
+    let block = Block { a, t, scene: b.scene, ops: b.ops, over }
+    let strokes: mem.List<fastr.RectStroke> = mem.List.new()
+    if known.len() != 0 && known[0].fits(b.ops.len()) {
+        if !complete(block, mut known[0], mut before, mut strokes) { return .None }
+    } else {
+        let .Some(all) = plan_all(block, mut before, mut strokes) else { return .None }
+        known = [all]
     }
-    let kept = a.keep(move boxes)
-    let .Some(routed) = route_bands(a, kept, t.layout) else { return .None }
+    let .Some(done) = known.try_pop() else { return .None }
+    let fastr.Measured { boxes, routes, .. } = done
+    let fastr.Routes { offsets, ops } = routes
     .Some(a.hold(a.one(fastr.StreamChunk {
-        scene: s, ops: b.ops, boxes: kept, glyphs: t.glyphs, strokes: strokes.view(a), view: t.view, offsets: routed.offsets, band_ops: routed.ops, over
+        scene: b.scene, ops: b.ops, boxes: a.keep(boxes), glyphs: t.glyphs, strokes: strokes.view(a), view: t.view, offsets: a.keep(offsets)
+        band_ops: a.keep(ops), over
     })))
+}
+
+/// Prepara una escena entera como un solo bloque; es para los comparadores.
+pub fn lay_out(a: mem.Arena, t: fastr.Measurer, s: scene.Scene, move measured: Vec<fastr.Measured>) -> Option<mem.Held<fastr.StreamChunk>> needs { fastr.Draw } {
+    let none = scene.PathRef { verbs: a.keep(Vec.new()), points: a.keep(Vec.new()) }
+    prepare_chunk(a, t, builder.Shared { scene: s, ops: s.nodes[0].ops, joined: .None, joined_path: none }, [], move measured)
 }
 
 /// Tras un bloque, lee los subtrazados completos de un trazado abierto enorme como rejilla de rectángulos y los quita de la

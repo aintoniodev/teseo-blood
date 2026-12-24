@@ -21,15 +21,21 @@ pub fn render_shrink_streaming(c: builder.Context, page: pages.PageInfo, raws: [
     collected(c, page, raws, view)
 }
 
-/// Contenido comprimido hasta el que se infla entero para leerlo por trozos.
+/// Contenido comprimido hasta el que se prueba a leerlo por trozos.
 priv const CHAINED_LIMIT: u64 = 33554432
-/// Inflado como mucho por byte comprimido: más es un contenido que no merece la memoria.
+/// Inflado como mucho por byte comprimido: más es un contenido que no merece la espera.
 priv const CHAINED_RATIO: u64 = 16
 /// Bytes del principio con los que se mira si merece la pena inflar.
 priv const TASTE: u64 = 16384
+/// Texto nuevo de cada ventana, y lo que el inflado se adelanta: lo justo para que todos los hilos tengan varios trozos, entre
+/// estos topes. Con el doble arriba no va más deprisa y ocupa 17 MB más.
+priv const LEAST_WINDOW: u64 = 1048576
+priv const MOST_WINDOW: u64 = 3145728
+/// Lo que se saca del inflado de una vez.
+priv const SIP: u64 = 65536
 
-/// Recortes encadenados y rellenos que cubren la página: inflado, lectura y bandas, cada fase con todos los hilos.
-/// `.None` ante cualquier otra cosa.
+/// Recortes encadenados y rellenos que cubren la página: inflado, lectura y bandas a la vez, por ventanas del contenido
+/// (`shrink.Press`). `.None` ante cualquier otra cosa.
 pub fn chained(c: builder.Context, page: pages.PageInfo, raws: [[u8]], view: surface.View) -> Option<surface.Image> needs { Render } {
     let rules = shrink.Rules { view, plain_spaces: page.resources.get(b"ColorSpace") is .None }
     let total: u64 = 0
@@ -37,34 +43,60 @@ pub fn chained(c: builder.Context, page: pages.PageInfo, raws: [[u8]], view: sur
     if total > CHAINED_LIMIT { return .None }
     let .Some(prefix) = builder.content_prefix(raws) else { return .None }
     if !tastes_right(rules, prefix.view_of()) { return .None }
-    let .Some(data) = whole_content(c, raws, total * CHAINED_RATIO) else { return .None }
-    let .Some(book) = shrink.read_book(c.pool, rules, data.view_of()) else { return .None }
-    book.render(c.pool, view)
+    let window = std.num.max(LEAST_WINDOW, std.num.min(MOST_WINDOW, c.pool.threads() * 2 * shrink.CHAPTER))
+    pressed(c, raws, rules, total * CHAINED_RATIO, window)
 }
 
 priv fn tastes_right(rules: shrink.Rules, prefix: [u8]) -> bool needs { libm.Libm } {
     let used: Vec<std.sync.Atomic<u64>> = Vec.new()
     used.push(std.sync.Atomic.new(0u64))
-    let c = shrink.read_chapter(rules, prefix, 0, std.num.min(TASTE, prefix.len() / 2), used.view_of())
+    let w = shrink.Window { data: prefix, first: true, ends: true }
+    let c = shrink.read_chapter(rules, w, 0, std.num.min(TASTE, prefix.len() / 2), used.view_of(), shrink.Links.new(rules.view))
     c.ok && c.count() != 0
 }
 
 /// Los flujos inflados y juntos, con una separación entre uno y otro, como `builder` los lee.
-priv fn whole_content(c: builder.Context, raws: [[u8]], limit: u64) -> Option<Vec<u8>> needs { Render } {
+priv fn pressed(c: builder.Context, raws: [[u8]], rules: shrink.Rules, limit: u64, window: u64) -> Option<surface.Image> needs { Render } {
+    let press = shrink.Press.new(rules, shrink.CHAPTER)
+    let intake = Intake { text: Vec.with_capacity(window + SIP), window, target: window, total: 0, limit }
+    for raw in raws {
+        if intake.total != 0 { intake.text.push('\n') }
+        let r = c.d.flate().ordered_ahead(raw, window)
+        let fine = intake.drain(c.pool, mut r, mut press)
+        r.close()
+        if !fine { return .None }
+    }
+    if !(press.turn(c.pool, intake.text.view_of(), true) is .Took(_)) { return .None }
+    // Lo que queda por dibujar no necesita el texto.
+    intake.text = []
+    press.finish(c.pool)
+}
+
+/// El texto inflado que aún no se ha leído.
+priv struct Intake { text: Vec<u8>, window: u64, target: u64, total: u64, limit: u64 }
+
+/// Pasa por `press` un flujo entero, menos lo que quede sin llenar una ventana. Falso si se renuncia o el flujo está mal.
+priv fn Intake.drain(mut i: Intake, pool: par.Pool, mut r: inflate.OrderedReader, mut press: shrink.Press) -> bool needs { Render } {
     try {
-        if raws.len() == 1 {
-            let only = c.d.flate().inflate_limited(raws[0], .Some(raws[0].len() * 4), limit)?
-            return if only.len() > limit { .None } else { .Some(only) }
+        loop {
+            let part = r.next_slice(SIP)?
+            if part.len() == 0 { return true }
+            i.total += part.len()
+            if i.total > i.limit { return false }
+            i.text.push_bytes(part)
+            if i.text.len() < i.target { continue }
+            match press.turn(pool, i.text.view_of(), false) {
+                .Refused => return false
+                .More => i.target += i.window
+                .Took(n) => {
+                    let left = i.text.len() - n
+                    i.text.copy_within(0, n, left)
+                    i.text.truncate(left)
+                    i.target = left + i.window
+                }
+            }
         }
-        let data: Vec<u8> = []
-        for raw in raws {
-            if data.len() != 0 { data.push('\n') }
-            let part = c.d.flate().inflate_limited(raw, .Some(raw.len() * 4), limit)?
-            if data.len() + part.len() > limit { return .None }
-            data.push_bytes(part.view_of())
-        }
-        return .Some(data)
-    } catch { _ => return .None }
+    } catch { _ => return false }
 }
 
 /// Lo mismo por el lector general, que acepta más cosas.

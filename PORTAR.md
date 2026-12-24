@@ -314,6 +314,8 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
 - **Lectura en flujo** (`flujo`): `flujo.stream_page(c, page, vista, kit)` antes de `builder.build_scene_for`; `kit` sale de `flujo.warm_up` y dura más que las páginas. Desde 32 MB
   comprimidos dibuja mientras infla (`dots`, el lector directo y el general, en `flujo/stream.blood`) y desde 4 MB prueba `shrinkstream`. Los bloques salen de `builder.BlockReader`, o de
   `builder.BlockFeed` para el directo, y la cola común es `builder/pipeline.blood`. La raíz da además `dots.Heap`, `directo.Jobs` y `flujo.Jobs`. El trazado abierto entre bloques es `builder.OpenPath`. `comparar/flujo.py` lo compara.
+  Quien interpreta un bloque también lo mide y lo reparte en bandas (`fastr.Measurer`, en `fastr/measure.blood`: ahí y no en `flujo` porque lo llama `directo`); la entrega solo completa
+  lo que depende del trazado abierto. `fastr/tables.blood` reparte entre los sombreados de la página las tablas calculadas de antemano. `--solo medidas` y `--solo tablas` los comparan.
 - **Visor** (`visor`): `visor/build.sh SALIDA` deja `teseo-visor`; `VISOR_LTO=off` para probar deprisa. La ventana es `visor/host.m` (AppKit); en Linux solo hay modo
   sin ventana. `comparar/visor.py` compara guiones, capturas (`--shot`) y bancos, y se niega a correr nada que abra una ventana. `host_test.sh SALIDA` prueba los
   gestos de AppKit y `trap_test.sh SALIDA PDF`, que un trap se quede en su azulejo.

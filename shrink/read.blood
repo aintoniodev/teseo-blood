@@ -11,6 +11,9 @@
 /// empieza en el principio. Tras un relleno no quedan ni operandos ni trazado; lo que sí se hereda son el color ya pintado
 /// (se apunta cuántos recortes lo esperan), el espacio de color (sin saberlo, `sc` renuncia), la matriz (cada trozo tiene
 /// que acabar con la inicial) y los `q` abiertos (un `Q` sin pareja solo vale si detrás no hay nada).
+///
+/// Los trozos salen de una ventana del contenido, no del contenido entero (`press.blood`): una ventana que no es la última
+/// se lee hasta un relleno y lo que sobra encabeza la siguiente.
 namespace shrink
 
 /// Lo que acepta el contenido fuera de sus bytes.
@@ -24,7 +27,9 @@ namespace shrink
 pub struct Chapter {
     links: Links
     pub ok: bool
-    /// Dónde empezó y dónde acabó de verdad.
+    /// Recién leído; si no, solo es memoria.
+    fresh: bool
+    /// Dónde empezó y dónde acabó de verdad, en su ventana.
     pub start: u64
     pub end: u64
     /// Recortes del principio cuyo color es el último del trozo anterior.
@@ -68,6 +73,19 @@ priv const TENS: [f64; 8] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 100000
 priv fn breaks(b: u8) -> bool {
     let k = KIND[b]
     k == WHITE || k == DELIMITER
+}
+
+/// El último sitio de `data` donde acaba lo que parece un relleno, o 0.
+fn last_fill(data: [u8]) -> u64 {
+    let p = data.len()
+    while p > 3 {
+        p -= 1
+        if !breaks(data[p]) { continue }
+        let c = data[p - 1]
+        if (c == 'f' || c == 'F') && breaks(data[p - 2]) { return p }
+        if c == '*' && data[p - 2] == 'f' && breaks(data[p - 3]) { return p }
+    }
+    0
 }
 
 /// El primer sitio desde `from` y antes de `to` donde acaba lo que parece un relleno, o `to`.
@@ -120,6 +138,32 @@ priv fn number(data: [u8], pos: u64) -> Read {
     if i == 0 || !breaks(data[p]) { return Read { value: 0.0, end: 0 } }
     let value = eight(whole << (64 - (i << 3))).to_f64()
     Read { value: if negative { -value } else { value }, end: p }
+}
+
+/// Dónde acaba una racha de números y cuántos van.
+@derive(Copy) priv struct Run { pos: u64, count: u64 }
+
+/// Lee los números seguidos desde `pos` en `v`, que da la vuelta cada ocho, y se queda en lo primero que no lo es ni es
+/// blanco. Si es un número que no se lee aquí, se queda delante. Aparte de `run`: dentro de él faltan registros.
+@inline(never) @overflow(wrap)
+priv fn numbers(data: [u8], from: u64, already: u64, mut v: [f64; 8]) -> Run {
+    let n = data.len()
+    let pos = from
+    let count = already
+    while pos < n {
+        let kind = KIND[data[pos]]
+        if kind == WHITE {
+            pos += 1
+            continue
+        }
+        if kind != DIGIT { break }
+        let read = number(data, pos)
+        if read.end == 0 { break }
+        v[count & 7] = read.value
+        count += 1
+        pos = read.end
+    }
+    Run { pos, count }
 }
 
 /// Ocho cifras, la primera en el byte más bajo.
@@ -231,7 +275,17 @@ priv struct Reader {
     cover: [f64; 4]
     cover_m: geom.Matrix
     covered: bool
+    /// Los vértices del contorno, en píxeles, y dónde empiezan sus lados.
     corners: Vec<geom.Point>
+    parts: Vec<u8>
+    /// Del trazado a píxeles, de la última matriz con la que se recortó, y si tiene inversa.
+    clip_m: geom.Matrix
+    to_device: geom.Matrix
+    placed: bool
+    solid: bool
+    /// El trozo empieza con el contenido, y la ventana acaba con él.
+    first: bool
+    ends: bool
     out: Chapter
 }
 
@@ -282,27 +336,39 @@ priv fn Reader.covers(mut r: Reader) -> bool needs { libm.Libm } {
     true
 }
 
-/// Vértices en píxeles de un solo contorno de rectas, o nada.
-priv fn Reader.outline(mut r: Reader, to_device: geom.Matrix) {
+/// Los vértices en píxeles de un solo contorno de rectas, que no es un círculo ni, desde seis, un rectángulo.
+priv fn Reader.outline(mut r: Reader) -> bool {
     r.corners.truncate(0)
     let n = r.path.verbs.len()
-    if n < 4 || r.path.verbs[0] != scene.VERB_MOVE { return }
-    for i in 1..n {
-        let v = r.path.verbs[i]
-        if v != scene.VERB_LINE && !(v == scene.VERB_CLOSE && i == n - 1) { return }
-    }
-    for i in 0..r.path.points.len() { r.corners.push(to_device.apply(r.path.points[i])) }
+    let points = r.path.points.len()
+    if points < 4 || points > MAX_SIDES.to_u64() || !r.solid || r.path.verbs[0] != scene.VERB_MOVE { return false }
+    for i in 1..points { if r.path.verbs[i] != scene.VERB_LINE { return false } }
+    if n > points + 1 || (n == points + 1 && r.path.verbs[points] != scene.VERB_CLOSE) { return false }
+    if points < 6 && rect_of(r.path.path_ref(), r.to_device) is .Some(_) { return false }
+    for i in 0..points { r.corners.push(r.to_device.apply(r.path.points[i])) }
+    true
 }
 
 priv fn Reader.clip(mut r: Reader, rule: scene.FillRule, used: [std.sync.Atomic<u64>]) -> bool needs { libm.Libm } {
     // Un recorte cuenta como un lado más: el tope también acota lo que ocupan.
     if used[0].fetch_add(1, .Relaxed) > MAX_EDGES { return false }
-    let to_device = r.path_m.then(r.rules.view.page_to_pixel)
-    let shape = shape_of(r.path.path_ref(), scene.PathId.of(0), to_device, rule, mut r.out.links.outlines, used)
-    if shape is .Polygon(_) { r.outline(to_device) } else { r.corners.truncate(0) }
+    if !r.placed || !same(r.path_m, r.clip_m) {
+        r.clip_m = r.path_m
+        r.to_device = r.path_m.then(r.rules.view.page_to_pixel)
+        r.solid = r.to_device.invert() is .Some(_)
+        r.placed = true
+    }
+    let shape: Shape = .Empty
+    if r.outline() {
+        let .Some(polygon) = build_corners(r.corners.view_of(), rule, mut r.out.links.outlines, mut r.parts, used) else { return false }
+        shape = .Polygon(polygon)
+    } else {
+        shape = shape_of(r.path.path_ref(), scene.PathId.of(0), r.to_device, rule, mut r.out.links.outlines, used)
+        r.parts.truncate(0)
+    }
     if !r.out.painted { r.out.waiting += 1 }
     r.out.loose += 1
-    r.out.links.push(shape, r.out.last, r.corners.view_of())
+    r.out.links.push(shape, r.out.last, r.corners.view_of(), r.parts.view_of())
 }
 
 /// `f` o `n`.
@@ -331,25 +397,34 @@ priv fn Reader.paint(mut r: Reader, space: Space, color: [f32; 3]) {
 
 @inline(always) priv fn at2(v: [f64; 8], count: u64, back: u64) -> geom.Point { geom.Point { x: v[(count - back - 2) & 7], y: v[(count - back - 1) & 7] } }
 
-/// Lee un trozo de `data` desde `start`, que está justo detrás de un relleno o en el principio, hasta el primer relleno
-/// que acabe en `goal` o después. `used` cuenta los lados de toda la página.
+/// Una ventana del contenido: `first` si empieza donde él y `ends` si acaba con él.
+@derive(Copy) pub struct Window { pub data: [u8], pub first: bool, pub ends: bool }
+
+/// Lee un trozo de la ventana desde `start`, que está justo detrás de un relleno o en el principio, hasta el primer relleno
+/// que acabe en `goal` o después. `used` cuenta los lados de toda la página y `links` es memoria que se aprovecha.
 ///
 /// Renuncia si pasada la frontera no hay ningún relleno en `REACH` bytes: sin ese tope, un contenido cuyos rellenos están
-/// todos dentro de comentarios haría que cada trozo leyera hasta el final.
-pub fn read_chapter(rules: Rules, data: [u8], start: u64, goal: u64, used: [std.sync.Atomic<u64>]) -> Chapter needs { libm.Libm } {
+/// todos dentro de comentarios haría que cada trozo leyera hasta el final. También si la ventana se acaba antes que el
+/// contenido.
+pub fn read_chapter(rules: Rules, w: Window, start: u64, goal: u64, used: [std.sync.Atomic<u64>], move links: Links) -> Chapter needs { libm.Libm } {
     let one = geom.Matrix.identity()
+    let first = w.first && start == 0
+    links.clear()
     let r = Reader {
-        rules, m: one, known: start == 0, color: [0.0; 3], space: if start == 0 { .Gray } else { .Unknown }
+        rules, m: one, known: first, color: [0.0; 3], space: if first { .Gray } else { .Unknown }
         path: scene.PathBuilder.new(), has_path: false, path_m: one, current: .None, start: geom.Point.new(0.0, 0.0), nonzero: false, evenodd: false
-        stack: [], cover: [0.0; 4], cover_m: one, covered: false, corners: []
-        out: Chapter { links: Links.new(rules.view), ok: false, start, end: start, waiting: 0, painted: false, last: [1.0; 3], loose: 0 }
+        stack: [], cover: [0.0; 4], cover_m: one, covered: false, corners: [], parts: [], clip_m: one, to_device: one, placed: false, solid: false
+        first, ends: w.ends
+        out: Chapter { links, ok: false, fresh: true, start, end: start, waiting: 0, painted: false, last: [1.0; 3], loose: 0 }
     }
     // En el principio no hay nada que esperar: el papel es blanco.
-    if start == 0 { r.out.painted = true }
+    if first { r.out.painted = true }
     // Un relleno pegado al corte podría ser otra cosa a medias.
+    let data = w.data
     let seen = if goal < data.len() && data.len() - goal > REACH { goal + REACH } else { data.len() }
-    r.out.ok = r.run(data[0..seen], goal, used) && (seen == data.len() || r.out.end < seen)
-    if !same(r.m, one) && r.out.end < data.len() { r.out.ok = false }
+    r.ends = w.ends && seen == data.len()
+    r.out.ok = r.run(data[0..seen], goal, used)
+    if !same(r.m, one) && !(r.ends && r.out.end == data.len()) { r.out.ok = false }
     r.out.links.seal()
     let Reader { out, .. } = move r
     out
@@ -366,17 +441,11 @@ priv fn Reader.run(mut r: Reader, data: [u8], goal: u64, used: [std.sync.Atomic<
     let name: [u8] = data[0..0]
     let tag: [u8] = data[0..0]
     loop {
-        while pos < n && KIND[data[pos]] == WHITE { pos += 1 }
+        let run = numbers(data, pos, count, mut v)
+        pos = run.pos
+        count = run.count
         if pos >= n { break }
         let kind = KIND[data[pos]]
-        if kind == DIGIT {
-            let read = number(data, pos)
-            if read.end == 0 { return false }
-            v[count & 7] = read.value
-            count += 1
-            pos = read.end
-            continue
-        }
         if kind == DELIMITER {
             let c = data[pos]
             if c == '/' {
@@ -499,7 +568,7 @@ priv fn Reader.run(mut r: Reader, data: [u8], goal: u64, used: [std.sync.Atomic<
                     r.known = s.known
                     r.color = s.color
                     r.space = s.space
-                } else if r.out.start != 0 { return r.only_ends(data, pos) }
+                } else if !r.first { return r.only_ends(data, pos) }
             } else if word == 0x636d {
                 if count < 6 { return false }
                 let ab = at2(v, count, 4)
@@ -530,11 +599,12 @@ priv fn Reader.run(mut r: Reader, data: [u8], goal: u64, used: [std.sync.Atomic<
         dicts = 0
     }
     r.out.end = n
-    true
+    r.ends
 }
 
 /// Tras un `Q` que devuelve lo que no se sabe: vale si lo que queda no dibuja nada.
 priv fn Reader.only_ends(mut r: Reader, data: [u8], from: u64) -> bool {
+    if !r.ends { return false }
     let p = from
     let n = data.len()
     while p < n {
@@ -548,144 +618,3 @@ priv fn Reader.only_ends(mut r: Reader, data: [u8], from: u64) -> bool {
 
 /// Lo que se lee como mucho pasada la frontera de un trozo.
 priv const REACH: u64 = 1048576
-/// Bytes de cada trozo.
-priv const CHAPTER: u64 = 262144
-
-@derive(Copy) priv struct ChapterJob {
-    rules: Rules
-    data: [u8]
-    size: u64
-    /// Lados de la página, y si algún trozo ha renunciado.
-    used: [std.sync.Atomic<u64>]
-    stop: [std.sync.Atomic<u64>]
-    out: [std.sync.Mutex<Vec<Chapter>>]
-}
-
-@c_fn("shrink_chapters") pub fn chapters_entry(arg: u64) -> u64 {
-    provide { std.Unsafe } { provide { libm.Libm } {
-        let t = par.Task.of(arg)
-        let job = t.context<ChapterJob>()
-        while t.next() is .Some(index) {
-            if job.stop[0].load(.Relaxed) != 0 { continue }
-            let goal = (index + 1) * job.size
-            let start = if index == 0 { 0 } else { next_fill(job.data, index * job.size, goal) }
-            // Sin rellenos entre las dos fronteras, el trozo anterior llega hasta el siguiente.
-            if start >= goal || (index != 0 && start >= job.data.len()) { continue }
-            let made = read_chapter(job.rules, job.data, start, goal, job.used)
-            if !made.ok { job.stop[0].store(1, .Relaxed) }
-            let held: Vec<Chapter> = []
-            held.push(move made)
-            job.out[index].with { mut slot => std.mem.swap(mut slot, mut held) }
-        }
-    } }
-    1
-}
-
-/// Una página leída.
-pub struct Book { chapters: Vec<Chapter>, last: [f32; 3] }
-
-/// Lee el contenido entero, con los flujos ya juntos. `.None` si no es de los que se aceptan.
-pub fn read_book(pool: par.Pool, rules: Rules, data: [u8]) -> Option<Book> needs { Render } { read_book_by(pool, rules, data, CHAPTER) }
-
-/// Lo mismo con trozos de `size` bytes, para las pruebas.
-pub fn read_book_by(pool: par.Pool, rules: Rules, data: [u8], size: u64) -> Option<Book> needs { Render } {
-    let count = par.parts(data.len(), size)
-    if count == 0 { return .None }
-    let stop: Vec<std.sync.Atomic<u64>> = Vec.new()
-    stop.push(std.sync.Atomic.new(0u64))
-    let used: Vec<std.sync.Atomic<u64>> = Vec.new()
-    used.push(std.sync.Atomic.new(0u64))
-    let cells: Vec<std.sync.Mutex<Vec<Chapter>>> = Vec.new_linear()
-    for _ in 0..count {
-        let none: Vec<Chapter> = []
-        cells.push_linear(std.sync.Mutex.new(move none))
-    }
-    pool.each(count, Jobs.chapters(), ChapterJob { rules, data, size, used: used.view_of(), stop: stop.view_of(), out: cells.view_of() })
-    let chapters: Vec<Chapter> = Vec.with_capacity(count)
-    for m in move cells {
-        let slot = std.sync.Mutex.into_inner(move m)
-        if slot.try_pop() is .Some(c) { chapters.push(move c) }
-    }
-    let flag = stop.view_of()
-    if flag[0].load(.Relaxed) != 0 || chapters.len() == 0 { return .None }
-    join(move chapters, data.len())
-}
-
-/// Encadena los trozos si cada uno empieza donde acabó el anterior.
-///
-/// Los que no tenían ningún relleno en lo suyo no están: el anterior tuvo que seguir hasta el siguiente que sí, o hasta el
-/// final, y si no es así falla la comprobación.
-priv fn join(move chapters: Vec<Chapter>, len: u64) -> Option<Book> {
-    let last: [f32; 3] = [1.0; 3]
-    let at: u64 = 0
-    let clips: u64 = 0
-    let loose: u64 = 0
-    // Como `Collector`, que mira el primer bloque: sin recortes en él no es una página de estas.
-    if chapters[0].links.clips.len() == 0 { return .None }
-    for i in 0..chapters.len() {
-        if !chapters[i].ok || chapters[i].start != at { return .None }
-        at = chapters[i].end
-        for k in 0..chapters[i].waiting { chapters[i].links.colors[k] = last }
-        if chapters[i].painted {
-            last = chapters[i].last
-            loose = chapters[i].loose
-        } else { loose += chapters[i].links.clips.len() }
-        clips += chapters[i].links.clips.len()
-    }
-    // Un recorte sin relleno detrás no lo usa nadie; `draw_chain` lo aplicaría.
-    if at != len || loose != 0 || clips < MIN_CLIPS { return .None }
-    .Some(Book { chapters, last })
-}
-
-@derive(Copy) priv struct ChainJob {
-    parts: [LinksView]
-    last: [f32; 3]
-    width: u64
-    height: u64
-    overflow: [std.sync.Atomic<u64>]
-    out: [std.sync.Mutex<Vec<Vec<u8>>>]
-}
-
-@c_fn("shrink_chain") pub fn chain_entry(arg: u64) -> u64 {
-    provide { std.Unsafe } { provide { libm.Libm } {
-        let t = par.Task.of(arg)
-        let job = t.context<ChainJob>()
-        while t.next() is .Some(index) {
-            if job.overflow[0].load(.Relaxed) != 0 { continue }
-            let top = index * BAND_ROWS
-            let size = job.width * std.num.min(BAND_ROWS, job.height - top) * 3
-            let rows: Vec<u8> = std.Vec.filled(size, 255u8)
-            if !draw_chain(job.parts, job.last, top, job.width, mut rows.slice_mut(0, size)) { job.overflow[0].store(1, .Relaxed) }
-            let held: Vec<Vec<u8>> = []
-            held.push(move rows)
-            job.out[index].with { mut slot => std.mem.swap(mut slot, mut held) }
-        }
-    } }
-    1
-}
-
-/// Dibuja lo leído. `.None` si una banda se pasa de los topes.
-pub fn Book.render(b: Book, pool: par.Pool, view: surface.View) -> Option<surface.Image> needs { Render } {
-    let w = view.width.to_u64()
-    let h = view.height.to_u64()
-    if w == 0 || h == 0 { return .None }
-    let parts: Vec<LinksView> = Vec.with_capacity(b.chapters.len())
-    for i in 0..b.chapters.len() { parts.push(b.chapters[i].links.view()) }
-    let bands = par.parts(h, BAND_ROWS)
-    let overflow: Vec<std.sync.Atomic<u64>> = Vec.new()
-    overflow.push(std.sync.Atomic.new(0u64))
-    let cells: Vec<std.sync.Mutex<Vec<Vec<u8>>>> = Vec.new_linear()
-    for _ in 0..bands {
-        let none: Vec<Vec<u8>> = []
-        cells.push_linear(std.sync.Mutex.new(move none))
-    }
-    pool.each(bands, Jobs.chain(), ChainJob { parts: parts.view_of(), last: b.last, width: w, height: h, overflow: overflow.view_of(), out: cells.view_of() })
-    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
-    for m in move cells {
-        let slot = std.sync.Mutex.into_inner(move m)
-        if slot.try_pop() is .Some(rows) { rgb.push_bytes(rows.view_of()) }
-    }
-    let flag = overflow.view_of()
-    if flag[0].load(.Relaxed) != 0 { return .None }
-    image_of(view.width, view.height, move rgb)
-}

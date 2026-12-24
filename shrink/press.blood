@@ -1,0 +1,266 @@
+/// Una página de recortes encadenados, leída y dibujada por ventanas del contenido.
+///
+/// Con el contenido entero en memoria, inflado y leído, una página de 50 MB pasa de los 200. Aquí solo hay a la vez una
+/// ventana de texto, lo leído de ella y lo leído de la anterior, que se dibuja mientras tanto: cada banda (`Runner`) dura de
+/// una ventana a otra y se cierra cuando no le queda nada vivo. Los trozos leídos se reutilizan.
+///
+/// En cada vuelta (`Press.turn`) los hilos dibujan primero lo leído en la anterior, empezando por las bandas que más
+/// costaron, y luego leen lo nuevo: ninguna de las dos fases espera a que la otra acabe con todos los hilos parados.
+///
+/// Si algo no es de lo que se acepta, se renuncia y no queda nada: da igual cuánto se haya dibujado.
+namespace shrink
+
+/// Bytes de cada trozo.
+pub const CHAPTER: u64 = 262144
+/// Lo que puede sobrar de una ventana: más es que no se encuentra un relleno, y se renuncia.
+priv const LEFTOVER: u64 = 1572864
+
+/// Una banda: en marcha o, con `rows`, acabada.
+priv struct Strip { index: u64, runner: Vec<Runner>, rows: Vec<u8>, quick: u64, slow: u64 }
+
+/// La página en marcha.
+pub struct Press {
+    rules: Rules
+    width: u64
+    height: u64
+    size: u64
+    /// Lados de toda la página.
+    used: Vec<std.sync.Atomic<u64>>
+    /// Lo leído y sin dibujar, y trozos vacíos para reutilizar.
+    ready: Vec<Chapter>
+    spare: Vec<Chapter>
+    open: Vec<Strip>
+    closed: Vec<Strip>
+    /// El color del último relleno.
+    last: [f32; 3]
+    clips: u64
+    loose: u64
+    /// Ya se ha tomado algo del contenido, y se ha tomado entero.
+    begun: bool
+    over: bool
+    /// Recortes que han ido por bloques en cada banda acabada, y por el camino de siempre.
+    pub quick: u64
+    pub slow: u64
+}
+
+/// Lo que ha pasado con una ventana.
+@derive(Copy, Eq, Show) pub enum Turn {
+    /// Se han tomado estos bytes: la siguiente empieza detrás.
+    Took(u64)
+    /// Hace falta la misma con más detrás.
+    More
+    /// No es una página de estas.
+    Refused
+}
+
+/// Con trozos de `size` bytes; lo normal es `CHAPTER`.
+pub fn Press.new(rules: Rules, size: u64) -> Press {
+    let used: Vec<std.sync.Atomic<u64>> = Vec.new()
+    used.push(std.sync.Atomic.new(0u64))
+    let width = rules.view.width.to_u64()
+    let height = rules.view.height.to_u64()
+    let open: Vec<Strip> = []
+    if width != 0 { for index in 0..par.parts(height, BAND_ROWS) { open.push(Strip { index, runner: [], rows: [], quick: 0, slow: 0 }) } }
+    Press { rules, width, height, size, used, ready: [], spare: [], open, closed: [], last: [1.0; 3], clips: 0, loose: 0, begun: false, over: false, quick: 0, slow: 0 }
+}
+
+@derive(Copy) priv struct TurnJob {
+    rules: Rules
+    width: u64
+    height: u64
+    // Lo que se dibuja: primero las bandas, en este orden.
+    order: [u32]
+    parts: [LinksView]
+    last: [f32; 3]
+    /// No hay más que dibujar detrás.
+    closes: bool
+    strips: [std.sync.Mutex<Vec<Strip>>]
+    // Lo que se lee.
+    window: Window
+    cut: u64
+    size: u64
+    used: [std.sync.Atomic<u64>]
+    chapters: [std.sync.Mutex<Vec<Chapter>>]
+    /// Se ha renunciado.
+    stop: [std.sync.Atomic<u64>]
+}
+
+@c_fn("shrink_turn") pub fn turn_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { libm.Libm } {
+        let t = par.Task.of(arg)
+        let job = t.context<TurnJob>()
+        while t.next() is .Some(index) {
+            if job.stop[0].load(.Relaxed) != 0 { continue }
+            if index < job.order.len() { job.draw(job.order[index].to_u64()) } else { job.read(index - job.order.len()) }
+        }
+    } }
+    1
+}
+
+priv fn TurnJob.draw(job: TurnJob, at: u64) needs { libm.Libm } {
+    let held: Vec<Strip> = []
+    job.strips[at].with { mut slot => std.mem.swap(mut slot, mut held) }
+    if held.len() == 0 { return }
+    let top = held[0].index * BAND_ROWS
+    let bytes = job.width * std.num.min(BAND_ROWS, job.height - top) * 3
+    if held[0].runner.len() == 0 { held[0].runner.push(Runner.new(top, job.width, bytes)) }
+    held[0].runner[0].work = 0
+    if !held[0].runner[0].run(job.parts) { job.stop[0].store(1, .Relaxed) }
+    if job.closes || held[0].runner[0].is_done() {
+        let rows: Vec<u8> = std.Vec.filled(bytes, 255u8)
+        held[0].runner[0].finish(job.last, mut rows.slice_mut(0, bytes))
+        held[0].rows = move rows
+        held[0].quick = held[0].runner[0].quick
+        held[0].slow = held[0].runner[0].slow
+        held[0].runner = []
+    }
+    job.strips[at].with { mut slot => std.mem.swap(mut slot, mut held) }
+}
+
+priv fn TurnJob.read(job: TurnJob, index: u64) needs { libm.Libm } {
+    let from = index * job.size
+    let goal = if job.window.ends { from + job.size } else { std.num.min(from + job.size, job.cut) }
+    let start = if index == 0 { 0 } else { next_fill(job.window.data, from, goal) }
+    // Sin rellenos entre las dos fronteras, el trozo anterior llega hasta el siguiente.
+    if index != 0 && (start >= goal || start >= job.window.data.len()) { return }
+    let held: Vec<Chapter> = []
+    job.chapters[index].with { mut slot => std.mem.swap(mut slot, mut held) }
+    let links: Links = if held.try_pop() is .Some(old) { old.into_links() } else { Links.new(job.rules.view) }
+    let made = read_chapter(job.rules, job.window, start, goal, job.used, move links)
+    // El último de una ventana a medias puede fallar por eso.
+    if !made.ok && (job.window.ends || goal < job.cut) { job.stop[0].store(1, .Relaxed) }
+    held.push(move made)
+    job.chapters[index].with { mut slot => std.mem.swap(mut slot, mut held) }
+}
+
+priv fn Chapter.into_links(move c: Chapter) -> Links {
+    let Chapter { links, .. } = move c
+    links
+}
+
+/// Dibuja lo leído en la vuelta anterior y lee `data`, que empieza donde acabó. `ends`: el contenido se acaba con ella.
+pub fn Press.turn(mut p: Press, pool: par.Pool, data: [u8], ends: bool) -> Turn needs { Render } {
+    if p.over { return .Refused }
+    // Sin un relleno donde cortar, la ventana se queda corta.
+    let cut = if ends { data.len() } else { last_fill(data) }
+    if !ends && cut == 0 { return if data.len() > LEFTOVER { .Refused } else { .More } }
+    let made: Vec<Chapter> = []
+    if !p.work(pool, Window { data, first: !p.begun, ends }, cut, par.parts(cut, p.size), false, mut made) { return .Refused }
+    // Los que no tenían ningún relleno en lo suyo no están: el anterior tuvo que seguir hasta el siguiente que sí, o hasta el
+    // final, y si no es así no empieza donde toca.
+    let at: u64 = 0
+    let short = false
+    for i in 0..made.len() {
+        if made[i].start != at { return .Refused }
+        if !made[i].ok {
+            if ends || i + 1 != made.len() { return .Refused }
+            short = true
+            break
+        }
+        // Como `Collector`, que mira el primer bloque: sin recortes en él no es una página de estas.
+        if !p.begun && made[i].count() == 0 { return .Refused }
+        p.begun = true
+        at = made[i].end
+        for k in 0..made[i].waiting { made[i].links.colors[k] = p.last }
+        if made[i].painted {
+            p.last = made[i].last
+            p.loose = made[i].loose
+        } else { p.loose += made[i].count() }
+        p.clips += made[i].count()
+    }
+    if short {
+        if made.try_pop() is .Some(c) {
+            c.fresh = false
+            p.spare.push(move c)
+        }
+    }
+    for c in move made { p.ready.push(move c) }
+    if ends {
+        // Un recorte sin relleno detrás no lo usa nadie; `Runner` lo aplicaría.
+        if at != data.len() || p.loose != 0 || p.clips < MIN_CLIPS { return .Refused }
+        p.over = true
+    }
+    if at == 0 && !ends { return if data.len() > LEFTOVER { .Refused } else { .More } }
+    if data.len() - at > LEFTOVER { return .Refused }
+    .Took(at)
+}
+
+/// Una vuelta: dibuja `ready`, que pasa a `spare`, y deja en `made` lo leído. Falso si se renuncia.
+priv fn Press.work(mut p: Press, pool: par.Pool, window: Window, cut: u64, count: u64, closes: bool, mut made: Vec<Chapter>) -> bool needs { Render } {
+    let stop: Vec<std.sync.Atomic<u64>> = Vec.new()
+    stop.push(std.sync.Atomic.new(0u64))
+    let draws = p.ready.len() != 0 || closes
+    let order: Vec<u32> = []
+    if draws {
+        let costs: Vec<u64> = []
+        for i in 0..p.open.len() {
+            order.push(i.to_u32())
+            costs.push(if p.open[i].runner.len() != 0 { p.open[i].runner[0].work } else { 0 })
+        }
+        // Pocas bandas y casi en orden de una vuelta a otra.
+        for i in 1..order.len() {
+            let k = i
+            while k > 0 && costs[order[k - 1].to_u64()] < costs[order[k].to_u64()] {
+                let one = order[k]
+                order[k] = order[k - 1]
+                order[k - 1] = one
+                k -= 1
+            }
+        }
+    }
+    let strips: Vec<std.sync.Mutex<Vec<Strip>>> = Vec.new_linear()
+    let waiting = std.mem.replace(mut p.open, [])
+    for s in move waiting {
+        let one: Vec<Strip> = []
+        one.push(move s)
+        strips.push_linear(std.sync.Mutex.new(move one))
+    }
+    let chapters: Vec<std.sync.Mutex<Vec<Chapter>>> = Vec.new_linear()
+    for _ in 0..count {
+        let one: Vec<Chapter> = []
+        if p.spare.try_pop() is .Some(c) { one.push(move c) }
+        chapters.push_linear(std.sync.Mutex.new(move one))
+    }
+    let parts: Vec<LinksView> = Vec.with_capacity(p.ready.len())
+    for i in 0..p.ready.len() { parts.push(p.ready[i].links.view()) }
+    pool.each(order.len() + count, Jobs.turn(), TurnJob {
+        rules: p.rules, width: p.width, height: p.height, order: order.view_of(), parts: parts.view_of(), last: p.last, closes, strips: strips.view_of()
+        window, cut, size: p.size, used: p.used.view_of(), chapters: chapters.view_of(), stop: stop.view_of()
+    })
+    for m in move strips {
+        let slot = std.sync.Mutex.into_inner(move m)
+        if slot.try_pop() is .Some(s) {
+            p.quick += s.quick
+            p.slow += s.slow
+            if s.rows.len() != 0 { p.closed.push(move s) } else { p.open.push(move s) }
+        }
+    }
+    for i in 0..p.ready.len() { p.ready[i].fresh = false }
+    let drawn = std.mem.replace(mut p.ready, [])
+    for c in move drawn { p.spare.push(move c) }
+    for m in move chapters {
+        let slot = std.sync.Mutex.into_inner(move m)
+        if slot.try_pop() is .Some(c) {
+            // Uno sin tocar es de los que se reutilizan.
+            if c.fresh { made.push(move c) } else { p.spare.push(move c) }
+        }
+    }
+    let flag = stop.view_of()
+    flag[0].load(.Relaxed) == 0
+}
+
+/// La imagen, cuando la última vuelta ha tomado el final del contenido. `.None` si una banda se pasa de los topes.
+pub fn Press.finish(mut p: Press, pool: par.Pool) -> Option<surface.Image> needs { Render } {
+    if !p.over || p.width == 0 || p.height == 0 { return .None }
+    let none: Vec<Chapter> = []
+    let nothing: [u8] = []
+    if p.open.len() != 0 && !p.work(pool, Window { data: nothing, first: false, ends: true }, 0, 0, true, mut none) { return .None }
+    let rgb: Vec<u8> = std.Vec.filled(p.width * p.height * 3, 255u8)
+    let stride = p.width * BAND_ROWS * 3
+    let done = std.mem.replace(mut p.closed, [])
+    for s in move done {
+        let from = s.index * stride
+        let _ = std.slice.copy_from(mut rgb[from..from + s.rows.len()], s.rows.view_of())
+    }
+    image_of(p.rules.view.width, p.rules.view.height, move rgb)
+}

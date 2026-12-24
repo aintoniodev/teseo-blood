@@ -37,9 +37,11 @@ pub fn Rotate.degrees(r: Rotate) -> u16 {
 }
 
 /// Lo que `open` deja listo para llegar a una página sin bajar por el árbol.
-@derive(Copy) priv enum Lookup {
+@derive(Copy) enum Lookup {
     Chain(ChainIndex)
     Table(PageTable)
+    /// Nada aún: se baja desde la raíz y, si queda lejos, se construye uno de los otros (`lazy.blood`).
+    Later(Later)
 }
 
 /// Árbol de páginas de un documento. Es `Copy`: varios hilos pueden pedirle páginas a la vez.
@@ -60,9 +62,11 @@ pub fn Rotate.degrees(r: Rotate) -> u16 {
     Indexed
     /// La tabla sin límite, porque el índice no se pudo construir.
     Unindexed
+    /// Ninguna todavía (`open_later`).
+    Later
 }
 
-priv fn build_lookup(d: document.Document, keep: mem.Arena, pool: par.Pool, root: syntax.ObjRef, count: u32) -> (Lookup, Strategy) from {} needs { Open } {
+fn build_lookup(d: document.Document, keep: mem.Arena, pool: par.Pool, root: syntax.ObjRef, count: u32) -> (Lookup, Strategy) from {} needs { Open } {
     if count <= SERIAL_WALK_PAGES {
         if PageTable.build(d, keep, root, count, .None, .Some(INDEX_STREAM_THRESHOLD)) is .Some(table) {
             return (.Table(table), .Serial)
@@ -208,6 +212,29 @@ priv fn parse_contents(d: document.Document, a: mem.Arena, dict: syntax.Dict) ->
 
 /// Abre el árbol de páginas y deja listo en `keep` el índice de todas ellas. `pool` reparte los índices entre hilos.
 pub fn PageTree.open(d: document.Document, keep: mem.Arena, pool: par.Pool) -> PageTree from {} needs { Open } fails { error.Error } {
+    let (root, count) = find_root(d)?
+    let (lookup, strategy) = build_lookup(d, keep, pool, root, count)
+    PageTree { root, count, lookup, strategy }
+}
+
+/// Como `open`, sin construir ningún índice en los árboles grandes: lo hará la primera página que quede lejos de la raíz.
+/// Da las mismas páginas y los mismos errores.
+pub fn PageTree.open_later(d: document.Document, keep: mem.Arena, pool: par.Pool) -> PageTree from {} needs { Open } fails { error.Error } {
+    PageTree.open_later_above(d, keep, pool, SERIAL_WALK_PAGES)?
+}
+
+/// `open_later` con otro tope de páginas para indexar en el acto: con 0, todos los árboles esperan. Para comparar.
+pub fn PageTree.open_later_above(d: document.Document, keep: mem.Arena, pool: par.Pool, eager: u32) -> PageTree from {} needs { Open } fails { error.Error } {
+    let (root, count) = find_root(d)?
+    if count <= eager {
+        let (lookup, strategy) = build_lookup(d, keep, pool, root, count)
+        return PageTree { root, count, lookup, strategy }
+    }
+    PageTree { root, count, lookup: .Later(Later.new(d, keep, pool, root, count)), strategy: .Later }
+}
+
+/// La raíz del árbol de páginas y su `/Count`.
+priv fn find_root(d: document.Document) -> (syntax.ObjRef, u32) needs { document.Io } fails { error.Error } {
     let trailer = d.trailer()
     let .Some(root_value) = trailer.get(b"Root") else { fail .Missing("Root") }
     let .Ref(root_ref) = root_value else { fail .Invalid("Root no es referencia") }
@@ -221,8 +248,7 @@ pub fn PageTree.open(d: document.Document, keep: mem.Arena, pool: par.Pool) -> P
     let .Some(root_dict) = root_obj.clone().as_dict() else { fail .Invalid("nodo raíz de páginas no es diccionario") }
     let .Some(count_obj) = root_dict.get(b"Count") else { fail .Missing("Count") }
     let count = count_of(d, scratch, count_obj)?
-    let (lookup, strategy) = build_lookup(d, keep, pool, root, count)
-    PageTree { root, count, lookup, strategy }
+    (root, count)
 }
 
 /// La estrategia que eligió `open`.
@@ -246,6 +272,11 @@ priv fn count_of(d: document.Document, a: mem.Arena, value: syntax.Obj) -> u32 n
     n.to_u32()
 }
 
+fn PageTree.is_ready(t: PageTree) -> bool needs { mem.Mem } { match t.lookup { .Later(l) => l.is_built(), _ => true } }
+
+/// El mismo árbol con otro índice.
+fn PageTree.with_lookup(t: PageTree, lookup: Lookup) -> PageTree { PageTree { lookup, ..t } }
+
 /// Número de páginas del documento.
 pub fn PageTree.len(t: PageTree) -> u32 { t.count }
 
@@ -260,6 +291,7 @@ pub fn PageTree.page(t: PageTree, d: document.Document, a: mem.Arena, number: u3
     }
     match t.lookup {
         .Chain(chain) => chain.page_info(d, a, number)?
+        .Later(later) => t.page_later(later, d, a, number)?
         .Table(table) => match table.get(number) {
             .Some(found) => {
                 let (page, inherited) = found
@@ -277,11 +309,12 @@ pub fn PageTree.page(t: PageTree, d: document.Document, a: mem.Arena, number: u3
 fn PageTree.page_plain(t: PageTree, d: document.Document, a: mem.Arena, number: u32) -> PageInfo from {} needs { document.Io } fails { error.Error } {
     let scratch = mem.Arena.open()
     defer scratch.close()
-    let found = t.walk_down(d, scratch, number)?
+    let toll = Toll.free()
+    let found = t.walk_down(d, scratch, number, mut toll)?
     keep_page(a, found.clone())
 }
 
-priv fn PageTree.walk_down(t: PageTree, d: document.Document, a: mem.Arena, number: u32) -> PageInfo from {} needs { document.Io } fails { error.Error } {
+fn PageTree.walk_down(t: PageTree, d: document.Document, a: mem.Arena, number: u32, mut toll: Toll) -> PageInfo from {} needs { document.Io } fails { error.Error } {
     let limit = std.num.max(d.object_count(), 1)
     let steps: u64 = 0
     // En listas de la arena, que son bits: así el recorrido no arrastra préstamos de un nodo al siguiente.
@@ -290,7 +323,7 @@ priv fn PageTree.walk_down(t: PageTree, d: document.Document, a: mem.Arena, numb
     loop {
         steps += 1
         if steps > limit { fail .Invalid("ciclo en el árbol de páginas") }
-        if step_down(d, a, mut at)? is .Some(page) { return page }
+        if step_down(d, a, mut at, mut toll)? is .Some(page) { return page }
     }
 }
 
@@ -299,7 +332,8 @@ priv fn PageTree.walk_down(t: PageTree, d: document.Document, a: mem.Arena, numb
 priv struct Position { reference: syntax.ObjRef, remaining: u32, resolved: mem.List<syntax.Obj>, inherited: mem.List<NodeAttrs> }
 
 /// Baja un nivel. Devuelve la página al llegar a la hoja.
-priv fn step_down(d: document.Document, a: mem.Arena, mut at: Position) -> Option<PageInfo> from {} needs { document.Io } fails { error.Error } {
+priv fn step_down(d: document.Document, a: mem.Arena, mut at: Position, mut toll: Toll) -> Option<PageInfo> from {} needs { document.Io } fails { error.Error } {
+    toll.pay(d, at.reference)?
     let node_obj: syntax.Obj = if at.resolved.len() > 0 { at.resolved.get(0) } else { d.resolve(a, at.reference)? }
     at.resolved.clear()
     let dict = node_dict(a, node_obj.clone())?
@@ -315,12 +349,14 @@ priv fn step_down(d: document.Document, a: mem.Arena, mut at: Position) -> Optio
     let remaining = at.remaining
     for kid in items {
         let .Ref(kid_ref) = kid else { fail .Invalid("kid no es referencia") }
+        toll.pay(d, kid_ref)?
         let kid_obj = d.resolve(a, kid_ref)?
         let count = kid_count_normal(d, a, kid_obj)?
         if remaining > count {
             remaining -= count
             continue
         }
+        toll.descend(count, remaining)?
         at.reference = kid_ref
         at.remaining = remaining
         at.resolved.push(a, kid_obj)
@@ -466,7 +502,7 @@ fn keep_dict(a: mem.Arena, d: syntax.Dict) -> syntax.Dict from {} needs { mem.Me
     syntax.Dict { entries: out.drain(a, 0) }
 }
 
-priv fn keep_page(a: mem.Arena, p: PageInfo) -> PageInfo from {} needs { mem.Mem } {
+fn keep_page(a: mem.Arena, p: PageInfo) -> PageInfo from {} needs { mem.Mem } {
     let annots: Option<syntax.Obj> = if p.annots is .Some(v) { .Some(keep_obj(a, v)) } else { .None }
     PageInfo {
         media_box: p.media_box

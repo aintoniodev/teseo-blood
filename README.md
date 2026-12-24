@@ -14,4 +14,4 @@ SALIDA/teseo fichero.pdf 1000 PREFIJO 1
 - `comparar/`: programas que comparan cada módulo con el de Rust. Esperan encontrar Rust y los PDF bajo `/tmp/teseo-blood`.
 - `herramientas/`: notas y guiones de trabajo.
 
-La licencia es la de Teseo ([LICENSE](LICENSE)); los materiales de terceros están en [NOTICE](NOTICE), que usa las rutas del repositorio de Rust. Su sección 2 remite a la licencia de Liberation Sans, copiada en `licencias/`.
+La licencia es la de Teseo ([LICENSE](LICENSE)); los materiales de terceros están en [NOTICE](NOTICE), que usa las rutas del repositorio de Rust. Las licencias de las fuentes Liberation están en `licencias/`.

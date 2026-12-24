@@ -20,6 +20,16 @@ CONTENT = re.compile(rb"(\sre\s|\bBT\b|\scm\s|\s[mlSfn]\s|\sDo\b)")
 INLINE = re.compile(rb"(^|\s)BI(\s|$)")
 
 
+# Cuántas veces se pisa lo que se recupera de un contenido dañado, contado en la salida de Rust.
+FLAWS = {
+    "arrays con basura o sin cerrar": lambda o: re.finditer(rb"^a\d+\+\d+!", o, re.M),
+    "arrays sin cerrar que son error": lambda o: re.finditer("array sin cerrar".encode(), o),
+    "EI pegado a los datos": lambda o: (m for m in re.finditer(rb"^I <.*> (\d+) (\d+) (\d+) [0-9a-f]+$", o, re.M) if int(m[3]) - int(m[2]) == 2 and m[1] != m[2]),
+    "EI tras una imagen rota": lambda o: (m for m in re.finditer(rb"^P (\d+) (\d+)\nI E ", o, re.M) if m[1] != m[2]),
+    "imagen rota sin EI": lambda o: (m for m in re.finditer(rb"^P (\d+) (\d+)\nI E ", o, re.M) if m[1] == m[2]),
+}
+
+
 def scan(root):
     """Programas de fuente y flujos con pinta de contenido, sin repetir y en orden fijo."""
     fonts, contents = {}, {}
@@ -216,6 +226,35 @@ def inline_case(r):
     return lex_case(r, text)
 
 
+INSIDE = [b"1", b"-2.5", b"/N", b"(s)", b"(] d)", b"<41>", b"true", b"null", b"[2 [3]]", b"<< /a [1] >>", b">>", b"zz", b"{", b"Do2", b"%] c\n"]
+CLOSERS = [b"d", b"TJ", b"Tc", b"n", b"re", b"re", b"q", b"T*", b"'", b"scn", b"BI", b"BI /W 1 /H 1 /CS /G /BPC 8 ID ] EI", b"EI", b"ID"]
+
+
+def broken_array(r):
+    """Arrays con basura o sin `]`: lo que cierra uno abierto es el primer operador."""
+    out = []
+    for _ in range(r.choice((1, 1, 2, 3))):
+        out.append(b"[")
+        for _ in range(r.randrange(6)):
+            out.append(r.choice(INSIDE))
+        for _ in range(r.choice((0, 1, 1, 2, 3))):
+            out.append(r.choice(CLOSERS))
+            out += [r.choice(INSIDE) for _ in range(r.randrange(3))]
+        if r.random() < 0.4:
+            out.append(b"]")
+        out.append(r.choice((b"0 d", b"TJ", b"", b"q", b"(", b"<", b"<<", b"[ 1", b"]")))
+    text = b"".join(p + r.choice((b" ", b" ", b" ", b"\n", b"")) for p in out)
+    return text if r.random() < 0.8 else text[: r.randrange(len(text) + 1)]
+
+
+def glued(r):
+    """El `EI` pegado a los datos vale solo si cierra el contenido."""
+    data = bytes(r.choice(b"abxEI\x00\x80(") for _ in range(r.randrange(1, 12)))
+    size = r.choice((b"/W 2 /H 1 /CS /G /BPC 8", b"/W 2 /H 1 /CS /X", b"/W 1 /H 1 /CS /G /BPC 8 /F /AHx", b""))
+    tail = r.choice((b"", b"\n", b" \r\n", b"\x00", b" Q", b"\nEI", b"I", b" EI Q", b"("))
+    return b"q BI " + size + b" ID " + data + r.choice((b"EI", b"EI", b"E", b"xEI")) + tail
+
+
 def lex_cases(r, contents, n):
     out = []
     streams = [s for group in contents.values() for s in group]
@@ -231,6 +270,8 @@ def lex_cases(r, contents, n):
     out += [lex_case(r, generated(r)) for _ in range(n(4000))]
     out += [lex_case(r, b" ".join(halfway(r) for _ in range(20)), 1) for _ in range(n(300))]
     out += [inline_case(r) for _ in range(n(4000))]
+    out += [lex_case(r, broken_array(r)) for _ in range(n(4000))]
+    out += [case(b"L", struct.pack("<I", 1) + blob(glued(r)) + struct.pack("<I", 0)) for _ in range(n(1500))]
     out += [lex_case(r, t) for t in (b"", b" ", b"%", b"(", b"<", b"<<", b"[", b"[[[[", b"<<<<", b"1" * 400, b"1" + b"0" * 309 + b".0", b"BI", b"BI ID", b"/#", b"#")]
     out.append(lex_case(r, b"1 " * 100 + b"re " + b"[" * 3000 + b"]" * 3000 + b" d", 1))
     return out
@@ -491,12 +532,15 @@ def main():
 
         mark = re.compile(rb"^== \d+\n", re.M)
         total = bad = errors = lines = panics = size = 0
+        paths = dict.fromkeys(FLAWS, 0)
         with cf.ThreadPoolExecutor(a.jobs) as ex:
             for (group, path, batch), ((cb, ob, eb), (cr, orr, er)) in ex.map(run, files):
                 total += len(batch)
                 size += len(orr)
                 lines += orr.count(b"\n")
                 errors += orr.count(b"E ")
+                for name, found in FLAWS.items():
+                    paths[name] += sum(1 for _ in found(orr))
                 if cr != 0:
                     panics += 1
                 if cb == 0 and cr == 0 and ob == orr:
@@ -521,7 +565,8 @@ def main():
         "content: %d casos (%s), %d líneas, %.0f MB, %d errores comparados, %d lotes con pánico en Rust, %d diferencias, %.0f s"
         % (total, ", ".join("%s %d" % (k, len(v)) for k, v in groups.items()), lines, size / 1e6, errors, panics, bad, time.time() - t0)
     )
-    return 1 if bad else 0
+    print("caminos nuevos: " + ", ".join("%s %d" % kv for kv in paths.items()))
+    return 1 if bad or not all(paths.values()) else 0
 
 
 if __name__ == "__main__":

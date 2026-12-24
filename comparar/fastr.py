@@ -8,7 +8,7 @@ todos los hilos. Cuando Rust coge una aceleración que aún no está portada, la
 con el nombre de la aceleración, y se compara igualmente la segunda.
 
 Las entradas son páginas del corpus de la arena a dos tamaños (solo se leen), copias truncadas y alteradas de algunas y
-escenas generadas, muchas no válidas. `img`, `mat` y `big` son las imágenes Flate: páginas enteras, `materialize` con
+escenas generadas, muchas no válidas. `img`, `mat`, `exa` (en modo exacto) y `big` son las imágenes Flate: páginas enteras, `materialize` con
 topes pequeños y los topes de verdad; con un hilo se comparan con Rust también con un hilo, que infla en serie y da
 otros textos de error. Sin más es una muestra de alrededor de un minuto en un equipo libre. `--todo` recorre todas las páginas
 del corpus y muchas más escenas; `--parte K/N` hace una de cada `N`, para repartirlo. `--solo` deja los casos cuyo nombre
@@ -36,6 +36,9 @@ HILOS = ("1", "2", None)
 LOTE = 40
 # Los caminos de Rust que Blood ya tiene: ahí `render` tiene que salir igual. Se añade cada aceleración al conectarla.
 PORTADAS = ("general", "knockout", "density", "mandelbrot", "hatch", "stream_image", "nest", "mesh", "subpixel_simple", "subpixel", "shrink", "memo", "layers")
+# Mínimo de casos por cada forma de rescatar una imagen cortada (las marca `build.rs` en la copia de `stream_image.rs`).
+CORTADAS = {"cortada-reducida": 10, "cortada-reducida-gris": 3, "cortada-memoria": 10, "cortada-memoria-gris": 3, "cortada-sin-sitio": 5,
+            "exacto-cortada-memoria": 10, "exacto-cortada-memoria-gris": 3}
 # Páginas del corpus que Rust dibuja con `stream_image`.
 FLATE_REALES = ("issue11931.pdf", "perf_structure_shared_resources.pdf", "perf_structure_transfer_functions.pdf")
 # Semillas de `nest` que Rust tarda de 3 a más de 20 s en dibujar (celdas anidadas sin modelo, que se pintan una a una, o
@@ -135,6 +138,8 @@ def casos(rust, tmp, todo):
         out.append(("img %d" % seed, "img\t%d" % seed))
     for seed in range(1, 6001 if todo else 201):
         out.append(("mat %d" % seed, "mat\t%d" % seed))
+    for seed in range(1, 6001 if todo else 201):
+        out.append(("exa %d" % seed, "exa\t%d" % seed))
     # Cada una tarda decenas de segundos: sin `--todo`, la que va a su recuadro y la cortada.
     for n in range(7) if todo else (2, 6):
         out.append(("big %d" % n, "big\t%d" % n))
@@ -375,7 +380,7 @@ def main():
                     rutas[ruta] += 1
                     rasgos.update(seen)
             # Con un hilo Rust infla en serie y sus textos de error son otros: las imágenes se le piden también así.
-            imagenes = [i for i, (_, line) in enumerate(lote) if line.split("\t")[0] in ("img", "mat", "big")]
+            imagenes = [i for i, (_, line) in enumerate(lote) if line.split("\t")[0] in ("img", "mat", "big", "exa")]
             serie = list(esperado)
             if imagenes:
                 for i, dado in zip(imagenes, rust_lado(rust, tmp, [lote[i] for i in imagenes], "1")):
@@ -406,9 +411,13 @@ def main():
     print("llegan a cada rasgo (casos):", ", ".join("%s %d" % kv for kv in sorted(rasgos.items())))
     print("errores iguales:", "; ".join("%d × %s" % (n, t) for t, n in motivos.most_common()))
     print("saltados:", "; ".join("%d × %s" % (n, t) for t, n in saltos.most_common(12)))
+    # Las imágenes cortadas: sin un mínimo por camino, la comparación no diría nada de ellos.
+    pocos = [k for k, n in CORTADAS.items() if rasgos[k] < n] if not capas and not opciones else []
+    if pocos:
+        print("POCOS CASOS de", ", ".join("%s (%d)" % (k, rasgos[k]) for k in pocos))
     for (nombre, line), hilos, what in fallos[:40]:
         print("DISTINTO %s (%s hilos): %s" % (nombre, hilos or "todos", what))
-    sys.exit(1 if fallos else 0)
+    sys.exit(1 if fallos or pocos else 0)
 
 
 if __name__ == "__main__":

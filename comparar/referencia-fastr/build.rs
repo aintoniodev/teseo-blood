@@ -175,7 +175,7 @@ fn main() {
         assert!(source.contains(old), "{old}");
         source = source.replace(old, new);
     }
-    fs::write(stream, source).unwrap();
+    fs::write(&stream, source).unwrap();
     // El muestreo de imágenes cuenta sus caminos (`muestras.rs`).
     let tally = |which: u32| format!("crate::render::fast::compare::muestras::tally({which}); ");
     patch(&tree.join("render/fast/image.rs"), &[
@@ -187,6 +187,13 @@ fn main() {
         ("sum = accumulate(print, bytes, size, mask, false);", &format!("{}sum = accumulate(print, bytes, size, mask, false);", tally(3))),
         ("let mask = levels::level(", &format!("{}let mask = levels::level(", tally(4))),
         ("return sample_points(inv", &format!("{}return sample_points(inv", tally(5))),
+    ]);
+    // Las cortadas: por dónde se rescatan.
+    patch(&stream, &[
+        ("    let Some(bytes) = salvaged else {\n", "    let Some(bytes) = salvaged else {\n        crate::render::fast::compare::mark(\"cortada-reducida-gris\");\n"),
+        ("    feed_salvaged(&reducer, &bytes, expected_bytes);\n", "    crate::render::fast::compare::mark(\"cortada-reducida\");\n    feed_salvaged(&reducer, &bytes, expected_bytes);\n"),
+        ("    Ok(salvaged.map(|mut bytes| {\n", "    crate::render::fast::compare::mark(if salvaged.is_some() { \"cortada-memoria\" } else { \"cortada-memoria-gris\" });\n    Ok(salvaged.map(|mut bytes| {\n"),
+        ("over_budget::load(image, plan.shrink(index)).ok()", "over_budget::load(image, plan.shrink(index)).inspect_err(|_| crate::render::fast::compare::mark(\"cortada-sin-sitio\")).ok()"),
     ]);
     // `layers` apunta qué rama toma cada caso.
     patch(&tree.join("render/fast/layers.rs"), &[

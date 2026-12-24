@@ -170,6 +170,20 @@ fn general(scene: &Scene, view: &View) -> Result<Image, Error> {
     band::render_bands(scene, &plan, view, None)
 }
 
+/// Las imágenes de la escena que se han cortado al dibujar.
+fn cut_images(scene: &Scene) -> u64 {
+    scene.images.iter().filter(|i| matches!(&i.data, crate::scene::ImageData::Flate { cut, .. } if cut.is_set())).count() as u64
+}
+
+/// Una respuesta de `render`, y detrás, si hay alguna cortada, cuántas.
+fn drawn_answer(scene: &Scene, result: Result<Image, Error>) -> Vec<u8> {
+    let mut out = answer(result);
+    if cut_images(scene) != 0 {
+        out.extend_from_slice(format!(" cortadas {}", cut_images(scene)).as_bytes());
+    }
+    out
+}
+
 fn answer(result: Result<Image, Error>) -> Vec<u8> {
     match result {
         Ok(image) => {
@@ -203,16 +217,35 @@ fn materialized_case(seed: u64) -> Result<Answers, String> {
     let (case, limit, total) = images::small_limits(seed);
     let volcado = dumped(&case.scene, &case.view, limit, total)?;
     TOTAL_LIMIT.store(total.into(), std::sync::atomic::Ordering::Relaxed);
+    MARKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let done = case.scene.validate().and_then(|()| stream_image::materialize_within(&case.scene, &case.view, limit.into()));
     TOTAL_LIMIT.store(256 << 20, std::sync::atomic::Ordering::Relaxed);
     let (way, answer) = match done {
         Ok(out) => ("general materialize", images::serialize(out.as_ref().unwrap_or(&case.scene))),
         Err(e) => ("general materialize-error", format!("E {e}").into_bytes()),
     };
-    Ok((way.into(), volcado, answer.clone(), answer))
+    let mut answer = answer;
+    answer.extend_from_slice(format!(" cortadas {}", cut_images(&case.scene)).as_bytes());
+    let seen: Vec<String> = MARKS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    Ok((format!("{way} {}", seen.join(" ")), volcado, answer.clone(), answer))
+}
+
+/// La escena `img` en modo exacto: la semilla 1 del volcado la distingue.
+fn exact_case(seed: u64) -> Result<Answers, String> {
+    let case = images::generated(seed);
+    let volcado = dumped(&case.scene, &case.view, 1, 1)?;
+    MARKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let options = Options { mode: crate::render::Mode::Exact { samples: 1, seed: 1 }, ..Options::default() };
+    let mut out = answer(crate::render::exact::render(&case.scene, &case.view, &options));
+    out.extend_from_slice(format!(" cortadas {}", cut_images(&case.scene)).as_bytes());
+    let seen: Vec<String> = MARKS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| format!("exacto-{m}")).collect();
+    Ok((format!("general {}", seen.join(" ")), volcado, out.clone(), out))
 }
 
 fn case(fields: &[&str]) -> Result<Answers, String> {
+    if fields[0] == "exa" {
+        return exact_case(fields[1].parse().unwrap());
+    }
     if fields[0] == "mat" {
         return materialized_case(fields[1].parse().unwrap());
     }
@@ -258,7 +291,7 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
     HITS.store(0, std::sync::atomic::Ordering::Relaxed);
     // En `capas` el oráculo se compara como lo demás: su núcleo es esa función.
     let way = if special_function(scene) && fields[0] != "capas" && !fields[0].starts_with("memo") { "batch" } else { route(scene, view).unwrap_or("general") };
-    let full = answer(super::render(scene, view, &Options::default()));
+    let full = drawn_answer(scene, super::render(scene, view, &Options::default()));
     // Las de grupos repetidos solo se comparan enteras: por el camino general algunas tardan segundos.
     if fields[0].starts_with("memo") {
         let kind = memo::recognize(scene, view).map_or("", |m| m.kind());
@@ -273,7 +306,7 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
         let near = fold::close(&case, image);
         seen.push(if near { "general-cerca-del-exacto" } else { "general-lejos-del-exacto" }.into());
     }
-    let general = answer(drawn);
+    let general = drawn_answer(scene, drawn);
     Ok((format!("{way} {}", seen.join(" ")), volcado, full, general))
 }
 

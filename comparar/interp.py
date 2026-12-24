@@ -9,6 +9,9 @@ comparan una a una: con más de un hilo un contenido grande va a trozos y sus ta
 cualquier número de hilos. Las páginas en que las dos de Rust difieren se nombran aparte. Solo donde Rust descomprime
 mientras interpreta (8 MB o más de contenido comprimido), que aquí no está, se compara el dibujo (modo `e`).
 
+`--danado N` hace solo N páginas con `ExtGState`, máscaras, recursos, arrays e imágenes dañadas, y dice cuántas tienen
+cada daño.
+
 `--trozos` hace solo la otra prueba: contenidos generados que se cortan en trozos de unos pocos bytes, con 1, 2 y 8 hilos
 en los dos lados. Compara todas las tablas y además cuántos trozos valieron a la primera y cuántos se rehicieron.
 
@@ -26,6 +29,7 @@ p.add_argument("--semilla", type=int, default=1); p.add_argument("--reales", typ
 p.add_argument("--detalle", type=int, default=5); p.add_argument("--generados", type=int, default=24)
 p.add_argument("--guardar"); p.add_argument("--resumen", action="store_true"); p.add_argument("--sin-pdf", action="store_true")
 p.add_argument("--lentos", action="store_true"); p.add_argument("--trozos", action="store_true"); p.add_argument("--paginas", type=int, default=1500)
+p.add_argument("--danado", type=int, default=0, help="solo páginas con estados, máscaras e imágenes dañadas: cuántas")
 a = p.parse_args()
 t0 = time.time()
 SLOW = {"diccionario_ancho.pdf"}
@@ -383,6 +387,78 @@ def special():
         pdf.page("", "<< >>", extra)
     return pdf.build()
 
+# Un trozo dañado, con lo que hace falta detrás de `q` y delante de `Q`. Por nombre, para contar cuántas páginas pasan por cada uno.
+DAMAGE = {
+    "cierre suelto": ["] ", ">> ", "1 0 0 ] rg "], "léxico": [") ", "<zz> Tj ", "<0", "{ ", "/A#z gs ", "1 2 (sin cerrar"], "array": ["[ (a) n ", "[ 1 (a) x ] TJ ", "[ 1 << /A ] 0 d ", "5 [ 1 ) ] "], "diccionario": ["<< /A ", "/OC << /A 1 BDC "],
+    "operandos": ["re ", "1 2 w ", "(a) w ", "20 20 x 10 re ", "1 l ", "9 9 9 c ", "1 2 3 v ", "4 J ", "[(a)] 0 d ", "1 rg ", "/X k "],
+    "imagen": ["q 50 0 0 90 0 0 cm /Img Do Q ", "/Img Do ", "/ImgDirect Do "], "XObject que falta": ["/Nada Do ", "/XNum Do ", "/XNoSub Do ", "5 Do ", "Do "],
+    "formulario roto": ["/FormFlate Do ", "/FormFlate Do /FormFlate Do ", "0.5 0 0 0.5 9 9 cm /FormFlate Do "], "formulario sin caja": ["/FormNoBox Do ", "0 0 50 90 re W n /FormNoBox Do ", "/FormNoDef Do "],
+    "formulario con daño": ["/Torn Do ", "/Torn Do 1 0 0 1 9 9 cm /Torn Do ", "/Nest Do "], "ciclo": ["/Loop Do ", "/Loop Do /Loop Do "],
+    "sh": ["/Nada sh ", "0 0 50 90 re W n /Nada sh ", "/ShBad sh ", "/ShBad sh /ShBad sh ", "sh "], "BI": ["BI /W 1 /H 1 /CS /G /BPC 3 ID x EI ", "40 0 0 60 5 5 cm BI /W 1 /H 1 /CS /Nada /BPC 8 ID x EI "],
+    "patrón de relleno": ["/Pattern cs /Nada scn 0 0 50 90 re f ", "/Pattern cs /PatBad scn 0 0 50 90 re f* ", "/Pattern cs /PatBad scn BT /F 30 Tf (Ab) Tj ET ", "/Pattern cs /PatLoop scn 5 5 60 60 re f ", "/Pattern cs /PatFlate scn 5 5 60 60 re f 9 9 9 9 re f "],
+    "patrón de trazo": ["/Pattern CS /Nada SCN 8 w 5 5 40 60 re S ", "/Pattern CS /PatBad SCN 5 5 m 90 9 l s "], "patrón sin elegir": ["/Pattern cs 0 0 50 90 re f ", "/Pattern CS 9 w 0 0 50 90 re S "],
+    "un lado de B": ["/Pattern CS /Nada SCN 0 0 50 90 re B ", "/Pattern cs /Nada scn 9 w 0 0 1 RG 5 5 50 50 re b* ", "/Pattern cs /Pattern CS 0 0 50 90 re B "],
+    "B en grupo": ["/Half gs 9 w 5 5 50 50 re B ", "/Half gs /Pattern cs /Nada scn 5 5 50 50 re B ", "/Half gs 0 1 0 rg 5 5 50 50 re b* ", "/Half gs BT /F 40 Tf 2 Tr 5 5 Td (AB) Tj ET ", "/Mult gs 3 w 5 5 50 50 re B "],
+    "recorte": ["/Pattern cs 0 0 50 50 re W f ", "0 0 50 50 re 1 x 3 re W n ", "0 0 50 50 re ] W* n ", "W 0 0 50 50 re n ", "0 0 50 50 re ) W n "],
+    "texto": ["BT /F 40 Tf 7 Tr 10 40 Td <zz> Tj ET ", "BT /Nada 40 Tf (A) Tj ET ", "BT /F 40 Tf (A) Tj /Nada 9 Tf (B) Tj ET ", "BT /F 40 Tf [(A) /x (B)] TJ (C) Tj ET ", "BT /F 40 Tf 4 Tr 5 Tj ET ", "BT /FBad 9 Tf (A) Tj /FBad 9 Tf (A) Tj ET ", "BT /F 20 Tf 7 Tr (A) Tj q /Nada Do Q ET "],
+    "Type 3": ["BT /T3 30 Tf (ab) Tj (b) Tj ET ", "BT /T3 30 Tf 9 9 Td (ba) Tj ET "], "capa": ["/OC /Nada BDC 0 0 50 90 re f EMC ", "/OC 3 BDC 0 0 50 90 re f EMC ", "BDC 0 0 50 90 re f EMC ", "BMC 0 0 9 9 re f EMC ", "/OC /Off BDC /Nada sh /Img Do /Nada Do EMC "],
+    "gs": ["/Nada gs ", "/GNum gs "], "máscara": ["/MaskNoG gs 0 0 90 90 re f ", "/MaskTorn gs 0 0 90 90 re f ", "/MaskTorn gs /MaskTorn gs 0 0 90 90 re B ", "/MaskLoop gs 0 0 90 90 re f ", "/MaskFlate gs /MaskFlate gs 0 0 90 90 re f ", "/MaskTorn gs /MaskNone gs 0 0 90 90 re f "],
+    "sombreado con máscara rota": ["/Pattern cs /PatMask scn 0 0 50 50 re f "], "celda": ["/Pattern cs /Cell scn 0 0 90 50 re f ", "/Pattern cs /CellForm scn 0 0 90 90 re f "],
+}
+
+def damaged(r, count):
+    """Piezas dañadas solas, sobre algo pintado, sobre un fondo, tapadas después, repetidas y dentro de formularios. Con cada página,
+    el nombre de su daño."""
+    pdf, names = Pdf(), []
+    form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+    group = form + "/Group << /S /Transparency /CS /DeviceGray >> "
+    bad_flate = b"no es flate"
+    own = pdf.reserve(); res = " /Resources %d 0 R " % own
+    loop, cell_loop = pdf.reserve(), pdf.reserve()
+    pdf.put(loop, pdf.body(form + res, "0 0 9 9 re f /Loop Do"))
+    tile = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20 " + res
+    pdf.put(cell_loop, pdf.body(tile, "/Pattern cs /PatLoop scn 0 0 9 9 re f"))
+    image = "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /BitsPerComponent 8 "
+    torn = pdf.stream(group + res, "0.7 g 0 0 60 60 re f /Nada Do 5 5 20 20 re f")
+    xobjects = {"Img": pdf.stream(image + "/Height 4", b"abcd"), "ImgDirect": "7", "XNum": pdf.stream("/Subtype 7", b"x"), "XNoSub": pdf.stream("", b"x"),
+                "FormFlate": pdf.stream("/Subtype /Form /BBox [0 0 50 90] /Matrix [1 0 0 1 3 3] /Filter /FlateDecode", bad_flate), "FormNoBox": pdf.stream("/Subtype /Form /Filter /FlateDecode", bad_flate),
+                "FormNoDef": pdf.stream("/Subtype /Form /BBox [0 0 (a) 9]", "f"), "Torn": torn, "Nest": pdf.stream(form + res, "0 0 1 rg /Torn Do /FormFlate Do 30 30 9 9 re f"), "Loop": "%d 0 R" % loop}
+    mask = "<< /SMask << /S /Luminosity /G %s >> >>"
+    fn = "<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>"
+    shade = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function %s >>" % fn
+    loop_mask = pdf.reserve(); pdf.put(loop_mask, pdf.body(group + res, "1 g /MaskLoop gs 0 0 90 90 re f"))
+    proc = lambda text: pdf.stream("", text)
+    t3 = pdf.add("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /CharProcs << /a %s /b %s >> /Encoding << /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [1 1] %s >>" % (
+        proc("1 0 0 0 1 1 d1 /Nada Do 0 0 0.5 0.9 re f"), pdf.stream("/Filter /FlateDecode", bad_flate), res))
+    off = pdf.add("<< /Type /OCG /Name (x) >>")
+    pdf.catalog = ("/OCProperties << /OCGs [%s] /D << /OFF [%s] >> >>" % (off, off)).encode()
+    listed = {"XObject": xobjects, "Shading": {"ShBad": pdf.add("<< /ShadingType 2 /ColorSpace /DeviceRGB >>")}, "Properties": {"Off": off},
+              "Font": {"F": "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "FBad": "7", "T3": t3},
+              "ExtGState": {"Half": "<< /ca 0.5 /CA 0.5 >>", "Mult": "<< /BM /Multiply >>", "GNum": "5", "MaskNone": "<< /SMask /None >>", "MaskNoG": "<< /SMask << /S /Luminosity >> >>", "MaskTorn": mask % torn,
+                            "MaskLoop": mask % ("%d 0 R" % loop_mask), "MaskFlate": mask % xobjects["FormFlate"]},
+              "Pattern": {"PatBad": pdf.stream("/PatternType 1 /BBox [0 0 9 9]", "f"), "PatLoop": "%d 0 R" % cell_loop, "PatFlate": pdf.stream(tile + "/Filter /FlateDecode", bad_flate),
+                          "PatMask": "<< /PatternType 2 /Shading %s /ExtGState %s >>" % (shade, mask % torn), "Cell": pdf.stream(tile, "0 0 1 rg 2 2 9 9 re f 0 0 9 9 re W n /Nada sh"), "CellForm": pdf.stream(tile, "/Torn Do")}}
+    pdf.put(own, "<< %s >>" % " ".join("/%s << %s >>" % (k, " ".join("/%s %s" % kv for kv in v.items())) for k, v in listed.items()))
+    inner = {}
+    def add(kind, text):
+        names.append(kind); pdf.page(text, "%d 0 R" % own, r.choice(["", "", "", "/CropBox [10 10 90 90]", "/Group << /S /Transparency /K true >>"]), "[0 0 100 100]")
+    ways = ["%s", "1 0 0 rg 0 0 100 50 re f q %s Q", "1 g 0 0 100 100 re f q %s Q 0 g 90 90 5 5 re f", "q %s Q 0 0 60 60 re f", "0 0 1 rg 20 20 9 9 re f q %s Q q %s Q 0 1 0 rg 1 1 4 4 re f"]
+    for kind, pieces in DAMAGE.items():
+        for piece in pieces:
+            for way in ways: add(kind, way.replace("%s", piece))
+    # Varias a la vez, con el dibujo normal entre medias.
+    every = [(k, p) for k, v in DAMAGE.items() for p in v]
+    calm = ["0 0 1 rg", "0.5 g", "5 5 30 30 re f", "60 60 30 30 re S", "q", "Q", "1 0 0 1 4 4 cm", "BT /F 12 Tf 5 5 Td (hola) Tj ET", "10 10 70 70 re W n", "/Half gs", "/MaskNone gs", "3 w", "/OC /Off BDC", "EMC"]
+    for _ in range(count):
+        out = []
+        for _ in range(r.randint(2, 12)): out.append(r.choice(every)[1] if r.random() < .45 else r.choice(calm))
+        add("mezcla", " ".join(out))
+    # Los topes: marcas, operaciones que mirar y fallos.
+    add("tope de marcas", "q 0 0 5 5 re W n /Nada sh Q " * 512 + "50 50 9 9 re f"); add("tope de marcas", "q 0 0 5 5 re W n /Nada sh Q " * 513 + "50 50 9 9 re f")
+    add("tope de vistas", "q 0 0 5 5 re W n /Nada sh Q BT /F 1 Tf 50 50 Td " + ("(%s) Tj " % ("x" * 1000)) * 2100 + "ET")
+    add("tope de fallos", "0 0 9 9 re f " + "] " * 99_999); add("tope de fallos", "0 0 9 9 re f " + "] " * 100_001)
+    return pdf.build(), names
+
 def budget(big, chosen):
     """Imágenes y plantillas que juntas no caben: su tamaño sale de lo que miden dibujadas, de lo tapado y de lo que cae fuera."""
     pdf = Pdf()
@@ -448,6 +524,81 @@ def remade(data, r, tries=6):
     out += b"xref\n" + b"".join(b"%d 1\n%010d 00000 n \n" % row for row in sorted(rows))
     size = max([int(x) for x in re.findall(rb"/Size\s+(\d+)", data)] + [1])
     return bytes(out) + b"trailer\n<< /Size %d /Root %s /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (size, root[-1], previous, at)
+
+# ---------------------------------------------------------------- piezas dañadas
+
+BAD_KEYS = {"LW": ["/x", "(a)", "-7", "[1]"], "LC": ["7", "/x", "1.5"], "LJ": ["-1", "null", "(a)"], "ML": ["/x", "-3"], "D": ["5", "[[1 2]]", "[3 0]", "[[/a] 0]", "[[1] /x]"],
+            "ca": ["/x", "7", "[0]"], "CA": ["(a)", "-1"], "BM": ["7", "[]", "[3 4]", "/Raro"], "Font": ["[/F1 9]", "7", "[%(font)s]", "[%(font)s /x]", "[%(lost)s 9]", "[3 0 R 9]"], "AIS": ["7", "/x", "false"],
+            "SMask": ["7", "/Raro", "<< /S /Luminosity >>", "<< /S 3 /G %(group)s >>", "<< /S /Luminosity /G 4 >>", "<< /S /Alpha /G %(lost)s >>", "<< /S /Luminosity /G %(group)s /TR 4 >>",
+                      "<< /S /Luminosity /G %(group)s /TR << /FunctionType 2 /Domain [0 1] /C0 [0 0] /C1 [1 1] /N 1 >> >>", "<< /S /Luminosity /G %(group)s /BC [/x] >>", "<< /S /Luminosity /G %(group)s /BC 3 >>"]}
+GOOD_KEYS = {"LW": ["3", "0"], "LC": ["1", "2"], "LJ": ["1", "2"], "ML": ["4"], "D": ["[[5 2] 1]", "[[] 0]"], "ca": ["0.4", "1"], "CA": ["0.6"], "BM": ["/Multiply", "[/Raro /Screen]"],
+             "Font": ["[%(font)s 14]"], "AIS": ["false"], "SMask": ["/None", "<< /S /Luminosity /G %(group)s >>", "<< /S /Alpha /G %(group)s >>"]}
+injuries = collections.Counter()
+
+def torn_pages(r, count):
+    """Páginas en las que casi siempre queda algo que dibujar aparte de lo dañado."""
+    pdf = Pdf()
+    font = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    names = {"font": font, "lost": "999 0 R", "group": pdf.stream("/Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceGray >>", "0.7 g 0 0 150 150 re f")}
+
+    def state():
+        out = []
+        for key in r.sample(sorted(BAD_KEYS), r.randint(1, 5)):
+            bad = r.random() < .5
+            if bad: injuries["clave %s" % key] += 1
+            out.append("/%s %s" % (key, r.choice((BAD_KEYS if bad else GOOD_KEYS)[key]) % names))
+        return "<< %s >>" % " ".join(out)
+
+    def image(kind=None):
+        """Una imagen sana o rota: sin datos, con el Flate cortado o que no lo es, o con filas de tipo desconocido."""
+        w, h = r.choice([(2, 3), (5, 4), (16, 9), (40, 40)])
+        color, n, bits = r.choice([("/DeviceRGB", 3, 8)] * 4 + [("/DeviceGray", 1, 8), ("/DeviceGray", 1, 1), ("mask", 1, 1), ("mask", 1, 1)])
+        row = (w * n * bits + 7) // 8
+        head = "/Subtype /Image /Width %d /Height %d /BitsPerComponent %d " % (w, h, bits) + ("/ImageMask true" if color == "mask" else "/ColorSpace " + color)
+        rows = [r.randbytes(row) for _ in range(h)]
+        kind = kind or r.choice(["sana", "corta", "no es Flate", "Flate cortado", "cabecera rota", "fila rota", "suma rota", "hex corto"])
+        injuries["imagen " + kind] += 1
+        if kind == "hex corto": return head + " /Filter /ASCIIHexDecode", b"".join(rows)[:-1].hex().encode() + b">"
+        if kind == "corta": rows.pop()
+        if r.random() < .5 or kind == "fila rota":
+            head += " /DecodeParms << /Predictor 15 /Colors %d /BitsPerComponent %d /Columns %d >>" % (n, bits, w)
+            tags = [r.randrange(5) for _ in rows]
+            if kind == "fila rota": tags[r.randrange(len(tags))] = 9
+            rows = [bytes([t]) + x for t, x in zip(tags, rows)]
+        data = zlib.compress(b"".join(rows), r.choice([0, 1, 9]))
+        if kind == "no es Flate": data = b"no es Flate"
+        if kind == "Flate cortado": data = data[:r.randrange(3, len(data) - 4)]
+        if kind == "cabecera rota": data = data[:2] + b"\x07" + data[3:]
+        if kind == "suma rota": data = data[:-1] + bytes([data[-1] ^ 1])
+        return head + " /Filter /FlateDecode", data
+
+    draw = lambda name: "q %d 0 0 %d %d %d cm /%s Do Q" % (r.choice([9, 50, 100]), r.choice([9, 60]), r.randrange(120), r.randrange(120), name)
+    for _ in range(count):
+        images = ["Im%d" % i for i in range(3)]
+        xobjects = {name: pdf.stream(*image()) for name in images}
+        listed = lambda: "/XObject << %s >>" % " ".join("/%s %s" % kv for kv in xobjects.items())
+        own = r.choice([" /Resources << %s >>" % listed(), " /Resources << %s >>" % listed(), "", " /Resources 7", " /Resources /x"])
+        xobjects["Fm"] = pdf.stream("/Subtype /Form /BBox [0 0 200 200]" + own, "0 0 1 rg 0 0 9 9 re f " + draw(r.choice(images)))
+        cell = pdf.stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 90 90] /XStep 90 /YStep 90 /Resources << %s >>" % listed(), "1 0 0 rg 3 3 9 9 re f " + draw(r.choice(images)))
+        shade = "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 200 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> /ExtGState %s >>" % state()
+        use = lambda: r.choice([draw(r.choice(images)), draw(r.choice(images)), "/Fm Do", "/Pattern cs /Pc scn 0 0 90 90 re f"])
+        soft = pdf.stream("/Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceGray >> /Resources << %s /Pattern << /Pc %s >> >>" % (listed(), cell), "1 g 0 0 200 200 re f " + use())
+        states = {"G0": state(), "G1": pdf.add(state()), "Gm": "<< /SMask << /S /%s /G %s >> >>" % (r.choice(["Luminosity", "Alpha"]), soft), "Gn": "<< /SMask /None /ca 1 /CA 1 >>"}
+        resources = "<< %s /Font << /F1 %s >> /Pattern << /Pc %s /Ps %s >> /ExtGState << %s >> >>" % (listed(), font, cell, shade, " ".join("/%s %s" % kv for kv in states.items()))
+        steps = ["0.2 0.4 0.6 rg 5 5 150 90 re f"] if r.random() < .9 else []
+        for _ in range(r.randint(1, 6)):
+            steps.append(r.choice([
+                use, use, use, lambda: "/G0 gs", lambda: "/G1 gs", lambda: "/Gm gs", lambda: "/Gn gs", lambda: "/Gm gs 0 1 0 rg 20 20 90 90 re f /Gn gs",
+                lambda: "10 10 m 90 90 l S", lambda: "1 0 1 rg 30 30 60 60 re f", lambda: "BT /F1 12 Tf 9 99 Td (Hola) Tj ET", lambda: "BT /F1 12 Tf /G0 gs 9 99 Td (Hola) Tj ET",
+                lambda: "/Pattern cs /Ps scn 0 0 99 99 re f", lambda: "[ 3 2 0 d 5 5 m 99 5 l S", lambda: "[ 3 zz 2 ] 0 d 5 9 m 99 9 l S", lambda: "BT /F1 12 Tf 9 9 Td [ (a) >> -200 (b) ] TJ ET",
+                lambda: "q 30 0 0 30 9 9 cm BI /W 2 /H 2 /CS /G /BPC 8 ID abcd EI Q"])())
+        if r.random() < .08: steps.append("q 30 0 0 30 9 9 cm BI /W 2 /H 2 /CS /X /BPC 8 ID abcdEI")
+        extra = ""
+        if r.random() < .3:
+            looks = [pdf.stream("/Subtype /Form /BBox [0 0 100 100] /Resources " + resources, r.choice([use(), "/G0 gs", "/G0 gs 0 0 50 50 re f", "/G1 gs 1 0 0 rg 0 0 50 50 re f"])) for _ in range(2)]
+            extra = "/Annots [%s]" % " ".join("<< /Subtype /Stamp /Rect [%d 10 190 150] /AP << /N %s >> >>" % (r.randrange(90), r.choice(looks)) for _ in range(3))
+        pdf.page(" ".join(steps), resources, extra)
+    return pdf.build()
 
 # ---------------------------------------------------------------- ejecución
 
@@ -675,6 +826,9 @@ with tempfile.TemporaryDirectory(prefix="comparar-interp") as tmp:
         with open(path, "wb") as out: out.write(data)
         for side in sides: cases.append((path, side, [[1, END]]))
 
+    for i in range(a.danado // 100):
+        file("danado%d" % i, torn_pages(random.Random("danado/%d/%d" % (a.semilla, i)), 100))
+    if a.danado: a.generados, a.sin_pdf = 0, True
     for i in range(a.generados):
         kit = Kit(random.Random("%d/%d" % (a.semilla, i)))
         pages = directed(kit) if i == 0 else [kit.content(kit.r.randint(1, 14)) for _ in range(70)] + [kit.broken(kit.content(kit.r.randint(1, 8))) for _ in range(40)]
@@ -685,22 +839,25 @@ with tempfile.TemporaryDirectory(prefix="comparar-interp") as tmp:
                 at = kit.r.randrange(len(text) + 1); parts = [text[:at], text[at:]]
             kit.pdf.page(parts, kit.resources, extra)
         file("g%d" % i, kit.pdf.build(), SIDES if i % 3 == 0 else (SIDES[i % 2],))
-    file("pagina", special())
-    file("presupuesto", budget(a.todo, None if a.todo else a.semilla % 3), (1000, 4000) if a.todo else (1000,))
-    for n in (1, 299, 300, 301, 302): file("cadena%d" % n, chain(n), (1024,))
-    file("cadena-grupos", chain(300, "/Group << /S /Transparency >>", "q 1 0 0 rg 0 0 5 5 re B Q"), (0,))
-    pdf = Pdf()   # más anotaciones de las que se miran
-    look = pdf.stream("/Subtype /Form /BBox [0 0 9 9]", "0 0 9 9 re f")
-    one = pdf.add("<< /Subtype /Square /Rect [1 1 20 20] /AP << /N %s >> >>" % look)
-    pdf.page("0 0 1 1 re f", "<< >>", "/Annots [%s]" % ((one + " ") * 66000))
-    pdf.page("0 0 1 1 re f", "<< >>", "/Annots [%s %s]" % ("null " * 65535, (one + " ") * 3))
-    file("anotaciones", pdf.build(), (1024,))
-    pdf = Pdf()   # el tope de contenido abierto y el de texto trazado
-    large = pdf.stream("/Subtype /Form /BBox [0 0 9 9]", b" " * 40_000_000 + b"f", True)
-    pdf.page("/F Do /F Do", "<< /XObject << /F %s >> >>" % large)
-    font = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-    pdf.page("BT /F 1 Tf 1 Tr " + "(%s) Tj " % ("@&8" * 9000) * 12 + "ET", "<< /Font << /F %s >> >>" % font)
-    file("topes", pdf.build(), (1024,))
+    if not a.danado:
+        data, kinds = damaged(random.Random("daño/%d" % a.semilla), 2500 if a.todo else 400)
+        file("dañados", data); hurt = {len(cases) - 2, len(cases) - 1}
+        file("pagina", special())
+        file("presupuesto", budget(a.todo, None if a.todo else a.semilla % 3), (1000, 4000) if a.todo else (1000,))
+        for n in (1, 299, 300, 301, 302): file("cadena%d" % n, chain(n), (1024,))
+        file("cadena-grupos", chain(300, "/Group << /S /Transparency >>", "q 1 0 0 rg 0 0 5 5 re B Q"), (0,))
+        pdf = Pdf()   # más anotaciones de las que se miran
+        look = pdf.stream("/Subtype /Form /BBox [0 0 9 9]", "0 0 9 9 re f")
+        one = pdf.add("<< /Subtype /Square /Rect [1 1 20 20] /AP << /N %s >> >>" % look)
+        pdf.page("0 0 1 1 re f", "<< >>", "/Annots [%s]" % ((one + " ") * 66000))
+        pdf.page("0 0 1 1 re f", "<< >>", "/Annots [%s %s]" % ("null " * 65535, (one + " ") * 3))
+        file("anotaciones", pdf.build(), (1024,))
+        pdf = Pdf()   # el tope de contenido abierto y el de texto trazado
+        large = pdf.stream("/Subtype /Form /BBox [0 0 9 9]", b" " * 40_000_000 + b"f", True)
+        pdf.page("/F Do /F Do", "<< /XObject << /F %s >> >>" % large)
+        font = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        pdf.page("BT /F 1 Tf 1 Tr " + "(%s) Tj " % ("@&8" * 9000) * 12 + "ET", "<< /Font << /F %s >> >>" % font)
+        file("topes", pdf.build(), (1024,))
 
     folders = [] if a.sin_pdf else a.pdf
     real = []
@@ -786,8 +943,20 @@ with tempfile.TemporaryDirectory(prefix="comparar-interp") as tmp:
     for f in left_out: print("sin mirar por lento:", f)
     errors = collections.Counter(label(v) for v in alone.values() if b" E " in v.split(b"\n")[0])
     warned = sum(b"\n! " in v for v in alone.values())
+    # Lo que hacen de verdad las páginas dañadas: si un daño dejara de perdonarse o de marcarse en Rust, aquí se vería a cero.
+    seen = collections.defaultdict(collections.Counter)
+    for (k, page), v in alone.items():
+        if k in hurt and page: seen[kinds[page - 1]].update(páginas=1, avisos=b"contenido da" in v, grises=b"\n~ marcas=" in v, errores=b" E " in v.split(b"\n")[0])
+    total = sum(seen.values(), collections.Counter())
+    if a.resumen:
+        for kind in dict.fromkeys(kinds): print("  daño %-28s %s" % (kind, " ".join("%s=%d" % kv for kv in seen[kind].items())))
+    print("dañadas: %d páginas de %d clases, %d con piezas omitidas, %d con marcas grises, %d con error; en todo lo comparado, %d con omitidas y %d con marcas" % (
+        total["páginas"], len(seen), total["avisos"], total["grises"], total["errores"], sum(b"contenido da" in v for v in alone.values()), sum(b"\n~ marcas=" in v for v in alone.values())))
+    idle = [kind for kind in dict.fromkeys(kinds) if not seen[kind]["avisos"] and not seen[kind]["errores"] and kind != "tope de vistas"]
+    if idle: print("SIN DAÑO de verdad:", ", ".join(idle)); different.append(None)
     if a.resumen:
         for text, n in sorted(errors.items()): print("%6d  %s" % (n, text))
+    if a.danado: print("daños: " + ", ".join("%s %d" % kv for kv in sorted(injuries.items())))
     if notes: print("; ".join("%s: %d" % kv for kv in notes.items()))
     pending = [k for k, v in blood.items() if b"sin portar" in v]
     for k in pending[:20]: print("sin portar:", where(k), blood[k][:200])

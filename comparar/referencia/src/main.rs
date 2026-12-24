@@ -65,6 +65,10 @@ mod content {
     pub mod operands;
     #[allow(dead_code)]
     pub mod inline;
+    /// Solo se ve desde `content`.
+    pub fn past_end(rest: &[u8]) -> usize {
+        inline::past_end(rest)
+    }
     pub mod interp {
         include!(concat!(env!("OUT_DIR"), "/known_operator.rs"));
     }

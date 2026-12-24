@@ -26,6 +26,17 @@ priv const MAX_JBIG2_GLOBALS: u64 = 67108864
     priv fl: inflate.Flate
     /// Fuentes sustituidas vivas, para acotar su memoria (lo usa `fonts`).
     pub substitutes: [Atomic<u64>]
+    /// Índice reconstruido: la generación de una referencia no se exige.
+    priv lenient: bool
+    /// El mismo fichero con el índice reconstruido, cuando un objeto no cuadra con su xref. Vacío si no se pudo.
+    priv repair: mem.Once<mem.Held<Document>>
+    /// Dónde hay un `endstream` o un `endobj`, para los flujos sin `/Length` que valga. Se busca todo de una vez: lo que
+    /// se encuentra no depende del orden en que se pidan.
+    priv marks: mem.Once<mem.Held<u64>>
+    /// Flujos que solo se han podido descomprimir en parte, por dónde empiezan.
+    priv partial: mem.Once<mem.Held<Shared>>
+    /// Páginas bajo cada nodo del árbol sin `/Count`.
+    priv page_counts: mem.Once<mem.Held<Shared>>
 }
 
 /// Abre un documento desde un archivo mapeado en memoria. Todo lo que el documento guarda queda en `a`.
@@ -66,15 +77,39 @@ pub fn Document.from_slice_on(a: mem.Arena, fl: inflate.Flate, data: [u8]) -> Do
     from_parts(a, fl, held)?
 }
 
+/// Con la xref del fichero; si no vale, reconstruyéndola.
 priv fn from_parts(a: mem.Arena, shared: inflate.Flate, given: [source.Source]) -> Document from {} needs { Io } fails { error.Error } {
     // Sin el préstamo de quien lo trae: ya está en la arena.
     let held = a.hold(given).get()
-    let src = held[0]
     let fl = shared.over(held)
     errdefer fl.forget_file()
+    let doc = from_xref(a, fl, held) catch {
+        error => {
+            if error is .Unsupported(_) { fail error.clone() }
+            return recover(a, fl, held, .None) catch {
+                second => {
+                    if second is .Unsupported(_) { fail second.clone() }
+                    fail error.clone()
+                }
+            }
+        }
+    }
+    if doc.root_is_readable() { return doc }
+    let rebuilt = try recover(a, fl, held, .Some(doc.xref))
+    match move rebuilt {
+        .Ok(other) => {
+            doc.drop_caches()
+            other
+        }
+        .Err(_) => doc
+    }
+}
+
+priv fn from_xref(a: mem.Arena, fl: inflate.Flate, held: [source.Source]) -> Document from {} needs { Io } fails { error.Error } {
+    let src = held[0]
     let startxref = find_startxref(src.bytes)?
     let found = Gathered.new()
-    let trailer: mem.List<syntax.Entry> = mem.List.new()
+    let trailer = syntax.Merger.new()
     let visited: Vec<u64> = []
     // Para no recorrer `visited` entero en cada salto de una cadena larga de `/Prev`.
     let seen: std.Map<u64, bool> = std.Map.new()
@@ -83,47 +118,94 @@ priv fn from_parts(a: mem.Arena, shared: inflate.Flate, given: [source.Source]) 
         if seen.contains(offset) { fail .Invalid("ciclo en /Prev") }
         seen.insert(offset, true)
         let section = parse_section(a, fl, src, offset, mut found)?
-        merge_missing(a, mut trailer, section.trailer)
+        trailer.add_missing(a, section.trailer)
         let prev = section.prev
         if section.xref_stm is .Some(hybrid_at) {
             if seen.contains(hybrid_at) { fail .Invalid("ciclo en /XRefStm") }
             seen.insert(hybrid_at, true)
             let hybrid = parse_section(a, fl, src, hybrid_at, mut found)?
-            merge_missing(a, mut trailer, hybrid.trailer)
+            trailer.add_missing(a, hybrid.trailer)
             if prev is .None { prev = hybrid.prev }
         }
         next = prev
     }
-    let dict = syntax.Dict { entries: trailer.drain(a, 0) }
+    let dict = trailer.finish(a)
     if dict.get(b"Root") is .None { fail .Missing("Root") }
     let incremental = found.sections > 1
     let xref = build_xref(a, move found)
     src.release(0, src.len())
-    let substitutes: [Atomic<u64>] = a.zeroed(1)
     let objects = cache_open(MAX_OBJSTM_CACHE)
     errdefer cache_close(objects)
-    let d = Document { a, src: held, xref, dict, objects, incremental, crypt: .None, fl, substitutes }
+    let first = new_document(a, a.hold(held), objects, fl)
+    let d = Document { xref, dict, incremental, ..first }
     // Se resuelve con `crypt` aún vacío: `/Encrypt` no va cifrado.
     let len = held[0].len()
-    let opened = crypt.Decryption.open(a, dict.clone(), len, { obj => d.deref(a, obj)? })?
-    Document { a, src: held, xref, dict, objects, incremental, crypt: opened, fl, substitutes }
+    let opened = crypt.Decryption.open(a, dict.clone(), len, { obj => try d.deref(a, obj) })?
+    Document { crypt: opened, ..d }
 }
 
-/// Las claves de `from` que aún no están.
-priv fn merge_missing(a: mem.Arena, mut into: mem.List<syntax.Entry>, from: syntax.Dict) needs { mem.Mem } {
-    for e in from.entries {
-        let present = false
-        for i in 0..into.len() {
-            if into.get(i).key == e.key { present = true; break }
-        }
-        if !present { into.push(a, e) }
+/// Un documento sin xref, trailer ni descifrado: quien lo pide los pone.
+fn new_document(a: mem.Arena, held: mem.Held<source.Source>, objects: u64, fl: inflate.Flate) -> Document from {} needs { Io } {
+    let xref = XrefTable { storage: .Dense(a.zeroed(0)), count: 0, max_num: 0 }
+    let dict = syntax.Dict { entries: a.zeroed(0) }
+    let substitutes: [Atomic<u64>] = a.zeroed(1)
+    let repair: mem.Once<mem.Held<Document>> = a.once()
+    let marks: mem.Once<mem.Held<u64>> = a.once()
+    let partial: mem.Once<mem.Held<Shared>> = a.once()
+    let page_counts: mem.Once<mem.Held<Shared>> = a.once()
+    Document {
+        a, src: held.get(), xref, dict, objects, incremental: false, crypt: .None, fl, substitutes, lenient: false, repair, marks,
+        partial, page_counts,
     }
+}
+
+/// La caché de object streams de este documento y la del reparado.
+priv fn Document.drop_caches(d: Document) needs { Io } {
+    if d.repair.get() is .Some(found) {
+        let fixed = found.get()
+        if fixed.len() != 0 { cache_close(fixed[0].objects) }
+    }
+    cache_close(d.objects)
+}
+
+fn Document.root_is_readable(d: Document) -> bool needs { Io } {
+    let .Some(root) = d.dict.get(b"Root") else { return false }
+    let scratch = mem.Arena.open()
+    defer scratch.close()
+    let resolved = try d.deref(scratch, root)
+    match resolved {
+        .Ok(obj) => obj is .Dict(_)
+        .Err(_) => false
+    }
+}
+
+/// Si `stream`, ya descomprimido, estaba cortado.
+pub fn Document.is_partial(d: Document, stream: syntax.Stream) -> bool needs { Io } {
+    let .Some(set) = d.partial.get() else { return false }
+    set.get()[0].get(stream.start) is .Some(_)
+}
+
+priv fn Document.note_partial(d: Document, stream: syntax.Stream) needs { Io } {
+    let set = d.partial.get_or(d.a) { new_shared(d.a, d.xref.count) }
+    set.get()[0].put(stream.start, 0)
+}
+
+/// Las páginas ya contadas bajo `node`, un nodo sin `/Count`.
+pub fn Document.page_count_of(d: Document, node: syntax.ObjRef) -> Option<u32> needs { Io } {
+    let .Some(map) = d.page_counts.get() else { return .None }
+    let found = map.get()[0].get((node.num.to_u64() << 16) | node.gen.to_u64())?
+    .Some(found.to_u32())
+}
+
+pub fn Document.remember_page_count(d: Document, node: syntax.ObjRef, count: u32) needs { Io } {
+    let map = d.page_counts.get_or(d.a) { new_shared(d.a, d.xref.count) }
+    map.get()[0].put((node.num.to_u64() << 16) | node.gen.to_u64(), count.to_u64())
 }
 
 /// Libera la caché de object streams y deshace el mapeo del archivo. La arena es de quien la abrió. Nada que venga del
 /// documento puede leerse después.
 pub fn Document.close(d: Document) needs { Io } {
-    cache_close(d.objects)
+    d.drop_caches()
     d.fl.forget_file()
     d.src[0].close()
 }
@@ -215,30 +297,67 @@ fn Document.deref_obj(d: Document, a: mem.Arena, obj: syntax.Obj, mut stack: Vec
     }
 }
 
-/// Tras un error la pila queda como estuviera: solo quien lo recoge y sigue (`/JBIG2Globals`) tiene que recortarla.
+/// Si un objeto no cuadra con la xref se vuelve a buscar con el índice reconstruido. La pila queda como estuviera,
+/// también tras un error.
 fn Document.resolve_ref(d: Document, a: mem.Arena, reference: syntax.ObjRef, mut stack: Vec<syntax.ObjRef>, depth: u64) -> syntax.Obj from {} needs { Io } fails { error.Error } {
     if depth > MAX_RESOLVE_DEPTH { fail .Invalid("referencias demasiado anidadas") }
     let base = stack.len()
+    let result = d.follow(a, reference, mut stack, depth) catch {
+        error => {
+            stack.truncate(base)
+            if error is .Syntax { .. } || error is .Invalid(_) || error is .Missing(_) {
+                if d.repaired() is .Some(fixed) { return fixed.get()[0].resolve_ref(a, reference, mut stack, depth)? }
+            }
+            fail error.clone()
+        }
+    }
+    stack.truncate(base)
+    result
+}
+
+/// El documento con el índice reconstruido, que se busca una vez.
+fn Document.repaired(d: Document) -> Option<mem.Held<Document>> needs { Io } {
+    if d.lenient { return .None }
+    let held = d.repair.get_or(d.a) { d.rebuild_index() }
+    if held.get().len() == 0 { .None } else { .Some(held) }
+}
+
+priv fn Document.rebuild_index(d: Document) -> mem.Held<Document> needs { Io } {
+    let other = try recover(d.a, d.fl, d.src, .Some(d.xref))
+    let kept: [Document] = match move other {
+        .Ok(found) => d.a.one(found)
+        .Err(_) => d.a.zeroed(0)
+    }
+    d.a.hold(kept)
+}
+
+priv fn Document.follow(d: Document, a: mem.Arena, reference: syntax.ObjRef, mut stack: Vec<syntax.ObjRef>, depth: u64) -> syntax.Obj from {} needs { Io } fails { error.Error } {
     let current = reference
-    let result: syntax.Obj = loop {
+    let base = stack.len()
+    loop {
         if stack.contains(current) { fail .Invalid("referencia circular") }
         let entry = d.xref.get(current.num)
         let tag = entry.tag()
         let obj: syntax.Obj = if tag == 1 {
-            if current.gen != entry.generation() { break .Null }
+            if current.gen != entry.generation() {
+                if !d.lenient { return .Null }
+                current = syntax.ObjRef { num: current.num, gen: entry.generation() }
+                // Una cadena que vuelve aquí solo con referencias no acaba nunca (en Rust tampoco): se corta.
+                for i in base..stack.len() {
+                    if stack[i] == current { fail .Invalid("referencia circular") }
+                }
+            }
             stack.push(current)
             d.read_in_use(a, current, entry.offset(), mut stack, depth)?
         } else if tag == 2 {
-            if current.gen != 0 { break .Null }
+            if current.gen != 0 { return .Null }
             stack.push(current)
             d.read_compressed(a, current, entry.stream(), entry.index(), mut stack, depth)?
         } else {
-            break .Null
+            return .Null
         }
-        if obj is .Ref(following) { current = following } else { break same_obj(a, obj.clone()) }
+        if obj is .Ref(following) { current = following } else { return same_obj(a, obj.clone()) }
     }
-    stack.truncate(base)
-    result
 }
 
 priv fn Document.resolve_value(d: Document, a: mem.Arena, dict: syntax.Dict, key: [u8], mut stack: Vec<syntax.ObjRef>, depth: u64) -> Option<syntax.Obj> from {} needs { Io } fails { error.Error } {
@@ -261,25 +380,39 @@ priv fn Document.read_in_use(d: Document, a: mem.Arena, reference: syntax.ObjRef
     }
     let obj = lex.parse_object()?
     let word: [u8] = match lex.next()? { .Keyword(w) => w, _ => b"" }
-    if word == b"endobj" {
+    if word != b"stream" {
+        // Sin `endobj`: el objeto ya se leyó entero.
         let .Some(c) = d.crypt else { return same_obj(a, obj.clone()) }
         return c.object(a, reference, obj.clone())?
     }
-    if word != b"stream" { fail bad_syntax(lex.pos(), "falta endobj") }
     let .Dict(dict) = obj else { fail bad_syntax(offset, "stream sin diccionario") }
-    let data_start = stream_eol(data, lex.pos())?
-    let length: u64 = match d.resolve_value(a, dict, b"Length", mut stack, depth)? {
-        .Some(.Int(n)) if n >= 0 => n.to_u64()
-        _ => fail .Missing("Length")
-    }
-    if length > std.u64.MAX - data_start { fail bad_syntax(data_start, "longitud de flujo desbordada") }
-    let data_end = data_start + length
-    validate_stream_tail(a, data, data_end)?
+    let data_start = stream_eol(data, lex.pos())
+    let data_end = d.stream_end(a, dict, data_start, mut stack, depth)
     let clear: syntax.Dict = match d.crypt {
         .Some(c) => c.dict(a, reference, dict)?
         .None => dict
     }
     .Stream(a.one(syntax.Stream { id: reference, dict: clear, start: data_start, end: data_end }))
+}
+
+/// Fin de los datos: el que diga `/Length` si cae en `endstream`; si no, donde esté el primero.
+priv fn Document.stream_end(d: Document, a: mem.Arena, dict: syntax.Dict, data_start: u64, mut stack: Vec<syntax.ObjRef>, depth: u64) -> u64 needs { Io } {
+    let data = d.src[0].bytes
+    let declared = d.declared_length(a, dict, mut stack, depth)
+    if declared is .Some(length) && length <= std.u64.MAX - data_start {
+        let end = data_start + length
+        if end <= data.len() && ends_stream(data, end) { return end }
+    }
+    let held = d.marks.get_or(d.a) {
+        let found = stream_marks(data)
+        d.a.hold(d.a.keep(move found))
+    }
+    stream_end_at(data, held.get(), std.num.min(data_start, data.len()))
+}
+
+priv fn Document.declared_length(d: Document, a: mem.Arena, dict: syntax.Dict, mut stack: Vec<syntax.ObjRef>, depth: u64) -> Option<u64> needs { Io } {
+    let value = try d.resolve_value(a, dict, b"Length", mut stack, depth)
+    if value is .Ok(.Some(.Int(n))) && n >= 0 { .Some(n.to_u64()) } else { .None }
 }
 
 priv fn Document.read_compressed(d: Document, a: mem.Arena, reference: syntax.ObjRef, stream_num: u32, index: u32, mut stack: Vec<syntax.ObjRef>, depth: u64) -> syntax.Obj from {} needs { Io } fails { error.Error } {
@@ -314,31 +447,30 @@ priv fn Document.load_object_stream(d: Document, a: mem.Arena, stream_num: u32, 
         _ => fail .Missing("/First en object stream")
     }
     if first > data.len() { fail bad_syntax(first, "/First fuera del object stream") }
-    let pairs = read_pairs(a, data[0..first], count, data.len() - first)?
+    let pairs = read_pairs(a, data[0..first], count, data.len() - first)
     ObjStream { data: move data, first, pairs: move pairs }
 }
 
-/// La cabecera del object stream: `count` parejas, con los desplazamientos en orden y dentro de los `room` bytes que
-/// siguen.
-priv fn read_pairs(a: mem.Arena, header: [u8], count: u64, room: u64) -> Vec<Pair> needs { mem.Mem } fails { error.Error } {
+/// Las entradas legibles de la cabecera de un object stream: hasta `count` parejas cuyos desplazamientos caben en los
+/// `room` bytes que siguen.
+priv fn read_pairs(a: mem.Arena, header: [u8], count: u64, room: u64) -> Vec<Pair> needs { mem.Mem } {
     let pairs: Vec<Pair> = []
     // Los números no dejan trozos de la cabecera en la arena, que se libera antes que esta.
     let lex = syntax.Lexer.new(a, header, 0)
-    let i: u64 = 0
-    let previous: u64 = 0
-    while i < count {
-        let num: i64 = match lex.next()? { .Int(n) => n, _ => -1 }
-        if num < 0 || num > 0xFFFFFFFF { fail bad_syntax(lex.pos(), "número en cabecera de object stream") }
-        let offset: i64 = match lex.next()? { .Int(n) => n, _ => -1 }
-        if offset < 0 { fail bad_syntax(lex.pos(), "offset en cabecera de object stream") }
-        let at = offset.to_u64()
-        if at > room { fail bad_syntax(lex.pos(), "offset de object stream fuera del flujo") }
-        if i > 0 && at < previous { fail bad_syntax(lex.pos(), "offsets de object stream desordenados") }
-        previous = at
-        pairs.push(Pair { num: num.to_u32(), offset: at })
-        i += 1
+    while pairs.len() < count {
+        let num = next_int(mut lex)
+        if num < 0 || num > 0xFFFFFFFF { break }
+        let offset = next_int(mut lex)
+        if offset < 0 || offset.to_u64() > room { break }
+        pairs.push(Pair { num: num.to_u32(), offset: offset.to_u64() })
     }
     pairs
+}
+
+/// El entero que viene, o -1 si no es un entero no negativo.
+priv fn next_int(mut lex: syntax.Lexer) -> i64 needs { mem.Mem } {
+    let token = try lex.next()
+    if token is .Ok(.Int(n)) && n >= 0 { n } else { -1 }
 }
 
 /// Lee y valida un object stream sin guardarlo en la caché de objetos. Es de quien lo pide.
@@ -394,7 +526,9 @@ priv fn Document.stream_data_inner(d: Document, a: mem.Arena, stream: syntax.Str
     // Los bytes de `/JBIG2Globals` son temporales: viven en `keep` mientras dura el decodificado, no en la arena.
     let keep: Vec<Vec<u8>> = []
     let chain = d.load_jbig2_globals(a, parsed, mut keep, mut stack, depth)?
-    let decoded = filters.decode_on(d.fl, chain, raw, cap)?
+    let partial = false
+    let decoded = filters.decode_on_noting(d.fl, chain, raw, cap, mut partial)?
+    if partial { d.note_partial(stream) }
     if raw_len >= filters.PARALLEL_INFLATE_THRESHOLD {
         try { d.src[0].advise(.DontNeed, stream.start, stream.end)? } catch { _ => {} }
     }
@@ -435,7 +569,7 @@ priv fn with_globals(a: mem.Arena, parms: syntax.Dict, bytes: [u8]) -> syntax.Di
     let out: mem.List<syntax.Entry> = mem.List.new()
     for e in parms.entries {
         let value = if e.key == b"JBIG2Globals" { syntax.Obj.Str(a.hold(bytes).get()) } else { same_obj(a, e.value) }
-        out.push(a, syntax.Entry { key: a.hold(e.key).get(), value })
+        out.push(a, syntax.Entry { key: a.hold(e.key).get(), value, link: e.link })
     }
     syntax.Dict { entries: out.drain(a, 0) }
 }

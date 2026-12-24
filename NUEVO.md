@@ -44,6 +44,33 @@ nuevo: `Mark`, `alpha_is_shape`, `skipped`, `cut`, `Converted`, `Calibrated`, lo
 - Los espacios de color están en el paquete `function` y su lectura en `color`, los dos en `namespace color`. No ha
   hecho falta añadir dependencias.
 
+## Comprobaciones
+
+Con `export PATH="$HOME/.blood/bin:$PATH" BLOOD_JOBS=2`:
+
+| Orden | Resultado |
+|---|---|
+| `blood check comparar.main`, `teseo`, `visor`, `pliego` | `ok: check` las cuatro |
+| `blood build comparar.main -o comparar/comparar.bin --release` | `ok: built` |
+| `blood test <paquete> --release --timeout=300`, los 55 paquetes con pruebas y `nido` | 0 fallos, 0 rechazadas |
+| `cargo build --release -j3` en las once `comparar/referencia*` | terminan bien |
+
+Las pruebas se han pasado paquete a paquete: `blood test` de todo a la vez estuvo 32 minutos compilando sin escribir
+nada y lo paré.
+
+Pruebas tocadas: `builder/interp_tests` ya no exige que `AIS` se rechace (el Rust nuevo tampoco); comprueba que se
+apunta en la escena y que con `B` transparente da «no admitido». `color_tests`, `stream_tests`, `scene_tests` y
+`nest_draw_tests` solo añaden los campos y ramas nuevos; `par_tests` gana la prueba de `for_each_job`.
+
+## Dudas
+
+- `raster` y `accum` tienen un caso en el que Blood entra en trampa (`raster/dense.blood:275`, `huge_strips`) donde el
+  Rust nuevo ya no entra en pánico. Es de `trazos` y conviene que sea lo primero de esa pieza.
+- `AlphaLevels` está declarado pero nadie lo llena: la forma de la caché puede cambiar al portar `levels.rs`.
+- El volcado de `Converted` en `charstrings` y `function` solo enseña la marca y el número de componentes del espacio,
+  no el espacio entero.
+- Una compilación del comparador llegó a 2,04 GB de memoria, algo por encima del tope de 2 GB; la última, 1,5 GB.
+
 ## Comparadores
 
 Corridos con el comparador ya cambiado contra las referencias nuevas. Corpus: `conforme`, `hostil` y `reales` de la

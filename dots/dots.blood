@@ -1,10 +1,10 @@
-/// Páginas enormes de trazos sueltos (planos de CAD pintados a puntos): millones de `x y m x y l S` con extremo redondo,
-/// cada uno un disco (`src/render/fast/dots/`).
+/// Páginas enormes de figuras sueltas (planos de CAD pintados a puntos): millones de trazos `x y m x y l S`, cuadraditos
+/// `x y w h re f` y polígonos rellenos de pocos vértices (`src/render/fast/dots/`).
 ///
 /// El contenido se infla en paralelo por trozos y cada hilo lee el suyo nada más inflarlo, sin guardar escena. El estado
-/// gráfico se aplica en el orden del contenido y los discos se pintan en máscaras de cobertura por color (`paint`), y la
-/// frase de cada trazo se lee por la vía corta (`quick`) si viene escrita como la escriben los productores. Lo que no sea
-/// un trazo opaco sin uniones con estado sencillo hace que la página siga por el camino general.
+/// gráfico se aplica en el orden del contenido y las figuras se pintan en máscaras de cobertura por color (`paint`,
+/// `fill`); las frases se leen por la vía corta (`quick`, `shapes`) si vienen escritas como las escriben los productores.
+/// Lo que no sea una figura opaca, pequeña y sin uniones hace que la página siga por el camino general.
 ///
 /// La raíz da lo que pide `dots.Render`:
 ///
@@ -19,7 +19,7 @@ namespace dots
 
 /// Contenido del principio que se lee antes de decidir.
 priv const PREFIX: u64 = 65536
-/// Trazos sueltos que debe tener ese principio.
+/// Figuras sueltas que debe tener ese principio.
 priv const MIN_PREFIX_SEGMENTS: u64 = 200
 /// Bytes inflados en vuelo.
 priv const IN_FLIGHT: u64 = 48 << 20
@@ -106,7 +106,7 @@ priv fn Ordered.apply_text(mut o: Ordered, canvas: Canvas, text: [u8]) -> Option
         if !o.state.run(canvas, parsed, mut stretches) { return .None }
         for i in 0..stretches.len() {
             let s = stretches[i]
-            if !s.spec.paint(canvas, parsed.segments.view_of()[s.from..s.to]) { return .None }
+            if !s.spec.paint(canvas, parsed, s.kind, s.from, s.to) { return .None }
         }
         at += used
     }
@@ -240,7 +240,7 @@ priv fn Run.work(run: Run) needs { Heap, libm.Libm, std.Unsafe } {
         let .Some(job) = mine.try_pop() else { return }
         for i in 0..job.stretches.len() {
             let s = job.stretches[i]
-            if !s.spec.paint(run.canvas, job.parsed.segments.view_of()[s.from..s.to]) {
+            if !s.spec.paint(run.canvas, job.parsed, s.kind, s.from, s.to) {
                 run.canvas.fail()
                 break
             }
@@ -250,7 +250,7 @@ priv fn Run.work(run: Run) needs { Heap, libm.Libm, std.Unsafe } {
 
 /// Si el principio del contenido es de los de esta ruta. Así otra página no paga el inflado entero para acabar
 /// renunciando.
-priv fn prefix_fits(raws: [[u8]]) -> bool {
+pub fn prefix_fits(raws: [[u8]], canvas: Canvas, page_to_pixel: geom.Matrix) -> bool needs { Heap, libm.Libm, std.Unsafe } {
     let prefix: Vec<u8> = Vec.with_capacity(PREFIX)
     let buf: Vec<u8> = std.Vec.filled(PREFIX, 0u8)
     for raw in raws {
@@ -260,7 +260,17 @@ priv fn prefix_fits(raws: [[u8]]) -> bool {
     }
     let .Some((_, last)) = split_points(prefix.view_of()) else { return false }
     let .Some(parsed) = parse(prefix.view_of()[0..last]) else { return false }
-    parsed.segments.len() >= MIN_PREFIX_SEGMENTS
+    parsed.figures() >= MIN_PREFIX_SEGMENTS && state_fits(canvas, page_to_pixel, parsed)
+}
+
+/// Ensaya el estado gráfico sobre el principio: un color que alterna figura a figura agota las capas, y es mejor saberlo
+/// antes de inflar todo.
+priv fn state_fits(canvas: Canvas, page_to_pixel: geom.Matrix, parsed: Parsed) -> bool needs { Heap, libm.Libm, std.Unsafe } {
+    let state = State.new(canvas, page_to_pixel)
+    let jobs: Vec<Stretch> = Vec.new()
+    let fits = state.run(canvas, parsed, mut jobs)
+    for i in 0..state.layers.len() { state.layers[i].close(canvas) }
+    fits
 }
 
 priv fn read_prefix(raw: [u8], mut prefix: Vec<u8>, mut buf: Vec<u8>) -> bool {
@@ -352,6 +362,13 @@ priv fn layers_of(o: Ordered, mut into: Vec<Layer>) {
     for i in 0..o.state.layers.len() { into.push(o.state.layers[i]) }
 }
 
+/// Cobra los lados de recorte imprecisos, con todo pintado; `false` si ya son demasiados.
+priv fn charge_clips(o: Ordered, canvas: Canvas) -> bool needs { std.Unsafe } {
+    let clipped: u64 = 0
+    for i in 0..o.state.clip_sides.len() { clipped += o.state.clip_sides[i].seen(canvas, o.state.layers.view_of()) }
+    canvas.charge_edges(clipped.to_f64())
+}
+
 /// El estado que comparten los hilos, al principio del contenido. Se suelta con `close_ordered`.
 pub fn open_ordered(canvas: Canvas, page_to_pixel: geom.Matrix) -> Vec<std.sync.Mutex<Vec<Ordered>>> {
     let cell: Vec<std.sync.Mutex<Vec<Ordered>>> = Vec.new_linear()
@@ -377,6 +394,8 @@ pub fn Run.finish(run: Run, pool: par.Pool, a: mem.Arena) -> Option<Vec<u8>> nee
     if !settled { return .None }
     run.work()
     if canvas.failed() { return .None }
+    let fits = run.ordered[0].with { mut o => charge_clips(o[0], canvas) }
+    if !fits { return .None }
     let layers: Vec<Layer> = Vec.new()
     layers_locked(run.ordered[0], mut layers)
     let rgb: Vec<u8> = std.Vec.filled(canvas.width * canvas.height * 3, 0u8)
@@ -385,14 +404,19 @@ pub fn Run.finish(run: Run, pool: par.Pool, a: mem.Arena) -> Option<Vec<u8>> nee
     .Some(move rgb)
 }
 
-/// Dibuja la página si su contenido (`raws`, los flujos Flate tal como están) es de trazos sueltos; `.None` si hay que
+/// Dibuja la página si su contenido (`raws`, los flujos Flate tal como están) es de figuras sueltas; `.None` si hay que
 /// seguir por el camino general. `a` guarda lo que la composición escribe.
 pub fn render(pool: par.Pool, fl: inflate.Flate, a: mem.Arena, raws: [[u8]], view: surface.View) -> Option<surface.Image>
     needs { Render, std.Unsafe }
 {
     let width = view.width.to_u64()
     let height = view.height.to_u64()
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || !prefix_fits(raws) { return .None }
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { return .None }
+    // El ensayo gasta teselas y presupuesto de un lienzo que se tira.
+    let trial = Canvas.new(width, height)
+    let fits = prefix_fits(raws, trial, view.page_to_pixel)
+    trial.close()
+    if !fits { return .None }
     let canvas = Canvas.new(width, height)
     defer canvas.close()
     let cell = open_ordered(canvas, view.page_to_pixel)

@@ -1,0 +1,397 @@
+/// Un inflado en serie sin saltos que dependan de cada símbolo, para flujos en que alternan literales y copias cortas.
+///
+/// El bucle de `decode.blood` pregunta en cada símbolo si es literal o copia, y en los object streams esa pregunta no se
+/// puede adivinar. Aquí todo símbolo es una copia de 32 bytes: el literal se copia de una tabla que va delante de la
+/// salida, en el mismo búfer, y consulta la tabla de distancias en una entrada que no gasta nada. Solo salen del bucle los
+/// símbolos raros: fin de bloque, códigos largos, copias de más de 32 bytes o que se solapan.
+///
+/// **Es solo un atajo.** Devuelve la salida cuando el flujo entero es correcto, con su Adler-32. Ante cualquier otra cosa
+/// devuelve `.None` y quien llama usa `inflate_reusing`, que da el error de siempre.
+namespace flate
+
+priv const B_BITS: u64 = 11
+priv const B_SIZE: u64 = 2048
+priv const B_DIST_BITS: u64 = 9
+priv const B_DIST_SIZE: u64 = 512
+/// Bytes que ocupan los literales delante de la salida: dos por entrada de la tabla.
+priv const B_LITERALS: u64 = 4096
+/// Donde empieza la salida en el búfer. Entre los literales y ella quedan 32 KiB: ninguna distancia de Flate llega más atrás.
+pub const BRISK_FRONT: u64 = 36864
+/// Lo que se puede escribir de más: una copia larga con su exceso.
+priv const B_SLACK: u64 = 320
+priv const B_MAX_CODE: u64 = 15
+
+priv const B_LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const B_LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const B_DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const B_DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+// Entrada de `lits`:
+// - bits 0..5: bits que gasta;
+// - bits 8..17: máscara del índice en `dists`: todo unos en una copia, cero en un literal;
+// - bits 24..31: bytes que escribe;
+// - bits 32..39: la distancia mínima: cero en un literal, la longitud en una copia y 255 en lo que no se resuelve aquí;
+// - bit 40: copia;
+// - bits 48..63: dónde está el literal, contado desde el principio del búfer.
+priv const B_SLOW: u64 = 0xFF_0000_0000
+priv const B_COPY: u64 = 0x100_0000_0000
+priv const B_ONE: u64 = 0x100_0000
+// Entrada de `dists`, cuya mitad de abajo solo usa la posición 0, que es la de los literales:
+// - bits 0..5: bits que gasta, con los extras;
+// - bits 8..12: los del código;
+// - bits 16..31: máscara de los extras;
+// - bits 32..: la base. Un código largo o no válido tiene base 1, menor que cualquier longitud.
+priv const B_NO_DIST: u64 = 0x1_0000_0000
+
+/// Un código canónico: cuántos hay de cada longitud y los símbolos en orden.
+priv struct Canon { counts: [u16; 16], symbols: [u16; 320] }
+
+/// Las tablas de `brisk`. Se reutilizan entre flujos.
+pub struct BriskTables {
+    priv lits: [u64; 2048]
+    priv dists: [u64; 1024]
+    priv lit_code: Canon
+    priv dist_code: Canon
+}
+
+pub fn BriskTables.new() -> Vec<BriskTables> {
+    let one: Vec<BriskTables> = Vec.with_capacity(1)
+    one.push(BriskTables {
+        lits: [0; 2048], dists: [0; 1024]
+        lit_code: Canon { counts: [0; 16], symbols: [0; 320] }, dist_code: Canon { counts: [0; 16], symbols: [0; 320] }
+    })
+    one
+}
+
+/// `.None` si las longitudes no forman un código completo. Con `lone` vale también un solo código de un bit, que es como
+/// se escribe un bloque con una sola distancia.
+@overflow(wrap)
+priv fn canon_of(lens: [u8], lone: bool) -> Option<Canon> {
+    let c = Canon { counts: [0; 16], symbols: [0; 320] }
+    for n in lens { c.counts[(n & 15).to_u64()] += 1 }
+    c.counts[0] = 0
+    let left: i64 = 1
+    let starts = [0u64; 17]
+    for n in 1..16u64 {
+        left = left * 2 - c.counts[n].to_i64()
+        if left < 0 { return .None }
+        starts[n + 1] = starts[n] + c.counts[n].to_u64()
+    }
+    if left != 0 && !(lone && starts[16] == 1 && c.counts[1] == 1) { return .None }
+    for i in 0..lens.len() {
+        let n = (lens[i] & 15).to_u64()
+        if n == 0 { continue }
+        c.symbols[starts[n]] = i.to_u16()
+        starts[n] += 1
+    }
+    .Some(c)
+}
+
+@inline(always) @overflow(wrap)
+priv fn reversed(code: u64, len: u64) -> u64 { code.to_u32().reverse_bits().to_u64() >> (32 - len) }
+
+/// Llena las dos tablas. Cada longitud de código dobla lo ya hecho en vez de repetir cada entrada a saltos.
+@overflow(wrap)
+priv fn BriskTables.fill(mut t: BriskTables, mut buf: [u8]) {
+    t.lits[0] = B_SLOW
+    let size: u64 = 1
+    let code: u64 = 0
+    let next: u64 = 0
+    for n in 1..B_BITS + 1 {
+        std.slice.copy_within(mut t.lits, size, 0, size)
+        size *= 2
+        code *= 2
+        for _ in 0..t.lit_code.counts[n].to_u64() {
+            let s = t.lit_code.symbols[next].to_u64()
+            next += 1
+            // De una longitud queda apuntado cuál es: sus extras se resuelven después.
+            let entry: u64 = if s < 256 { n | B_ONE | (s << 48) } else if s == 256 || s > 285 { B_SLOW } else { B_SLOW | n | ((s - 257) << 8) }
+            t.lits[reversed(code, n) & 2047] = entry
+            code += 1
+        }
+    }
+    // De arriba abajo: la entrada que se consulta para el segundo literal tiene un índice menor y sigue siendo de uno. Las
+    // de índice 0 se consultan a sí mismas y no se juntan.
+    let i = B_SIZE
+    while i > 0 {
+        i -= 1
+        let e = t.lits[i]
+        let n = e & 63
+        if n == 0 { continue }
+        if e >> 32 & 255 != 0 {
+            let k = e >> 8 & 31
+            let extra = B_LEN_EXTRA[k].to_u64()
+            let length = B_LEN_BASE[k].to_u64() + (i >> n & ((1 << extra) - 1))
+            t.lits[i] = if n + extra > B_BITS || length > 32 { B_SLOW }
+                else { (n + extra) | (1023 << 8) | (length << 24) | (length << 32) | B_COPY }
+            continue
+        }
+        buf[i * 2] = (e >> 48).to_u8()
+        let f = t.lits[i >> n]
+        let m = f & 63
+        let pair = i != 0 && f >> 24 & 255 == 1 && n + m <= B_BITS
+        if pair { buf[i * 2 + 1] = (f >> 48).to_u8() }
+        t.lits[i] = if pair { (n + m) | (2 * B_ONE) | (i * 2 << 48) } else { n | B_ONE | (i * 2 << 48) }
+    }
+    t.dists[0] = 0
+    fill_dists(mut t.dists[512..1024], t.dist_code)
+}
+
+/// La mitad de arriba de `dists`.
+@overflow(wrap)
+priv fn fill_dists(mut far: [u64], c: Canon) {
+    far[0] = B_NO_DIST
+    let size: u64 = 1
+    let code: u64 = 0
+    let next: u64 = 0
+    for n in 1..B_DIST_BITS + 1 {
+        std.slice.copy_within(mut far, size, 0, size)
+        size *= 2
+        code *= 2
+        for _ in 0..c.counts[n].to_u64() {
+            let s = c.symbols[next].to_u64()
+            next += 1
+            far[reversed(code, n) & 511] = if s < 30 {
+                let extra = B_DIST_EXTRA[s].to_u64()
+                (n + extra) | (n << 8) | (((1 << extra) - 1) << 16) | (B_DIST_BASE[s].to_u64() << 32)
+            } else { B_NO_DIST }
+            code += 1
+        }
+    }
+}
+
+/// Lector que puede pasarse del final: lo que falta vale cero y quien acaba comprueba que no se ha pasado.
+@derive(Copy) priv struct Tape { input: [u8], pos: u64, buf: u64, count: u64 }
+
+/// Deja al menos 56 bits.
+@overflow(wrap)
+priv fn Tape.fill(mut t: Tape) {
+    let have = t.count & 63
+    let word: u64 = 0
+    if t.input.len() >= 8 && t.pos <= t.input.len() - 8 {
+        word = std.bytes.load_u64_le(t.input, t.pos)
+    } else {
+        for i in 0..8u64 { if t.pos + i < t.input.len() { word |= t.input[t.pos + i].to_u64() << (8 * i) } }
+    }
+    t.buf |= word << have
+    t.pos += (63 - have) >> 3
+    t.count = have | 56
+}
+@inline @overflow(wrap)
+priv fn Tape.take(mut t: Tape, n: u64) -> u64 {
+    let v = t.buf & ((1u64 << n) - 1)
+    t.buf >>= n
+    t.count -= n
+    v
+}
+/// Bits leídos.
+@overflow(wrap)
+priv fn Tape.used(t: Tape) -> u64 { t.pos * 8 - t.count }
+
+/// Un símbolo bit a bit; `.None` si no hay tal código.
+@overflow(wrap)
+priv fn Tape.symbol(mut t: Tape, c: Canon) -> Option<u64> {
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    let bits = t.buf
+    for n in 1..B_MAX_CODE + 1 {
+        code |= bits & 1
+        bits >>= 1
+        let have = c.counts[n].to_u64()
+        if code < first + have {
+            t.buf = bits
+            t.count -= n
+            return .Some(c.symbols[(index + code - first) & 255 | (index + code - first) & 256].to_u64())
+        }
+        index += have
+        first = (first + have) * 2
+        code *= 2
+    }
+    .None
+}
+
+/// Decodifica hasta un símbolo raro o hasta que falte entrada o sitio. `made` son los bytes de salida ya escritos.
+@inline(never) @overflow(wrap)
+priv fn run(t: BriskTables, mut buf: [u8], mut made: u64, mut tape: Tape) {
+    let input = tape.input
+    if input.len() < 8 || buf.len() < BRISK_FRONT + B_SLACK || buf.len() > HUGE_BRISK || input.len() > HUGE_BRISK { return }
+    let in_last = input.len() - 8
+    let out_last = buf.len() - BRISK_FRONT - B_SLACK
+    // El bit por el que va. La palabra se vuelve a cargar en cada vuelta, y la tabla se consulta con lo que sobró de la
+    // anterior: así la carga no espera a la consulta ni la consulta a la carga.
+    let at = tape.pos * 8 - tape.count
+    if at >> 3 > in_last { return }
+    let left = std.bytes.load_u64_le(input, at >> 3) >> (at & 7)
+    let n = made
+    while at >> 3 <= in_last && n <= out_last {
+        let word = std.bytes.load_u64_le(input, at >> 3) >> (at & 7)
+        let e = t.lits[left & 2047]
+        let rest = word >> (e & 63)
+        let d = t.dists[(rest | 512) & (e >> 8) & 1023]
+        let dist = (d >> 32) + (rest >> (d >> 8 & 31) & (d >> 16 & 0xFFFF))
+        // Demasiado cerca, rara o más atrás que el principio.
+        if dist < (e >> 32 & 255) || dist > n { break }
+        let copy = 0 - (e >> 40 & 1)
+        let from = ((n + BRISK_FRONT) & copy) + (e >> 48) - dist
+        std.simd.u8x32.store(std.simd.u8x32.load(buf, from), mut buf, n + BRISK_FRONT)
+        // A `word` le quedan al menos 24 bits, y la consulta usa 11.
+        left = rest >> (d & 63)
+        at += (e & 63) + (d & 63)
+        n += e >> 24 & 255
+    }
+    tape.pos = (at + 7) >> 3
+    tape.count = (0 - at) & 7
+    tape.buf = if tape.count == 0 { 0 } else { input[at >> 3].to_u64() >> (at & 7) }
+    made = n
+}
+/// Por debajo, las sumas con posiciones no desbordan.
+priv const HUGE_BRISK: u64 = 0x1000_0000_0000_0000
+
+@derive(Copy, Eq) priv enum Step { Go, End, Odd }
+
+/// El símbolo que `run` dejó.
+@overflow(wrap)
+priv fn rare(t: BriskTables, mut buf: [u8], mut made: u64, mut tape: Tape) -> Step {
+    tape.fill()
+    let .Some(s) = tape.symbol(t.lit_code) else { return .Odd }
+    let at = BRISK_FRONT + made
+    if s < 256 {
+        buf[at] = s.to_u8()
+        made += 1
+        return .Go
+    }
+    if s == 256 { return .End }
+    if s > 285 { return .Odd }
+    let length = B_LEN_BASE[s - 257].to_u64() + tape.take(B_LEN_EXTRA[s - 257].to_u64())
+    let .Some(d) = tape.symbol(t.dist_code) else { return .Odd }
+    if d >= 30 { return .Odd }
+    let dist = B_DIST_BASE[d].to_u64() + tape.take(B_DIST_EXTRA[d].to_u64())
+    if dist > made { return .Odd }
+    for i in at..at + length { buf[i] = buf[i - dist] }
+    made += length
+    .Go
+}
+
+priv const B_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Lee la cabecera de un bloque dinámico. `false` si no es de las normales.
+@overflow(wrap)
+priv fn BriskTables.dynamic(mut t: BriskTables, mut tape: Tape) -> bool {
+    tape.fill()
+    let hlit = tape.take(5) + 257
+    let hdist = tape.take(5) + 1
+    let hclen = tape.take(4) + 4
+    let cl = [0u8; 19]
+    for i in 0..hclen {
+        if i & 7 == 0 { tape.fill() }
+        cl[B_ORDER[i]] = tape.take(3).to_u8()
+    }
+    let .Some(order) = canon_of(cl, false) else { return false }
+    let quick = [0u8; 128]
+    let code: u64 = 0
+    let next: u64 = 0
+    for n in 1..8u64 {
+        code *= 2
+        for _ in 0..order.counts[n].to_u64() {
+            let at = reversed(code, n)
+            while at < 128 {
+                quick[at] = (order.symbols[next] * 8).to_u8() | n.to_u8()
+                at += 1 << n
+            }
+            code += 1
+            next += 1
+        }
+    }
+    let lens = [0u8; 320]
+    let total = hlit + hdist
+    let i: u64 = 0
+    while i < total {
+        tape.fill()
+        let q = quick[tape.buf & 127].to_u64()
+        let _ = tape.take(q & 7)
+        let s = q >> 3
+        if s < 16 {
+            lens[i] = s.to_u8()
+            i += 1
+            continue
+        }
+        if s == 16 && i == 0 { return false }
+        let fill: u8 = if s == 16 { lens[i - 1] } else { 0 }
+        let repeat = if s == 16 { tape.take(2) + 3 } else if s == 17 { tape.take(3) + 3 } else { tape.take(7) + 11 }
+        if i + repeat > total { return false }
+        for k in i..i + repeat { lens[k] = fill }
+        i += repeat
+    }
+    if lens[256] == 0 { return false }
+    let .Some(lit_code) = canon_of(lens[0..hlit], false) else { return false }
+    let .Some(dist_code) = canon_of(lens[hlit..total], true) else { return false }
+    t.lit_code = lit_code
+    t.dist_code = dist_code
+    true
+}
+
+priv fn BriskTables.fixed(mut t: BriskTables) -> bool {
+    let lens = [8u8; 288]
+    for i in 144..256u64 { lens[i] = 9 }
+    for i in 256..280u64 { lens[i] = 7 }
+    let .Some(lit_code) = canon_of(lens, false) else { return false }
+    let .Some(dist_code) = canon_of([5u8; 32], false) else { return false }
+    t.lit_code = lit_code
+    t.dist_code = dist_code
+    true
+}
+
+priv fn room(mut buf: Vec<u8>, made: u64) {
+    let need = BRISK_FRONT + made + B_SLACK + 1
+    if buf.len() < need { buf.resize_u8(std.num.max<u64>(need + 131072, buf.len() * 2), 0) }
+}
+
+/// Infla `input` en `buf[BRISK_FRONT..]` y dice cuántos bytes salen, o `.None` si el flujo no es correcto y corriente. Lo
+/// demás de `buf` no significa nada; se reutiliza entre llamadas.
+@overflow(wrap)
+pub fn inflate_brisk(mut tables: BriskTables, input: [u8], mut buf: Vec<u8>) -> Option<u64> {
+    let .Ok(payload) = try parse_zlib_header(input) else { return .None }
+    let tape = Tape { input: payload, pos: 0, buf: 0, count: 0 }
+    let made: u64 = 0
+    let bits = payload.len() * 8
+    let last = false
+    while !last {
+        tape.fill()
+        if tape.used() > bits { return .None }
+        last = tape.take(1) != 0
+        let kind = tape.take(2)
+        if kind == 3 { return .None }
+        if kind == 0 {
+            let at = (tape.used() + 7) / 8
+            if payload.len() < 4 || at > payload.len() - 4 { return .None }
+            let word = std.bytes.load_u32_le(payload, at)
+            let len = (word & 0xFFFF).to_u64()
+            if (word >> 16) ^ (word & 0xFFFF) != 0xFFFF || len > payload.len() - 4 - at { return .None }
+            room(mut buf, made + len)
+            let to = BRISK_FRONT + made
+            let _ = std.slice.copy_from(mut buf.slice_mut(to, to + len), payload[at + 4..at + 4 + len])
+            made += len
+            tape = Tape { input: payload, pos: at + 4 + len, buf: 0, count: 0 }
+            continue
+        }
+        if !(if kind == 1 { tables.fixed() } else { tables.dynamic(mut tape) }) { return .None }
+        room(mut buf, made)
+        tables.fill(mut buf.slice_mut(0, B_LITERALS))
+        loop {
+            room(mut buf, made)
+            let size = buf.len()
+            run(tables, mut buf.slice_mut(0, size), mut made, mut tape)
+            // `run` para también por falta de sitio.
+            if made > size - BRISK_FRONT - B_SLACK { continue }
+            let step = rare(tables, mut buf.slice_mut(0, size), mut made, mut tape)
+            if step == .Odd || tape.used() > bits { return .None }
+            if step == .End { break }
+        }
+    }
+    let at = (tape.used() + 7) / 8
+    if payload.len() < 4 || at > payload.len() - 4 { return .None }
+    let sum = std.bytes.load_u32_le(payload, at).swap_bytes()
+    if adler32_columns(1, buf[BRISK_FRONT..BRISK_FRONT + made]) != sum { return .None }
+    .Some(made)
+}

@@ -13,7 +13,7 @@ priv const VALIDATE_CHUNK: u64 = 65536
 /// Cadena que los trabajadores rellenan a la vez, una casilla por profundidad (`total - /Count`). Así no hace falta juntar
 /// en serie un millón de nodos al final. Las casillas se escriben con almacenamientos sueltos: un nodo repetido no se
 /// detecta al escribir, sino al validar, porque entonces se habrán colocado más nodos que profundidades.
-@derive(Copy) priv struct SharedChain {
+@derive(Copy) struct SharedChain {
     total: u32
     max_num: u32
     /// Por profundidad: `[nodo, siguiente, página, generación de la página]`. Juntas, porque los nodos llegan en cualquier
@@ -42,7 +42,7 @@ priv fn SharedChain.new(keep: mem.Arena, tmp: mem.Arena, total: u32, max_num: u3
 
 /// Coloca un nodo en su profundidad. Rechaza lo que la validación rechazaría de todos modos: el siguiente nodo vive en un
 /// object stream, así que su referencia tiene generación 0 y número no nulo.
-priv fn SharedChain.place(c: SharedChain, num: u32, count: u32, kid0: syntax.ObjRef, kid1: syntax.ObjRef, kids_len: u8) -> bool {
+fn SharedChain.place(c: SharedChain, num: u32, count: u32, kid0: syntax.ObjRef, kid1: syntax.ObjRef, kids_len: u8) -> bool {
     if count == 0 || count > c.total || num == 0 || num > c.max_num { return false }
     let expected: u8 = if count == 1 { 1 } else { 2 }
     if kids_len != expected || kid0.num == 0 { return false }
@@ -203,7 +203,7 @@ fn ChainIndex.empty(a: mem.Arena) -> ChainIndex from {} needs { mem.Mem } {
 }
 
 /// Lo que un hilo va reuniendo. `resources` va en la arena porque sus valores llevan trozos.
-priv struct Gather {
+struct Gather {
     media: Vec<DepthRect>
     crops: Vec<DepthRect>
     rotates: Vec<DepthRotate>
@@ -300,6 +300,7 @@ priv fn chain_work(c: ChainCtx, t: par.Task) needs { document.Io } {
     let scratch = mem.Arena.open()
     let data: Vec<u8> = []
     let pairs: Vec<Pair32> = []
+    let tables = flate.BriskTables.new()
     let gathered = Gather { media: [], crops: [], rotates: [], resources: mem.List.new(), at: tmp }
     let incremental = c.d.is_incremental()
     while t.next() is .Some(part) {
@@ -311,7 +312,7 @@ priv fn chain_work(c: ChainCtx, t: par.Task) needs { document.Io } {
                 scratch.close()
                 scratch = mem.Arena.open()
             }
-            let ok = extract_chain_stream(c, keep, scratch, c.streams[i], incremental, mut data, mut pairs, mut gathered)
+            let ok = extract_chain_stream(c, keep, scratch, c.streams[i], incremental, mut tables[0], mut data, mut pairs, mut gathered)
             if c.probe is .Some(p) {
                 // Solo este hilo escribe su palabra.
                 let at = P_WORKERS + t.index
@@ -336,11 +337,11 @@ priv fn chain_work(c: ChainCtx, t: par.Task) needs { document.Io } {
     let _ = c.results.put(tmp, t.index, found)
 }
 
-priv fn extract_chain_stream(c: ChainCtx, keep: mem.Arena, scratch: mem.Arena, stream_num: u32, incremental: bool, mut data: Vec<u8>, mut pairs: Vec<Pair32>, mut gathered: Gather) -> bool needs { document.Io } {
-    let .Some((len, first)) = load_chain_stream(c.d, scratch, stream_num, mut data, mut pairs, c.probe) else { return false }
+priv fn extract_chain_stream(c: ChainCtx, keep: mem.Arena, scratch: mem.Arena, stream_num: u32, incremental: bool, mut tables: flate.BriskTables, mut data: Vec<u8>, mut pairs: Vec<Pair32>, mut gathered: Gather) -> bool needs { document.Io } {
+    let .Some((at, len, first)) = load_chain_stream(c.d, scratch, stream_num, mut tables, mut data, mut pairs, c.probe) else { return false }
     let scan_start: u64 = if c.probe is .Some(_) { std.perf.now_ns() } else { 0 }
     if len > 0xFFFFFFFF { return false }
-    let (ok, placed) = scan_nodes(c.d, keep, scratch, c.chain, stream_num, incremental, data[0..len], pairs.view_of(), first, mut gathered)
+    let (ok, placed) = sweep_nodes(c.d, keep, scratch, c.chain, stream_num, incremental, data[at..at + len], pairs.view_of(), first, mut gathered)
     if c.probe is .Some(p) {
         p.add(P_SCAN_NS, std.perf.now_ns() - scan_start)
         p.add(P_INFLATED, len)
@@ -351,61 +352,22 @@ priv fn extract_chain_stream(c: ChainCtx, keep: mem.Arena, scratch: mem.Arena, s
     ok
 }
 
-priv fn gather_resources(keep: mem.Arena, mut gathered: Gather, depth: u32, value: syntax.Obj) needs { mem.Mem } {
+fn gather_resources(keep: mem.Arena, mut gathered: Gather, depth: u32, value: syntax.Obj) needs { mem.Mem } {
     let at = gathered.at
     gathered.resources.push(at, DepthObj { depth, value: keep_obj(keep, value) })
 }
 
 /// El nodo que hay en `object`, por el camino rápido si es de la forma habitual.
-priv fn node_of(a: mem.Arena, object: [u8]) -> NodeAcc from {} needs { mem.Mem } {
+fn node_of(a: mem.Arena, object: [u8]) -> NodeAcc from {} needs { mem.Mem } {
     match parse_node_fast(object) {
         .Some(fast) => fast.widen()
         .None => parse_node_object(a, object)
     }
 }
 
-/// Busca cada `/Kids` de `data` y coloca el nodo que lo lleva. Devuelve si todos valen y cuántos ha colocado.
-priv fn scan_nodes(d: document.Document, keep: mem.Arena, scratch: mem.Arena, chain: SharedChain, stream_num: u32, incremental: bool, data: [u8], pairs: [Pair32], first: u64, mut gathered: Gather) -> (bool, u64) needs { document.Io } {
-    let placed: u64 = 0
-    let pair_idx: u64 = 0
-    let parsed = false
-    let last_parsed: u64 = 0
-    let pos = std.num.min(first, data.len())
-    while next_kids(data, pos, data.len()) is .Some(slash) {
-        pos = slash + 5
-        if slash < first { return (false, placed) }
-        let relative = slash - first
-        while pair_idx + 1 < pairs.len() && pairs[pair_idx + 1].offset.to_u64() <= relative { pair_idx += 1 }
-        if pair_idx >= pairs.len() { return (false, placed) }
-        // Un segundo `/Kids` del mismo objeto no dice nada nuevo.
-        if parsed && last_parsed == pair_idx { continue }
-        let start = first + pairs[pair_idx].offset.to_u64()
-        let end = if pair_idx + 1 < pairs.len() { first + pairs[pair_idx + 1].offset.to_u64() } else { data.len() }
-        if start > end || end > data.len() || slash < start || slash >= end { return (false, placed) }
-        let acc = node_of(scratch, data[start..end])
-        parsed = true
-        last_parsed = pair_idx
-        let num = pairs[pair_idx].num
-        if !acc.has_kids { continue }
-        if acc.bad || acc.kids_len == 0 || acc.kids_len > 2 { return (false, placed) }
-        if incremental && d.authoritative_compressed_location(num) != .Some((stream_num, pair_idx.to_u32())) { continue }
-        let .Some(count) = acc.count else { return (false, placed) }
-        if count == 0 || count > chain.total { return (false, placed) }
-        let depth = chain.total - count
-        if !chain.place(num, count, acc.kid0, acc.kid1, acc.kids_len) { return (false, placed) }
-        placed += 1
-        if acc.media is .Some(rect) { gathered.media.push(DepthRect { depth, rect }) }
-        if acc.crop is .Some(rect) { gathered.crops.push(DepthRect { depth, rect }) }
-        if acc.rotate is .Some(rotate) { gathered.rotates.push(DepthRotate { depth, rotate }) }
-        // El valor apunta al búfer del hilo y a la arena de paso: se copia entero.
-        if acc.resources is .Some(value) { gather_resources(keep, mut gathered, depth, value.clone()) }
-    }
-    (true, placed)
-}
-
-/// Deja en `data[..len]` el contenido del object stream y en `pairs` su índice; devuelve `(len, first)`.
-priv fn load_chain_stream(d: document.Document, scratch: mem.Arena, stream_num: u32, mut data: Vec<u8>, mut pairs: Vec<Pair32>, probe: Option<Probe>) -> Option<(u64, u64)> needs { document.Io } {
-    if load_chain_stream_fast(d, scratch, stream_num, mut data, mut pairs, probe) is .Some(fast) { return .Some(fast) }
+/// Deja en `data[at..at + len]` el contenido del object stream y en `pairs` su índice; devuelve `(at, len, first)`.
+priv fn load_chain_stream(d: document.Document, scratch: mem.Arena, stream_num: u32, mut tables: flate.BriskTables, mut data: Vec<u8>, mut pairs: Vec<Pair32>, probe: Option<Probe>) -> Option<(u64, u64, u64)> needs { document.Io } {
+    if load_chain_stream_fast(d, scratch, stream_num, mut tables, mut data, mut pairs, probe) is .Some(fast) { return .Some(fast) }
     if probe is .Some(p) { p.add(P_SLOW, 1) }
     let loaded = try d.object_stream_for_index(scratch, stream_num)
     match move loaded {
@@ -419,12 +381,12 @@ priv fn load_chain_stream(d: document.Document, scratch: mem.Arena, stream_num: 
             }
             data.clear()
             data.push_bytes(stream.data.view_of())
-            .Some((stream.data.len(), stream.first))
+            .Some((0, stream.data.len(), stream.first))
         }
     }
 }
 
-priv fn load_chain_stream_fast(d: document.Document, scratch: mem.Arena, stream_num: u32, mut data: Vec<u8>, mut pairs: Vec<Pair32>, probe: Option<Probe>) -> Option<(u64, u64)> needs { document.Io } {
+priv fn load_chain_stream_fast(d: document.Document, scratch: mem.Arena, stream_num: u32, mut tables: flate.BriskTables, mut data: Vec<u8>, mut pairs: Vec<Pair32>, probe: Option<Probe>) -> Option<(u64, u64, u64)> needs { document.Io } {
     let .Ok(stream) = try d.direct_stream(scratch, stream_num) else { return .None }
     let dict = stream.dict
     let count: u64 = match dict.get(b"N") ?? .Null {
@@ -437,19 +399,19 @@ priv fn load_chain_stream_fast(d: document.Document, scratch: mem.Arena, stream_
     }
     let .Ok(raw) = try d.raw_stream(scratch, stream) else { return .None }
     let inflate_start: u64 = if probe is .Some(_) { std.perf.now_ns() } else { 0 }
-    let .Some(len) = inflate_object_stream(dict, raw, mut data) else { return .None }
+    let .Some((at, len)) = inflate_object_stream(dict, raw, mut tables, mut data) else { return .None }
     let pairs_start: u64 = if probe is .Some(_) { std.perf.now_ns() } else { 0 }
     if first > len { return .None }
-    let parsed = parse_pairs_fast(data[0..first], count, first, len, mut pairs)
+    let parsed = sweep_pairs(data[at..at + first], count, first, len, mut pairs)
     if probe is .Some(p) {
         p.add(P_INFLATE_NS, pairs_start - inflate_start)
         p.add(P_PAIRS_NS, std.perf.now_ns() - pairs_start)
     }
     if !parsed { return .None }
-    .Some((len, first))
+    .Some((at, len, first))
 }
 
-priv fn inflate_object_stream(dict: syntax.Dict, raw: [u8], mut out: Vec<u8>) -> Option<u64> {
+priv fn inflate_object_stream(dict: syntax.Dict, raw: [u8], mut tables: flate.BriskTables, mut out: Vec<u8>) -> Option<(u64, u64)> {
     let packed: bool = match dict.get(b"Filter") ?? .Null {
         .Null => false
         .Name(name) => { if name != b"FlateDecode" { return .None }; true }
@@ -465,10 +427,11 @@ priv fn inflate_object_stream(dict: syntax.Dict, raw: [u8], mut out: Vec<u8>) ->
     if !packed {
         out.clear()
         out.push_bytes(raw)
-        return .Some(raw.len())
+        return .Some((0, raw.len()))
     }
+    if flate.inflate_brisk(mut tables, raw, mut out) is .Some(n) { return .Some((flate.BRISK_FRONT, n)) }
     let .Ok(n) = try flate.inflate_reusing(raw, mut out) else { return .None }
-    .Some(n)
+    .Some((0, n))
 }
 
 /// Cuántas profundidades de `defs` no pasan de `depth`.

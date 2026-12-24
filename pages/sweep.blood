@@ -1,0 +1,178 @@
+/// El recorrido de un object stream en busca de nodos de la cadena, sin leer lo que no hace falta.
+///
+/// Hace lo que `scan_nodes` y `parse_pairs_fast`, con tres atajos: los pares se leen sin un salto por cifra, los nombres
+/// que importan (los que empiezan por K, C, M o R) se buscan de 64 en 64 bytes, y el nodo con la forma corriente se lee
+/// de un vistazo. Lo que no la tiene pasa por `parse_node_fast` y `parse_node_object`, como siempre.
+namespace pages
+
+/// Un número de hasta siete cifras seguido de un espacio, en los ocho bytes de `word`: su valor y lo que ocupa con el
+/// espacio, o ocupa cero si no es así.
+@inline(always) @overflow(wrap)
+priv fn spaced_number(word: u64) -> (u64, u64) {
+    let values = word ^ 0x3030_3030_3030_3030
+    // El primer byte que no es cifra. Los de más de 9 llevan el bit alto; el acarreo solo puede ensuciar los siguientes.
+    let stops = (values.wrapping_add(0x7676_7676_7676_7676) | values) & 0x8080_8080_8080_8080
+    let bits = stops.trailing_zeros() & 63
+    // `bits` es 8 * cifras + 7. Sin cifras, o sin espacio detrás, no vale.
+    let digits = bits >> 3
+    let good = stops != 0 && digits != 0 && (word >> ((bits - 7) & 63)) & 255 == 32
+    let v = values << ((64 - (bits - 7)) & 63)
+    v = v.wrapping_mul(10).wrapping_add(v >> 8) & 0x00ff_00ff_00ff_00ff
+    v = v.wrapping_mul(100).wrapping_add(v >> 16) & 0x0000_ffff_0000_ffff
+    v = v.wrapping_mul(10_000).wrapping_add(v >> 32) & 0x0000_0000_ffff_ffff
+    (v, if good { digits + 1 } else { 0 })
+}
+
+/// Un número de hasta siete cifras al principio de `word` y cuántas tiene; cero si no lo hay o si tiene más.
+@inline(always) @overflow(wrap)
+priv fn leading_number(word: u64) -> (u64, u64) {
+    let values = word ^ 0x3030_3030_3030_3030
+    let stops = (values.wrapping_add(0x7676_7676_7676_7676) | values) & 0x8080_8080_8080_8080
+    let bits = stops.trailing_zeros() & 63
+    let v = values << ((64 - (bits - 7)) & 63)
+    v = v.wrapping_mul(10).wrapping_add(v >> 8) & 0x00ff_00ff_00ff_00ff
+    v = v.wrapping_mul(100).wrapping_add(v >> 16) & 0x0000_ffff_0000_ffff
+    v = v.wrapping_mul(10_000).wrapping_add(v >> 32) & 0x0000_0000_ffff_ffff
+    (v, if stops == 0 { 0 } else { bits >> 3 })
+}
+
+/// Como `parse_pairs_fast`, con la que da lo mismo: lo que no sea cifras y un espacio se lo deja a ella.
+@overflow(wrap)
+fn sweep_pairs(data: [u8], count: u64, first: u64, total_len: u64, mut pairs: Vec<Pair32>) -> bool {
+    pairs.clear()
+    if count > data.len() / 2 + 1 { return false }
+    if first > total_len || data.len() < 16 { return parse_pairs_fast(data, count, first, total_len, mut pairs) }
+    pairs.reserve(count)
+    let room = total_len - first
+    let last = data.len() - 16
+    let pos: u64 = 0
+    let done: u64 = 0
+    let previous: u64 = 0
+    while done < count && pos <= last {
+        let (num, a) = spaced_number(std.bytes.load_u64_le(data, pos))
+        let (offset, b) = spaced_number(std.bytes.load_u64_le(data, pos + a))
+        if a == 0 || b == 0 { break }
+        if offset < previous || offset > room { return false }
+        previous = offset
+        pairs.push(Pair32 { num: num.to_u32(), offset: offset.to_u32() })
+        done += 1
+        pos += a + b
+    }
+    // La cola, o lo que haya de otra forma.
+    parse_pairs_from(data, pos, count, previous.to_u32(), first, total_len, mut pairs)
+}
+
+/// Un nodo corriente: su `/Count` y sus dos hijos, de generación cero.
+@derive(Copy) struct PlainNode { count: u32, kid0: u32, kid1: u32 }
+
+/// Lo más que puede medir un objeto para leerlo de un vistazo.
+priv const GLANCE: u64 = 128
+priv const W_SLASH_KIDS: u64 = 0x7364694b2f
+priv const W_SLASH_COUNT: u64 = 0x20746e756f432f
+/// ` 0 R`.
+priv const W_ZERO_REF: u32 = 0x52203020
+
+/// Un bit por cada `/` de los 32 bytes desde `at` al que sigue K, C, M o R, que son las iniciales de lo que
+/// `parse_node_fast` mira.
+@inline(always)
+priv fn known_initials(data: [u8], at: u64) -> u64 {
+    let slash = std.simd.u8x32.load(data, at) == std.simd.u8x32.splat('/')
+    let next = std.simd.u8x32.load(data, at + 1)
+    let initial = (next == std.simd.u8x32.splat('K')) | (next == std.simd.u8x32.splat('C')) | (next == std.simd.u8x32.splat('M')) | (next == std.simd.u8x32.splat('R'))
+    (slash & initial).bitmask().to_u64()
+}
+
+/// Lee de un vistazo el nodo `data[start..end]`, cuyo primer `/Kids` está en `slash`. Solo contesta si el objeto tiene la
+/// forma `/Kids[A 0 R B 0 R]` y `/Count n`, con un espacio a lo sumo en cada sitio, y ningún otro nombre que empiece como
+/// las claves que importan: ahí `parse_node_fast` da lo mismo. Ante lo demás, `.None`.
+@inline @overflow(wrap)
+fn glance(data: [u8], start: u64, end: u64, slash: u64) -> Option<PlainNode> {
+    if end - start > GLANCE || data.len() < GLANCE + 40 || start > data.len() - GLANCE - 40 || slash < start || slash >= end { return .None }
+    let low = known_initials(data, start) | (known_initials(data, start + 32) << 32)
+    let high = known_initials(data, start + 64) | (known_initials(data, start + 96) << 32)
+    let size = end - start
+    if size < 64 { low &= (1u64 << size) - 1; high = 0 } else if size < 128 { high &= (1u64 << (size - 64)) - 1 }
+    // Quitado el `/Kids`, tiene que quedar uno solo.
+    let at = slash - start
+    if at < 64 { low ^= 1u64 << at } else { high ^= 1u64 << (at - 64) }
+    if (low == 0) == (high == 0) { return .None }
+    let rest = low | high
+    if rest & (rest - 1) != 0 { return .None }
+    let other = start + rest.trailing_zeros() + (if low == 0 { 64u64 } else { 0u64 })
+    if std.bytes.load_u64_le(data, other) & 0xff_ffff_ffff_ffff != W_SLASH_COUNT { return .None }
+    let (count, digits) = leading_number(std.bytes.load_u64_le(data, other + 7))
+    if digits == 0 || other + 7 + digits >= end || !is_boundary_at(data, other + 7 + digits) { return .None }
+    if std.bytes.load_u64_le(data, slash) & 0xff_ffff_ffff != W_SLASH_KIDS { return .None }
+    let pos = slash + 5
+    pos += if data[pos] == ' ' { 1u64 } else { 0u64 }
+    if data[pos] != '[' { return .None }
+    let (kid0, a) = leading_number(std.bytes.load_u64_le(data, pos + 1))
+    let after = pos + 1 + a
+    if a == 0 || std.bytes.load_u32_le(data, after) != W_ZERO_REF || data[after + 4] != ' ' { return .None }
+    let (kid1, b) = leading_number(std.bytes.load_u64_le(data, after + 5))
+    let close = after + 5 + b
+    if b == 0 || std.bytes.load_u32_le(data, close) != W_ZERO_REF || data[close + 4] != ']' || close + 4 >= end { return .None }
+    .Some(PlainNode { count: count.to_u32(), kid0: kid0.to_u32(), kid1: kid1.to_u32() })
+}
+
+/// Desde `from`, el último par cuyo desplazamiento no pasa de `relative`. Mira ocho a la vez: cuántos objetos hay de un
+/// nodo al siguiente no se puede adivinar.
+@inline @overflow(wrap)
+priv fn pair_at(pairs: [Pair32], from: u64, relative: u64) -> u64 {
+    let i = from
+    while pairs.len() >= 9 && i <= pairs.len() - 9 {
+        let w = pairs[i + 1..i + 9]
+        let n: u64 = 0
+        for k in 0..8u64 { n += if w[k].offset.to_u64() <= relative { 1u64 } else { 0u64 } }
+        i += n
+        if n < 8 { return i }
+    }
+    while i + 1 < pairs.len() && pairs[i + 1].offset.to_u64() <= relative { i += 1 }
+    i
+}
+
+/// Busca cada `/Kids` de `data` y coloca el nodo que lo lleva. Devuelve si todos valen y cuántos ha colocado.
+fn sweep_nodes(d: document.Document, keep: mem.Arena, scratch: mem.Arena, chain: SharedChain, stream_num: u32, incremental: bool, data: [u8], pairs: [Pair32], first: u64, mut gathered: Gather) -> (bool, u64) needs { document.Io } {
+    let placed: u64 = 0
+    let pair_idx: u64 = 0
+    let last_parsed: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let pos = std.num.min(first, data.len())
+    while next_kids(data, pos, data.len()) is .Some(slash) {
+        pos = slash + 5
+        if slash < first || pairs.len() == 0 { return (false, placed) }
+        pair_idx = pair_at(pairs, pair_idx, slash - first)
+        // Un segundo `/Kids` del mismo objeto no dice nada nuevo.
+        if last_parsed == pair_idx { continue }
+        let start = first + pairs[pair_idx].offset.to_u64()
+        let end = if pair_idx + 1 < pairs.len() { first + pairs[pair_idx + 1].offset.to_u64() } else { data.len() }
+        if start > end || end > data.len() || slash < start || slash >= end { return (false, placed) }
+        last_parsed = pair_idx
+        let num = pairs[pair_idx].num
+        let plain = glance(data, start, end, slash)
+        let acc = match plain {
+            .Some(_) => NodeAcc.new()
+            .None => node_of(scratch, data[start..end])
+        }
+        if plain is .None {
+            if !acc.has_kids { continue }
+            if acc.bad || acc.kids_len == 0 || acc.kids_len > 2 { return (false, placed) }
+        }
+        if incremental && d.authoritative_compressed_location(num) != .Some((stream_num, pair_idx.to_u32())) { continue }
+        if plain is .Some(node) {
+            if !chain.place(num, node.count, syntax.ObjRef { num: node.kid0, gen: 0 }, syntax.ObjRef { num: node.kid1, gen: 0 }, 2) { return (false, placed) }
+            placed += 1
+            continue
+        }
+        let .Some(count) = acc.count else { return (false, placed) }
+        if count == 0 || count > chain.total { return (false, placed) }
+        let depth = chain.total - count
+        if !chain.place(num, count, acc.kid0, acc.kid1, acc.kids_len) { return (false, placed) }
+        placed += 1
+        if acc.media is .Some(rect) { gathered.media.push(DepthRect { depth, rect }) }
+        if acc.crop is .Some(rect) { gathered.crops.push(DepthRect { depth, rect }) }
+        if acc.rotate is .Some(rotate) { gathered.rotates.push(DepthRotate { depth, rotate }) }
+        // El valor apunta al búfer del hilo y a la arena de paso: se copia entero.
+        if acc.resources is .Some(value) { gather_resources(keep, mut gathered, depth, value.clone()) }
+    }
+    (true, placed)
+}

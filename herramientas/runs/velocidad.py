@@ -8,7 +8,7 @@ a=argparse.ArgumentParser(); a.add_argument("-n",type=int,default=3); a.add_argu
 B=[b.split("=",1) for b in a.bins]; q=set(a.s.split(",")) if a.s else None
 def una(b,f,ps):
     with tempfile.TemporaryDirectory() as t:
-        try: r=subprocess.run(["/usr/bin/time","-l",b,f,a.l,t+"/x",*map(str,ps)],capture_output=True,text=True,timeout=90)
+        try: r=subprocess.run(["/usr/bin/time" if sys.platform=="darwin" else "/tmp/teseo-blood/bin/mide","-l",b,f,a.l,t+"/x",*map(str,ps)],capture_output=True,text=True,timeout=90)
         except subprocess.TimeoutExpired: return None
         h=hashlib.sha256()
         for x in sorted(os.listdir(t)): h.update(open(f"{t}/{x}","rb").read())

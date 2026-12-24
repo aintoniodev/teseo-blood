@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/bin/bash
 # copia2.sh PIEZA [ORIGEN]: copia privada de w/ORIGEN (por defecto, nuevo), ya apuntada al Rust nuevo, con su gemela limpia en base/.
 W=/tmp/teseo-blood/w; B=/tmp/teseo-blood/base; O=${2:-nuevo}
 [ -e $W/$1 ] && { echo "ya existe $1"; exit 1; }

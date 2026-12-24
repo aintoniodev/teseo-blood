@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/bin/bash
 # une.sh PIEZA DESTINO: aplica PIEZA.patch sobre w/DESTINO mezclando a tres bandas con base/PIEZA.
 W=/tmp/teseo-blood; cd $W/w/$2 || exit 1
 for f in $(grep '^+++ ' $W/w/$1.patch | awk '{print $2}' | sed 's:^b/blood/::'); do

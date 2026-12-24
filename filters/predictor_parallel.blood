@@ -15,15 +15,21 @@ const BLOCK_BYTES: u64 = 4194304
 /// Cuánto se adelanta el inflado a lo ya entregado entero.
 priv const AHEAD: u64 = 33554432
 /// Tope de bytes decodificados sin entregar.
-priv const IN_FLIGHT: u64 = 100663296
+priv const IN_FLIGHT: u64 = 67108864
 /// Flujos comprimidos menores que esto se leen en serie: así su salida, que puede ser enorme, no se monta nunca entera.
 priv const SERIAL_INPUT: u64 = 1048576
+/// Las filas más cortas que esto se deshacen de una en una: en los carriles casi todo sería borde.
+priv const LANES_ROW: u64 = 256
+/// Con tantas filas o menos, de una en una: los carriles cuestan lo mismo llenos que vacíos.
+priv const FEW: u64 = 8
 /// Las filas más cortas que esto se juntan antes de entregarlas.
 const BATCH: u64 = 65536
 
 /// El trabajo que reparte `inflate_predicted`. Lo provee la raíz que lo llame.
 pub shareable extern service PredictorJobs {
     @c_symbol("filters_feed") fn feed() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("filters_place") fn place() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("filters_placed") fn placed() -> std.ffi.CFn<fn(u64) -> u64>;
 }
 
 /// Cómo caen las filas en la salida inflada.
@@ -51,9 +57,12 @@ fn RowLayout.new(predictor: Predictor, expected: u64) -> RowLayout {
     let rest = expected % row
     let last = if rest == 0 { 0 } else { rest + tag }
     let needed = (expected / row) * stride + last
+    // Los bloques largos, de grupos de 16 filas y una más: la mitad de las veces las primeras van aparte.
+    let fit = std.num.max<u64>(BLOCK_BYTES / stride, 1)
+    let rows = if predictor.png && fit >= LANES { (fit + LANES / 2) / LANES * LANES + 1 } else { fit }
     let half = !predictor.png && predictor.bits == 16 && last % 2 == 1
     RowLayout {
-        predictor, row, stride, rows: std.num.max<u64>(BLOCK_BYTES / stride, 1), expected, needed,
+        predictor, row, stride, rows, expected, needed,
         wanted: needed + if half { 1 } else { 0 },
     }
 }
@@ -83,6 +92,8 @@ struct Links {
     bad_row: [std.sync.Atomic<u64>]
     entry: u64
     ctx: u64
+    /// Si quien recibe admite varias filas de una vez (`inflate.Slice.rows`).
+    grouped: bool
 }
 
 @c_fn("filters_feed") pub fn feed_entry(arg: u64) -> u64 {
@@ -91,6 +102,37 @@ struct Links {
         s.context<Work>().feed(s.pos, s.bytes, s.worker)
     } }
     1
+}
+
+/// Dónde va la salida inflada desde una posición (`inflate.placed`): en su bloque.
+@c_fn("filters_place") pub fn place_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { inflate.Sys } {
+        let s = inflate.Spot.of(arg)
+        s.context<Work>().place(s.pos)
+    } }
+}
+priv fn Work.place(w: Work, pos: u64) -> u64 needs { inflate.Sys } {
+    if pos >= w.layout.wanted { return inflate.NOWHERE }
+    let size = w.layout.block_bytes()
+    let index = pos / size
+    // El último bloque se corta en `wanted`: con él entero caben también los bytes que sobran, que nadie mira.
+    w.links[0].with { mut k => k.slot(index, size) } + (pos - index * size)
+}
+
+/// Un tramo de un bloque ya está escrito.
+@c_fn("filters_placed") pub fn placed_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { inflate.Sys, par.Indirect } {
+        let s = inflate.Spot.of(arg)
+        s.context<Work>().placed(s.pos, s.len, s.worker)
+    } }
+    1
+}
+priv fn Work.placed(w: Work, pos: u64, count: u64, worker: u64) needs { inflate.Sys, par.Indirect, std.Unsafe } {
+    let index = pos / w.layout.block_bytes()
+    let len = w.layout.block_len(index)
+    let take = std.num.min<u64>(count, w.layout.wanted - pos)
+    let done = w.links[0].with { mut k => k.filled(index, take, len) }
+    if move done is .Some(block) { w.block(index, move block, len, worker) }
 }
 
 /// Recoge un trozo de la salida inflada, que empieza en `pos`.
@@ -110,7 +152,8 @@ priv fn Work.feed(w: Work, pos: u64, bytes: [u8], worker: u64) needs { inflate.S
     }
 }
 
-/// La dirección del bloque `index`, que se empieza si hace falta.
+/// La dirección del bloque `index`, que se empieza si hace falta, con sitio para `len` bytes: los mismos
+/// cada vez que se pide el mismo bloque.
 priv fn Links.slot(mut k: Links, index: u64, len: u64) -> u64 needs { inflate.Sys } {
     for i in 0..k.filling.len() { if k.filling[i].index == index { return inflate.Sys.address(k.filling[i].bytes, 0, 0) } }
     let bytes = k.spare.try_pop() ?? []
@@ -275,6 +318,7 @@ priv fn Work.rows(w: Work, first: u64, mut block: Vec<u8>, from: u64, to: u64, a
     let l = w.layout
     let png = l.predictor.png
     let pixel = (l.predictor.colors * l.predictor.bits + 7) / 8
+    if png && lanes_fit(pixel) && l.row >= LANES_ROW { return w.rows_in_lanes(first, mut block, from, to, above, pixel, worker) }
     let sheet = inflate.Sys.calloc(1, std.mem.size_of<inflate.Slice>())
     assert sheet != 0
     let batch = Batch { at: 0, bytes: Vec.with_capacity(BATCH + std.num.min<u64>(l.row, BATCH)), sheet }
@@ -310,6 +354,58 @@ priv fn Work.rows(w: Work, first: u64, mut block: Vec<u8>, from: u64, to: u64, a
     if ok && y != 0 { .Some(last) } else { .None }
 }
 
+/// Como `rows` con filtros PNG, de 16 en 16 filas (`lanes`).
+priv fn Work.rows_in_lanes(w: Work, first: u64, mut block: Vec<u8>, from: u64, to: u64, above: Option<[u8]>, pixel: u64, worker: u64) -> Option<u64> needs { inflate.Sys, par.Indirect, std.Unsafe } {
+    let l = w.layout
+    let sheet = inflate.Sys.calloc(1, std.mem.size_of<inflate.Slice>())
+    assert sheet != 0
+    let batch = Batch { at: 0, bytes: Vec.with_capacity(BATCH + std.num.min<u64>(l.row, BATCH)), sheet }
+    // La fila de arriba del grupo, con ceros detrás: sin fila, `Up`, `Average` y `Paeth` dan con ceros lo mismo.
+    let up = std.Vec.zeroed_u8(padded_row(l.row))
+    if above is .Some(a) { let _ = std.slice.copy_from(mut up.slice_mut(0, a.len()), a) }
+    let count = (to - from + l.stride - 1) / l.stride
+    let y: u64 = 0
+    let ok = true
+    while y < count {
+        let start = from + y * l.stride
+        let n = std.num.min<u64>(count - y, LANES)
+        let end = std.num.min<u64>(start + n * l.stride, to)
+        let tags = [0u8; 16]
+        for r in 0..n {
+            tags[r] = block[start + r * l.stride]
+            if tags[r] > 4 { ok = false }
+        }
+        if !ok { break }
+        let last = end - start - (n - 1) * l.stride - 1
+        if n > FEW { unfilter_group(pixel, tags, mut block.slice_mut(start, end), Group { first: 1, stride: l.stride, row: l.row, count: n, last }, up) }
+        else { few_rows(pixel, mut block.slice_mut(start, end), l.stride, mut up) }
+        let whole = (first + y + n) * l.row <= l.expected && last == l.row
+        if w.grouped && whole {
+            inflate.hand_over(sheet, w.entry, inflate.Slice.grouped((first + y) * l.row, block[start + 1..end], n, worker, w.ctx))
+        } else { for r in 0..n {
+            let at = start + r * l.stride + 1
+            w.deliver(mut batch, (first + y + r) * l.row, block[at..std.num.min<u64>(at + l.row, end)], worker)
+        } }
+        y += n
+        if y < count { let _ = std.slice.copy_from(mut up.slice_mut(0, l.row), block[end - l.row..end]) }
+    }
+    if ok { w.flush(mut batch, worker) } else { w.bad_row[0].store(1, .Relaxed) }
+    inflate.Sys.free(sheet)
+    if ok && count != 0 { .Some(from + (count - 1) * l.stride + 1) } else { .None }
+}
+
+/// Deshace una a una las filas de `part`, con filtros que existen. `up` trae la de arriba, o ceros.
+priv fn few_rows(pixel: u64, mut part: [u8], stride: u64, mut up: Vec<u8>) {
+    let start: u64 = 0
+    while start < part.len() {
+        let end = std.num.min<u64>(start + stride, part.len())
+        let len = end - start - 1
+        let _ = unfilter_row(part[start], mut part[start + 1..end], up[0..len], false, pixel)
+        if end < part.len() { let _ = std.slice.copy_from(mut up.slice_mut(0, len), part[start + 1..end]) }
+        start = end
+    }
+}
+
 /// Lee en serie y va entregando hasta el final del flujo, como el inflado en paralelo: lo que venga mal detrás de lo
 /// pedido es error en los dos. Devuelve los bytes inflados.
 priv fn Work.serial(w: Work, input: [u8]) -> u64 needs { inflate.Sys, par.Indirect, std.Unsafe } fails { error.Error } {
@@ -332,6 +428,13 @@ priv fn Work.serial(w: Work, input: [u8]) -> u64 needs { inflate.Sys, par.Indire
     }
 }
 
+/// Infla con varios hilos, escribiendo la salida directamente en los bloques.
+priv fn Work.spread(w: Work, fl: inflate.Flate, input: [u8]) -> u64 needs { inflate.Io, PredictorJobs } fails { error.Error } {
+    let placed = fl.chunks_placed(input, IN_FLIGHT, AHEAD, w.layout.block_bytes(), PredictorJobs.place(), PredictorJobs.placed(), w)?
+    if placed is .Some(n) { return n }
+    fl.chunks_windowed(input, .None, IN_FLIGHT, AHEAD, PredictorJobs.feed(), w)?
+}
+
 /// Si el flujo acaba justo sin el byte de más, deshace el último bloque sin él.
 priv fn Work.finish(w: Work) needs { inflate.Sys, par.Indirect, std.Unsafe } {
     let l = w.layout
@@ -349,19 +452,25 @@ priv fn Links.short_of_one(mut k: Links, index: u64, len: u64) -> Option<Vec<u8>
 /// Infla `input`, deshace `predictor` y entrega a `entry` los primeros `expected` bytes, desde varios hilos, en cualquier
 /// orden y cada byte una sola vez. `entry` es una función como la de `inflate.Flate.chunks`: lee su tramo con
 /// `inflate.Slice.of(arg)`. Devuelve `false` si el flujo se queda corto; un tipo de fila desconocido o un flujo dañado
-/// son error.
-pub fn inflate_predicted<C: std.Copy>(fl: inflate.Flate, input: [u8], predictor: Predictor, expected: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> bool needs { inflate.Io, PredictorJobs } fails { error.Error } {
+/// son error. Con `grouped`, un tramo puede traer varias filas
+/// (`inflate.Slice.rows`).
+pub fn inflate_predicted_grouped<C: std.Copy>(fl: inflate.Flate, input: [u8], predictor: Predictor, expected: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C, grouped: bool) -> bool needs { inflate.Io, PredictorJobs } fails { error.Error } {
     let alone = input.len() < SERIAL_INPUT || fl.threads() < 2
-    predicted_run(fl, input, RowLayout.new(predictor, expected), alone, entry, ctx)?
+    predicted_run(fl, input, RowLayout.new(predictor, expected), alone, entry, ctx, grouped)?
 }
 
-fn predicted_run<C: std.Copy>(fl: inflate.Flate, input: [u8], layout: RowLayout, alone: bool, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> bool needs { inflate.Io, PredictorJobs } fails { error.Error } {
+/// `inflate_predicted_grouped` para quien solo quiere bytes seguidos.
+pub fn inflate_predicted<C: std.Copy>(fl: inflate.Flate, input: [u8], predictor: Predictor, expected: u64, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> bool needs { inflate.Io, PredictorJobs } fails { error.Error } {
+    inflate_predicted_grouped(fl, input, predictor, expected, entry, ctx, false)?
+}
+
+fn predicted_run<C: std.Copy>(fl: inflate.Flate, input: [u8], layout: RowLayout, alone: bool, entry: std.ffi.CFn<fn(u64) -> u64>, ctx: C, grouped: bool) -> bool needs { inflate.Io, PredictorJobs } fails { error.Error } {
     let at = inflate.context_at(ctx)
     let links: Vec<std.sync.Mutex<Links>> = Vec.new_linear()
     links.push_linear(std.sync.Mutex.new(Links { filling: [], bottoms: [], heads: [], spare: [] }))
     let bad = std.Vec.zeroed_atomic_u64(1)
-    let w = Work { layout, links: links.view_of(), bad_row: bad.view_of(), entry: entry.raw(), ctx: at }
-    let total = if alone { try w.serial(input) } else { try fl.chunks_windowed(input, .None, IN_FLIGHT, AHEAD, PredictorJobs.feed(), w) }
+    let w = Work { layout, links: links.view_of(), bad_row: bad.view_of(), entry: entry.raw(), ctx: at, grouped }
+    let total = if alone { try w.serial(input) } else { try w.spread(fl, input) }
     if total is .Ok(_) { w.finish() }
     let wrong = flagged(w.bad_row)
     for m in move links { let _ = std.sync.Mutex.into_inner(move m) }

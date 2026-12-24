@@ -65,7 +65,7 @@ priv fn prepare_tail(mut tail: Vec<u8>, min: u64) {
     tail.resize_u8(min, 0)
 }
 
-priv fn grow_tail(mut tail: Vec<u8>, needed: u64) {
+fn grow_tail(mut tail: Vec<u8>, needed: u64) {
     let have = tail.len()
     if have < needed { prepare_tail(mut tail, std.num.max<u64>(have + have / 2 + 65536, needed)) }
 }
@@ -86,8 +86,9 @@ priv fn grow_tail(mut tail: Vec<u8>, needed: u64) {
 
 @derive(Copy) struct ByteFinish { out_pos: u64, end_bit: u64, finished: bool, expected_adler: Option<u32> }
 
+/// Con `s.hist == FRONT` el búfer trae delante la tabla de literales y la historia entera, y los bloques van por `quick`.
 /// Decodifica bloques en bytes desde `buf[s.hist..]` hasta el final, el límite o el tope de salida.
-priv fn run_bytes(payload: [u8], mut bits: flate.BitReader, mut tables: flate.DecodeTables, mut buf: Vec<u8>, s: Span) -> ByteFinish fails { error.Error } {
+fn run_bytes(payload: [u8], mut bits: flate.BitReader, mut tables: flate.DecodeTables, mut buf: Vec<u8>, s: Span) -> ByteFinish fails { error.Error } {
     let slack = flate.HUFFMAN_SLACK
     let out = s.hist
     prepare_tail(mut buf, out + s.estimate + slack)
@@ -104,8 +105,11 @@ priv fn run_bytes(payload: [u8], mut bits: flate.BitReader, mut tables: flate.De
             bits.read_aligned_exact(mut buf.slice_mut(out, out + len))?
             out += len
         } else {
-            if kind == 1 { tables.build_fixed() } else if kind == 2 { tables.build_dynamic(mut bits)? } else { bad("flate: tipo de bloque 3")? }
-            loop {
+            let quick = s.hist == FRONT && kind == 2
+            if kind == 1 { tables.build_fixed() } else if quick { tables.build_dynamic_quick(mut bits, 0)? } else if kind == 2 { tables.build_dynamic(mut bits)? } else { bad("flate: tipo de bloque 3")? }
+            // Si no llega al fin es que quedan menos de 8 bytes: los símbolos que faltan ya no miran la tabla combinada.
+            let ended = quick && tables.use_combined && bytes_quick(tables, mut buf, mut out, mut bits)?
+            while !ended {
                 grow_tail(mut buf, out + slack)
                 let size = buf.len()
                 let step = flate.decode_huffman_block(mut bits, tables, mut buf.slice_mut(0, size), out)?
@@ -160,7 +164,7 @@ priv fn decode_spec_block(mut bits: flate.BitReader, mut tables: flate.DecodeTab
         }
         return last
     }
-    if kind == 1 { tables.build_fixed() } else if kind == 2 { tables.build_dynamic(mut bits)? } else { bad("flate: tipo de bloque 3")? }
+    if kind == 1 { tables.build_fixed() } else if kind == 2 { tables.build_dynamic_quick(mut bits, 1)? } else { bad("flate: tipo de bloque 3")? }
     decode_marker_huffman(mut bits, tables, mut out)?
     last
 }
@@ -174,12 +178,8 @@ priv fn decode_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64
     // verdad hacen falta. Así baja la memoria con 10 hilos en los flujos que más reservan.
     let entries = if estimate >= 4194304 { 262144 } else { estimate }
     let taken = std.mem.replace(mut scratch, [])
-    let out = match history {
-        .Some(h) => Wide.with_history(move taken, entries, h)
-        .None => Wide.new(move taken, entries)
-    }
-    let hist = if history is .Some(_) { HISTORY } else { 0 }
-    let found = try fill_wide(mut k, payload, start_bit, limit, cfg, mut out, hist, estimate)
+    let out = Wide.fronted(move taken, entries, history)
+    let found = try fill_wide(mut k, payload, start_bit, limit, cfg, mut out, history is .Some(_), estimate)
     let Wide { v, .. } = move out
     match move found {
         .Ok(c) => {
@@ -194,9 +194,11 @@ priv fn decode_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64
     }
 }
 
-priv fn fill_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config, mut out: Wide, hist: u64, estimate: u64) -> Chunk needs { std.Unsafe } fails { error.Error } {
+priv fn fill_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config, mut out: Wide, inherits: bool, estimate: u64) -> Chunk needs { std.Unsafe } fails { error.Error } {
     let bits = reader_at(payload, start_bit)?
     let base = start_bit >> 3
+    // Delante de la salida van la tabla de literales y la historia, conocida o en marcas.
+    let hist = FRONT
     loop {
         let last = decode_spec_block(mut bits, mut k.tables[0], mut out)?
         let end_bit = base * 8 + bits.bit_position()
@@ -207,25 +209,26 @@ priv fn fill_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>,
             if is_capped(last, end_bit, limit) { kept = .Some(History { wide: true, data: history_values(out) }) }
             return Chunk {
                 start_bit, end_bit, finished: last, expected_adler: expected,
-                body: Body { wide: [], start: hist, len: out.len, tail: [], skip: 0 }, inherits: hist > 0, history: move kept,
+                body: Body { wide: [], start: hist, len: out.len, tail: [], skip: 0 }, inherits, history: move kept,
             }
         }
         if should_switch(out) {
-            let s = Span { base, limit, hist: HISTORY, offset: (out.len - hist).saturating_sub(HISTORY), max_output: cfg.max_output, estimate }
-            return switch_to_bytes(mut k, payload, mut bits, out, hist, start_bit, s)?
+            let s = Span { base, limit, hist: FRONT, offset: (out.len - hist).saturating_sub(HISTORY), max_output: cfg.max_output, estimate }
+            return switch_to_bytes(mut k, payload, mut bits, out, inherits, start_bit, s)?
         }
     }
 }
 
 /// Pasa a bytes cuando los últimos 32 KiB ya no tienen marcas: esos valores son la historia del decodificador de bytes
 /// y lo anterior queda en `u16`.
-priv fn switch_to_bytes(mut k: Kit, payload: [u8], mut bits: flate.BitReader, out: Wide, hist: u64, start_bit: u64, s: Span) -> Chunk needs { std.Unsafe } fails { error.Error } {
+priv fn switch_to_bytes(mut k: Kit, payload: [u8], mut bits: flate.BitReader, out: Wide, inherits: bool, start_bit: u64, s: Span) -> Chunk needs { std.Unsafe } fails { error.Error } {
     let from = out.len - HISTORY
     // La cola sale de los grupos: reservarla de nuevo en cada trozo deja en el asignador decenas de MB ya libres que
     // siguen residentes.
     let tail = k.fl.take_bytes()
-    prepare_tail(mut tail, HISTORY)
-    narrow(mut tail.slice_mut(0, HISTORY), out.v[from * 2..out.len * 2])
+    prepare_tail(mut tail, FRONT)
+    put_literals(mut tail.slice_mut(0, LITERALS))
+    narrow(mut tail.slice_mut(LITERALS, FRONT), out.v[from * 2..out.len * 2])
     let done = try run_bytes(payload, mut bits, mut k.tables[0], mut tail, s)
     let finish = match move done {
         .Ok(f) => f
@@ -240,8 +243,8 @@ priv fn switch_to_bytes(mut k: Kit, payload: [u8], mut bits: flate.BitReader, ou
         kept = .Some(History { wide: false, data: tail[finish.out_pos - HISTORY..finish.out_pos].to_vec() })
     }
     // Con historia heredada, parte de la ventana puede ser de otro trozo.
-    let first = std.num.min<u64>(hist, from)
-    byte_chunk(start_bit, finish, Body { wide: out.v[first * 2..from * 2].to_vec(), start: 0, len: from - first, tail: move tail, skip: hist.saturating_sub(from) }, hist > 0, move kept)
+    let first = std.num.min<u64>(FRONT, from)
+    byte_chunk(start_bit, finish, Body { wide: out.v[first * 2..from * 2].to_vec(), start: 0, len: from - first, tail: move tail, skip: LITERALS + FRONT.saturating_sub(from) }, inherits, move kept)
 }
 
 priv fn byte_chunk(start_bit: u64, f: ByteFinish, move body: Body, inherits: bool, move history: Option<History>) -> Chunk {
@@ -294,13 +297,16 @@ fn decode_continuation(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<
 /// Decodifica un trozo desde una posición de bit ya verificada, usando la ventana conocida como historia.
 fn decode_exact(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, window: [u8], cfg: Config) -> Chunk needs { std.Unsafe } fails { error.Error } {
     let bits = reader_at(payload, start_bit)?
-    let hist = window.len()
+    // Al principio del flujo falta historia: ahí hay que comprobar cada distancia.
+    let front = if window.len() == HISTORY { LITERALS } else { 0 }
+    let hist = front + window.len()
     // Reutiliza el búfer del grupo sin ponerlo a cero: el decodificador escribe desde `hist` hacia delante y luego se
     // recorta el resultado.
     let buf = k.fl.take_bytes()
     let estimate = std.num.min<u64>(span_estimate(payload.len(), start_bit, limit, cfg), std.u64.saturating_add(cfg.max_output, 65536))
     prepare_tail(mut buf, hist + estimate + flate.HUFFMAN_SLACK)
-    let _ = std.slice.copy_from(mut buf.slice_mut(0, hist), window)
+    let _ = std.slice.copy_from(mut buf.slice_mut(front, hist), window)
+    if front != 0 { put_literals(mut buf.slice_mut(0, LITERALS)) }
     let s = Span { base: start_bit >> 3, limit, hist, offset: 0, max_output: cfg.max_output, estimate }
     let done = try run_bytes(payload, mut bits, mut k.tables[0], mut buf, s)
     let finish = match move done {
@@ -313,7 +319,7 @@ fn decode_exact(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, w
     buf.truncate(finish.out_pos)
     let kept: Option<History> = .None
     if is_capped(finish.finished, finish.end_bit, limit) {
-        kept = .Some(History { wide: false, data: buf[finish.out_pos.saturating_sub(HISTORY)..finish.out_pos].to_vec() })
+        kept = .Some(History { wide: false, data: buf[std.num.max<u64>(front, finish.out_pos.saturating_sub(HISTORY))..finish.out_pos].to_vec() })
     }
     byte_chunk(start_bit, finish, Body { wide: [], start: 0, len: 0, tail: move buf, skip: hist }, false, move kept)
 }

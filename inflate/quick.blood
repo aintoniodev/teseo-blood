@@ -1,0 +1,206 @@
+/// El bucle rápido del inflado en paralelo, con marcas en `u16` o ya en bytes.
+///
+/// Dos cosas lo hacen más corto que `marker_batch`, y la salida es la misma:
+///
+/// - Delante de la salida van escritos los 32 KiB desconocidos, con la marca de cada posición (`Wide.fresh`). Una copia que
+///   empieza antes del trozo lee marcas ya hechas y no hay que distinguirla de las demás.
+/// - Delante de ellos van los 256 literales, cada uno en su sitio. Un literal es una copia más: la tabla (`flate.quick`) le
+///   da una distancia contada desde el principio del búfer y no desde la posición actual.
+///
+/// Así, por símbolo solo queda un salto que falle: el de las copias que se solapan, las largas y los códigos largos.
+namespace inflate
+
+/// Valores que ocupa la tabla de literales al principio del búfer.
+const LITERALS: u64 = 256
+/// Donde empieza la salida de un trozo en su búfer.
+const FRONT: u64 = LITERALS + HISTORY
+
+/// Bytes que puede escribir una vuelta: dos símbolos y el exceso de sus copias.
+priv const QUICK_SLACK: u64 = 1200
+
+/// Escribe los valores `from, from + 1, …` en todo `span`.
+@inline(never) @overflow(wrap)
+priv fn count_up(mut span: [u8], from: u64) {
+    let word = from * 0x0001_0001_0001_0001 + 0x0003_0002_0001_0000
+    let i: u64 = 0
+    while i + 8 <= span.len() {
+        std.bytes.store_u64_le_slice(mut span, i, word)
+        word += 0x0004_0004_0004_0004
+        i += 8
+    }
+}
+
+/// Un búfer con la tabla de literales y la historia delante: `history`, en `u16`, o sin ella las marcas de la ventana
+/// desconocida.
+fn Wide.fronted(move v: Vec<u8>, estimate: u64, history: Option<[u8]>) -> Wide {
+    let out = Wide.new(move v, std.u64.saturating_add(estimate, FRONT))
+    count_up(mut out.v.slice_mut(0, LITERALS * 2), 0)
+    match history {
+        .Some(h) => { let _ = std.slice.copy_from(mut out.v.slice_mut(LITERALS * 2, FRONT * 2), h) }
+        .None => count_up(mut out.v.slice_mut(LITERALS * 2, FRONT * 2), MARKER_BASE)
+    }
+    out.len = FRONT
+    out
+}
+
+/// Lo que hizo un símbolo suelto: los bits que gastó y los bytes que escribió.
+@derive(Copy) priv struct Single { used: u64, wrote: u64, eob: bool }
+
+/// Decodifica y escribe en `at`, en bytes, el símbolo que empieza en `w`, que trae al menos 48 bits.
+@inline(never) @overflow(wrap)
+priv fn single(wide: u64, t: flate.DecodeTables, mut buf: [u8], at: u64, bits: u64) -> Single fails { error.Error } {
+    let w = bits
+    let e = t.litlen[w & 2047]
+    if e & flate.SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((w >> 11) & 15)) & 8191] }
+    if e & flate.INVALID != 0 { bad("flate: código literal/longitud no válido")? }
+    let total = (e & 255).to_u64()
+    if e & flate.EOB != 0 { return Single { used: total, wrote: 0, eob: true } }
+    if e & flate.LENGTH == 0 {
+        if wide != 0 { std.bytes.store_u16_le_slice(mut buf, at, ((e >> 8) & 255).to_u16()) } else { buf[at] = ((e >> 8) & 255).to_u8() }
+        return Single { used: total, wrote: 1 << wide, eob: false }
+    }
+    let extra = ((e >> 17) & 15).to_u64()
+    let length = ((e >> 8) & 0x1FF).to_u64() + ((w >> (total - extra)) & ((1u64 << extra) - 1))
+    w >>= total
+    let d = t.dist[w & 255]
+    if d & flate.SUBTABLE != 0 { d = t.dist_sub[((d >> 8).to_u64() + ((w >> 8) & 127)) & 4095] }
+    if d & flate.INVALID != 0 { bad("flate: código de distancia no válido")? }
+    let dtotal = (d & 255).to_u64()
+    let dextra = ((d >> 23) & 15).to_u64()
+    let dist = ((d >> 8) & 0x7FFF).to_u64() + ((w >> (dtotal - dextra)) & ((1u64 << dextra) - 1))
+    if wide != 0 { copy_values(mut buf, at, dist * 2, length * 2) } else { flate.copy_match(mut buf, at, dist, length) }
+    Single { used: total + dtotal, wrote: length << wide, eob: false }
+}
+
+/// Dónde empieza lo que copia la entrada `e`: `dist` antes de `at` o, en un literal, en la tabla del principio.
+@inline(always) @overflow(wrap)
+priv fn origin(wide: u64, e: u64, at: u64, dist: u64) -> u64 {
+    let copy = 0 - (e >> 63)
+    ((at - (LITERALS << wide)) & copy) + (LITERALS << wide) - dist
+}
+@inline(always) @overflow(wrap)
+priv fn distance(e: u64, bits: u64) -> u64 { ((e >> 28) & 0xFFFF) + ((bits >> ((e >> 8) & 63)) & ((e >> 14) & 0x3FFF)) }
+@inline(always) @overflow(wrap)
+priv fn wrote(e: u64) -> u64 { (e >> 44) & 0x3FF }
+
+/// Copia siempre los 16 valores que puede medir una copia de la tabla: lo que pasa de su longitud lo pisa el símbolo
+/// siguiente.
+@inline(always) @overflow(wrap)
+priv fn copy_16(wide: u64, mut buf: [u8], from: u64, to: u64) {
+    if wide != 0 { std.simd.u8x32.store(std.simd.u8x32.load(buf, from), mut buf, to) }
+    else { std.simd.u8x16.store(std.simd.u8x16.load(buf, from), mut buf, to) }
+}
+
+@derive(Copy, Eq) priv enum QuickEnd { Room, Input, Block }
+
+/// Decodifica hasta que falte sitio o entrada o se acabe el bloque. `out` y las posiciones, en bytes. Los bits por encima
+/// de `bitcount` pueden ser los siguientes del flujo: los quita quien llama.
+@inline(always) @overflow(wrap)
+priv fn quick_batch(wide: u64, t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: flate.BitReader) -> QuickEnd fails { error.Error } {
+    let input = bits.input
+    let in_len = input.len()
+    let size = buf.len()
+    if in_len < 8 { return .Input }
+    if size < QUICK_SLACK { return .Room }
+    let in_limit = in_len - 8
+    let limit = size - QUICK_SLACK
+    let pos = bits.pos
+    let bitbuf = bits.bitbuf
+    // Solo valen sus 6 bits bajos: al restarle una entrada entera, los altos se llenan de restos.
+    let bitcount = bits.bitcount
+    let at = out
+    let end = QuickEnd.Input
+    while pos <= in_limit {
+        if at > limit { end = .Room; break }
+        bitbuf |= std.bytes.load_u64_le(input, pos) << (bitcount & 63)
+        pos += 7 - ((bitcount >> 3) & 7)
+        bitcount |= 56
+        // Con 56 bits caben dos símbolos de la tabla, de 25 como mucho.
+        let e = t.combined[bitbuf & 4095]
+        let dist = distance(e, bitbuf)
+        let n = wrote(e)
+        if dist >= n {
+            bitbuf >>= e & 63
+            bitcount -= e
+            copy_16(wide, mut buf, origin(wide, e, at, dist), at)
+            at += n
+            e = t.combined[bitbuf & 4095]
+            dist = distance(e, bitbuf)
+            n = wrote(e)
+            if dist >= n {
+                bitbuf >>= e & 63
+                bitcount -= e
+                copy_16(wide, mut buf, origin(wide, e, at, dist), at)
+                at += n
+                continue
+            }
+        }
+        if dist != 0 {
+            // Una copia corta que se solapa con su destino.
+            bitbuf >>= e & 63
+            bitcount -= e
+            if wide != 0 && dist >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(buf, at - dist), mut buf, at)
+                std.simd.u8x16.store(std.simd.u8x16.load(buf, at + 16 - dist), mut buf, at + 16)
+            } else {
+                let idx = std.simd.u8x16.from_array(flate.PATTERN[dist & 15])
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, at - dist), idx), mut buf, at)
+                if wide != 0 { std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, at + 16 - dist), idx), mut buf, at + 16) }
+            }
+            at += n
+            continue
+        }
+        // El segundo símbolo puede haberse quedado sin los 48 bits que gasta el peor.
+        if pos > in_limit { break }
+        bitbuf |= std.bytes.load_u64_le(input, pos) << (bitcount & 63)
+        pos += 7 - ((bitcount >> 3) & 7)
+        bitcount |= 56
+        let one = single(wide, t, mut buf, at, bitbuf)?
+        bitbuf >>= one.used & 63
+        bitcount -= one.used
+        at += one.wrote
+        if one.eob { end = .Block; break }
+    }
+    bits.pos = pos
+    bits.bitbuf = bitbuf
+    bits.bitcount = bitcount & 63
+    out = at
+    end
+}
+
+@inline(never)
+priv fn batch_wide(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: flate.BitReader) -> QuickEnd fails { error.Error } { quick_batch(1, t, mut buf, mut out, mut bits)? }
+@inline(never)
+priv fn batch_bytes(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: flate.BitReader) -> QuickEnd fails { error.Error } { quick_batch(0, t, mut buf, mut out, mut bits)? }
+
+/// Decodifica un bloque con la tabla de `flate.quick`. Devuelve si llegó al fin; si no, faltan bytes de entrada.
+@overflow(wrap)
+fn marker_quick(t: flate.DecodeTables, mut w: Wide, mut bits: flate.BitReader) -> bool fails { error.Error } {
+    let end = QuickEnd.Room
+    while end == .Room {
+        w.ensure(ROOM)
+        let size = w.v.len()
+        let at = w.len * 2
+        end = batch_wide(t, mut w.v.slice_mut(0, size), mut at, mut bits)?
+        w.len = at / 2
+    }
+    bits.bitbuf &= (1u64 << (bits.bitcount & 63)) - 1
+    end == .Block
+}
+
+/// La tabla de literales al principio de un búfer de bytes; detrás van los 32 KiB de historia, enteros, y la salida desde
+/// `FRONT`. Con la historia entera ninguna distancia de Flate se sale por delante.
+fn put_literals(mut buf: [u8]) { for i in 0..LITERALS { buf[i] = i.to_u8() } }
+
+/// Como `marker_quick`, con la salida en bytes, desde `out`, en un búfer que empieza por `put_literals`.
+@overflow(wrap)
+fn bytes_quick(t: flate.DecodeTables, mut buf: Vec<u8>, mut out: u64, mut bits: flate.BitReader) -> bool fails { error.Error } {
+    let end = QuickEnd.Room
+    while end == .Room {
+        grow_tail(mut buf, out + QUICK_SLACK)
+        let size = buf.len()
+        end = batch_bytes(t, mut buf.slice_mut(0, size), mut out, mut bits)?
+    }
+    bits.bitbuf &= (1u64 << (bits.bitcount & 63)) - 1
+    end == .Block
+}

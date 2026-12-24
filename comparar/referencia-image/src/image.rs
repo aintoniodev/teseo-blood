@@ -14,7 +14,8 @@ use crate::color::Space;
 use crate::content::image_budget::Shrink;
 use crate::content::optional::{MarkedContent, OptionalContent, is_declared};
 use crate::content::resources::{
-    ImageInput, SoftMaskAction, as_integer, get_optional, image_size, parse_interpolate,
+    ImageInput, SoftMaskAction, as_integer, get_optional, image_size, parse_image_source,
+    parse_interpolate,
 };
 use crate::content::soft_mask::{TransferTables, parse_soft_mask};
 use crate::content::state::*;
@@ -360,7 +361,20 @@ fn weights(o: &mut Out, w: &image_mask::Weights, size: (u32, u32)) {
     bytes(o, &out);
 }
 
-fn plain_case(o: &mut Out, doc: &Document, dict: &Dict, input: &ImageInput<'_>, size: (u32, u32), huge: bool) {
+fn whole_case(o: &mut Out, doc: &Document, dict: &Dict, stream: &crate::syntax::Stream, shrinks: Vec<Option<Shrink>>) {
+    if !matches!(get_optional(doc, dict, b"SMask"), Ok(Some(Obj::Stream(_)))) {
+        return;
+    }
+    let matte = image_size(doc, dict).and_then(|size| image_mask::matte::applies(doc, dict, size));
+    step(o, "matte", matte);
+    for shrink in shrinks {
+        o.extend_from_slice(b" whole");
+        source(o, parse_image_source(doc, dict, ImageInput::Stream(stream), shrink));
+    }
+}
+
+fn plain_case(o: &mut Out, doc: &Document, dict: &Dict, stream: &crate::syntax::Stream, size: (u32, u32), huge: bool) {
+    let input = &ImageInput::Stream(stream);
     let bits = match get_optional(doc, dict, b"BitsPerComponent") {
         Ok(Some(v)) => match as_integer(&v, "BitsPerComponent") {
             Ok(v) => v,
@@ -415,6 +429,14 @@ fn plain_case(o: &mut Out, doc: &Document, dict: &Dict, input: &ImageInput<'_>, 
             Err(e) => failed(o, e),
         }
     }
+    // Con `/SMask`, la lectura entera: ahí se deshace el `/Matte` y se reduce después.
+    whole_case(o, doc, dict, stream, shrinks(size, huge));
+    o.extend_from_slice(b" jpeg");
+    match pixels::jpeg_size(doc, dict, input) {
+        Ok(Some((w, h))) => write!(o, "={w}x{h}").unwrap(),
+        Ok(None) => o.extend_from_slice(b"=no"),
+        Err(e) => failed(o, e),
+    }
     o.extend_from_slice(b" plane");
     match pixels::decode_plane(doc, dict, input, (size, bits, None), 1) {
         Ok(plane) => bytes(o, &plane),
@@ -453,10 +475,13 @@ fn images(o: &mut Out, doc: &Document, most: u64, mut room: u64, flush: &mut dyn
         flush(o);
         let huge = total > 1 << 18;
         match jpx_image::is_jpx(doc, dict) {
-            Ok(true) => jpx_case(o, doc, dict, &input, size, huge),
+            Ok(true) => {
+                jpx_case(o, doc, dict, &input, size, huge);
+                whole_case(o, doc, dict, stream, coarse_shrinks(size));
+            }
             Ok(false) => match stencil {
                 Ok(true) => stencil_case(o, doc, dict, stream),
-                Ok(false) => plain_case(o, doc, dict, &input, size, huge),
+                Ok(false) => plain_case(o, doc, dict, stream, size, huge),
                 Err(e) => failed(o, e),
             },
             Err(e) => failed(o, e),

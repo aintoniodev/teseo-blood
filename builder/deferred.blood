@@ -35,7 +35,8 @@ fn pending_image(c: image.Ctx, reference: Option<syntax.ObjRef>, input: scene.Pe
     if image.is_jpx(c, dict)? { if (try image.own_opacity(c, dict, pending_input(input))) is .Ok(own) { soft = own } }
     if !soft { if values.get_optional(c.d, c.a, dict, b"SMask")? is .Some(mask) { soft = !is_named(mask, b"None") } }
     let opaque = !soft && values.get_optional(c.d, c.a, dict, b"Mask")? is .None
-    let pending = c.a.one(scene.PendingImage { reference, input, soft, opaque, optional, stencil: .None })
+    let formula = color.formula_matters(c.d, c.a, dict, c.device_formula)
+    let pending = c.a.one(scene.PendingImage { reference, input, soft, opaque, optional, stencil: .None, device_formula: formula })
     scene.ImageSource { width: header.size.0, height: header.size.1, interpolate, data: .Pending(pending) }
 }
 
@@ -68,44 +69,87 @@ fn stencil_placeholder(c: image.Ctx, reference: Option<syntax.ObjRef>, input: sc
 struct Groups { all: mem.List<Group>, of_image: Vec<Option<u64>> }
 
 /// Lee las imágenes pendientes de la escena. Sin `v`, todas enteras.
-fn resolve_images(c: image.Ctx, mut s: scene.SceneBuf, v: Option<view.View>) needs { image.Io } fails { error.Error } {
-    vectorize(c, mut s, v is .Some(_))?
-    let any = false
-    for i in s.images { if i.data is .Pending(_) { any = true } }
-    if !any { return }
+fn resolve_images(c: image.Ctx, mut s: scene.SceneBuf, v: Option<view.View>) needs { image.Io, Jobs } fails { error.Error } {
+    let failed = Failures.new()
+    if any_pending(s, true) {
+        // El reparto entre rectángulos y máscaras no puede cambiar de un azulejo a otro: miraría la escala y no lo que cae
+        // dentro.
+        let drawn: Option<Vec<(f64, f64)>> = if v is .Some(w) { .Some(scaled_sizes(s, w)) } else { .None }
+        vectorize(c, mut s, drawn, mut failed)?
+    }
+    if !any_pending(s, false) {
+        failed.settle(c, mut s)?
+        return
+    }
     let drawn: Vec<(f64, f64)> = if v is .Some(w) { drawn_sizes(s, w) } else { std.Vec.filled(s.images.len(), (0.0, 0.0)) }
     let groups = group_images(c.a, s, drawn.view_of())
     let plan = Plan { factor: .None, coarse: false }
     if v is .Some(_) { plan = plan_budget(c, mut groups.all)? }
+    // Las plantillas van antes: sus máscaras no esperan a nadie. Se reducen por la escala de la página, no por lo que cae
+    // en la vista: así todos los azulejos las leen igual.
+    if any_pending(s, true) {
+        let scaled: Option<Vec<(f64, f64)>> = if v is .Some(w) { .Some(scaled_sizes(s, w)) } else { .None }
+        fill_masks(c, mut s, groups, scaled, plan.factor, mut failed)?
+    }
+    let shrinks: Vec<Option<image.Shrink>> = Vec.with_capacity(groups.all.len())
     for i in 0..groups.all.len() {
         let g = groups.all.get(i)
-        let shrink: Option<image.Shrink> = .None
-        if v is .Some(_) {
-            let base = if plan.factor is .Some(f) { image.Shrink.new(g.drawn, f) } else { image.Shrink.unbudgeted(g.drawn) }
-            shrink = .Some(image.Shrink { shared: g.shared, coarse: plan.coarse, ..base })
-        }
-        if g.pending.stencil is .Some(_) {
-            fill_masks(c, mut s, groups, g, shrink)?
-            continue
-        }
-        let read = try parse_image_source(c, pending_dict(g.pending.input), pending_input(g.pending.input), shrink)
-        let found: mem.List<scene.ImageSource> = mem.List.new()
-        match read {
-            .Ok(source) => found.push(c.a, source)
-            .Err(e) => {
-                if !g.pending.optional { fail e }
-                found.push(c.a, unseen(c.a))
+        shrinks.push(if v is .None || g.pending.stencil is .Some(_) { .None } else { .Some(shrink_of(c, g, plan)) })
+    }
+    let read = read_images(c, groups.all, shrinks.view_of(), plan.factor is .Some(_))
+    // Lo leído de cada grupo, por su posición de antes de ordenar, que es la que llevan los huecos.
+    let ready: mem.List<Option<scene.ImageSource>> = mem.List.new()
+    for _ in 0..groups.all.len() { ready.push(c.a, .None) }
+    for i in 0..groups.all.len() {
+        let g = groups.all.get(i)
+        if g.pending.stencil is .Some(_) { continue }
+        let got = try ready_image(c, g, read, i, shrinks[i])
+        match move got {
+            .Ok(kept) => {
+                if g.pending.input is .Stream(stream) { if c.d.is_partial(stream[0]) { failed.cut(groups.ids(g).view_of()) } }
+                ready.set(g.index, .Some(kept.get()[0]))
             }
+            .Err(e) => failed.omit(c.a, mut s, groups.ids(g).view_of(), g.pending, move e)?
         }
-        for id in 0..groups.of_image.len() { if groups.of_image[id] == .Some(g.index) { s.images[id] = found.get(0) } }
     }
     c.store.forget_weights()
+    for id in 0..groups.of_image.len() {
+        if groups.of_image[id] is .Some(at) { if ready.get(at) is .Some(found) { s.images[id] = found } }
+    }
+    failed.settle(c, mut s)?
+}
+
+/// Los huecos que comparten la imagen de `g`.
+fn Groups.ids(groups: Groups, g: Group) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in 0..groups.of_image.len() { if groups.of_image[id] == .Some(g.index) { out.push(id) } }
+    out
+}
+
+/// Si queda alguna imagen por leer; con `stencils`, alguna plantilla.
+priv fn any_pending(s: scene.SceneBuf, stencils: bool) -> bool {
+    for i in s.images { if i.data is .Pending(p) { if !stencils || p[0].stencil is .Some(_) { return true } } }
+    false
+}
+
+/// A cuánto leer un grupo que no es una plantilla.
+priv fn shrink_of(c: image.Ctx, g: Group, plan: Plan) -> image.Shrink needs { image.Io } {
+    if plan.factor is .Some(f) { return image.Shrink { shared: g.shared, coarse: plan.coarse, ..image.Shrink.new(g.drawn, f) } }
+    if bilevel_shrink(c, g) is .Some(scan) { return scan }
+    image.Shrink { shared: g.shared, coarse: plan.coarse, ..image.Shrink.unbudgeted(g.drawn) }
+}
+
+/// La imagen del grupo `at`. La que no se leyó se lee otra vez aquí, que es quien puede dar su error. Sale en un `mem.Held`
+/// para que no quede prestada del grupo.
+priv fn ready_image(c: image.Ctx, g: Group, read: mem.Cache<scene.ImageSource>, at: u64, shrink: Option<image.Shrink>) -> mem.Held<scene.ImageSource> needs { image.Io } fails { error.Error } {
+    if read.get(at) is .Some(found) { return boxed(c.a, found) }
+    boxed(c.a, read_group(c, g, shrink)?)
 }
 
 priv fn group_images(a: mem.Arena, s: scene.SceneBuf, drawn: [(f64, f64)]) -> Groups needs { mem.Mem } {
     let all: mem.List<Group> = mem.List.new()
     let of_image: Vec<Option<u64>> = Vec.with_capacity(s.images.len())
-    let by_reference: std.Map<syntax.ObjRef, u64> = std.Map.new()
+    let by_reference: std.Map<FormulaRef, u64> = std.Map.new()
     let by_content: std.Map<InlineKey, u64> = std.Map.new()
     for id in 0..s.images.len() {
         let .Pending(found) = s.images[id].data else {
@@ -115,7 +159,8 @@ priv fn group_images(a: mem.Arena, s: scene.SceneBuf, drawn: [(f64, f64)]) -> Gr
         let pending = found[0]
         let known: Option<u64> = .None
         let inline = inline_key(a, pending)
-        if pending.reference is .Some(r) { known = by_reference.lookup(r) } else if inline is .Some(k) { known = by_content.lookup(k) }
+        if pending.reference is .Some(r) { known = by_reference.lookup(FormulaRef { object: r, formula: pending.device_formula }) }
+        else if inline is .Some(k) { known = by_content.lookup(k) }
         let at = known ?? all.len()
         of_image.push(.Some(at))
         if known is .Some(_) {
@@ -124,7 +169,8 @@ priv fn group_images(a: mem.Arena, s: scene.SceneBuf, drawn: [(f64, f64)]) -> Gr
             all.set(at, g)
             continue
         }
-        if pending.reference is .Some(r) { by_reference.insert(r, at) } else if inline is .Some(k) { by_content.insert(k, at) }
+        if pending.reference is .Some(r) { by_reference.insert(FormulaRef { object: r, formula: pending.device_formula }, at) }
+        else if inline is .Some(k) { by_content.insert(k, at) }
         all.push(a, Group { pending, drawn: drawn[id], mask: .None, shared: .None, index: at })
     }
     Groups { all, of_image }

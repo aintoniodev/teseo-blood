@@ -1,4 +1,4 @@
-"""Genera `tables.blood` y `serif_data.blood` a partir de las fuentes de Rust.
+"""Genera `tables.blood`, `serif_data.blood` y `gyre_data.blood` a partir de las fuentes de Rust.
 
 uso: python3 -I gen_tables.py /ruta/al/repositorio/de/teseo [CARPETA_DE_SALIDA]
 
@@ -137,26 +137,47 @@ for t in ["UPPER", "LOWER"]:
 with open(os.path.join(out, "tables.blood"), "w", encoding="utf-8") as f:
     f.write("\n".join(parts))
 
-# La fuente con remates, como `liberation_data.blood`.
-with open(os.path.join(repo, "assets/liberation-serif/TeseoSerif.ttf"), "rb") as f:
-    text = base64.b64encode(f.read()).decode()
-lines = [text[i:i + 120] for i in range(0, len(text), 120)]
-with open(os.path.join(out, "serif_data.blood"), "w") as f:
-    f.write("""/// TeseoSerif (`assets/liberation-serif/`, recorte de Liberation Serif, licencia OFL), que Rust incluye con
-/// `include_bytes!`. En base64, como `liberation_data.blood`.
-///
-/// Generado por `python3 -I gen_tables.py REPOSITORIO`. No se edita a mano.
-namespace font
+# Las fuentes que Rust incluye con `include_bytes!` (salvo Liberation Sans, que está en `liberation_data.blood`), en
+# base64: un `b"…"` con bytes no ASCII no es un literal estático.
+def encoded(path):
+    with open(os.path.join(repo, "assets", path), "rb") as f:
+        text = base64.b64encode(f.read()).decode()
+    return "\n".join(text[i:i + 120] for i in range(0, len(text), 120))
 
-priv fn serif_encoded() -> [u8] from {} {
+
+def embedded(name, doc, path):
+    return """priv fn %s_encoded() -> [u8] from {} {
     b"
 %s
 "
 }
 
-/// Los bytes de la fuente con remates, descodificados en la arena.
-pub fn teseo_serif(a: mem.Arena) -> [u8] from {} needs { mem.Mem } {
-    unbase64(a, serif_encoded())
+/// %s
+pub fn %s(a: mem.Arena) -> [u8] from {} needs { mem.Mem } {
+    unbase64(a, %s_encoded())
 }
-""" % "\n".join(lines))
-print("tables.blood y serif_data.blood en", out)
+""" % (name, encoded(path), doc, name, name)
+
+
+def data_file(out_name, head, faces):
+    with open(os.path.join(out, out_name), "w") as f:
+        f.write(head + """///
+/// En base64, como `liberation_data.blood`. Generado por `python3 -I gen_tables.py REPOSITORIO`. No se edita a mano.
+namespace font
+
+""" + "\n".join(embedded(*face) for face in faces))
+
+
+data_file("serif_data.blood",
+          "/// TeseoSerif (`assets/liberation-serif/`, recorte de Liberation Serif, licencia OFL).\n",
+          [("teseo_serif", "Los bytes de la fuente de repuesto con remates, descodificados en la arena.",
+            "liberation-serif/TeseoSerif.ttf")])
+
+GYRE = [("termes_regular", "TeseoTermes-Regular"), ("termes_bold", "TeseoTermes-Bold"),
+        ("termes_italic", "TeseoTermes-Italic"), ("termes_bold_italic", "TeseoTermes-BoldItalic"),
+        ("heros_bold", "TeseoSans-Bold"), ("condensed_regular", "TeseoCondensed-Regular"),
+        ("condensed_bold", "TeseoCondensed-Bold")]
+data_file("gyre_data.blood",
+          "/// Recortes de TeX Gyre (`assets/tex-gyre/`, licencia GUST): OpenType con CFF, comprimidos con zlib.\n",
+          [(fn, "El recorte `%s`, todavía comprimido." % face, "tex-gyre/%s.otf.z" % face) for fn, face in GYRE])
+print("tables.blood, serif_data.blood y gyre_data.blood en", out)

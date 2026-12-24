@@ -11,6 +11,8 @@ priv const MAX_PROGRAM_BYTES: u64 = 67108864
 priv const MAX_CID_METRICS: u64 = 131072
 /// Marca de fuente simbólica en `FontDescriptor /Flags`.
 priv const SYMBOLIC_FLAG: i64 = 4
+/// Un código del que `ToUnicode` no dice un solo carácter.
+priv const NO_LETTER: u32 = 0xffffffff
 /// Los programas y CMap mayores se prueban antes en una arena aparte: si fallan, no ocupan la de las fuentes.
 priv const PROBE_BYTES: u64 = 262144
 
@@ -162,7 +164,8 @@ fn Loader.load_encoding(l: Loader, dict: syntax.Dict) -> font.Encoding from {} n
                 if l.get(d, b"BaseEncoding")? is .Some(.Name(name)) { base = base_encoding(name)? }
                 if l.get(d, b"Differences")? is .Some(list) { l.differences(list, mut differences)? }
             }
-            _ => fail invalid_font("Encoding no es nombre ni diccionario")
+            // Un `/Encoding` de otro tipo está dañado: vale la de la fuente.
+            _ => present = false
         }
     }
     font.Encoding { present, base, differences: l.a.keep(move differences) }
@@ -207,7 +210,14 @@ priv fn width_of(w: Widths, code: u8) -> Option<f64> {
 }
 
 /// Lo que dice el PDF sobre cómo pasar de códigos a glifos.
-@derive(Copy) priv struct Selector { encoding: font.Encoding, symbolic: bool, truetype: bool }
+@derive(Copy) priv struct Selector {
+    encoding: font.Encoding
+    symbolic: bool
+    truetype: bool
+    /// Qué carácter es cada código según `ToUnicode` (`NO_LETTER` si no dice uno solo), para los nombres que no dicen
+    /// ninguno. Vacío si no hay mapa.
+    letters: [u32]
+}
 
 priv fn Selector.gid(s: Selector, a: mem.Arena, program: Program, code: u8) -> Option<u64> needs { mem.Mem } {
     match program {
@@ -275,6 +285,18 @@ priv fn by_code(cmaps: font.Cmaps, code: u8) -> Option<u16> {
     mapped(cmaps.unicode, c)
 }
 
+/// Un nombre como `g5167`, que no está en la lista de Adobe ni en `post`, no dice qué carácter es; el `ToUnicode` sí
+/// (9.10.3).
+priv fn Selector.by_text(s: Selector, a: mem.Arena, cmaps: font.Cmaps, code: u8) -> Option<u16> needs { mem.Mem } {
+    let .Some(name) = s.encoding.name(a, code) else { return .None }
+    try { std.bytes.validate_utf8(name)? } catch { _ => return .None }
+    if name == b".notdef" || font.name_to_unicode(name) is .Some(_) { return .None }
+    let letters = s.letters
+    let at = code.to_u64()
+    if at >= letters.len() || letters[at] == NO_LETTER { return .None }
+    mapped(cmaps.unicode, letters[at])
+}
+
 /// ISO 32000, 9.6.6.4.
 priv fn Selector.truetype_gid(s: Selector, a: mem.Arena, cmaps: font.Cmaps, post: Option<font.PostNames>, code: u8)
     -> Option<u64> needs { mem.Mem }
@@ -282,7 +304,9 @@ priv fn Selector.truetype_gid(s: Selector, a: mem.Arena, cmaps: font.Cmaps, post
     let found: Option<u16> = if s.truetype && (s.symbolic || !s.encoding.present) {
         if by_code(cmaps, code) is .Some(g) { .Some(g) } else { s.by_name(a, cmaps, post, code) }
     } else {
-        if s.by_name(a, cmaps, post, code) is .Some(g) { .Some(g) } else { by_code(cmaps, code) }
+        if s.by_name(a, cmaps, post, code) is .Some(g) { .Some(g) }
+        else if s.by_text(a, cmaps, code) is .Some(g) { .Some(g) }
+        else { by_code(cmaps, code) }
     }
     let .Some(g) = found else { return .None }
     .Some(g.to_u64())
@@ -310,18 +334,56 @@ priv fn scratch_space_text(data: [u8]) -> bool needs { mem.Mem } {
     space_text(scratch, data)
 }
 
+/// Los bytes del `ToUnicode` de una fuente simple; uno que no se lee no dice nada.
+fn Loader.to_unicode_bytes(l: Loader, dict: syntax.Dict) -> Option<Vec<u8>> needs { document.Io } {
+    let found: Option<Vec<u8>> = .None
+    try {
+        if l.get(dict, b"ToUnicode")? is .Some(stream) {
+            if stream.as_stream() is .Some(_) { found = .Some(l.stream_bytes(stream)?) }
+        }
+    } catch { _ => {} }
+    found
+}
+
+/// El único carácter de cada código, o `NO_LETTER`.
+priv fn letters_of(a: mem.Arena, data: [u8]) -> Vec<u32> needs { mem.Mem } {
+    let map = font.ToUnicode.parse(a, data)
+    let out: Vec<u32> = Vec.with_capacity(256)
+    for code in 0..256u32 {
+        let letter = NO_LETTER
+        if map.get(code) is .Some(text) {
+            let count: u64 = 0
+            for u: u32 in text.chars() {
+                if count == 0 { letter = u }
+                count += 1
+            }
+            if count != 1 { letter = NO_LETTER }
+        }
+        out.push(letter)
+    }
+    out
+}
+
+fn Loader.letters(l: Loader, dict: syntax.Dict) -> [u32] from {} needs { document.Io } {
+    let found: Vec<u32> = Vec.new()
+    if l.to_unicode_bytes(dict) is .Some(data) {
+        found = if data.len() > PROBE_BYTES { scratch_letters(data.view_of()) } else { letters_of(l.a, data.view_of()) }
+    }
+    l.a.keep(move found)
+}
+
+priv fn scratch_letters(data: [u8]) -> Vec<u32> needs { mem.Mem } {
+    let scratch = mem.Arena.open()
+    defer scratch.close()
+    letters_of(scratch, data)
+}
+
 /// Si el PDF dice que el código 32 es un espacio.
-fn Loader.known_space(l: Loader, dict: syntax.Dict, encoding: font.Encoding) -> bool needs { document.Io }
-    fails { error.Error }
-{
+fn Loader.known_space(l: Loader, dict: syntax.Dict, encoding: font.Encoding) -> bool needs { document.Io } {
     if encoding.name(l.a, 32) is .Some(name) {
         if name == b"space" || name == b"nbspace" || name == b"uni0020" || name == b"uni00A0" { return true }
     }
-    let .Some(stream) = l.get(dict, b"ToUnicode")? else { return false }
-    if stream.as_stream() is .None { return false }
-    // Uno que no se lee no dice nada.
-    let data: Vec<u8> = Vec.new()
-    try { data = l.stream_bytes(stream)? } catch { _ => return false }
+    let .Some(data) = l.to_unicode_bytes(dict) else { return false }
     if data.len() > PROBE_BYTES { scratch_space_text(data.view_of()) } else { space_text(l.a, data.view_of()) }
 }
 
@@ -329,10 +391,12 @@ fn Loader.load_simple(l: Loader, dict: syntax.Dict, descriptor: syntax.Dict, pro
     from {} needs { pdffonts.Io } fails { error.Error }
 {
     let flags = l.number_at(descriptor, b"Flags", 0.0)?.to_i64()
-    let selector = Selector { encoding: l.load_encoding(dict)?, symbolic: flags & SYMBOLIC_FLAG != 0, truetype }
+    let encoding = l.load_encoding(dict)?
+    let letters: [u32] = if truetype { l.letters(dict) } else { l.a.keep(Vec<u32>.new()) }
+    let selector = Selector { encoding, symbolic: flags & SYMBOLIC_FLAG != 0, truetype, letters }
     let widths = l.load_widths(dict)?
     let missing = l.number_at(descriptor, b"MissingWidth", 0.0)?
-    let space = l.known_space(dict, selector.encoding)?
+    let space = l.known_space(dict, selector.encoding)
     let table: Vec<Slot> = Vec.with_capacity(256)
     let type1 = program is .Type1(_)
     let is_truetype = program is .TrueType(_)

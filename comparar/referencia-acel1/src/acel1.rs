@@ -398,4 +398,5 @@ pub(crate) fn main() {
         writeln!(o, "{n} {answer}").unwrap();
         o.flush().unwrap();
     }
+    eprintln!("RUTAS {}", crate::render::fast::probe::report());
 }

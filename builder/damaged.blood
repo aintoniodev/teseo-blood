@@ -1,0 +1,214 @@
+/// Imágenes dañadas que se descubren al leerlas, con la escena ya construida. Se omite cada una sin destapar lo que
+/// ocultaba. Portado de `src/content/deferred/damaged.rs` y, de `src/render/fast/stream_image.rs`, `flate_is_whole`.
+namespace builder
+
+/// Lo que se recorre como mucho para mirar una imagen de una máscara; una mayor la deja en blanco.
+priv const MASK_IMAGE_BYTES: u64 = 2147483648
+
+/// Imágenes o nodos, por su índice. Vacío no ocupa nada.
+struct Ids { has: Vec<bool>, count: u64 }
+fn Ids.new() -> Ids { Ids { has: [], count: 0 } }
+fn Ids.contains(x: Ids, id: u64) -> bool { id < x.has.len() && x.has[id] }
+fn Ids.insert(mut x: Ids, id: u64) -> bool {
+    while x.has.len() <= id { x.has.push(false) }
+    if x.has[id] { return false }
+    x.has[id] = true
+    x.count += 1
+    true
+}
+
+/// Las imágenes que no se han podido leer, o solo a medias.
+struct Failures {
+    ids: Ids
+    partial: Ids
+    /// El error de la primera que no sea de una anotación.
+    first: Option<error.Error>
+}
+
+fn Failures.new() -> Failures { Failures { ids: Ids.new(), partial: Ids.new(), first: .None } }
+
+/// Deja los huecos `ids` sin pintar, o devuelve el error si no es de un fichero mal escrito.
+fn Failures.omit(mut f: Failures, a: mem.Arena, mut s: scene.SceneBuf, ids: [u64], pending: scene.PendingImage, move e: error.Error) needs { mem.Mem } fails { error.Error } {
+    if !pending.optional {
+        if !is_damage(e) { fail e }
+        // Un XObject imagen roto no hace fallar una página sin nada más.
+        if (pending.reference is .None || !is_broken_piece(e)) && f.first is .None { f.first = .Some(move e) }
+    }
+    for id in ids {
+        s.images[id] = unseen(a)
+        let _ = f.ids.insert(id)
+    }
+}
+
+/// Sigue a las imágenes cuando la escena las cambia de sitio: `moved` da el nuevo de cada una, o `.None` si ya no está.
+fn Failures.renumber(mut f: Failures, moved: [Option<u64>]) {
+    f.ids = f.ids.renumbered(moved)
+    f.partial = f.partial.renumbered(moved)
+}
+priv fn Ids.renumbered(x: Ids, moved: [Option<u64>]) -> Ids {
+    let out = Ids.new()
+    for id in 0..x.has.len() { if x.has[id] { if moved[id] is .Some(to) { let _ = out.insert(to) } } }
+    out
+}
+
+/// Los huecos `ids` se pintan con lo que se ha podido leer.
+fn Failures.cut(mut f: Failures, ids: [u64]) { for id in ids { let _ = f.partial.insert(id) } }
+
+/// Con todas leídas: máscaras incompletas en blanco, una marca en el sitio de cada omitida y, si no queda nada dibujado,
+/// el error.
+fn Failures.settle(mut f: Failures, c: image.Ctx, mut s: scene.SceneBuf) needs { image.Io, Jobs } fails { error.Error } {
+    f.check_mask_images(c, s)
+    let missing = f.ids.count + f.partial.count
+    if missing == 0 { return }
+    s.skipped = std.u32.saturating_add(s.skipped, missing.to_u32())
+    f.blank_masks(mut s)
+    f.mark(mut s)
+    let .Some(e) = f.first else { return }
+    for node in s.nodes { for op in node.ops { if !(op is .Child { .. }) && !is_mark(s.paints.view_of(), op) { return } } }
+    fail e.clone()
+}
+
+/// Una imagen de una máscara que se descomprime al pintar se recorre ya, sin guardarla: si está rota, la máscara tiene que
+/// quedar en blanco.
+priv fn Failures.check_mask_images(mut f: Failures, c: image.Ctx, s: scene.SceneBuf) needs { image.Io, Jobs } {
+    let used = images_in_masks(s)
+    for id in 0..used.has.len() {
+        if !used.has[id] { continue }
+        let i = s.images[id]
+        let .Flate { source: file, from, to, predictor, .. } = i.data else { continue }
+        let expected = i.width.to_u64() * i.height.to_u64() * 3
+        let input = if from <= to && to <= file.bytes.len() { file.bytes[from..to] } else { b"" }
+        if expected > MASK_IMAGE_BYTES || !flate_is_whole(c, input, predictor, expected) { f.cut([id]) }
+    }
+}
+
+priv fn Failures.mark(f: Failures, mut s: scene.SceneBuf) {
+    if f.ids.count == 0 { return }
+    let square = unit_square(mut s)
+    for n in 0..s.nodes.len() {
+        for at in 0..s.nodes[n].ops.len() {
+            let .Image { image: id, to_node, state } = s.nodes[n].ops[at] else { continue }
+            if !f.ids.contains(id.index()) { continue }
+            let place = s.matrices[to_node.index()]
+            let op = mark_op(mut s, square, place, state)
+            s.nodes[n].ops[at] = op
+        }
+    }
+}
+
+/// Una máscara a la que le falta una imagen destaparía lo que oculta: no deja ver nada.
+priv fn Failures.blank_masks(f: Failures, mut s: scene.SceneBuf) {
+    let torn: Vec<bool> = Vec.with_capacity(s.nodes.len())
+    for node in s.nodes { torn.push(f.draws_failed(node.ops.view_of())) }
+    // Los nodos que usan uno incompleto también lo están.
+    let spread = true
+    while spread {
+        spread = false
+        for n in 0..s.nodes.len() {
+            if torn[n] { continue }
+            for op in s.nodes[n].ops {
+                if uses_torn(s, op, torn.view_of()) {
+                    torn[n] = true
+                    spread = true
+                    break
+                }
+            }
+        }
+    }
+    for i in 0..s.states.len() {
+        let .Some(mask) = s.states[i].soft_mask else { continue }
+        if torn[mask.node.index()] { s.states[i].soft_mask = .Some(blank(mask.node)) }
+    }
+}
+
+/// Una máscara suave que vale 0 en todas partes.
+fn blank(node: scene.NodeId) -> scene.SoftMask { scene.SoftMask { node, to_node: geom.Matrix.new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), params: .None } }
+
+priv fn Failures.draws_failed(f: Failures, ops: [scene.Op]) -> bool {
+    for op in ops { if op is .Image { image: id, .. } { if f.ids.contains(id.index()) || f.partial.contains(id.index()) { return true } } }
+    false
+}
+
+/// La celda del patrón con que pinta `paint`.
+priv fn tiling_cell(s: scene.SceneBuf, paint: scene.PaintId) -> Option<u64> {
+    if paint.index() >= s.paints.len() { return .None }
+    let .Tiling(tiling) = s.paints[paint.index()] else { return .None }
+    .Some(s.tilings[tiling.index()].cell.index())
+}
+
+/// El patrón con que pinta `op`, si pinta con alguno.
+priv fn cell_under(s: scene.SceneBuf, op: scene.Op) -> Option<u64> {
+    match op {
+        .Fill { paint, .. } => tiling_cell(s, paint)
+        .Stroke { paint, .. } => tiling_cell(s, paint)
+        .Glyphs { run, .. } => tiling_cell(s, s.runs[run.index()].paint)
+        _ => .None
+    }
+}
+
+/// Las imágenes que pintan los grupos de las máscaras, también desde sus hijos y celdas.
+priv fn images_in_masks(s: scene.SceneBuf) -> Ids {
+    let pending: Vec<u64> = []
+    for state in s.states { if state.soft_mask is .Some(mask) { pending.push(mask.node.index()) } }
+    let known = Ids.new()
+    let images = Ids.new()
+    while pending.try_pop() is .Some(node) {
+        if !known.insert(node) { continue }
+        for op in s.nodes[node].ops {
+            if op is .Image { image: id, .. } { let _ = images.insert(id.index()) }
+            else if op is .Child { node: below, .. } { pending.push(below.index()) }
+            else if cell_under(s, op) is .Some(cell) { pending.push(cell) }
+        }
+    }
+    images
+}
+
+/// Si `op` pinta con un nodo incompleto: hijo, celda de patrón o máscara.
+priv fn uses_torn(s: scene.SceneBuf, op: scene.Op, torn: [bool]) -> bool {
+    if op is .Child { node, .. } { if torn[node.index()] { return true } }
+    if cell_under(s, op) is .Some(cell) { if torn[cell] { return true } }
+    let state = match op {
+        .Fill { state, .. } => state
+        .Stroke { state, .. } => state
+        .Glyphs { state, .. } => state
+        .Child { state, .. } => state
+        .Shade { state, .. } => state
+        .Image { state, .. } => state
+    }
+    if s.states[state.index()].soft_mask is .Some(mask) { torn[mask.node.index()] } else { false }
+}
+
+/// Lo que mira cada hilo de `flate_is_whole`: el filtro de cada fila PNG, uno cada `stride` bytes hasta `needed`.
+@derive(Copy) priv struct Tags { stride: u64, needed: u64, bad: [std.sync.Atomic<u64>] }
+
+@c_fn("builder_tags") pub fn check_tags(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let part = inflate.Slice.of(arg)
+        let t = part.context<Tags>()
+        if t.stride != 0 {
+            let end = std.num.min<u64>(part.pos + part.bytes.len(), t.needed)
+            let at = (part.pos + t.stride - 1) / t.stride * t.stride
+            while at < end {
+                if part.bytes[at - part.pos] > 4 { t.bad[0].store(1, .Relaxed) }
+                at += t.stride
+            }
+        }
+    }
+    1
+}
+
+/// Si la imagen llega entera, sin guardarla. Con predictor no se deshacen las filas, que nadie va a mirar: solo pueden
+/// fallar por un tipo desconocido.
+priv fn flate_is_whole(c: image.Ctx, input: [u8], predictor: Option<filters.Predictor>, expected: u64) -> bool needs { image.Io, Jobs } {
+    let (stride, needed): (u64, u64) = (0, expected)
+    if predictor is .Some(p) {
+        let row = p.row_bytes()
+        let tag: u64 = if p.is_png() { 1 } else { 0 }
+        let rest = expected % row
+        needed = expected / row * (row + tag) + if rest == 0 { 0 } else { rest + tag }
+        if p.is_png() { stride = row + tag }
+    }
+    let bad = c.a.zeroed<std.sync.Atomic<u64>>(1)
+    let done = try c.d.flate().chunks(input, Jobs.tags(), Tags { stride, needed, bad })
+    done is .Ok(total) && total >= needed && bad[0].load(.Relaxed) == 0
+}

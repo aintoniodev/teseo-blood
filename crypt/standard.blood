@@ -13,12 +13,20 @@ priv const PAD: [u8; 32] = [
 /// Filtros de cifrado declarados en `/CF` como mucho.
 priv const MAX_CRYPT_FILTERS: u64 = 64
 
-priv fn get(dict: syntax.Dict, key: [u8], deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> syntax.Obj from {} fails E {
-    let .Some(value) = dict.get(key) else { return .Null }
-    deref(value)?
+/// `deref` devuelve el error como valor: así `open_security` puede recogerlo y seguir.
+fn follow(value: syntax.Obj, deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> syntax.Obj from {} fails { error.Error } {
+    match deref(value) {
+        .Ok(found) => found
+        .Err(e) => fail e.clone()
+    }
 }
 
-priv fn integer(dict: syntax.Dict, key: [u8], deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> Option<i64> fails { error.Error, E } {
+priv fn get(dict: syntax.Dict, key: [u8], deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> syntax.Obj from {} fails { error.Error } {
+    let .Some(value) = dict.get(key) else { return .Null }
+    follow(value, deref)?
+}
+
+priv fn integer(dict: syntax.Dict, key: [u8], deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> Option<i64> fails { error.Error } {
     match get(dict, key, deref)? {
         .Null => .None
         .Int(n) => .Some(n)
@@ -27,7 +35,7 @@ priv fn integer(dict: syntax.Dict, key: [u8], deref: (syntax.Obj) -> syntax.Obj 
 }
 
 /// Los primeros `len` bytes de una cadena obligatoria.
-priv fn string(dict: syntax.Dict, key: [u8], len: u64, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> [u8] from {} fails { error.Error, E } {
+priv fn string(dict: syntax.Dict, key: [u8], len: u64, deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> [u8] from {} fails { error.Error } {
     let value = get(dict, key, deref)?
     if value is .Str(s) && s.len() >= len { return mem.sub(s, 0, len) }
     let name = std.text.from_utf8_lossy(key)
@@ -35,7 +43,7 @@ priv fn string(dict: syntax.Dict, key: [u8], len: u64, deref: (syntax.Obj) -> sy
 }
 
 /// Lee el diccionario `/Encrypt` y abre con la contraseña vacía. `id` es la primera cadena de `/ID` del trailer.
-priv fn open_security(a: mem.Arena, dict: syntax.Dict, id: [u8], deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> Security from {} needs { mem.Mem } fails { error.Error, E } {
+priv fn open_security(a: mem.Arena, dict: syntax.Dict, id: [u8], deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> Security from {} needs { mem.Mem } fails { error.Error } {
     let handler = get(dict, b"Filter", deref)?
     let standard = handler is .Name(n) && n == b"Standard"
     if !standard {
@@ -46,12 +54,15 @@ priv fn open_security(a: mem.Arena, dict: syntax.Dict, id: [u8], deref: (syntax.
     let version = integer(dict, b"V", deref)? ?? 0
     let revision = integer(dict, b"R", deref)? ?? { fail .Missing("/R en /Encrypt") }
     let encrypt_metadata = version < 4 || !(get(dict, b"EncryptMetadata", deref)? is .Bool(false))
-    let key = if (version == 1 || version == 2 || version == 4) && revision >= 2 && revision <= 4 {
-        legacy_key(a, dict, id, version, revision, encrypt_metadata, deref)?
-    } else if version == 5 && (revision == 5 || revision == 6) {
-        modern_key(a, dict, revision, deref)?
-    } else {
-        fail .Unsupported("cifrado /V $version /R $revision")
+    let key: [u8] = derive_key(a, dict, id, version, revision, encrypt_metadata, deref) catch {
+        error => {
+            // Solo van cifrados los adjuntos: el documento se ve sin clave.
+            if version >= 4 && only_embedded_files(dict, deref)? {
+                let none: Method = .Identity
+                return Security { key: a.keep([]), stm: none, strf: none, filters: a.keep([]), encrypt_metadata }
+            }
+            fail error
+        }
     }
     let stm: Method = .Rc4
     let strf: Method = .Rc4
@@ -64,14 +75,37 @@ priv fn open_security(a: mem.Arena, dict: syntax.Dict, id: [u8], deref: (syntax.
     security
 }
 
+priv fn derive_key(a: mem.Arena, dict: syntax.Dict, id: [u8], version: i64, revision: i64, encrypt_metadata: bool, deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> [u8] from {} needs { mem.Mem } fails { error.Error } {
+    if (version == 1 || version == 2 || version == 4) && revision >= 2 && revision <= 4 {
+        legacy_key(a, dict, id, version, revision, encrypt_metadata, deref)?
+    } else if version == 5 && (revision == 5 || revision == 6) {
+        modern_key(a, dict, revision, deref)?
+    } else {
+        fail .Unsupported("cifrado /V $version /R $revision")
+    }
+}
+
+/// `/StmF` y `/StrF` son `Identity`: solo van cifrados los adjuntos.
+priv fn only_embedded_files(dict: syntax.Dict, deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> bool fails { error.Error } {
+    for i in 0..2 {
+        let key: [u8] = if i == 0 { b"StmF" } else { b"StrF" }
+        match get(dict, key, deref)? {
+            .Null => {}
+            .Name(name) if name == b"Identity" => {}
+            _ => return false
+        }
+    }
+    true
+}
+
 /// Los filtros de `/CF` con su método. El que no sabemos aplicar se queda en `.None` y solo falla si algo lo usa.
-priv fn crypt_filters(a: mem.Arena, dict: syntax.Dict, version: i64, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> [NamedFilter] from {} needs { mem.Mem } fails { error.Error, E } {
+priv fn crypt_filters(a: mem.Arena, dict: syntax.Dict, version: i64, deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> [NamedFilter] from {} needs { mem.Mem } fails { error.Error } {
     let value = get(dict, b"CF", deref)?
     let out: Vec<NamedFilter> = []
     if value is .Dict(filters) {
         for e in filters.entries {
             if out.len() >= MAX_CRYPT_FILTERS { fail .Invalid("demasiados filtros de cifrado") }
-            let entry = deref(e.value)?
+            let entry = follow(e.value, deref)?
             let filter = match entry { .Dict(d) => d, _ => fail .Invalid("filtro de cifrado no válido") }
             let cfm = get(filter, b"CFM", deref)?
             let method: Option<Method> = .None
@@ -87,7 +121,7 @@ priv fn crypt_filters(a: mem.Arena, dict: syntax.Dict, version: i64, deref: (syn
 }
 
 /// Algoritmos 2, 4 y 5: la clave de las revisiones 2 a 4.
-priv fn legacy_key(a: mem.Arena, dict: syntax.Dict, id: [u8], version: i64, revision: i64, encrypt_metadata: bool, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> [u8] from {} needs { mem.Mem } fails { error.Error, E } {
+priv fn legacy_key(a: mem.Arena, dict: syntax.Dict, id: [u8], version: i64, revision: i64, encrypt_metadata: bool, deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> [u8] from {} needs { mem.Mem } fails { error.Error } {
     let bits: i64 = if version == 4 { 128 } else if version == 2 { integer(dict, b"Length", deref)? ?? 40 } else { 40 }
     // Hay quien escribe `/Length` en bytes.
     if bits >= 5 && bits <= 16 { bits = bits * 8 }
@@ -136,31 +170,47 @@ priv fn opens(key: [u8], revision: i64, id: [u8], user: [u8]) -> bool {
 
 priv fn needs_password() -> error.Error { error.Error.Unsupported("cifrado: el documento necesita contraseña") }
 
-/// Algoritmo 2.A de ISO 32000-2: la clave de las revisiones 5 y 6.
-priv fn modern_key(a: mem.Arena, dict: syntax.Dict, revision: i64, deref: (syntax.Obj) -> syntax.Obj from {} fails E) -> [u8] from {} needs { mem.Mem } fails { error.Error, E } {
+/// Algoritmo 2.A de ISO 32000-2: la clave de las revisiones 5 y 6, con la contraseña vacía de usuario o, si no abre, de
+/// propietario.
+priv fn modern_key(a: mem.Arena, dict: syntax.Dict, revision: i64, deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> [u8] from {} needs { mem.Mem } fails { error.Error } {
     let user = string(dict, b"U", 48, deref)?
-    let check = user[0..32]
-    let validation = user[32..40]
-    let wrap = user[40..48]
-    let h = password_hash(revision, validation)
-    if h.bytes[0..h.len] != check { fail needs_password() }
-    let intermediate = password_hash(revision, wrap)
-    let key: Vec<u8> = string(dict, b"UE", 32, deref)?.to_vec()
-    let iv: [u8; 16] = [0; 16]
-    Aes.decryptor(intermediate.bytes[0..intermediate.len]).cbc_decrypt(iv, mut key.slice_mut(0, 32))
-    a.keep(move key)
+    if unwrap_key(a, dict, revision, user, b"", b"UE", deref)? is .Some(key) { return key }
+    let owner = string(dict, b"O", 48, deref)?
+    // El propietario mezcla además la `/U` entera.
+    let found = unwrap_key(a, dict, revision, owner, user[0..48], b"OE", deref)?
+    let .Some(key) = found else { fail needs_password() }
+    key
 }
 
-/// Resumen de la contraseña vacía con su sal: SHA-256 en la revisión 5 y el algoritmo 2.B en la 6. Sin contraseña de
-/// propietario no entra `/U`.
-priv fn password_hash(revision: i64, salt: [u8]) -> Hash {
-    let hash = sha(0, salt)
+/// La clave del fichero envuelta en `entry` si la contraseña vacía casa con `record`, que es `/U` o `/O`.
+priv fn unwrap_key(a: mem.Arena, dict: syntax.Dict, revision: i64, record: [u8], user: [u8], entry: [u8], deref: (syntax.Obj) -> Result<syntax.Obj, error.Error> from {}) -> Option<[u8]> from {} needs { mem.Mem } fails { error.Error } {
+    let check = record[0..32]
+    let validation = record[32..40]
+    let wrap = record[40..48]
+    let h = password_hash(revision, validation, user)
+    if h.bytes[0..h.len] != check { return .None }
+    let intermediate = password_hash(revision, wrap, user)
+    let key: Vec<u8> = string(dict, entry, 32, deref)?.to_vec()
+    let iv: [u8; 16] = [0; 16]
+    Aes.decryptor(intermediate.bytes[0..intermediate.len]).cbc_decrypt(iv, mut key.slice_mut(0, 32))
+    .Some(a.keep(move key))
+}
+
+/// Resumen de la contraseña vacía con su sal: SHA-256 en la revisión 5 y el algoritmo 2.B en la 6. `user` es `/U` al
+/// probar la de propietario.
+priv fn password_hash(revision: i64, salt: [u8], user: [u8]) -> Hash {
+    let seed: Vec<u8> = salt.to_vec()
+    seed.push_bytes(user)
+    let hash = sha(0, seed)
     if revision == 5 { return hash }
     let block: Vec<u8> = []
     let round: u32 = 0
     loop {
         block.clear()
-        for _i in 0..64 { block.push_bytes(hash.bytes[0..hash.len]) }
+        for _i in 0..64 {
+            block.push_bytes(hash.bytes[0..hash.len])
+            block.push_bytes(user)
+        }
         let iv: [u8; 16] = [0; 16]
         for i in 0..16 { iv[i] = hash.bytes[16 + i] }
         let len = block.len()

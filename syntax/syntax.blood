@@ -38,16 +38,87 @@ pub fn Obj.as_dict(o: Obj) -> Option<Dict> { match o { .Dict(d) => .Some(d), .St
 pub fn Obj.as_stream(o: Obj) -> Option<Stream> { match o { .Stream(s) => .Some(s[0]), _ => .None } }
 pub fn Obj.as_ref(o: Obj) -> Option<ObjRef> { if o is .Ref(r) { .Some(r) } else { .None } }
 
-@derive(Copy, Eq) pub struct Entry { pub key: [u8], pub value: Obj }
+/// Con más claves que estas, un diccionario las busca por su índice.
+priv const INDEX_FROM: u64 = 32
+
+/// Una clave y su valor. `link` es el índice de los diccionarios grandes, que va dentro de las propias entradas para que
+/// acompañe a cualquier copia que las deje en el mismo orden: la primera guarda la semilla (mitad alta) y cuántas son;
+/// la de la posición `b + 1`, en la mitad alta, la primera de la cubeta `b`; y todas, en la baja, la siguiente de su
+/// cubeta. La posición 0 no está en ninguna cubeta, así que 0 es el final. Quien copie entradas una a una sin mover
+/// ninguna tiene que copiar también `link`; sin él, el diccionario se busca de una en una.
+@derive(Copy, Eq) pub struct Entry { pub key: [u8], pub value: Obj, pub link: u64 = 0 }
 
 /// PDF dictionary, keys in insertion order.
 @derive(Copy, Eq) pub struct Dict { pub entries: [Entry] }
 
 /// The value of a key, given without its slash.
 pub fn Dict.get(d: Dict, key: [u8]) -> Option<Obj> {
+    let n = d.entries.len()
+    if n > INDEX_FROM {
+        let mark = d.entries[0].link
+        if mark & 0xFFFFFFFF == n { return indexed_get(d.entries, mark >> 32, key) }
+    }
     for e in d.entries { if e.key == key { return .Some(e.value) } }
     .None
 }
+
+priv fn indexed_get(entries: [Entry], seed: u64, key: [u8]) -> Option<Obj> {
+    if entries[0].key == key { return .Some(entries[0].value) }
+    let n = entries.len()
+    let j = entries[key_hash(seed, key) % (n - 1) + 1].link >> 32
+    while j != 0 && j < n {
+        let e = entries[j]
+        if e.key == key { return .Some(e.value) }
+        j = e.link & 0xFFFFFFFF
+    }
+    .None
+}
+
+@inline priv fn rotl(x: u64, by: u64) -> u64 { (x << by) | (x >> (64 - by)) }
+
+@overflow(wrap)
+priv fn sip_round(mut v: [u64; 4]) {
+    v[0] = v[0] + v[1]
+    v[1] = rotl(v[1], 13) ^ v[0]
+    v[0] = rotl(v[0], 32)
+    v[2] = v[2] + v[3]
+    v[3] = rotl(v[3], 16) ^ v[2]
+    v[0] = v[0] + v[3]
+    v[3] = rotl(v[3], 21) ^ v[0]
+    v[2] = v[2] + v[1]
+    v[1] = rotl(v[1], 17) ^ v[2]
+    v[2] = rotl(v[2], 32)
+}
+
+/// SipHash-1-3 con semilla, como el `HashMap` de Rust: un fichero no puede elegir claves que caigan juntas.
+@overflow(wrap)
+priv fn key_hash(seed: u64, key: [u8]) -> u64 {
+    let k1 = seed * 0x9E3779B97F4A7C15
+    let v: [u64; 4] = [seed ^ 0x736F6D6570736575, k1 ^ 0x646F72616E646F6D, seed ^ 0x6C7967656E657261, k1 ^ 0x7465646279746573]
+    let word: u64 = 0
+    let held: u64 = 0
+    for b in key {
+        word = word | (b.to_u64() << held)
+        held += 8
+        if held == 64 {
+            v[3] = v[3] ^ word
+            sip_round(mut v)
+            v[0] = v[0] ^ word
+            word = 0
+            held = 0
+        }
+    }
+    word = word | (key.len() << 56)
+    v[3] = v[3] ^ word
+    sip_round(mut v)
+    v[0] = v[0] ^ word
+    v[2] = v[2] ^ 0xFF
+    sip_round(mut v)
+    sip_round(mut v)
+    sip_round(mut v)
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
 pub fn Dict.len(d: Dict) -> u64 { d.entries.len() }
 
 /// A stream: its object, its dictionary and its bytes' place in the file.
@@ -326,17 +397,20 @@ priv fn Lexer.value(mut lx: Lexer, depth: u64) -> Obj from {} needs { mem.Mem } 
         .DictStart => {
             if depth >= MAX_DEPTH { fail .Syntax { offset: start, what: "anidamiento excesivo" } }
             let base = lx.entries.len()
+            // Solo los diccionarios grandes usan la tabla de claves.
+            let wide = Wide { seed: 0, slots: Vec.new() }
             loop {
                 match lx.next()? {
                     .DictEnd => break
                     .Name(key) => {
                         let x = lx.value(depth + 1)?
-                        lx.set_entry(base, key, x)
+                        lx.set_entry(base, key, x, mut wide)
                     }
                     .Eof => fail .Syntax { offset: lx.pos, what: "diccionario sin cerrar" }
                     _ => fail .Syntax { offset: start, what: "clave de diccionario no es nombre" }
                 }
             }
+            if lx.entries.len() - base > INDEX_FROM { link_entries(lx.entries, base, wide.seed) }
             .Dict(Dict { entries: lx.entries.drain(lx.a, base) })
         }
         .Keyword(_) => fail .Syntax { offset: start, what: "objeto inesperado" }
@@ -346,15 +420,118 @@ priv fn Lexer.value(mut lx: Lexer, depth: u64) -> Obj from {} needs { mem.Mem } 
     }
 }
 
+/// Las claves de un diccionario grande mientras se lee: una tabla abierta con la posición más uno de cada una.
+priv struct Wide { seed: u64, slots: Vec<u32> }
+
 /// A repeated key keeps its place and takes the new value.
-priv fn Lexer.set_entry(mut lx: Lexer, base: u64, key: [u8], value: Obj) needs { mem.Mem } {
-    for i in base..lx.entries.len() {
-        if lx.entries.get(i).key == key {
-            lx.entries.set(i, Entry { key, value })
-            return
+priv fn Lexer.set_entry(mut lx: Lexer, base: u64, key: [u8], value: Obj, mut wide: Wide) needs { mem.Mem } {
+    let n = lx.entries.len() - base
+    if n <= INDEX_FROM {
+        for i in base..lx.entries.len() {
+            if lx.entries.get(i).key == key {
+                lx.entries.set(i, Entry { key, value })
+                return
+            }
         }
+        lx.entries.push(lx.a, Entry { key, value })
+        return
+    }
+    if (n + 1) * 2 > wide.slots.len() {
+        let input = lx.input.get()
+        spread(lx.a, lx.entries, base, mut wide, input)
+    }
+    let at = slot_for(lx.entries, base, wide, key)
+    let held = wide.slots[at].to_u64()
+    if held != 0 {
+        lx.entries.set(base + held - 1, Entry { key, value })
+        return
     }
     lx.entries.push(lx.a, Entry { key, value })
+    wide.slots[at] = (n + 1).to_u32()
+}
+
+/// Crea o dobla la tabla con las claves que hay en `entries` desde `base`. `salt` son unos bytes cualesquiera de la arena
+/// o del fichero: su dirección cambia en cada ejecución y de ella sale la semilla.
+priv fn spread(a: mem.Arena, entries: mem.List<Entry>, base: u64, mut wide: Wide, salt: [u8]) needs { mem.Mem } {
+    if wide.seed == 0 {
+        let at = mem.address(a, salt)
+        wide.seed = (key_hash(at, salt[0..std.num.min<u64>(salt.len(), 16)]) >> 32) | 1
+    }
+    let size: u64 = if wide.slots.len() == 0 { 128 } else { wide.slots.len() * 2 }
+    let slots: Vec<u32> = std.Vec.filled(size, 0)
+    let mask = size - 1
+    for i in 0..entries.len() - base {
+        let at = key_hash(wide.seed, entries.get(base + i).key) & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = (i + 1).to_u32()
+    }
+    wide.slots = move slots
+}
+
+/// La casilla de `key` en la tabla: la suya si ya está, o la libre donde iría.
+priv fn slot_for(entries: mem.List<Entry>, base: u64, wide: Wide, key: [u8]) -> u64 needs { mem.Mem } {
+    let mask = wide.slots.len() - 1
+    let at = key_hash(wide.seed, key) & mask
+    loop {
+        let held = wide.slots[at].to_u64()
+        if held == 0 || entries.get(base + held - 1).key == key { return at }
+        at = (at + 1) & mask
+    }
+}
+
+/// Escribe en las entradas desde `base` el índice que consulta `Dict.get`.
+priv fn link_entries(entries: mem.List<Entry>, base: u64, seed: u64) needs { mem.Mem } {
+    let n = entries.len() - base
+    let heads: Vec<u32> = std.Vec.filled(n - 1, 0)
+    let nexts: Vec<u32> = std.Vec.filled(n, 0)
+    let i = n
+    while i > 1 {
+        i -= 1
+        let bucket = key_hash(seed, entries.get(base + i).key) % (n - 1)
+        nexts[i] = heads[bucket]
+        heads[bucket] = i.to_u32()
+    }
+    for k in 0..n {
+        let e = entries.get(base + k)
+        let high: u64 = if k == 0 { seed } else { heads[k - 1].to_u64() }
+        let low: u64 = if k == 0 { n } else { nexts[k].to_u64() }
+        entries.set(base + k, Entry { key: e.key, value: e.value, link: (high << 32) | low })
+    }
+}
+
+/// Reúne diccionarios como `merge_missing` e `insert` de Rust, sin recorrer las claves de una en una.
+pub struct Merger {
+    priv list: mem.List<Entry>
+    priv wide: Wide
+}
+
+pub fn Merger.new() -> Merger { Merger { list: mem.List.new(), wide: Wide { seed: 0, slots: Vec.new() } } }
+
+priv fn Merger.put(mut m: Merger, a: mem.Arena, key: [u8], value: Obj, replace: bool) needs { mem.Mem } {
+    let n = m.list.len()
+    if (n + 1) * 2 > m.wide.slots.len() { spread(a, m.list, 0, mut m.wide, key) }
+    let at = slot_for(m.list, 0, m.wide, key)
+    let held = m.wide.slots[at].to_u64()
+    if held != 0 {
+        if replace { m.list.set(held - 1, Entry { key, value }) }
+        return
+    }
+    m.list.push(a, Entry { key, value })
+    m.wide.slots[at] = (n + 1).to_u32()
+}
+
+/// Las claves de `from` que aún no están.
+pub fn Merger.add_missing(mut m: Merger, a: mem.Arena, from: Dict) needs { mem.Mem } {
+    for e in from.entries { m.put(a, e.key, e.value, false) }
+}
+
+/// Inserta o sustituye el valor de una clave.
+pub fn Merger.insert(mut m: Merger, a: mem.Arena, key: [u8], value: Obj) needs { mem.Mem } { m.put(a, key, value, true) }
+
+/// El diccionario reunido, en la arena. La lista queda vacía.
+pub fn Merger.finish(mut m: Merger, a: mem.Arena) -> Dict from {} needs { mem.Mem } {
+    if m.list.len() > INDEX_FROM { link_entries(m.list, 0, m.wide.seed) }
+    Dict { entries: m.list.drain(a, 0) }
 }
 
 priv fn Lexer.maybe_reference(mut lx: Lexer, num: i64) -> Obj from {} needs { mem.Mem } {

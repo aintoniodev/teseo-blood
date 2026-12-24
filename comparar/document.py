@@ -632,6 +632,28 @@ def cut(r, data):
     return data[:at] + data[at + r.randint(1, max(1, len(data) - at - 30)):]
 
 
+def watched(command, scratch, stall):
+    """Ejecuta y corta si la salida no crece en `stall` segundos: cada caso escribe al acabar, así que es un colgado."""
+    with open(scratch + ".out", "wb") as out, open(scratch + ".err", "wb") as err:
+        child = subprocess.Popen(command, stdout=out, stderr=err)
+        size, since = -1, time.time()
+        while True:
+            try:
+                code = child.wait(timeout=0.05)
+                break
+            except subprocess.TimeoutExpired:
+                now = os.path.getsize(out.name)
+                if now != size:
+                    size, since = now, time.time()
+                elif time.time() - since > stall:
+                    child.kill()
+                    child.wait()
+                    code = "colgado"
+                    break
+    with open(scratch + ".out", "rb") as out, open(scratch + ".err", "rb") as err:
+        return code, out.read(), err.read()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("blood")
@@ -640,6 +662,9 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--jobs", type=int, default=2)
     p.add_argument("--scale", type=float, default=1.0)
+    p.add_argument("--all", action="store_true", help="todos los PDF de `reales`, sin muestrear")
+    p.add_argument("--stall", type=float, default=20, help="segundos sin avanzar para dar un caso por colgado")
+    p.add_argument("--only-real", action="store_true", help="solo los PDF de las carpetas, sin cortes ni inventados")
     p.add_argument("--keep", help="carpeta donde dejar los archivos que difieren")
     p.add_argument("--verbose", action="store_true")
     a = p.parse_args()
@@ -673,7 +698,7 @@ def main():
         # Todos los pequeños de `conforme` y `hostil`; de los demás, una muestra que crece con `--scale`.
         always = [f for f in real if "/reales/" not in f]
         rest = [f for f in real if "/reales/" in f]
-        chosen = always + r.sample(rest, min(len(rest), int(120 * a.scale)))
+        chosen = always + (rest if a.all else r.sample(rest, min(len(rest), int(120 * a.scale))))
         for f in chosen:
             case(os.path.basename(f), f)
         missing = os.path.join(tmp, "no-existe.pdf")
@@ -682,23 +707,27 @@ def main():
         add("vacio", b"")
         add("solo-cabecera", b"%PDF-1.7\n")
 
-        first = len(lines)
-        xref_files(r, int(240 * a.scale), add)
-        page_files(r, int(400 * a.scale), add)
-        crafted(r, a.scale, add)
-        big_trees(r, a.scale, add)
-        encrypted_files(r, int(120 * a.scale), add)
-        generated = [l.split("\t")[0] for l in lines[first:]]
-        generated = [g for g in generated if os.path.getsize(g) < 200_000]
+        def invented():
+            xref_files(r, int(240 * a.scale), add)
+            page_files(r, int(400 * a.scale), add)
+            crafted(r, a.scale, add)
+            big_trees(r, a.scale, add)
+            encrypted_files(r, int(120 * a.scale), add)
+            generated = [l.split("\t")[0] for l in lines[first:]]
+            generated = [g for g in generated if os.path.getsize(g) < 200_000]
 
-        small = [f for f in real if os.path.getsize(f) < 300_000]
-        sources = r.sample(small, min(len(small), int(60 * a.scale))) + r.sample(generated, min(len(generated), int(250 * a.scale)))
-        for i, f in enumerate(sources):
-            with open(f, "rb") as h:
-                data = h.read()
-            for k in range(3):
-                add("corte-%d-%d-%s" % (i, k, os.path.basename(f)), cut(r, data))
-                add("mutado-%d-%d-%s" % (i, k, os.path.basename(f)), mutate(r, data))
+            small = [f for f in real if os.path.getsize(f) < 300_000]
+            sources = r.sample(small, min(len(small), int(60 * a.scale))) + r.sample(generated, min(len(generated), int(250 * a.scale)))
+            for i, f in enumerate(sources):
+                with open(f, "rb") as h:
+                    data = h.read()
+                for k in range(3):
+                    add("corte-%d-%d-%s" % (i, k, os.path.basename(f)), cut(r, data))
+                    add("mutado-%d-%d-%s" % (i, k, os.path.basename(f)), mutate(r, data))
+
+        first = len(lines)
+        if not a.only_real:
+            invented()
 
         # Los archivos grandes se reparten: cada tanda lleva de todo.
         order = list(range(len(lines)))
@@ -712,11 +741,7 @@ def main():
                 listing = tempfile.NamedTemporaryFile("w", dir=tmp, delete=False, suffix=".casos")
                 listing.write("".join(lines[i] + "\n" for i in batch[at:]))
                 listing.close()
-                try:
-                    done = subprocess.run([binary, "document", listing.name], capture_output=True, timeout=900)
-                    code, text, err = done.returncode, done.stdout, done.stderr
-                except subprocess.TimeoutExpired as e:
-                    code, text, err = "colgado", e.stdout or b"", b""
+                code, text, err = watched([binary, "document", listing.name], listing.name, a.stall)
                 parts = re.split(rb"(?m)^# (\d+)\n", text)
                 got = [(int(parts[j]), parts[j + 1]) for j in range(1, len(parts), 2)]
                 for k, body in got:
@@ -730,18 +755,25 @@ def main():
 
         def compare(batch):
             t = time.time()
-            left = run(a.blood, batch)
-            t1 = time.time()
+            # Primero Rust: lo que en él no acaba no se puede comparar, y Blood solo tiene que acabarlo.
             right = run(a.rust, batch)
+            t1 = time.time()
+            left = run(a.blood, batch)
             if a.verbose:
-                print("tanda: blood %.0f s, rust %.0f s: %s" % (t1 - t, time.time() - t1, max((os.path.getsize(lines[i].split("\t")[0]), labels[i]) for i in batch if os.path.isfile(lines[i].split("\t")[0]))), flush=True)
+                print("tanda: rust %.0f s, blood %.0f s: %s" % (t1 - t, time.time() - t1, max((os.path.getsize(lines[i].split("\t")[0]), labels[i]) for i in batch if os.path.isfile(lines[i].split("\t")[0]))), flush=True)
             return batch, left, right
 
+        hung = []
         differences, traps, rust_panics, objects, errors, page_count, stream_count = [], 0, 0, 0, 0, 0, 0
         with cf.ThreadPoolExecutor(a.jobs) as pool:
             for batch, (left, ldead), (right, rdead) in pool.map(compare, batches):
                 for i in batch:
                     l, rr = left.get(i), right.get(i)
+                    if i in rdead and rdead[i][0] == "colgado":
+                        hung.append(i)
+                        if i in ldead:
+                            differences.append((i, "en Rust no acaba y Blood muere: %s" % (ldead[i][0],)))
+                        continue
                     if i in rdead:
                         rust_panics += 1
                     if i in ldead and i not in rdead:
@@ -772,10 +804,13 @@ def main():
                     g.write(f.read())
                 path = saved
             print("DIFIERE", labels[i], path, what)
+        if hung:
+            print("sin acabar en Rust (en Blood sí): %d, p. ej. %s" % (len(hung), ", ".join(labels[i] for i in hung[:4])))
         print("document: %d casos, %d objetos, %d flujos, %d páginas, %d errores iguales, %d muestreados, %d pánicos de Rust, "
               "%d trampas, %d diferencias, %.0f s" % (len(lines), objects, stream_count, page_count, errors, sampled[0], rust_panics,
                                                      traps, len(differences), time.time() - t0))
         raise SystemExit(1 if differences else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -37,9 +37,11 @@ pub fn Rotate.degrees(r: Rotate) -> u16 {
 }
 
 /// Lo que `open` deja listo para llegar a una página sin bajar por el árbol.
-@derive(Copy) priv enum Lookup {
+@derive(Copy) enum Lookup {
     Chain(ChainIndex)
     Table(PageTable)
+    /// Nada aún: se baja desde la raíz y, si queda lejos, se construye uno de los otros (`lazy.blood`).
+    Later(Later)
 }
 
 /// Árbol de páginas de un documento. Es `Copy`: varios hilos pueden pedirle páginas a la vez.
@@ -60,9 +62,11 @@ pub fn Rotate.degrees(r: Rotate) -> u16 {
     Indexed
     /// La tabla sin límite, porque el índice no se pudo construir.
     Unindexed
+    /// Ninguna todavía (`open_later`).
+    Later
 }
 
-priv fn build_lookup(d: document.Document, keep: mem.Arena, pool: par.Pool, root: syntax.ObjRef, count: u32) -> (Lookup, Strategy) from {} needs { Open } {
+fn build_lookup(d: document.Document, keep: mem.Arena, pool: par.Pool, root: syntax.ObjRef, count: u32) -> (Lookup, Strategy) from {} needs { Open } {
     if count <= SERIAL_WALK_PAGES {
         if PageTable.build(d, keep, root, count, .None, .Some(INDEX_STREAM_THRESHOLD)) is .Some(table) {
             return (.Table(table), .Serial)
@@ -102,6 +106,14 @@ priv fn parse_rect(d: document.Document, a: mem.Arena, value: syntax.Obj) -> geo
     geom.Rect.new(values[0], values[1], values[2], values[3])
 }
 
+priv fn usable_box(d: document.Document, a: mem.Arena, value: syntax.Obj) -> Option<geom.Rect> needs { document.Io } {
+    let parsed = try parse_rect(d, a, value)
+    match parsed {
+        .Ok(r) if r.width() > 0.0 && r.height() > 0.0 => .Some(r)
+        _ => .None
+    }
+}
+
 priv fn parse_rotate(d: document.Document, a: mem.Arena, value: syntax.Obj) -> Rotate needs { document.Io } fails { error.Error } {
     let obj = d.deref(a, value)?
     let .Int(n) = obj else { fail .Invalid("Rotate no es entero") }
@@ -114,9 +126,10 @@ priv fn parse_rotate(d: document.Document, a: mem.Arena, value: syntax.Obj) -> R
     fail .Invalid("Rotate no válido")
 }
 
+/// Unos `/Resources` que no son un diccionario no dan ningún recurso.
 fn parse_resources(d: document.Document, a: mem.Arena, value: syntax.Obj) -> syntax.Dict from {} needs { document.Io } fails { error.Error } {
     let obj = d.deref(a, value)?
-    let .Dict(dict) = obj else { fail .Invalid("Resources no es diccionario") }
+    let .Dict(dict) = obj else { return syntax.Dict { entries: a.keep([]) } }
     syntax.Dict { entries: a.hold(dict.entries).get() }
 }
 
@@ -208,6 +221,29 @@ priv fn parse_contents(d: document.Document, a: mem.Arena, dict: syntax.Dict) ->
 
 /// Abre el árbol de páginas y deja listo en `keep` el índice de todas ellas. `pool` reparte los índices entre hilos.
 pub fn PageTree.open(d: document.Document, keep: mem.Arena, pool: par.Pool) -> PageTree from {} needs { Open } fails { error.Error } {
+    let (root, count) = find_root(d)?
+    let (lookup, strategy) = build_lookup(d, keep, pool, root, count)
+    PageTree { root, count, lookup, strategy }
+}
+
+/// Como `open`, sin construir ningún índice en los árboles grandes: lo hará la primera página que quede lejos de la raíz.
+/// Da las mismas páginas y los mismos errores.
+pub fn PageTree.open_later(d: document.Document, keep: mem.Arena, pool: par.Pool) -> PageTree from {} needs { Open } fails { error.Error } {
+    PageTree.open_later_above(d, keep, pool, SERIAL_WALK_PAGES)?
+}
+
+/// `open_later` con otro tope de páginas para indexar en el acto: con 0, todos los árboles esperan. Para comparar.
+pub fn PageTree.open_later_above(d: document.Document, keep: mem.Arena, pool: par.Pool, eager: u32) -> PageTree from {} needs { Open } fails { error.Error } {
+    let (root, count) = find_root(d)?
+    if count <= eager {
+        let (lookup, strategy) = build_lookup(d, keep, pool, root, count)
+        return PageTree { root, count, lookup, strategy }
+    }
+    PageTree { root, count, lookup: .Later(Later.new(d, keep, pool, root, count)), strategy: .Later }
+}
+
+/// La raíz del árbol de páginas y su `/Count`.
+priv fn find_root(d: document.Document) -> (syntax.ObjRef, u32) needs { document.Io } fails { error.Error } {
     let trailer = d.trailer()
     let .Some(root_value) = trailer.get(b"Root") else { fail .Missing("Root") }
     let .Ref(root_ref) = root_value else { fail .Invalid("Root no es referencia") }
@@ -219,10 +255,7 @@ pub fn PageTree.open(d: document.Document, keep: mem.Arena, pool: par.Pool) -> P
     let .Ref(root) = pages_value else { fail .Invalid("Pages no es referencia") }
     let root_obj = d.resolve(scratch, root)?
     let .Some(root_dict) = root_obj.clone().as_dict() else { fail .Invalid("nodo raíz de páginas no es diccionario") }
-    let .Some(count_obj) = root_dict.get(b"Count") else { fail .Missing("Count") }
-    let count = count_of(d, scratch, count_obj)?
-    let (lookup, strategy) = build_lookup(d, keep, pool, root, count)
-    PageTree { root, count, lookup, strategy }
+    (root, count_under(d, scratch, root, root_dict)?)
 }
 
 /// La estrategia que eligió `open`.
@@ -239,12 +272,10 @@ pub fn PageTree.chain_profile(t: PageTree, d: document.Document, keep: mem.Arena
     .Some(probe.finish(keep))
 }
 
-priv fn count_of(d: document.Document, a: mem.Arena, value: syntax.Obj) -> u32 needs { document.Io } fails { error.Error } {
-    let resolved = d.deref(a, value)?
-    let n: i64 = resolved.as_i64() ?? -1
-    if n < 0 || n > 4294967295 { fail .Invalid("Count no válido") }
-    n.to_u32()
-}
+fn PageTree.is_ready(t: PageTree) -> bool needs { mem.Mem } { match t.lookup { .Later(l) => l.is_built(), _ => true } }
+
+/// El mismo árbol con otro índice.
+fn PageTree.with_lookup(t: PageTree, lookup: Lookup) -> PageTree { PageTree { lookup, ..t } }
 
 /// Número de páginas del documento.
 pub fn PageTree.len(t: PageTree) -> u32 { t.count }
@@ -260,6 +291,7 @@ pub fn PageTree.page(t: PageTree, d: document.Document, a: mem.Arena, number: u3
     }
     match t.lookup {
         .Chain(chain) => chain.page_info(d, a, number)?
+        .Later(later) => t.page_later(later, d, a, number)?
         .Table(table) => match table.get(number) {
             .Some(found) => {
                 let (page, inherited) = found
@@ -277,11 +309,12 @@ pub fn PageTree.page(t: PageTree, d: document.Document, a: mem.Arena, number: u3
 fn PageTree.page_plain(t: PageTree, d: document.Document, a: mem.Arena, number: u32) -> PageInfo from {} needs { document.Io } fails { error.Error } {
     let scratch = mem.Arena.open()
     defer scratch.close()
-    let found = t.walk_down(d, scratch, number)?
+    let toll = Toll.free()
+    let found = t.walk_down(d, scratch, number, mut toll)?
     keep_page(a, found.clone())
 }
 
-priv fn PageTree.walk_down(t: PageTree, d: document.Document, a: mem.Arena, number: u32) -> PageInfo from {} needs { document.Io } fails { error.Error } {
+fn PageTree.walk_down(t: PageTree, d: document.Document, a: mem.Arena, number: u32, mut toll: Toll) -> PageInfo from {} needs { document.Io } fails { error.Error } {
     let limit = std.num.max(d.object_count(), 1)
     let steps: u64 = 0
     // En listas de la arena, que son bits: así el recorrido no arrastra préstamos de un nodo al siguiente.
@@ -290,7 +323,7 @@ priv fn PageTree.walk_down(t: PageTree, d: document.Document, a: mem.Arena, numb
     loop {
         steps += 1
         if steps > limit { fail .Invalid("ciclo en el árbol de páginas") }
-        if step_down(d, a, mut at)? is .Some(page) { return page }
+        if step_down(d, a, mut at, mut toll)? is .Some(page) { return page }
     }
 }
 
@@ -299,7 +332,8 @@ priv fn PageTree.walk_down(t: PageTree, d: document.Document, a: mem.Arena, numb
 priv struct Position { reference: syntax.ObjRef, remaining: u32, resolved: mem.List<syntax.Obj>, inherited: mem.List<NodeAttrs> }
 
 /// Baja un nivel. Devuelve la página al llegar a la hoja.
-priv fn step_down(d: document.Document, a: mem.Arena, mut at: Position) -> Option<PageInfo> from {} needs { document.Io } fails { error.Error } {
+priv fn step_down(d: document.Document, a: mem.Arena, mut at: Position, mut toll: Toll) -> Option<PageInfo> from {} needs { document.Io } fails { error.Error } {
+    toll.pay(d, at.reference)?
     let node_obj: syntax.Obj = if at.resolved.len() > 0 { at.resolved.get(0) } else { d.resolve(a, at.reference)? }
     at.resolved.clear()
     let dict = node_dict(a, node_obj.clone())?
@@ -315,12 +349,14 @@ priv fn step_down(d: document.Document, a: mem.Arena, mut at: Position) -> Optio
     let remaining = at.remaining
     for kid in items {
         let .Ref(kid_ref) = kid else { fail .Invalid("kid no es referencia") }
+        toll.pay(d, kid_ref)?
         let kid_obj = d.resolve(a, kid_ref)?
-        let count = kid_count_normal(d, a, kid_obj)?
+        let count = kid_count_normal(d, a, kid_ref, kid_obj)?
         if remaining > count {
             remaining -= count
             continue
         }
+        toll.descend(count, remaining)?
         at.reference = kid_ref
         at.remaining = remaining
         at.resolved.push(a, kid_obj)
@@ -351,12 +387,11 @@ fn node_attrs(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> NodeAttr
     let crop: Option<geom.Rect> = .None
     let rotate: Option<Rotate> = .None
     let resources: Option<syntax.Dict> = .None
-    if dict.get(b"MediaBox") is .Some(v) {
-        if !(d.deref(a, v)? is .Null) { media = .Some(parse_rect(d, a, v)?) }
-    }
+    // Una caja mal formada o sin área no tapa la heredada.
+    if dict.get(b"MediaBox") is .Some(v) { media = usable_box(d, a, v) }
     if dict.get(b"CropBox") is .Some(v) { crop = parse_crop_box(d, a, v) }
     if dict.get(b"Rotate") is .Some(v) {
-        if !(d.deref(a, v)? is .Null) { rotate = .Some(parse_rotate(d, a, v)?) }
+        if !(d.deref(a, v)? is .Null) { rotate = try parse_rotate(d, a, v) }
     }
     if dict.get(b"Resources") is .Some(v) {
         if !(d.deref(a, v)? is .Null) { resources = .Some(parse_resources(d, a, v)?) }
@@ -375,13 +410,10 @@ fn kids_of(d: document.Document, a: mem.Arena, dict: syntax.Dict) -> Option<[syn
     }
 }
 
-fn kid_count_normal(d: document.Document, a: mem.Arena, kid: syntax.Obj) -> u32 needs { document.Io } fails { error.Error } {
+fn kid_count_normal(d: document.Document, a: mem.Arena, reference: syntax.ObjRef, kid: syntax.Obj) -> u32 needs { document.Io } fails { error.Error } {
     let .Some(dict) = kid.as_dict() else { fail .Invalid("kid no es diccionario") }
     if dict.get(b"Kids") is .Some(kids) {
-        if !(d.deref(a, kids)? is .Null) {
-            let .Some(count_obj) = dict.get(b"Count") else { fail .Missing("Count") }
-            return count_of(d, a, count_obj)?
-        }
+        if !(d.deref(a, kids)? is .Null) { return count_under(d, a, reference, dict)? }
     }
     1
 }
@@ -393,7 +425,8 @@ priv fn node_dict(a: mem.Arena, obj: syntax.Obj) -> syntax.Dict from {} needs { 
 
 /// Completa la página de `dict` con lo que hereda, ya aplicado lo suyo.
 fn leaf_page(d: document.Document, a: mem.Arena, dict: syntax.Dict, inherited: NodeAttrs) -> PageInfo from {} needs { document.Io } fails { error.Error } {
-    let .Some(media_box) = inherited.media else { fail .Missing("MediaBox") }
+    // Sin MediaBox, carta, como los demás lectores.
+    let media_box: geom.Rect = inherited.media ?? geom.Rect.new(0.0, 0.0, 612.0, 792.0)
     let rotate: Rotate = inherited.rotate ?? .Deg0
     let resources: syntax.Dict = inherited.resources ?? syntax.Dict { entries: a.keep([]) }
     let user_unit = parse_user_unit(d, a, dict)?
@@ -462,11 +495,11 @@ fn keep_obj(a: mem.Arena, o: syntax.Obj) -> syntax.Obj from {} needs { mem.Mem }
 
 fn keep_dict(a: mem.Arena, d: syntax.Dict) -> syntax.Dict from {} needs { mem.Mem } {
     let out: mem.List<syntax.Entry> = mem.List.new()
-    for e in d.entries { out.push(a, syntax.Entry { key: a.dup(e.key), value: keep_obj(a, e.value) }) }
+    for e in d.entries { out.push(a, syntax.Entry { key: a.dup(e.key), value: keep_obj(a, e.value), link: e.link }) }
     syntax.Dict { entries: out.drain(a, 0) }
 }
 
-priv fn keep_page(a: mem.Arena, p: PageInfo) -> PageInfo from {} needs { mem.Mem } {
+fn keep_page(a: mem.Arena, p: PageInfo) -> PageInfo from {} needs { mem.Mem } {
     let annots: Option<syntax.Obj> = if p.annots is .Some(v) { .Some(keep_obj(a, v)) } else { .None }
     PageInfo {
         media_box: p.media_box

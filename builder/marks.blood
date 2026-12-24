@@ -1,0 +1,288 @@
+/// Marcas de las piezas de pintura que se omiten por estar dañadas. Cada una guarda la forma de la pieza en su sitio del
+/// orden de pintado; con la escena completa, las que pisan algo pintado antes se rellenan de gris, para no destapar lo que
+/// la pieza tapaba, y las demás desaparecen. Portado de `src/content/marks.rs`.
+namespace builder
+
+/// Gris neutro de las marcas que se pintan.
+const GRAY: [f32; 3] = [0.75f32, 0.75f32, 0.75f32]
+/// Con más marcas u operaciones que estas no se miran los solapes: se pintan todas, que es lo que no destapa nada.
+priv const MAX_MARKS: u64 = 512
+priv const MAX_VISITS: u64 = 2000000
+
+priv fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> scene.PathBuilder {
+    let path = scene.PathBuilder.new()
+    path.move_to(geom.Point.new(x0, y0))
+    path.line_to(geom.Point.new(x1, y0))
+    path.line_to(geom.Point.new(x1, y1))
+    path.line_to(geom.Point.new(x0, y1))
+    path.close()
+    path
+}
+
+/// La operación de una marca, sin trazo: rellena `path` bajo el recorte de `state`. Para una escena ya montada, como la de
+/// las imágenes que se leen al final.
+fn mark_op(mut s: scene.SceneBuf, path: scene.PathId, to_node: geom.Matrix, state: scene.StateId) -> scene.Op {
+    let clip: Option<scene.ClipId> = if state.index() < s.states.len() { s.states[state.index()].clip } else { .None }
+    let kept = s.add_state(scene.State { clip, ..scene.State.new() })
+    let placed = s.add_matrix(to_node)
+    .Fill { path, to_node: placed, rule: .NonZero, paint: s.add_paint(.Mark), state: kept }
+}
+
+/// `mark_op` sobre las tablas del constructor.
+priv fn Tables.mark_op(mut t: Tables, a: mem.Arena, path: scene.PathId, to_node: geom.Matrix, state: scene.StateId) -> scene.Op needs { mem.Mem } {
+    let clip = t.states.get(state.index()).clip
+    let kept = t.add_state(a, scene.State { clip, ..scene.State.new() })
+    let placed = t.add_matrix(to_node)
+    .Fill { path, to_node: placed, rule: .NonZero, paint: t.add_paint(.Mark), state: kept }
+}
+
+/// El cuadrado unidad, la forma de una imagen.
+fn unit_square(mut s: scene.SceneBuf) -> scene.PathId {
+    let square = rectangle(0.0, 0.0, 1.0, 1.0)
+    s.add_path_slice(square.verbs.view_of(), square.points.view_of())
+}
+
+fn is_mark(paints: [scene.Paint], op: scene.Op) -> bool {
+    match op {
+        .Fill { paint, .. } | .Stroke { paint, .. } => paint.index() < paints.len() && paints[paint.index()] is .Mark
+        _ => false
+    }
+}
+
+priv fn Builder.push_mark(mut b: Builder, mut exec: Exec, path: scene.PathBuilder, to_node: geom.Matrix) needs { mem.Mem } {
+    if exec.hidden() { return }
+    let id = b.scene.paths.add_slice(path.verbs.view_of(), path.points.view_of())
+    let state = b.intern_state(exec.state.scene_state())
+    exec.ops.push(b.scene.mark_op(context(b.held).a, id, to_node, state))
+}
+
+/// Una imagen que falta, o algo de lo que no se sabe la forma.
+fn Builder.mark_square(mut b: Builder, mut exec: Exec, to_node: geom.Matrix) needs { mem.Mem } { b.push_mark(mut exec, rectangle(0.0, 0.0, 1.0, 1.0), to_node) }
+
+/// Un sombreado que falta: todo lo que deje ver el recorte.
+fn Builder.mark_clip(mut b: Builder, mut exec: Exec) needs { mem.Mem } {
+    let far = 1e7
+    b.push_mark(mut exec, rectangle(-far, -far, far, far), geom.Matrix.identity())
+}
+
+/// Los lados de un pintado que ha fallado.
+fn Builder.mark_paint(mut b: Builder, mut exec: Exec, path: scene.PathId, to_node: geom.Matrix, fill: bool, stroke: bool, rule: scene.FillRule) needs { mem.Mem } {
+    if fill { b.mark_side(mut exec, path, to_node, rule, false) }
+    if stroke { b.mark_side(mut exec, path, to_node, rule, true) }
+}
+
+/// Un relleno o trazo que no se puede pintar.
+priv fn Builder.mark_side(mut b: Builder, mut exec: Exec, path: scene.PathId, to_node: geom.Matrix, rule: scene.FillRule, stroke: bool) needs { mem.Mem } {
+    if exec.hidden() { return }
+    let shown = b.intern_state(exec.state.scene_state())
+    let .Fill { path: kept, to_node: placed, paint, state, .. } = b.scene.mark_op(context(b.held).a, path, to_node, shown) else { return }
+    if stroke {
+        let style = b.intern_stroke(exec.state.stroke_style())
+        exec.ops.push(.Stroke { path: kept, to_node: placed, style, paint, state })
+    } else { exec.ops.push(.Fill { path: kept, to_node: placed, rule, paint, state }) }
+}
+
+/// Un XObject que existe y no se puede pintar: la caja de un formulario, todo el recorte si no se sabe, o el cuadrado de una
+/// imagen. `at` es su sitio en `xobjects`.
+fn Builder.mark_xobject(mut b: Builder, mut exec: Exec, at: u64, resolved: mem.Held<syntax.Obj>) needs { document.Io } {
+    let ctm = exec.state.ctm
+    let is_form = if resolved.get()[0] is .Stream(s) { s[0].dict.get(b"Subtype") is .Some(.Name(n)) && n == b"Form" } else { false }
+    if !is_form {
+        b.mark_square(mut exec, ctm)
+        return
+    }
+    let .Ref(reference) = b.xobjects.get(at) else {
+        b.mark_clip(mut exec)
+        return
+    }
+    let .Ok(found) = try b.form_at(reference) else {
+        b.mark_clip(mut exec)
+        return
+    }
+    let def = b.form_list.get(found)
+    // Un formulario que se llama a sí mismo no oculta nada propio.
+    if b.is_active(def.object) { return }
+    let .Some(r) = def.bbox else {
+        b.mark_clip(mut exec)
+        return
+    }
+    b.push_mark(mut exec, rectangle(r.x0(), r.y0(), r.x1(), r.y1()), def.matrix.then(ctm))
+}
+
+priv fn overlaps(a: geom.Rect, b: geom.Rect) -> bool {
+    let width = geom.min(a.x1(), b.x1()) - geom.max(a.x0(), b.x0())
+    let height = geom.min(a.y1(), b.y1()) - geom.max(a.y0(), b.y0())
+    width > 0.01 && height > 0.01
+}
+
+priv fn intersect(a: geom.Rect, b: geom.Rect) -> geom.Rect {
+    let x0 = geom.max(a.x0(), b.x0())
+    let y0 = geom.max(a.y0(), b.y0())
+    let x1 = geom.min(a.x1(), b.x1())
+    let y1 = geom.min(a.y1(), b.y1())
+    geom.Rect.new(x0, y0, geom.max(x1, x0), geom.max(y1, y0))
+}
+
+priv fn everywhere() -> geom.Rect { geom.Rect.new(-1e9, -1e9, 1e9, 1e9) }
+
+priv fn path_box(s: scene.SceneBuf, path: scene.PathId) -> Option<geom.Rect> {
+    if s.paths.get(path) is .Some(found) { found.bbox() } else { .None }
+}
+
+/// La caja de `op` en las coordenadas de su nodo; `.None` si no tiene forma.
+priv fn local_area(s: scene.SceneBuf, op: scene.Op) -> Option<geom.Rect> {
+    match op {
+        .Fill { path, to_node, .. } => {
+            let .Some(r) = path_box(s, path) else { return .None }
+            .Some(r.transform_bbox(s.matrices[to_node.index()]))
+        }
+        .Stroke { path, to_node, style, .. } => {
+            let line = s.strokes[style.index()]
+            let pad = geom.max(line.width.abs(), 0.5) * geom.min(geom.max(line.miter_limit, 1.0), 4.0) / 2.0
+            let .Some(r) = path_box(s, path) else { return .None }
+            let wide = geom.Rect.new(r.x0() - pad, r.y0() - pad, r.x1() + pad, r.y1() + pad)
+            .Some(wide.transform_bbox(s.matrices[to_node.index()]))
+        }
+        .Image { to_node, .. } => .Some(geom.Rect.new(0.0, 0.0, 1.0, 1.0).transform_bbox(s.matrices[to_node.index()]))
+        .Shade { shading, to_node, .. } => {
+            let .Some(r) = s.shadings[shading.index()].bbox else { return .Some(everywhere()) }
+            .Some(r.transform_bbox(s.matrices[to_node.index()]))
+        }
+        .Glyphs { run, .. } => {
+            let line = s.runs[run.index()]
+            let area: Option<geom.Rect> = .None
+            for g in s.glyphs[line.first.to_u64()..line.end.to_u64()] {
+                let at = geom.Matrix.new(1.0, 0.0, 0.0, 1.0, g.x.to_f64(), 0.0)
+                let one = geom.Rect.new(0.0, -0.3, 1.0, 1.0).transform_bbox(at.then(line.to_node))
+                area = if area is .Some(before) { .Some(before.join(one)) } else { .Some(one) }
+            }
+            area
+        }
+        .Child { .. } => .None
+    }
+}
+
+/// Un fondo de un solo color que ocupa la página: no es algo que una pieza tapara.
+priv fn is_backdrop(s: scene.SceneBuf, op: scene.Op, area: geom.Rect, page: geom.Rect) -> bool {
+    let .Fill { path, paint, .. } = op else { return false }
+    let .Rgb(_) = s.paints[paint.index()] else { return false }
+    let .Some(shape) = s.paths.get(path) else { return false }
+    shape.points.len() <= 5 && area.x0() <= page.x0() + 0.5 && area.y0() <= page.y0() + 0.5 && area.x1() >= page.x1() - 0.5 && area.y1() >= page.y1() - 0.5
+}
+
+/// Una marca, por su sitio en `paints`, y si pisa algo.
+@derive(Copy) priv struct Found { paint: u64, area: geom.Rect, hides: bool }
+
+/// Lo que hace el recorrido: primero apunta las marcas y después mira qué pisa cada una.
+priv struct MarkLook { page: geom.Rect, marks: Vec<Found>, second: bool, passed: u64 }
+
+/// Una operación en su sitio de la página.
+priv fn MarkLook.visit(mut k: MarkLook, s: scene.SceneBuf, op: scene.Op, area: geom.Rect) {
+    let paint: u64 = match op { .Fill { paint, .. } | .Stroke { paint, .. } => paint.index(), _ => 0 }
+    let mark = is_mark(s.paints.view_of(), op)
+    if !k.second {
+        if mark && k.marks.len() <= MAX_MARKS { k.marks.push(Found { paint, area, hides: false }) }
+        return
+    }
+    if mark {
+        k.passed += 1
+        return
+    }
+    if is_backdrop(s, op, area, k.page) { return }
+    for i in std.num.min(k.passed, k.marks.len())..k.marks.len() { if overlaps(k.marks[i].area, area) { k.marks[i].hides = true } }
+}
+
+/// Nodo, operación siguiente, matriz hasta la página y recorte.
+@derive(Copy) priv struct Step { node: u64, at: u64, to_page: geom.Matrix, clip: geom.Rect }
+
+priv fn op_state(op: scene.Op) -> scene.StateId {
+    match op {
+        .Fill { state, .. } | .Stroke { state, .. } | .Shade { state, .. } | .Image { state, .. } | .Glyphs { state, .. } | .Child { state, .. } => state
+    }
+}
+
+/// Recorre en orden de pintado todo lo que cae en la página. `false` si es demasiado.
+priv fn walk(s: scene.SceneBuf, mut look: MarkLook) -> bool {
+    let left = MAX_VISITS
+    let pending: Vec<Step> = [Step { node: s.root.index(), at: 0, to_page: geom.Matrix.identity(), clip: look.page }]
+    while pending.try_pop() is .Some(step) {
+        if step.at >= s.nodes[step.node].ops.len() { continue }
+        let op = s.nodes[step.node].ops[step.at]
+        let price = cost(s, op)
+        if price > left { return false }
+        left -= price
+        pending.push(Step { at: step.at + 1, ..step })
+        let clip = clipped(s, s.states[op_state(op).index()].clip, step.to_page, step.clip)
+        if op is .Child { node, to_node, .. } {
+            let inner = s.matrices[to_node.index()].then(step.to_page)
+            let inside = if s.nodes[node.index()].bbox is .Some(r) { intersect(clip, r.transform_bbox(inner)) } else { clip }
+            pending.push(Step { node: node.index(), at: 0, to_page: inner, clip: inside })
+            continue
+        }
+        let .Some(shape) = local_area(s, op) else { continue }
+        let area = intersect(shape.transform_bbox(step.to_page), clip)
+        look.visit(s, op, area)
+        // Las marcas de la celda de un patrón ocupan todo lo que el patrón rellena.
+        let .Some(cell) = cell_of(s, op) else { continue }
+        let count = s.nodes[cell].ops.len()
+        if count > left { return false }
+        left -= count
+        for inner in s.nodes[cell].ops { if is_mark(s.paints.view_of(), inner) { look.visit(s, inner, area) } }
+    }
+    true
+}
+
+/// Lo que cuesta mirar `op`: uno, o un punto por glifo.
+priv fn cost(s: scene.SceneBuf, op: scene.Op) -> u64 {
+    let .Glyphs { run, .. } = op else { return 1 }
+    let line = s.runs[run.index()]
+    std.num.max((line.end - line.first).to_u64(), 1)
+}
+
+/// El nodo de la celda, si `op` pinta con un mosaico.
+priv fn cell_of(s: scene.SceneBuf, op: scene.Op) -> Option<u64> {
+    let paint: u64 = match op { .Fill { paint, .. } | .Stroke { paint, .. } => paint.index(), _ => return .None }
+    let .Tiling(id) = s.paints[paint] else { return .None }
+    .Some(s.tilings[id.index()].cell.index())
+}
+
+priv fn clipped(s: scene.SceneBuf, first: Option<scene.ClipId>, to_page: geom.Matrix, whole: geom.Rect) -> geom.Rect {
+    let clip = first
+    let area = whole
+    for _ in 0..64 {
+        let .Some(id) = clip else { break }
+        let c = s.clips[id.index()]
+        area = if path_box(s, c.path) is .Some(r) { intersect(area, r.transform_bbox(c.to_node.then(to_page))) } else { geom.Rect.new(0.0, 0.0, 0.0, 0.0) }
+        clip = c.parent
+    }
+    area
+}
+
+/// Por cada pintura, si es una marca que hay que pintar: las que pisan algo pintado antes. Todas, si es demasiado para mirarlo.
+priv fn touched(s: scene.SceneBuf, page: geom.Rect) -> Vec<bool> {
+    let shown: Vec<bool> = Vec.with_capacity(s.paints.len())
+    for p in s.paints { shown.push(p is .Mark) }
+    let look = MarkLook { page, marks: [], second: false, passed: 0 }
+    if !walk(s, mut look) || look.marks.len() > MAX_MARKS { return shown }
+    look.second = true
+    let _ = walk(s, mut look)
+    // Las que el recorrido no alcanza, como las de un formulario dentro de una celda, se pintan: no se sabe qué tienen debajo.
+    for m in look.marks { shown[m.paint] = false }
+    for m in look.marks { if m.hides { shown[m.paint] = true } }
+    shown
+}
+
+/// Pinta de gris las marcas que tapaban algo y quita las demás. Sin marcas no hace nada.
+fn settle(mut s: scene.SceneBuf, page: geom.Rect) {
+    let any = false
+    for p in s.paints { if p is .Mark { any = true; break } }
+    if !any { return }
+    let shown = touched(s, page)
+    for i in 0..shown.len() { if shown[i] { s.paints[i] = .Rgb(GRAY) } }
+    for i in 0..s.nodes.len() {
+        let ops = std.mem.replace(mut s.nodes[i].ops, [])
+        let kept: Vec<scene.Op> = Vec.with_capacity(ops.len())
+        for op in ops { if !is_mark(s.paints.view_of(), op) { kept.push(op) } }
+        s.nodes[i].ops = kept
+    }
+}

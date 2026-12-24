@@ -13,17 +13,22 @@ struct PathState {
     subpath_start: Option<geom.Point>
     pending_nonzero: bool
     pending_evenodd: bool
+    /// Se ha perdido algún trozo: como recorte no vale.
+    broken: bool
 }
 
 fn PathState.new() -> PathState {
-    PathState { builder: scene.PathBuilder.new(), has_path: false, ctm: geom.Matrix.identity(), current: .None, subpath_start: .None, pending_nonzero: false, pending_evenodd: false }
+    PathState { builder: scene.PathBuilder.new(), has_path: false, ctm: geom.Matrix.identity(), current: .None, subpath_start: .None, pending_nonzero: false, pending_evenodd: false, broken: false }
 }
 
-/// Empieza un trazado si no lo hay: su matriz es la de ese momento.
+/// Empieza un trazado si no lo hay: su matriz es la de ese momento. `W` puede venir antes: la marca espera al operador de
+/// pintura, que es quien deja el estado limpio.
 @inline
 fn PathState.start(mut p: PathState, ctm: geom.Matrix) {
     if !p.has_path {
-        p.reset()
+        p.builder.clear()
+        p.current = .None
+        p.subpath_start = .None
         p.has_path = true
         p.ctm = ctm
     }
@@ -38,6 +43,7 @@ fn PathState.reset(mut p: PathState) {
     p.subpath_start = .None
     p.pending_nonzero = false
     p.pending_evenodd = false
+    p.broken = false
 }
 
 @inline
@@ -69,6 +75,8 @@ struct Exec {
     run_glyphs: Vec<scene.RunGlyph>
     last_font: Option<(content.Span, gstate.FontDefId)>
     marks: gstate.MarkedContent
+    /// El modo de CMYK del constructor mientras se ejecuta este contenido.
+    device_formula: bool = false
 }
 
 fn Exec.new(scope: values.ResourceScopeId, initial: gstate.GraphicsState, depth: u64) -> Exec {
@@ -96,22 +104,20 @@ fn Exec.take_ops(mut e: Exec) -> Vec<scene.Op> { std.mem.replace(mut e.ops, []) 
 fn Exec.shows_fill(e: Exec) -> bool { !e.marks.hidden() && !(e.state.fill_color is .Invisible) }
 fn Exec.shows_stroke(e: Exec) -> bool { !e.marks.hidden() && !(e.state.stroke_color is .Invisible) }
 
-/// Mezclar relleno y trazo de una vez solo sale igual que por separado si todo es opaco.
-fn Exec.is_opaque(e: Exec) -> bool {
-    e.state.fill_alpha == 1.0f32 && e.state.stroke_alpha == 1.0f32 && e.state.blend == .Normal && e.state.soft_mask is .None
-}
-
 /// Ejecuta un contenido entero; las operaciones quedan en `exec.ops`.
 fn Builder.execute(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>]) needs { Io } fails { error.Error } {
+    exec.device_formula = b.device_formula
     let lex = content.Lexer.new()
-    b.run_tokens(mut exec, mut lex, chunks)?
-    // Los `q` sin su `Q` no salen del flujo.
+    let done = try b.run_tokens(mut exec, mut lex, chunks)
+    // Los `q` sin su `Q` no salen del flujo, tampoco si falla: quien lo usa puede perdonarlo.
     b.saved.truncate(b.saved.len() - exec.saved)
+    done?
 }
 
 /// Ejecuta el rango global `[start, end)` de los flujos y dice si una pieza quedó cortada por su final. Los `q` abiertos
 /// se quedan en `Builder.saved`, para el trozo siguiente. Un rango que lo abarca todo va con el léxico sin límite.
 fn Builder.execute_range(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], start: u64, end: u64) -> bool needs { Io } fails { error.Error } {
+    exec.device_formula = b.device_formula
     let total: u64 = 0
     for i in 0..chunks.len() { total += chunks[i].len() }
     let lex = if start == 0 && end >= total { content.Lexer.new() } else { content.Lexer.new_range(chunks, start, end) }
@@ -121,8 +127,31 @@ fn Builder.execute_range(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], star
     lex.boundary_bad()
 }
 
-/// El bucle: hasta el final de lo que da `lex` o hasta que el trozo renuncia.
+/// Qué hacía el bucle cuando algo falló: un operador, y cuál, o leer.
+priv struct Doing { word: content.Span, runs: bool, fatal: bool }
+
+/// Hasta el final de lo que da `lex`, hasta que el límite del rango corta una pieza o hasta que el trozo renuncia. El bucle
+/// va por dentro sin mirar los fallos y se vuelve a entrar en él tras cada uno: así solo los paga el contenido dañado. Un
+/// trozo especulativo no perdona nada: se rehace en serie.
 priv fn Builder.run_tokens(mut b: Builder, mut exec: Exec, mut lex: content.Lexer, chunks: [Vec<u8>]) needs { Io } fails { error.Error } {
+    let step = Doing { word: lex.span(lex.offset(), 0), runs: false, fatal: false }
+    loop {
+        let done = try b.run_until_failure(mut exec, mut lex, chunks, mut step)
+        let .Err(e) = move done else { break }
+        if step.fatal { fail e }
+        if step.runs {
+            step.runs = false
+            if b.spec.on { fail e }
+            b.forgive_operator(mut exec, chunks, step.word.bytes(chunks), move e)?
+            exec.operands.reset()
+            exec.items.truncate(0)
+            if b.spec.renounced { break }
+        }
+        else if b.skip_token(mut exec, mut lex, chunks, move e)? { break }
+    }
+}
+
+priv fn Builder.run_until_failure(mut b: Builder, mut exec: Exec, mut lex: content.Lexer, chunks: [Vec<u8>], mut step: Doing) needs { Io } fails { error.Error } {
     loop {
         let .Some(tok) = lex.next_common(chunks)? else { break }
         match tok.kind {
@@ -131,24 +160,32 @@ priv fn Builder.run_tokens(mut b: Builder, mut exec: Exec, mut lex: content.Lexe
             .Literal(s) => exec.operands.push(.Str(lex.span(tok.offset, s.len()), .Literal))
             .Hex(s) => exec.operands.push(.Str(lex.span(tok.offset, s.len()), .Hex))
             .ArrayStart => {
-                let (start, len, _) = content.parse_array(mut lex, chunks, mut exec.items, tok.offset)?
+                if b.dash_run(mut exec, mut lex, chunks) { continue }
+                let (start, len, flawed) = content.parse_array(mut lex, chunks, mut exec.items, tok.offset)?
                 exec.operands.push(.Array { start: start.to_u32(), len: len.to_u32() })
+                // Un array sin `]` o con basura vale por lo que trae, y se avisa.
+                if flawed { b.note_flaw(mut step, tok.offset, "array sin cerrar o con basura")? }
             }
             .DictStart => {
                 content.skip_dict(mut lex, chunks)?
                 exec.operands.push(.Dict)
             }
-            .ArrayEnd => fail .Syntax { offset: tok.offset, what: "cierre de array inesperado" }
-            .DictEnd => fail .Syntax { offset: tok.offset, what: "cierre de diccionario inesperado" }
+            // Cierres sueltos.
+            .ArrayEnd | .DictEnd => b.note_flaw(mut step, tok.offset, "cierre de array o diccionario inesperado")?
             .Keyword(word) => {
                 if word.len() >= 4 && (word == b"true" || word == b"false") { exec.operands.push(.Bool) }
                 else if word.len() == 4 && word == b"null" { exec.operands.push(.Null) }
                 else {
-                    // `Do` y `BI` no pasan por `operator`: su marco se repetiría en cada nivel de formularios anidados.
+                    // `span` se salta el primer byte, que en un nombre o una cadena es el delimitador.
+                    let span = lex.span(tok.offset, word.len())
+                    step.word = content.Span { start: span.start - 1, ..span }
+                    step.runs = true
                     if b.spec.on { b.spec_operator(mut exec, chunks, word)? }
+                    // `Do` y `BI` no pasan por `operator`: su marco se repetiría en cada nivel de formularios anidados.
                     else if word == b"Do" { b.draw_xobject(mut exec, chunks)? }
                     else if word == b"BI" { b.inline_image(mut exec, mut lex, chunks)? }
                     else { b.operator(mut exec, chunks, word)? }
+                    step.runs = false
                     exec.operands.reset()
                     exec.items.truncate(0)
                     if b.spec.renounced { break }
@@ -156,4 +193,72 @@ priv fn Builder.run_tokens(mut b: Builder, mut exec: Exec, mut lex: content.Lexe
             }
         }
     }
+}
+
+/// Perdona algo que no hace perder la pieza. Si no se puede, el fallo es de todo el contenido.
+priv fn Builder.note_flaw(mut b: Builder, mut step: Doing, offset: u64, what: str) fails { error.Error } {
+    step.fatal = true
+    b.forgive_or_fail(.Syntax { offset, what: what.clone() })?
+    step.fatal = false
+}
+
+priv fn Builder.forgive_or_fail(mut b: Builder, move e: error.Error) fails { error.Error } {
+    if b.spec.on { fail e }
+    b.forgive(move e)?
+}
+
+/// Pasa de lo que no se ha podido leer. `true` si no era un error: lo ha cortado el límite del rango.
+priv fn Builder.skip_token(mut b: Builder, mut exec: Exec, mut lex: content.Lexer, chunks: [Vec<u8>], move e: error.Error) -> bool fails { error.Error } {
+    if lex.boundary_bad() { return true }
+    if b.spec.on { fail e }
+    b.forgive_token(mut lex, chunks, move e)?
+    b.lose_text_clip(exec)
+    exec.path.broken = exec.path.broken || exec.path.has_path
+    false
+}
+
+/// En los modos que recortan, lo que se salta puede ser texto del recorte: queda al menos un recorte vacío, nunca ninguno.
+priv fn Builder.lose_text_clip(mut b: Builder, exec: Exec) { if exec.state.render_mode >= 4 { b.open_text_clip() } }
+
+/// Si `scn` nombraba un patrón, queda uno que no se puede pintar: el relleno dejará su marca.
+priv fn Exec.lose_pattern(mut e: Exec, fill: bool) {
+    let space = if fill { e.state.fill_space } else { e.state.stroke_space }
+    if !(space is .Pattern(_) || space is .PatternSpecial(_)) { return }
+    let lost: gstate.ColorValue = .Pattern { def: gstate.PatternDefId { id: LOST_DEF }, color: .None }
+    if fill { e.state.fill_color = lost } else { e.state.stroke_color = lost }
+}
+
+/// Si el `Do` que ha fallado nombra una imagen.
+priv fn Builder.draws_image(mut b: Builder, exec: Exec, chunks: [Vec<u8>]) -> bool needs { document.Io } {
+    let .Ok(raw) = try exec.operands.name(0, "Do") else { return false }
+    let .Ok(at) = try b.xobject_at(exec.scope, raw.bytes(chunks)) else { return false }
+    let c = context(b.held)
+    let .Ok(.Stream(s)) = try c.d.deref(c.a, b.xobjects.get(at)) else { return false }
+    let .Some(.Name(subtype)) = s[0].dict.get(b"Subtype") else { return false }
+    subtype == b"Image"
+}
+
+/// Un operador que falla por el fichero no hace nada más que lo que ya hizo.
+priv fn Builder.forgive_operator(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>], word: [u8], move e: error.Error) needs { Io } fails { error.Error } {
+    if is_piece(word, e) || (word == b"Do" && b.draws_image(exec, chunks)) { b.forgive_piece(move e)? } else { b.forgive(move e)? }
+    b.lose_text_clip(exec)
+    let builds = word == b"re" || (word.len() == 1 && (word[0] == 'm' || word[0] == 'l' || word[0] == 'c' || word[0] == 'v' || word[0] == 'y' || word[0] == 'h'))
+    exec.path.broken = exec.path.broken || builds || exec.path.has_path
+    // Su `EMC` no debe cerrar la secuencia de fuera. Si no se sabe qué capa es, no se enseña.
+    if word == b"BMC" { exec.marks.begin(false) }
+    else if word == b"BDC" {
+        let named = try exec.operands.name(1, "BDC")
+        let layer = if named is .Ok(raw) { raw.bytes(chunks) == b"OC" } else { false }
+        exec.marks.begin(layer)
+    }
+    // Con la fuente anterior se escribiría otro texto.
+    else if word == b"Tf" {
+        exec.state.font = .None
+        exec.last_font = .None
+    }
+    else if word == b"BI" { b.mark_square(mut exec, exec.state.ctm) }
+    else if word == b"sh" { b.mark_clip(mut exec) }
+    // Un patrón que no se lee no deja el color anterior.
+    else if word == b"scn" { exec.lose_pattern(true) }
+    else if word == b"SCN" { exec.lose_pattern(false) }
 }

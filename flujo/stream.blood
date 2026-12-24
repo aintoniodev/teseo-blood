@@ -57,11 +57,18 @@ priv fn fits_streaming(page: pages.PageInfo, v: surface.View) -> bool {
 /// Reparto de los hilos que quedan tras el que infla y el que acepta.
 @derive(Copy, Eq) struct Splits { interpreters: u64, band_workers: u64 }
 
+/// Más intérpretes no caben en la ventana de bloques adelantados.
+priv const MAX_INTERPRETERS: u64 = 8
+/// Cada hilo de bandas guarda sus lotes y su caché de glifos.
+priv const MAX_BAND_WORKERS: u64 = 32
+
+/// Reparte los hilos entre interpretar y dibujar. Hay más hilos que procesadores a propósito: cada etapa espera a las otras
+/// buena parte del tiempo, y lo que fija la pared es el hilo que más tarda en acabar lo suyo. Cada hilo de bandas tiene sus
+/// bandas fijas, así que con pocos el dibujo entero se reparte entre pocos.
 fn split_threads(threads: u64) -> Splits {
     if threads <= 3 { return Splits { interpreters: 1, band_workers: 1 } }
     let work = threads - 2
-    let interpreters = std.num.max(work / 2, 1)
-    Splits { interpreters, band_workers: std.num.max(work - interpreters, 1) }
+    Splits { interpreters: std.num.min(std.num.max(work * 3 / 4, 1), MAX_INTERPRETERS), band_workers: std.num.min(work, MAX_BAND_WORKERS) }
 }
 
 /// Lo que comparte un intento de dibujo en flujo con uno de los lectores. `a` dura lo que él.
@@ -70,7 +77,7 @@ fn split_threads(threads: u64) -> Splits {
     page: pages.PageInfo
     raws: [[u8]]
     a: mem.Arena
-    target: Target
+    target: fastr.Measurer
     tuning: Tuning
     shelves: Shelves
     /// Las fuentes del PDF que dibuja el directo; sin ellas lee el general.
@@ -109,12 +116,12 @@ priv fn draw_page(
     let glyphs = match loaded { .Ok(t) => t.get()[0], .Err(_) => return }
     let height = fastr.SIMPLE_BAND_HEIGHT
     let layout = fastr.Layout { count: (v.height.to_u64() + height - 1) / height, height, view_width: v.width, view_height: v.height }
-    let x = Attempt { c: builder.Context { a: own, ..c }, page, raws, a: own, target: Target { view: v, glyphs, layout }, tuning, shelves, fonts: .None }
+    let x = Attempt { c: builder.Context { a: own, ..c }, page, raws, a: own, target: fastr.Measurer { view: v, glyphs, layout }, tuning, shelves, fonts: .None }
     // El directo no sabe de capas: con contenido opcional, ni empieza.
     if tuning.direct && !gstate.is_declared(c.d, own) {
         // Suma a las tablas los glifos de las fuentes del PDF.
         let fonts = fastr.FontStore.new(own, glyphs.areas)
-        let first = Attempt { target: Target { glyphs: glyphs.with_fonts(fonts), ..x.target }, fonts: .Some(fonts), ..x }
+        let first = Attempt { target: fastr.Measurer { glyphs: glyphs.with_fonts(fonts), ..x.target }, fonts: .Some(fonts), ..x }
         let Attempted { known, image, tail, redone } = render_with(first)
         drawn.redone = redone
         if known && (image is .None || tail.len() == 0) {
@@ -147,6 +154,8 @@ priv fn paint_tail(x: Attempt, tail: [directo.Tail], base: surface.Image, gpu: b
         x.c, x.page, bytes.view_of(), tail[0].state.get()[0], font, view.View { width: v.width, height: v.height, page_to_pixel: v.page_to_pixel }
     )
     let s = match built { .Ok(s) => s, .Err(_) => return .None }
+    // Aquí no se sabe qué hay pintado debajo: que decida la escena entera.
+    for paint in s.get()[0].paints { if paint is .Mark { return .None } }
     fastr.render_over(fastr.Tools { pool: x.c.pool, fl: x.c.d.flate(), builtin: x.target.glyphs.builtin, gpu }, s.get()[0], v, base)
 }
 
@@ -204,7 +213,7 @@ priv fn read_general(x: Attempt, interpreters: u64, mut course: Course, mut sink
         if slot.try_pop() is .Some(block) {
             let a = block.arena()
             let seen = block.shared()
-            fits = take_block(x, .General(block), a, seen.get()[0], mut open, mut course, mut sink)
+            fits = take_block(x, .General(block), [], a, seen.get()[0], mut open, mut course, mut sink)
         }
     }
     Reading { known: true, whole: r.close() && fits, tail: [], redone: 0 }
@@ -212,7 +221,7 @@ priv fn read_general(x: Attempt, interpreters: u64, mut course: Course, mut sink
 
 /// La lectura de una pasada, `stream_direct` de `src/content/parallel/direct`.
 priv fn read_direct(x: Attempt, fonts: fastr.FontStore, interpreters: u64, mut course: Course, mut sink: Sink) -> Reading needs { Render } {
-    let source = directo.DirectSource { c: x.c, page: x.page, raws: x.raws, fonts, block: x.tuning.block, tail_after: x.tuning.tail_after, delays: x.tuning.delays }
+    let source = directo.DirectSource { c: x.c, page: x.page, raws: x.raws, fonts, block: x.tuning.block, tail_after: x.tuning.tail_after, delays: x.tuning.delays, measure: .Some(x.target) }
     let r = if interpreters == 0 { directo.stream_direct_serial(source, x.shelves.sheets) } else { directo.stream_direct(source, interpreters, x.shelves.sheets) }
     let open = builder.OpenPath.new()
     let going = true
@@ -223,7 +232,9 @@ priv fn read_direct(x: Attempt, fonts: fastr.FontStore, interpreters: u64, mut c
         if slot.try_pop() is .Some(k) {
             let a = mem.Arena.open_shards(1)
             let seen = direct_view(k, a)
-            fits = take_block(x, .Direct(k, a), a, seen.get()[0], mut open, mut course, mut sink)
+            let measured: Vec<fastr.Measured> = []
+            std.mem.swap(mut measured, mut k.measured)
+            fits = take_block(x, .Direct(k, a), measured, a, seen.get()[0], mut open, mut course, mut sink)
         }
     }
     let directo.Outcome { end, tail, redone } = r.close()
@@ -244,17 +255,23 @@ priv fn direct_view(k: directo.Chunk, a: mem.Arena) -> mem.Held<builder.Shared> 
 }
 
 /// Prepara un bloque y lo dibuja o lo pasa al equipo. `false` si la página no va en flujo; el bloque queda suelto igual.
-priv fn take_block(x: Attempt, move piece: Piece, a: mem.Arena, shared: builder.Shared, mut open: builder.OpenPath, mut course: Course, mut sink: Sink) -> bool
+priv fn take_block(
+    x: Attempt, move piece: Piece, move measured: Vec<fastr.Measured>, a: mem.Arena, shared: builder.Shared, mut open: builder.OpenPath, mut course: Course,
+    mut sink: Sink,
+) -> bool
     needs { Render }
 {
     let slot: Vec<Piece> = [move piece]
-    let ok = place_block(x, mut slot, a, shared, mut open, mut course, mut sink)
+    let ok = place_block(x, mut slot, measured, a, shared, mut open, mut course, mut sink)
     // El que no pasó al equipo se acaba aquí.
     if slot.try_pop() is .Some(done) { done.release(x.shelves) }
     ok
 }
 
-priv fn place_block(x: Attempt, mut slot: Vec<Piece>, a: mem.Arena, shared: builder.Shared, mut open: builder.OpenPath, mut course: Course, mut sink: Sink) -> bool
+priv fn place_block(
+    x: Attempt, mut slot: Vec<Piece>, move measured: Vec<fastr.Measured>, a: mem.Arena, shared: builder.Shared, mut open: builder.OpenPath, mut course: Course,
+    mut sink: Sink,
+) -> bool
     needs { Render }
 {
     let prefix: Vec<fastr.GridSpill> = []
@@ -266,7 +283,7 @@ priv fn place_block(x: Attempt, mut slot: Vec<Piece>, a: mem.Arena, shared: buil
             return false
         }
     }
-    let .Some(chunk) = prepare_chunk(a, x.target, shared, move prefix) else { return false }
+    let .Some(chunk) = prepare_chunk(a, x.target, shared, move prefix, move measured) else { return false }
     if !course.progress.add(shared.ops.len(), x.tuning.early_min_ops) || !absorb(mut course.spill, mut open, x.target.view) { return false }
     if sink.crew.len() != 0 { return sink.crew[0].get()[0].push(mut slot, chunk) }
     draw_prepared(mut sink.bands[0], chunk)

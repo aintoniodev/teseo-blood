@@ -12,7 +12,11 @@ namespace batch
     pub compiled: Option<[Compiled]>
     /// Rondas modulares reconocidas: entonces no hace falta compilar. Un trozo de una.
     pub rounds: Option<[Rounds]>
+    /// Programa largo de enteros, sin rondas que aprovechar. Un trozo de uno.
+    pub straight: Option<[Straight]>
     pub fast_trig: bool
+    /// Seno y coseno por vectores, con error absoluto de 1e-15 (`wide_trig`). Manda sobre `fast_trig`.
+    pub wide_trig: bool = false
 }
 
 /// Prepara una función para evaluar muchos puntos por lotes.
@@ -28,8 +32,16 @@ pub fn BatchFunction.fast(a: mem.Arena, f: function.Function) -> BatchFunction f
 priv fn prepare_batch(a: mem.Arena, f: function.Function, fast_trig: bool) -> BatchFunction from { f }
     needs { mem.Mem, libm.Libm }
 {
-    if Rounds.recognize(a, f) is .Some(r) {
-        return BatchFunction { function: f, compiled: .None, rounds: .Some(a.one(r)), fast_trig }
+    let rounds = Rounds.recognize(a, f)
+    // Unas rondas con un resto largo lo harían punto a punto.
+    let short = if rounds is .Some(r) { r.tail_len() <= MAX_TAIL } else { false }
+    if !short {
+        if Straight.recognize(a, f) is .Some(s) {
+            return BatchFunction { function: f, compiled: .None, rounds: .None, straight: .Some(s), fast_trig }
+        }
+    }
+    if rounds is .Some(r) {
+        return BatchFunction { function: f, compiled: .None, rounds: .Some(a.one(r)), straight: .None, fast_trig }
     }
     prepare(a, f, Options {}, fast_trig)
 }
@@ -40,14 +52,15 @@ pub fn prepare(a: mem.Arena, f: function.Function, options: Options, fast_trig: 
     needs { mem.Mem, libm.Libm }
 {
     let compiled: Option<[Compiled]> = if compile(a, f, options) is .Some(c) { .Some(a.one(c)) } else { .None }
-    BatchFunction { function: f, compiled, rounds: .None, fast_trig }
+    BatchFunction { function: f, compiled, rounds: .None, straight: .None, fast_trig }
 }
 
 /// Número de entradas de la función.
 pub fn BatchFunction.input_count(b: BatchFunction) -> u64 { b.function.inputs() }
 
-/// La función cifra las coordenadas enteras (`Rounds`): cada celda del dominio tiene su color y no se parece a la de al lado.
-pub fn BatchFunction.is_cell_cipher(b: BatchFunction) -> bool { !(b.rounds is .None) }
+/// La función cifra las coordenadas enteras (`Rounds`, `Straight`): cada celda del dominio tiene su color y no se parece
+/// a la de al lado.
+pub fn BatchFunction.is_cell_cipher(b: BatchFunction) -> bool { !(b.rounds is .None) || !(b.straight is .None) }
 
 /// Iteración de escape de muchas vueltas: se muestrea una vez por píxel.
 pub fn BatchFunction.is_escape_iteration(b: BatchFunction) -> bool {
@@ -57,14 +70,63 @@ pub fn BatchFunction.is_escape_iteration(b: BatchFunction) -> bool {
 /// Cada punto cuesta miles de veces más que en una función corriente: quien reparte el trabajo debe hacerlo en trozos
 /// pequeños.
 pub fn BatchFunction.is_costly(b: BatchFunction) -> bool {
-    if !(b.rounds is .None) { return true }
+    if b.is_cell_cipher() { return true }
     if b.compiled is .Some(c) { c[0].is_costly() } else { false }
 }
 
-/// Calcula de una vez las celdas de unas rondas reconocidas, si la página de `pixels` píxeles puede llegar a verlas casi
-/// todas. Usa hasta `threads` hilos de `pool`, contando este.
-pub fn BatchFunction.precompute(b: BatchFunction, pool: par.Pool, pixels: u64, threads: u64) needs { Precompute } {
+/// Celdas de la tabla que conviene calcular de antemano, en una página de `pixels` píxeles donde se van a pedir `samples`
+/// puntos de la función.
+pub fn BatchFunction.table_cells(b: BatchFunction, samples: u64, pixels: u64) -> Option<u64> {
+    if b.rounds is .Some(r) { return r[0].wanted(pixels) }
+    if b.straight is .Some(s) { return s[0].wanted(samples) }
+    .None
+}
+
+/// Si `other` calcula lo mismo celda a celda, `b` con la tabla de `other`: su trozo pasa a ser el de `other`, que solo
+/// difiere en la tabla. El `share_table(&mut self)` de Rust devuelve aquí la función nueva.
+pub fn BatchFunction.share_table(b: BatchFunction, other: BatchFunction) -> Option<BatchFunction> from { b, other } {
+    if b.rounds is .Some(mine) && other.rounds is .Some(theirs) {
+        if !mine[0].same(theirs[0]) { return .None }
+        return .Some(BatchFunction { rounds: other.rounds, ..b })
+    }
+    if b.straight is .Some(mine) && other.straight is .Some(theirs) {
+        if !mine[0].same(theirs[0]) { return .None }
+        return .Some(BatchFunction { straight: other.straight, ..b })
+    }
+    .None
+}
+
+/// Calcula la tabla que pidió `table_cells`. Usa los hilos de `pool`; las rondas, hasta `threads` contando este, y la GPU
+/// si `with_gpu`.
+pub fn BatchFunction.fill_table(b: BatchFunction, pool: par.Pool, pixels: u64, threads: u64, with_gpu: bool)
+    needs { Driving, mem.Mem }
+{
+    if b.rounds is .Some(r) { r[0].fill_table(pool, pixels, threads, with_gpu) }
+    if b.straight is .Some(s) { s[0].fill(pool, threads) }
+}
+
+/// Si ya están calculadas todas sus celdas.
+pub fn BatchFunction.has_table(b: BatchFunction) -> bool {
+    if b.rounds is .Some(r) { return r[0].has_table() }
+    if b.straight is .Some(s) { return s[0].has_table() }
+    false
+}
+
+/// Por dónde se calcula.
+pub fn BatchFunction.path(b: BatchFunction) -> str {
+    if !(b.rounds is .None) { "rondas" }
+    else if !(b.straight is .None) { "recto" }
+    else if !(b.compiled is .None) { "compilado" }
+    else { "escalar" }
+}
+
+/// Calcula de una vez las celdas de una función reconocida, si la página de `pixels` píxeles puede llegar a verlas casi
+/// todas. Usa hasta `threads` hilos de `pool`, contando este. Quien sepa cuántos puntos va a pedir usa `table_cells`.
+pub fn BatchFunction.precompute(b: BatchFunction, pool: par.Pool, pixels: u64, threads: u64)
+    needs { Precompute, mem.Mem }
+{
     if b.rounds is .Some(r) { r[0].precompute(pool, pixels, threads) }
+    if b.straight is .Some(s) && !(s[0].wanted(pixels) is .None) { s[0].fill(pool, threads) }
 }
 
 /// Parámetros si la función entera es el Mandelbrot reconocido del oráculo.
@@ -95,8 +157,16 @@ pub fn BatchFunction.eval_flat(b: BatchFunction, flat: [f64], mut out: [Option<[
         r[0].eval_flat(flat[..out.len() * stride], mut out)
         return
     }
+    if b.straight is .Some(s) {
+        s[0].eval_flat(flat[..out.len() * stride], mut out)
+        return
+    }
     if b.compiled is .Some(c) {
-        eval_compiled(c[0], b.function, flat[..out.len() * stride], mut out, b.fast_trig)
+        if c[0].quad is .Some(p) {
+            quad_flat(c[0], p, b.function, flat[..out.len() * stride], mut out)
+            return
+        }
+        eval_compiled(c[0], b.function, flat[..out.len() * stride], mut out, if b.wide_trig { .Wide } else if b.fast_trig { .Fast } else { .Exact })
         return
     }
     let scratch = Scratch.new(b.function)

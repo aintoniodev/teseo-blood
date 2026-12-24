@@ -13,6 +13,13 @@ pub const MIN_RADIUS: f64 = 0.71
 priv const TILE: u64 = 64
 /// Tope de teselas entre todas las capas (32 KiB cada una, y 4 KiB más si tiene polvo).
 priv const MAX_TILES: u64 = 8192
+/// Muestras de una caja desde las que un relleno cuenta en el presupuesto de área (64 píxeles); los menores los acota el
+/// largo del texto.
+priv const LARGE: i64 = 4096
+/// Presupuesto de área de los rellenos grandes, en lienzos.
+priv const MAX_CANVASES: u64 = 64
+/// Parte de los píxeles que pueden ser lados casi rectos fuera de la rejilla: con menos del 1 %, el p99 no los ve.
+priv const EDGE_SHARE: u64 = 200
 priv const TILE_WORDS: u64 = 4096
 /// Palabras del polvo de una tesela: un byte por píxel.
 priv const DUST_WORDS: u64 = 512
@@ -24,7 +31,8 @@ pub fn SampleRect.intersect(a: SampleRect, b: SampleRect) -> SampleRect {
     SampleRect { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
 }
 
-/// Lienzo compartido: tamaño, teselas gastadas (`state[0]`) y aviso de haber renunciado (`state[1]`).
+/// Lienzo compartido: tamaño, teselas gastadas (`state[0]`), aviso de haber renunciado (`state[1]`), muestras de las
+/// cajas de los rellenos grandes (`state[2]`) y píxeles de lados casi rectos fuera del borde de un píxel (`state[3]`).
 @derive(Copy) pub struct Canvas {
     pub width: u64
     pub height: u64
@@ -58,7 +66,7 @@ pub fn words(at: u64) -> [std.sync.Atomic<u64>] from {} needs { std.Unsafe } {
 }
 
 pub fn Canvas.new(width: u64, height: u64) -> Canvas needs { Heap, std.Unsafe } {
-    let at = block(2)
+    let at = block(4)
     let across = par.parts(width, TILE)
     Canvas { width, height, across, count: across * par.parts(height, TILE), state: words(at), at }
 }
@@ -87,6 +95,27 @@ pub fn Layer.close(l: Layer, c: Canvas) needs { Heap, std.Unsafe } {
         if tile != 0 { Heap.free(tile) }
     }
     Heap.free(l.at)
+}
+
+/// Apunta el área de un relleno, ya recortada y no vacía; `false` si el total pasa del presupuesto. La suma no depende
+/// del orden.
+@inline(always)
+pub fn Canvas.charge_area(c: Canvas, area: SampleRect) -> bool {
+    let samples = (area.x1 - area.x0) * (area.y1 - area.y0)
+    if samples <= LARGE { return true }
+    let n = samples.to_u64()
+    let limit = c.width * c.height * (SAMPLES * SAMPLES).to_u64() * MAX_CANVASES
+    // Relaxed: es una suma suelta, no publica otros datos.
+    c.state[2].fetch_add(n, .Relaxed) + n <= limit
+}
+
+/// Apunta lados imprecisos, en píxeles; `false` si ya son demasiados. La suma no depende del orden.
+pub fn Canvas.charge_edges(c: Canvas, pixels: f64) -> bool {
+    let n = pixels.ceil().to_u64()
+    if n == 0 { return true }
+    // Relaxed: es una suma suelta, no publica otros datos.
+    let before = c.state[3].fetch_add(n, .Relaxed)
+    std.u64.saturating_add(before, n) <= c.width * c.height / EDGE_SHARE
 }
 
 /// Cobra la tesela `index` si aún no lo estaba; `false` si ya no queda presupuesto.
@@ -125,6 +154,32 @@ pub fn Layer.or(l: Layer, c: Canvas, x: u64, y: u64, mask: u64) needs { Heap, st
     // Un píxel ya macizo, o que ya tiene estas muestras, no se escribe: así los hilos no se pelean la línea de caché.
     // Los bits no publican otros datos, y la composición empieza después de unir los hilos.
     if (w[at].load(.Relaxed) & mask) != mask { let _ = w[at].fetch_or(mask, .Relaxed) }
+}
+
+/// Primera muestra de `[lo, hi)` dentro del píxel `pixel` de un eje, y cuántas hay.
+@inline(always) @overflow(wrap)
+priv fn part(lo: i64, hi: i64, pixel: i64) -> (i64, i64) {
+    let from = std.num.max(lo - pixel * SAMPLES, 0)
+    let to = std.num.min(hi - pixel * SAMPLES, SAMPLES)
+    (from, to - from)
+}
+
+/// Añade una caja de muestras, no vacía y dentro del lienzo, píxel a píxel: máscara de filas por máscara de columnas.
+@inline(always) @overflow(wrap)
+pub fn Layer.block(l: Layer, c: Canvas, area: SampleRect) needs { Heap, std.Unsafe } {
+    let y = area.y0 / SAMPLES
+    while y <= (area.y1 - 1) / SAMPLES {
+        let (row, rows) = part(area.y0, area.y1, y)
+        let whole = (0xFFFF_FFFF_FFFF_FFFFu64 >> (64 - rows * SAMPLES).to_u64()) << (row * SAMPLES).to_u64()
+        let x = area.x0 / SAMPLES
+        while x <= (area.x1 - 1) / SAMPLES {
+            let (col, cols) = part(area.x0, area.x1, x)
+            let mask = (((1u64 << cols.to_u64()) - 1) << col.to_u64()) * 0x0101_0101_0101_0101
+            l.or(c, x.to_u64(), y.to_u64(), mask & whole)
+            x += 1
+        }
+        y += 1
+    }
 }
 
 /// Si la caja de muestras, no vacía, ya está entera: en las manchas macizas casi todos los discos caen así y no hay más
@@ -202,13 +257,13 @@ pub fn Layer.shown(l: Layer, c: Canvas, x: u64, y: u64) -> u64 needs { std.Unsaf
 }
 
 /// Acumula las filas de una figura y escribe una vez por píxel seguido.
-@derive(Copy) priv struct Writer { canvas: Canvas, layer: Layer, x: u64, y: u64, mask: u64 }
+@derive(Copy) pub struct Writer { canvas: Canvas, layer: Layer, x: u64, y: u64, mask: u64 }
 
-priv fn Writer.new(canvas: Canvas, layer: Layer) -> Writer { Writer { canvas, layer, x: 0, y: 0, mask: 0 } }
+pub fn Writer.new(canvas: Canvas, layer: Layer) -> Writer { Writer { canvas, layer, x: 0, y: 0, mask: 0 } }
 
 /// Muestras `[i0, i1)` de la fila `j`, ya recortadas al lienzo.
 @inline(always) @overflow(wrap)
-priv fn Writer.span(mut w: Writer, j: i64, i0: i64, i1: i64) needs { Heap, std.Unsafe } {
+pub fn Writer.span(mut w: Writer, j: i64, i0: i64, i1: i64) needs { Heap, std.Unsafe } {
     let y = (j / SAMPLES).to_u64()
     let shift = ((j % SAMPLES) * SAMPLES).to_u64()
     let i = i0.to_u64()
@@ -228,7 +283,7 @@ priv fn Writer.span(mut w: Writer, j: i64, i0: i64, i1: i64) needs { Heap, std.U
 }
 
 @inline(always)
-priv fn Writer.flush(mut w: Writer) needs { Heap, std.Unsafe } {
+pub fn Writer.flush(mut w: Writer) needs { Heap, std.Unsafe } {
     if w.mask != 0 {
         w.layer.or(w.canvas, w.x, w.y, w.mask)
         w.mask = 0
@@ -237,11 +292,11 @@ priv fn Writer.flush(mut w: Writer) needs { Heap, std.Unsafe } {
 
 /// Primera muestra cuyo centro está en `lo` o después.
 @inline(always) @overflow(wrap)
-priv fn first_sample(lo: f64) -> i64 { (lo - 0.5).ceil().to_i64() }
+pub fn first_sample(lo: f64) -> i64 { (lo - 0.5).ceil().to_i64() }
 
 /// Muestra siguiente a la última cuyo centro está en `hi` o antes.
 @inline(always) @overflow(wrap)
-priv fn end_sample(hi: f64) -> i64 {
+pub fn end_sample(hi: f64) -> i64 {
     let last = (hi - 0.5).floor().to_i64()
     if last == std.i64.MAX { last } else { last + 1 }
 }
@@ -272,13 +327,7 @@ pub fn disc(canvas: Canvas, layer: Layer, clip: SampleRect, cx: f64, cy: f64, r:
         j += 1
     }
     writer.flush()
-    if !hit && r < MIN_RADIUS {
-        // La muestra que contiene el centro, si el recorte la deja. Se compara en `f64`: un centro que no es un número no
-        // cae dentro.
-        if cx >= clip.x0.to_f64() && cx < clip.x1.to_f64() && cy >= clip.y0.to_f64() && cy < clip.y1.to_f64() {
-            layer.touch(canvas, cx.to_i64(), cy.to_i64())
-        }
-    }
+    if !hit && r < MIN_RADIUS { dust(canvas, layer, clip, [cx, cy]) }
 }
 
 /// Tramo de `x` en el que `lo <= k * x + m <= hi`.
@@ -307,6 +356,12 @@ pub fn capsule(canvas: Canvas, layer: Layer, clip: SampleRect, p: [f64; 2], q: [
     let uy = dy / len
     let top = std.num.max(first_sample(geom.min(p[1], q[1]) - r), clip.y0)
     let bottom = std.num.min(end_sample(geom.max(p[1], q[1]) + r), clip.y1)
+    let left = std.num.max(first_sample(geom.min(p[0], q[0]) - r), clip.x0)
+    let right = std.num.min(end_sample(geom.max(p[0], q[0]) + r), clip.x1)
+    if left < right && top < bottom && layer.holds(canvas, SampleRect { x0: left, y0: top, x1: right, y1: bottom }) {
+        return
+    }
+    let hit = false
     let writer = Writer.new(canvas, layer)
     let ends: [[f64; 2]; 2] = [p, q]
     let j = top
@@ -336,9 +391,13 @@ pub fn capsule(canvas: Canvas, layer: Layer, clip: SampleRect, p: [f64; 2], q: [
         if lo <= hi {
             let i0 = std.num.max(first_sample(lo), clip.x0)
             let i1 = std.num.min(end_sample(hi), clip.x1)
-            if i0 < i1 { writer.span(j, i0, i1) }
+            if i0 < i1 {
+                hit = true
+                writer.span(j, i0, i1)
+            }
         }
         j += 1
     }
     writer.flush()
+    if !hit && r < MIN_RADIUS { dust(canvas, layer, clip, [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5]) }
 }

@@ -1,18 +1,13 @@
-/// Cobertura por densidad para rellenos no nulos de muchísimas agujas finas (`src/render/fast/density.rs`).
+/// Unión de muchísimas agujas finas en rellenos no nulos (`src/render/fast/density.rs`).
 ///
 /// El trazado se descompone antes en los lazos que de verdad pintan: un tramo seguido de su inverso exacto (un puente de
 /// ida y vuelta) no cambia el número de vueltas de ningún punto y se cancela, y una Bézier con los controles en sus
-/// extremos es un segmento (ISO 32000, 8.5.3.2). Cancelar valdría también con la regla par-impar (el punto cruza el tramo
-/// dos veces), pero el modelo de solapamiento no, así que solo se admite la regla no nula.
+/// extremos es un segmento (ISO 32000, 8.5.3.2). Si todos los lazos son convexos y del mismo sentido, la regla no nula
+/// pinta la unión de sus interiores (8.5.3.3.2), y lo repetido no pinta dos veces.
 ///
-/// Cada aguja reparte su área, con un DDA sobre su eje y con peso `1 − s` (de la base a la punta es un triángulo), en una
-/// celda por píxel a lo largo de ese eje; la cobertura de un píxel es `1 − exp(−área / área del píxel)` y el color,
-/// `1 + cobertura · (tinta − 1)`: el modelo de `ref_ovillo`, sin ganancia ni familias de dirección. La suma se hace en
-/// enteros para que no dependa del reparto entre hilos. Lo que no encaja sigue por el camino anterior.
-///
-/// Procedencia: el modelo se toma de `ref_ovillo` en `medir/referencia.py` de pdf-arena (líneas 231 a 244), la referencia
-/// con la que la arena juzga el ovillo. Es propio el reparto con DDA, la suma en enteros, la tabla de color y el descarte
-/// de lo que no encaja (README, «Procedencia»).
+/// Las agujas se juntan con líneas de muestreo (`union`) y los demás lazos, con una muestra de 8×8 por píxel en sus
+/// baldosas (`zones`). No se guarda ninguna lista de cortes, solo los mapas de bits de cada banda. Lo que no encaja (otro
+/// sentido, par-impar, lazos no convexos) sigue por el camino anterior.
 ///
 /// La raíz da lo que pide `density.Render`:
 ///
@@ -25,30 +20,25 @@
 ///     } }
 namespace density
 
-/// Mínimo de agujas: con pocas, el modelo estadístico no tiene sentido.
+/// Mínimo de agujas: con pocas, el camino general va sobrado.
 pub const MIN_NEEDLES: u64 = 4096
-/// Tamaño de página a partir del que las rejillas por hilo ocupan demasiado.
+/// Tamaño de página a partir del que las rejillas ocupan demasiado.
 pub const MAX_PIXELS: u64 = 1 << 22
-/// Base máxima de una aguja en píxeles: el área va entera a una celda.
+/// Base máxima de una aguja en píxeles: con más, tres líneas por píxel no bastan para sus bordes.
 priv const MAX_BASE: f64 = 0.5
 /// Lado en píxeles bajo el que un triángulo no se dibuja.
 priv const MIN_LENGTH: f64 = 0.05
 /// Una aguja es delgada si su base no pasa de esta fracción del largo.
 priv const MAX_WIDTH_RATIO: f64 = 0.1
-/// Parte máxima de las agujas en un mismo octavo de direcciones: un haz casi paralelo no se solapa al azar y Poisson lo
-/// dibujaría mal.
-priv const MAX_DOMINANCE: f64 = 0.4
-/// Unidades por píxel cuadrado en las celdas.
-priv const UNIT: f64 = 16384.0
-/// Desplazamiento de una celda a su índice en la tabla de color.
-priv const LEVEL_SHIFT: u32 = 3
-/// Entradas de la tabla por píxel cuadrado de área: `UNIT >> LEVEL_SHIFT`.
-priv const LEVELS_PER_AREA: f32 = 2048.0
-/// Entradas de la tabla: a partir de 8 píxeles cuadrados de área todo es opaco.
-priv const STEPS: u64 = 16384
+/// Coordenada máxima en píxeles: el corte va en `f32`, que más lejos ya salta de décimas en décimas de píxel.
+priv const MAX_COORDINATE: f64 = 1e6
+/// Área, en píxeles cuadrados, que pueden sumar los triángulos que por diminutos no se dibujan; con más, se notan.
+priv const MAX_HIDDEN: f64 = 1.0
+/// Unidades por píxel cuadrado de esa suma, en enteros para que no dependa del reparto entre hilos.
+priv const HIDDEN_UNIT: f64 = 1048576.0
 /// Verbos por tanda de trabajo, redondeados al subtrazado siguiente.
 priv const JOB: u64 = 8192
-/// Juegos de rejillas como mucho: cada uno son 8 bytes por píxel, y con más hilos los que sobran no entran.
+/// Hilos que acumulan lazos a la vez como mucho.
 priv const SLOTS: u64 = 6
 /// Filas por banda al pintar.
 priv const BAND: u64 = 64
@@ -59,35 +49,26 @@ pub bundle Render = { par.Par, mem.Sys, libm.Libm, Jobs }
 /// Tamaño de las rejillas.
 @derive(Copy) pub struct Grid { pub width: u64, pub height: u64 }
 
-/// Las dos rejillas de un hilo: por filas para las agujas tumbadas y por columnas para las empinadas, así ambas recorren
-/// memoria contigua.
-pub struct Sheets { pub flat: Vec<u32>, pub tall: Vec<u32> }
-
 /// Lo que junta un hilo.
 pub struct Worker {
-    pub sheets: Sheets
     pub sign: i8
-    pub octants: [u32; 8]
     pub needles: u64
+    /// Área de lo que no se dibuja por diminuto, en `HIDDEN_UNIT`.
+    pub hidden: u64
     pub loops: Loops
-    pub samples: Samples
     /// Camino abierto de la descomposición, reutilizado entre subtrazados.
     pub stack: Vec<geom.Point>
 }
 
-pub fn Worker.new(grid: Grid) -> Worker {
-    let cells = grid.width * grid.height
-    Worker {
-        sheets: Sheets { flat: std.Vec.filled(cells, 0u32), tall: std.Vec.filled(cells, 0u32) }
-        sign: 0, octants: [0; 8], needles: 0, loops: Loops.new(), samples: Samples.new(), stack: Vec.new()
-    }
-}
+pub fn Worker.new() -> Worker { Worker { sign: 0, needles: 0, hidden: 0, loops: Loops.new(), stack: Vec.new() } }
 
-/// Escena reconocida, con la densidad ya acumulada.
+/// Escena reconocida, con la cobertura de las agujas ya calculada.
 pub struct Density {
     pub width: u32
     pub height: u32
-    pub sheets: Vec<Sheets>
+    /// Cobertura de las agujas empinadas y de las tumbadas en cada píxel, de 0 a `full`.
+    pub covered: Covered
+    pub full: u32
     pub exact: Exact
     pub color: [f32; 3]
 }
@@ -109,20 +90,28 @@ pub fn recognize_ops(pool: par.Pool, s: scene.Scene, ops: [scene.Op], clip: Opti
     if fill.path.points.len() < 3 * MIN_NEEDLES { return .None }
     if view.width.to_u64() * view.height.to_u64() > MAX_PIXELS { return .None }
     let grid = Grid { width: view.width.to_u64(), height: view.height.to_u64() }
-    let .Some(drawn) = accumulate(pool, fill.path, fill.matrix, grid) else { return .None }
-    let Drawn { sheets, samples, loops } = move drawn
-    let flat: Vec<SheetView> = Vec.new()
-    for i in 0..sheets.len() { flat.push(SheetView { flat: sheets[i].flat.view_of(), tall: sheets[i].tall.view_of() }) }
-    if !compare(samples, flat.view_of(), grid).passes() { return .None }
+    let .Some(loops) = accumulate(pool, fill.path, fill.matrix) else { return .None }
     let parts: Vec<LoopsView> = Vec.new()
-    let counts: Vec<[u32]> = Vec.new()
-    for i in 0..loops.len() {
-        parts.push(loops[i].view())
-        counts.push(loops[i].counts.view_of())
-    }
-    let .Some(exact) = resolve(pool, parts.view_of(), counts.view_of(), grid) else { return .None }
-    .Some(Density { width: view.width, height: view.height, sheets, exact, color: fill.color })
+    for i in 0..loops.len() { parts.push(loops[i].view()) }
+    let .Some(exact) = resolve(pool, parts.view_of(), grid) else { return .None }
+    let fits = grid.width <= MAX_SIDE && grid.height <= MAX_SIDE
+    let .Some(covered) = (if fits { cover_single(pool, parts.view_of(), grid) } else { cover_wide(pool, parts.view_of(), grid) }) else { return .None }
+    let full = if fits { SINGLE_FULL } else { UNION_FULL }
+    .Some(Density { width: view.width, height: view.height, covered, full, exact, color: fill.color })
 }
+
+/// La unión con tres líneas en todos los píxeles, para páginas de lado mayor que `MAX_SIDE`.
+pub fn cover_wide(pool: par.Pool, loops: [LoopsView], grid: Grid) -> Option<Covered> needs { par.Par, Jobs } {
+    let families = Families.new()
+    for i in 0..loops.len() {
+        if !families.add(loops[i].needles, grid) { return .None }
+    }
+    .Some(families.cover(pool, grid))
+}
+
+/// `false` si algún punto queda fuera de lo que el corte en `f32` resuelve.
+@inline
+priv fn within_reach(p: geom.Point) -> bool { p.x.abs() <= MAX_COORDINATE && p.y.abs() <= MAX_COORDINATE }
 
 /// Sentido de giro de un lazo convexo simple: 0 si no tiene área, `.None` si no es convexo (ni, por tanto, su relleno un
 /// intervalo en cada línea).
@@ -138,6 +127,8 @@ pub fn convex_sign(points: [geom.Point; 8], n: u64) -> Option<i8> {
         let c = points[(i + 2) % n]
         let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
         if !cross.is_finite() { return .None }
+        // Media vuelta sobre sí mismo: el lazo tiene un pincho.
+        if cross == 0.0 && (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) < 0.0 { return .None }
         left = left || cross > 0.0
         right = right || cross < 0.0
         // Un lazo convexo cambia de izquierda a derecha dos veces por vuelta; uno que da dos vueltas, como una estrella,
@@ -214,24 +205,17 @@ priv fn jobs(verbs: [u8]) -> Option<Vec<Job>> {
     .Some(out)
 }
 
-/// Lo que sale de descomponer el trazado.
-pub struct Drawn { pub sheets: Vec<Sheets>, pub samples: Samples, pub loops: Vec<Loops> }
-
 @derive(Copy) pub struct AccumulateJob {
     pub path: scene.PathRef
     pub matrix: geom.Matrix
-    pub grid: Grid
     pub jobs: [Job]
     pub cursor: [std.sync.Atomic<u64>]
     pub failed: [std.sync.Atomic<u32>]
     pub out: [std.sync.Mutex<Vec<Worker>>]
 }
 
-/// Deposita todas las agujas. `.None` si el trazado no se descompone en lazos convexos del mismo sentido con bastantes
-/// agujas.
-pub fn accumulate(pool: par.Pool, path: scene.PathRef, matrix: geom.Matrix, grid: Grid) -> Option<Drawn>
-    needs { par.Par, Jobs }
-{
+/// Los lazos del trazado. `.None` si no se descompone en lazos convexos del mismo sentido con bastantes agujas.
+pub fn accumulate(pool: par.Pool, path: scene.PathRef, matrix: geom.Matrix) -> Option<Vec<Loops>> needs { par.Par, Jobs } {
     let .Some(list) = jobs(path.verbs) else { return .None }
     let cursor: Vec<std.sync.Atomic<u64>> = Vec.new()
     cursor.push(std.sync.Atomic.new(0u64))
@@ -241,7 +225,7 @@ pub fn accumulate(pool: par.Pool, path: scene.PathRef, matrix: geom.Matrix, grid
     done.push_linear(std.sync.Mutex.new(Vec.new()))
     let fail_flag = failed.view_of()
     let job = AccumulateJob {
-        path, matrix, grid, jobs: list.view_of(), cursor: cursor.view_of(), failed: fail_flag, out: done.view_of()
+        path, matrix, jobs: list.view_of(), cursor: cursor.view_of(), failed: fail_flag, out: done.view_of()
     }
     let threads = std.num.min(std.num.min(pool.threads(), list.len() - 1), SLOTS)
     pool.share(threads, Jobs.accumulate(), job)
@@ -252,18 +236,18 @@ pub fn accumulate(pool: par.Pool, path: scene.PathRef, matrix: geom.Matrix, grid
     merge(move workers)
 }
 
-/// El trabajo de un hilo: tandas de la cola común sobre sus propias rejillas.
+/// El trabajo de un hilo: tandas de la cola común.
 pub fn work(job: AccumulateJob) {
     let count = job.jobs.len() - 1
     let next = job.cursor[0].fetch_add(1, .Relaxed)
     if next >= count || job.failed[0].load(.Relaxed) != 0 { return }
-    let worker = Worker.new(job.grid)
+    let worker = Worker.new()
     loop {
         let from = job.jobs[next]
         let to = job.jobs[next + 1]
         let verbs = job.path.verbs[from.verb..to.verb]
         let points = job.path.points[from.point..to.point]
-        if !worker.decompose(verbs, points, job.matrix, job.grid) {
+        if !worker.decompose(verbs, points, job.matrix) {
             job.failed[0].store(1, .Relaxed)
             return
         }
@@ -277,11 +261,14 @@ pub fn work(job: AccumulateJob) {
     }
 }
 
-/// Exige un solo sentido y direcciones variadas.
-priv fn merge(move workers: Vec<Worker>) -> Option<Drawn> {
+/// Exige un solo sentido.
+priv fn merge(move workers: Vec<Worker>) -> Option<Vec<Loops>> {
     let needles: u64 = 0
     for i in 0..workers.len() { needles += workers[i].needles }
     if needles < MIN_NEEDLES { return .None }
+    let hidden: u64 = 0
+    for i in 0..workers.len() { hidden = std.u64.saturating_add(hidden, workers[i].hidden) }
+    if hidden.to_f64() > MAX_HIDDEN * HIDDEN_UNIT { return .None }
     let sign: i8 = 0
     for i in 0..workers.len() {
         if sign == 0 { sign = workers[i].sign }
@@ -290,40 +277,29 @@ priv fn merge(move workers: Vec<Worker>) -> Option<Drawn> {
     for i in 0..workers.len() {
         if workers[i].sign != 0 && workers[i].sign != sign { return .None }
     }
-    let octants: [u64; 8] = [0; 8]
-    for i in 0..workers.len() {
-        for k in 0..8u64 { octants[k] += workers[i].octants[k].to_u64() }
-    }
-    let dominant: u64 = 0
-    for k in 0..8u64 { dominant = std.num.max(dominant, octants[k]) }
-    if dominant.to_f64() > MAX_DOMINANCE * needles.to_f64() { return .None }
-    let sheets: Vec<Sheets> = Vec.new()
-    let samples = Samples.new()
     let loops: Vec<Loops> = Vec.new()
     for w in move workers {
-        let Worker { sheets: s, loops: l, samples: m, .. } = move w
-        samples.merge(m)
-        sheets.push(move s)
+        let Worker { loops: l, .. } = move w
         loops.push(move l)
     }
-    .Some(Drawn { sheets, samples, loops })
+    .Some(move loops)
 }
 
 /// Descompone los subtrazados de `verbs` y deposita sus triángulos. `false` si queda algo que no sea un lazo convexo o
 /// una ida y vuelta.
-pub fn Worker.decompose(mut w: Worker, verbs: [u8], points: [geom.Point], matrix: geom.Matrix, grid: Grid) -> bool {
+pub fn Worker.decompose(mut w: Worker, verbs: [u8], points: [geom.Point], matrix: geom.Matrix) -> bool {
     if points.len() == 0 { return false }
     let next: u64 = 0
     let start = points[0]
     w.stack.truncate(0)
     for verb in verbs {
         if verb == scene.VERB_MOVE {
-            if !w.finish(start, matrix, grid) || next >= points.len() { return false }
+            if !w.finish(start, matrix) || next >= points.len() { return false }
             start = points[next]
             w.stack.push(start)
             next += 1
         } else if verb == scene.VERB_LINE {
-            if next >= points.len() || !w.visit(points[next], matrix, grid) { return false }
+            if next >= points.len() || !w.visit(points[next], matrix) { return false }
             next += 1
         } else if verb == scene.VERB_CUBIC {
             if next + 3 > points.len() || w.stack.is_empty() { return false }
@@ -332,14 +308,14 @@ pub fn Worker.decompose(mut w: Worker, verbs: [u8], points: [geom.Point], matrix
             let end = points[next + 2]
             let from = w.stack[w.stack.len() - 1]
             if !(same(c1, from) || same(c1, end)) || !(same(c2, from) || same(c2, end)) { return false }
-            if !w.visit(end, matrix, grid) { return false }
+            if !w.visit(end, matrix) { return false }
             next += 3
         } else {
             // Tras `h` solo puede venir otro `m`.
-            if !w.finish(start, matrix, grid) { return false }
+            if !w.finish(start, matrix) { return false }
         }
     }
-    w.finish(start, matrix, grid)
+    w.finish(start, matrix)
 }
 
 /// La igualdad de puntos de Rust: la de sus reales.
@@ -347,9 +323,9 @@ pub fn Worker.decompose(mut w: Worker, verbs: [u8], points: [geom.Point], matrix
 priv fn same(a: geom.Point, b: geom.Point) -> bool { a.x == b.x && a.y == b.y }
 
 /// Cierra el subtrazado abierto, si lo hay, y exige que no sobre nada.
-priv fn Worker.finish(mut w: Worker, start: geom.Point, matrix: geom.Matrix, grid: Grid) -> bool {
+priv fn Worker.finish(mut w: Worker, start: geom.Point, matrix: geom.Matrix) -> bool {
     if w.stack.is_empty() { return true }
-    if !w.visit(start, matrix, grid) { return false }
+    if !w.visit(start, matrix) { return false }
     let closed = w.stack.len() == 1
     w.stack.truncate(0)
     closed
@@ -358,7 +334,7 @@ priv fn Worker.finish(mut w: Worker, start: geom.Point, matrix: geom.Matrix, gri
 /// Añade el tramo hasta `to`. El último vértice de la pila es el actual: volver al anterior cancela una ida y vuelta, y
 /// volver a uno de antes cierra un lazo, que se deposita.
 @inline
-priv fn Worker.visit(mut w: Worker, to: geom.Point, matrix: geom.Matrix, grid: Grid) -> bool {
+priv fn Worker.visit(mut w: Worker, to: geom.Point, matrix: geom.Matrix) -> bool {
     let len = w.stack.len()
     if len == 0 { return false }
     if same(w.stack[len - 1], to) { return true }
@@ -371,7 +347,7 @@ priv fn Worker.visit(mut w: Worker, to: geom.Point, matrix: geom.Matrix, grid: G
         let b = matrix.apply(w.stack[len - 2])
         let c = matrix.apply(w.stack[len - 1])
         w.stack.truncate(len - 2)
-        return w.add(a, b, c, grid)
+        return w.add(a, b, c)
     }
     let from = if len > MAX_SIDES { len - MAX_SIDES } else { 0u64 }
     let at = len
@@ -389,6 +365,9 @@ priv fn Worker.close_loop(mut w: Worker, at: u64, matrix: geom.Matrix) -> bool {
     let count = w.stack.len() - at
     for i in 0..std.num.min(count, MAX_SIDES) { points[i] = matrix.apply(w.stack[at + i]) }
     w.stack.truncate(at + 1)
+    for i in 0..std.num.min(count, MAX_SIDES) {
+        if !within_reach(points[i]) { return false }
+    }
     let .Some(sign) = convex_sign(points, count) else { return false }
     if sign != 0 {
         if !w.agree(sign) { return false }
@@ -410,87 +389,43 @@ priv fn square(a: geom.Point, b: geom.Point) -> f64 {
     dx * dx + dy * dy
 }
 
-pub fn Worker.add(mut w: Worker, p0: geom.Point, p1: geom.Point, p2: geom.Point, grid: Grid) -> bool {
+pub fn Worker.add(mut w: Worker, p0: geom.Point, p1: geom.Point, p2: geom.Point) -> bool {
+    if !(within_reach(p0) && within_reach(p1) && within_reach(p2)) { return false }
     let cross = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
     if !cross.is_finite() { return false }
     let s0 = square(p1, p2)
     let s1 = square(p2, p0)
     let s2 = square(p0, p1)
     let short = MIN_LENGTH * MIN_LENGTH
-    // Sin área, o tan corta que no se ve: no aporta nada ni decide el sentido.
-    if cross == 0.0 || (s0 < short && s1 < short && s2 < short) { return true }
+    // Sin área no aporta nada; tan corta que no se ve, solo cuenta su área. Ninguna de las dos decide el sentido.
+    if cross == 0.0 { return true }
+    if s0 < short && s1 < short && s2 < short {
+        let area = (0.5 * cross.abs() * HIDDEN_UNIT).ceil().to_u64()
+        w.hidden = std.u64.saturating_add(w.hidden, area)
+        return true
+    }
     if !w.agree(if cross > 0.0 { 1i8 } else { -1i8 }) { return false }
     // El lado corto es la base; el vértice opuesto, la punta.
     let apex: u64 = if s0 <= s1 && s0 <= s2 { 0 } else if s1 <= s2 { 1 } else { 2 }
     let tip = if apex == 0 { p0 } else if apex == 1 { p1 } else { p2 }
     let a = if apex == 0 { p1 } else if apex == 1 { p2 } else { p0 }
     let b = if apex == 0 { p2 } else if apex == 1 { p0 } else { p1 }
-    let base = geom.Point { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) }
-    let dx = tip.x - base.x
-    let dy = tip.y - base.y
+    let dx = tip.x - 0.5 * (a.x + b.x)
+    let dy = tip.y - 0.5 * (a.y + b.y)
     let length = (dx * dx + dy * dy).sqrt()
     let width = cross.abs() / length
     if !(length > 0.0 && width <= MAX_BASE && width <= length * MAX_WIDTH_RATIO) {
-        // Un triángulo que no es una aguja no se estima: se calcula.
+        // Un triángulo que no es una aguja se calcula por baldosas.
         let points: [geom.Point; 8] = [p0; 8]
         points[1] = p1
         points[2] = p2
         return w.loops.shape(points, 3)
     }
-    let ax = dx.abs()
-    let ay = dy.abs()
-    let octant: u64 = (if ax > ay { 1u64 } else { 0u64 })
-        | (if (dx > 0.0) == (dy > 0.0) { 2u64 } else { 0u64 })
-        | (if geom.min(ax, ay) > 0.414 * geom.max(ax, ay) { 4u64 } else { 0u64 })
-    w.octants[octant] += 1
     w.needles += 1
-    w.samples.push(p0, p1, p2, grid)
-    w.loops.needle(p0, p1, p2, dx, dy, grid)
-    w.deposit(base, dx, dy, cross.abs(), grid)
+    // La punta primero: de ella sale el eje, se escriba como se escriba.
+    w.loops.needle(tip, a, b)
     true
 }
-
-/// Recorre el eje mayor celda a celda. El área entre `s` y `s + ds` de una aguja que se afila hasta la punta es
-/// `área2 · (1 − s) · ds`.
-priv fn Worker.deposit(mut w: Worker, base: geom.Point, dx: f64, dy: f64, area2: f64, grid: Grid) {
-    if dy.abs() > dx.abs() {
-        deposit_into(mut w.sheets.tall, base.y, base.x, dy, dx, area2, grid.height, grid.width)
-    } else {
-        deposit_into(mut w.sheets.flat, base.x, base.y, dx, dy, area2, grid.width, grid.height)
-    }
-}
-
-priv fn deposit_into(mut cells: Vec<u32>, u: f64, v: f64, du: f64, dv: f64, area2: f64, major: u64, minor: u64) {
-    // Extremos ordenados a lo largo del eje mayor, recortados a la rejilla.
-    let u0 = geom.min(u, u + du)
-    let u1 = geom.max(u, u + du)
-    u0 = geom.max(u0, 0.0)
-    u1 = geom.min(u1, major.to_f64())
-    let slope = dv / du
-    if slope != 0.0 {
-        let at0 = u + (0.0 - v) / slope
-        let at1 = u + (minor.to_f64() - v) / slope
-        u0 = geom.max(u0, geom.min(at0, at1))
-        u1 = geom.min(u1, geom.max(at0, at1))
-    } else if v < 0.0 || v >= minor.to_f64() {
-        return
-    }
-    if u1 <= u0 || u0.is_nan() || u1.is_nan() { return }
-    let per_cell = area2 / du.abs() * UNIT
-    let line = Line { v: v - u * slope, slope, weight: per_cell * (1.0 + u / du), fall: per_cell / du }
-    let first = u0.to_u64()
-    let last = std.num.min(u1.ceil().to_u64(), major)
-    if last - first == 1 {
-        line.partial(mut cells, u0, u1, first, major, minor)
-        return
-    }
-    line.partial(mut cells, u0, (first + 1).to_f64(), first, major, minor)
-    line.run(mut cells, first + 1, last - 1, major, minor)
-    line.partial(mut cells, (last - 1).to_f64(), u1, last - 1, major, minor)
-}
-
-/// Cobertura de cada nivel de densidad.
-priv fn coverage(level: u64) -> f32 needs { libm.Libm } { 1.0f32 - libm.Libm.expf(-(level.to_f32()) / LEVELS_PER_AREA) }
 
 @inline
 priv fn byte_of(v: f32) -> u32 {
@@ -512,7 +447,9 @@ priv fn over(color: [f32; 3], c: f32, below: [u8; 3]) -> u32 {
 @derive(Copy) pub struct PaintJob {
     pub width: u64
     pub height: u64
-    pub sheets: [SheetView]
+    pub steep: [std.sync.Atomic<u64>]
+    pub turned: [std.sync.Atomic<u64>]
+    pub full: u32
     pub exact: ExactView
     pub color: [f32; 3]
     pub table: [u32]
@@ -520,48 +457,29 @@ priv fn over(color: [f32; 3], c: f32, below: [u8; 3]) -> u32 {
     pub out: std.ffi.MutPtr<u64>
 }
 
-/// Suma en `total` las rejillas de todos los hilos para las filas `from..to`. `turned` es del mismo tamaño.
-priv fn sum_band(job: PaintJob, from: u64, to: u64, mut total: Vec<u32>, mut turned: Vec<u32>) {
-    let width = job.width
-    let height = job.height
-    let rows = to - from
-    // Las empinadas se suman traspuestas, columna a columna, y se trasponen una sola vez al final.
-    for s in job.sheets {
-        for y in from..to {
-            let line = (y - from) * width
-            let flat = s.flat[y * width..(y + 1) * width]
-            for x in 0..width { total[line + x] = std.u32.saturating_add(total[line + x], flat[x]) }
-        }
-        for x in 0..width {
-            let line = x * rows
-            let column = s.tall[x * height + from..x * height + from + rows]
-            for k in 0..rows { turned[line + k] = std.u32.saturating_add(turned[line + k], column[k]) }
-        }
-    }
-    for x in 0..width {
-        for k in 0..rows {
-            total[k * width + x] = std.u32.saturating_add(total[k * width + x], turned[x * rows + k])
-        }
-    }
+/// Las dos familias se cruzan en ángulo y se combinan como independientes.
+@inline(always) @overflow(wrap)
+priv fn level_at(job: PaintJob, x: u64, y: u64) -> u32 {
+    let h = stored(job.steep, y * job.width + x)
+    let v = stored(job.turned, x * job.height + y)
+    if job.full == SINGLE_FULL { h + v - (h * v + SINGLE_FULL / 2) / SINGLE_FULL } else { h + v - (h * v + job.full / 2) / job.full }
 }
 
 /// Pinta la banda de filas `index`.
-pub fn paint_band(job: PaintJob, index: u64) needs { libm.Libm, std.Unsafe } {
+pub fn paint_band(job: PaintJob, index: u64) needs { std.Unsafe } {
     let width = job.width
     let top = index * BAND
     let bottom = std.num.min(top + BAND, job.height)
     let rows = bottom - top
-    let total: Vec<u32> = std.Vec.filled(rows * width, 0u32)
-    let turned: Vec<u32> = std.Vec.filled(rows * width, 0u32)
-    sum_band(job, top, bottom, mut total, mut turned)
     let band: Vec<u8> = std.Vec.filled(rows * width * 3, 0u8)
     let flat = job.sheet.uniform() is .Some(_)
+    let full = job.full.to_f32()
     for i in 0..rows * width {
-        let level = std.num.min((total[i] >> LEVEL_SHIFT).to_u64(), STEPS - 1)
+        let level = level_at(job, i % width, top + i / width)
         let color = if flat {
-            job.table[level]
+            job.table[level.to_u64()]
         } else {
-            over(job.color, coverage(level), job.sheet.bytes(top * width + i))
+            over(job.color, level.to_f32() / full, job.sheet.bytes(top * width + i))
         }
         band[3 * i] = (color & 0xFF).to_u8()
         band[3 * i + 1] = ((color >> 8) & 0xFF).to_u8()
@@ -611,21 +529,22 @@ priv fn paint_exact(job: PaintJob, mut band: Vec<u8>, top: u64, rows: u64) {
     }
 }
 
-/// Convierte la densidad en píxeles sobre papel blanco.
+/// Convierte la cobertura en píxeles sobre papel blanco.
 pub fn Density.render(d: Density, pool: par.Pool, a: mem.Arena) -> surface.Image
     needs { mem.Mem, par.Par, libm.Libm, Jobs } fails { error.Error }
 {
     d.render_over(pool, a, paper.Paper.white())?
 }
 
-/// Convierte la densidad en píxeles sobre el papel dado.
+/// Convierte la cobertura en píxeles sobre el papel dado.
 pub fn Density.render_over(d: Density, pool: par.Pool, a: mem.Arena, sheet: paper.Paper) -> surface.Image
     needs { mem.Mem, par.Par, libm.Libm, Jobs } fails { error.Error }
 {
-    let table: Vec<u32> = std.Vec.filled(STEPS, 0u32)
+    let steps = d.full.to_u64() + 1
+    let table: Vec<u32> = std.Vec.filled(steps, 0u32)
     if sheet.uniform() is .Some(back) {
-        for i in 0..STEPS {
-            let c = coverage(i)
+        for i in 0..steps {
+            let c = i.to_f32() / d.full.to_f32()
             let color: u32 = 0
             for ch in 0..3u64 {
                 color |= byte_of((back[ch] * (1.0f32 - c) + c * d.color[ch]) * 255.0f32 + 0.5f32) << (ch.to_u32() * 8)
@@ -636,15 +555,17 @@ pub fn Density.render_over(d: Density, pool: par.Pool, a: mem.Arena, sheet: pape
     let width = d.width.to_u64()
     let height = d.height.to_u64()
     let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
-    let sheets: Vec<SheetView> = Vec.new()
-    for i in 0..d.sheets.len() { sheets.push(SheetView { flat: d.sheets[i].flat.view_of(), tall: d.sheets[i].tall.view_of() }) }
     let out = std.ffi.MutPtr.from_raw<u64>(mem.address(a, rgb.view_of()))
     let job = PaintJob {
-        width, height, sheets: sheets.view_of(), exact: d.exact.view(), color: d.color, table: table.view_of(), sheet, out
+        width, height, steep: d.covered.steep.view_of(), turned: d.covered.flat.view_of(), full: d.full, exact: d.exact.view(), color: d.color, table: table.view_of(), sheet, out
     }
     pool.each(par.parts(height, BAND), Jobs.paint(), job)
     surface.Image.new(d.width, d.height, move rgb)?
 }
+
+/// Lo que hace la entrada `density_draw`: baldosas exactas, bandas de la unión, o preparar las agujas y marcar sus bandas con una
+/// línea por fila.
+@derive(Copy) pub enum Drawing { Tiles(DrawJob), Union(UnionJob), Prepare(PrepareJob), Strips(StripJob) }
 
 /// Los trabajos que se reparten.
 pub shareable extern service Jobs {
@@ -674,17 +595,24 @@ pub shareable extern service Jobs {
 @c_fn("density_draw") pub fn draw_entry(arg: u64) -> u64 {
     provide { std.Unsafe } {
         let t = par.Task.of(arg)
-        let job = t.context<DrawJob>()
-        while t.next() is .Some(piece) { draw(job, piece) }
+        match t.context<Drawing>() {
+            .Tiles(job) => while t.next() is .Some(piece) { draw(job, piece) }
+            .Union(job) => while t.next() is .Some(band) { union_band(job, band) }
+            .Prepare(job) => prepare(job, t)
+            .Strips(job) => {
+                let desk = Desk.new()
+                while t.next() is .Some(piece) { strip(job, mut desk, piece) }
+            }
+        }
     }
     1
 }
 
 @c_fn("density_paint") pub fn paint_entry(arg: u64) -> u64 {
-    provide { std.Unsafe } { provide { libm.Libm } {
+    provide { std.Unsafe } {
         let t = par.Task.of(arg)
         let job = t.context<PaintJob>()
         while t.next() is .Some(index) { paint_band(job, index) }
-    } }
+    }
     1
 }

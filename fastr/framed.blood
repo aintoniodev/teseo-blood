@@ -1,0 +1,418 @@
+/// Figuras con la matriz completa (giro, sesgo o reflejo): anillos de rectángulos y letra diminuta como polígonos, con
+/// el área exacta de cada uno en cada subcelda del lote.
+namespace fastr
+
+/// Radio, en píxeles, desde el que se recortan las esquinas redondas y las biseladas: el mismo de los rectángulos
+/// alineados.
+priv const CUT_RADIUS: f64 = 0.08
+/// Cobertura de una subcelda hasta la que no hay tinta: es el redondeo de restar el hueco.
+priv const COVER_FLOOR: f32 = 1e-5
+/// Tramos como mucho del arco de una esquina redonda.
+priv const MAX_ARC_STEPS: u64 = 16
+/// Puntos como mucho de un contorno: cuatro arcos y sus extremos (`4 * (MAX_ARC_STEPS + 1)`).
+priv const MAX_POINTS: u64 = 68
+priv const FRAC_PI_2: f64 = 1.5707963267948966
+
+/// Contorno convexo en subpíxeles.
+@derive(Copy) struct Contour { points: [geom.Point; 68], len: u64 }
+
+priv fn Contour.push(mut c: Contour, p: geom.Point) {
+    if c.len < MAX_POINTS {
+        c.points[c.len] = p
+        c.len += 1
+    }
+}
+
+/// El rectángulo `[x0, x1] × [y0, y1]` llevado por `m`.
+@inline
+fn framed_quad(m: geom.Matrix, x0: f64, y0: f64, x1: f64, y1: f64) -> [geom.Point; 4] {
+    [
+        m.apply(geom.Point { x: x0, y: y0 }), m.apply(geom.Point { x: x1, y: y0 }),
+        m.apply(geom.Point { x: x1, y: y1 }), m.apply(geom.Point { x: x0, y: y1 }),
+    ]
+}
+
+/// Caja de la parte del contorno entre las alturas `top` y `bottom`: la de una figura larga e inclinada en una banda es
+/// mucho menor que la suya.
+priv fn bounds_between(points: [geom.Point], top: f64, bottom: f64) -> [f64; 4] {
+    let out: [f64; 4] = [std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY]
+    let previous = points[points.len() - 1]
+    for next in points {
+        let a = previous
+        let b = next
+        previous = next
+        if geom.max(a.y, b.y) < top || geom.min(a.y, b.y) > bottom { continue }
+        let from = a.x
+        let to = b.x
+        if !(a.y == b.y) {
+            from = side_x(a, b, top)
+            to = side_x(a, b, bottom)
+        }
+        out[0] = geom.min(out[0], geom.min(from, to))
+        out[1] = geom.min(out[1], geom.min(a.y, b.y))
+        out[2] = geom.max(out[2], geom.max(from, to))
+        out[3] = geom.max(out[3], geom.max(a.y, b.y))
+    }
+    out
+}
+
+/// El x del lado a la altura `y`, sin salirse de sus extremos.
+@inline
+priv fn side_x(a: geom.Point, b: geom.Point, y: f64) -> f64 {
+    let raw = (y - a.y) / (b.y - a.y)
+    let t = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    a.x + (b.x - a.x) * t
+}
+
+/// El doble del área con signo.
+@inline
+fn signed_area(p: [geom.Point]) -> f64 {
+    let sum = 0.0
+    let origin = p[0]
+    let previous = p[p.len() - 1]
+    for next in p {
+        sum += (previous.x - origin.x) * (next.y - origin.y) - (next.x - origin.x) * (previous.y - origin.y)
+        previous = next
+    }
+    sum
+}
+
+/// Rejilla de trabajo de la cobertura de un polígono con hueco.
+struct Accumulator {
+    /// Diferencias de cobertura entre subceldas seguidas, por subfila.
+    delta: Vec<f32>
+    ox: i32
+    oy: i32
+    width: u64
+    height: u64
+}
+
+fn Accumulator.new() -> Accumulator { Accumulator { delta: Vec.new(), ox: 0, oy: 0, width: 0, height: 0 } }
+
+@inline
+priv fn low_pixel(v: f64, limit: i32) -> i32 { geom.max((v / 4.0).floor(), limit.to_f64()).to_i32() }
+@inline
+priv fn high_pixel(v: f64, limit: i32) -> i32 { geom.min((v / 4.0).ceil(), limit.to_f64()).to_i32() }
+
+/// Prepara la ventana de los píxeles que toca `outer` dentro de la banda.
+@overflow(wrap)
+fn Accumulator.open(mut s: Accumulator, outer: [geom.Point], band: raster.Region) -> bool {
+    let top = band.y0.to_f64() * 4.0
+    let bottom = band.y1.to_f64() * 4.0
+    let box = bounds_between(outer, top, bottom)
+    if !(box[0].is_finite() && box[1].is_finite() && box[2].is_finite() && box[3].is_finite()) { return false }
+    let px0 = low_pixel(box[0], band.x0)
+    let px1 = high_pixel(box[2], band.x1)
+    let py0 = low_pixel(box[1], band.y0)
+    let py1 = high_pixel(box[3], band.y1)
+    if px1 <= px0 || py1 <= py0 { return false }
+    s.ox = px0 * 4
+    s.oy = py0 * 4
+    s.width = (px1 - px0).to_u64() * 4
+    s.height = (py1 - py0).to_u64() * 4
+    let n = (s.width + 1) * s.height
+    s.delta.truncate(n)
+    let held = s.delta.len()
+    std.slice.fill(mut s.delta.slice_mut(0, held), 0.0f32)
+    while s.delta.len() < n { s.delta.push(0.0f32) }
+    true
+}
+
+/// Suma el interior del contorno (`sign` 1) o lo resta (`sign` -1), en cualquiera de los dos sentidos.
+@overflow(wrap)
+fn Accumulator.add(mut s: Accumulator, points: [geom.Point], sign: f64) {
+    let area = signed_area(points)
+    if area == 0.0 || !area.is_finite() { return }
+    let orient: f32 = (-sign * (if area > 0.0 { 1.0 } else { -1.0 })).to_f32()
+    let bx = s.ox.to_f64()
+    let by = s.oy.to_f64()
+    let previous = points[points.len() - 1]
+    let px = (previous.x - bx).to_f32()
+    let py = (previous.y - by).to_f32()
+    for point in points {
+        let nx = (point.x - bx).to_f32()
+        let ny = (point.y - by).to_f32()
+        s.edge(px, py, nx, ny, orient)
+        px = nx
+        py = ny
+    }
+}
+
+@overflow(wrap)
+priv fn Accumulator.edge(mut s: Accumulator, x0: f32, y0: f32, x1: f32, y1: f32, orient: f32) {
+    if y0 == y1 { return }
+    let ymin = std.f32.min(y0, y1)
+    let ymax = std.f32.max(y0, y1)
+    let top = std.f32.max(ymin, 0.0f32).to_u64()
+    let bottom = std.num.min(std.f32.max(ymax.ceil(), 0.0f32).to_u64(), s.height)
+    let slope = (x1 - x0) / (y1 - y0)
+    let turn = if y1 < y0 { -orient } else { orient }
+    let stride = s.width + 1
+    let delta = s.delta.slice_mut(0, stride * s.height)
+    for row in top..bottom {
+        let ya = std.f32.max(ymin, row.to_f32())
+        let yb = std.f32.min(ymax, row.to_f32() + 1.0f32)
+        if yb <= ya { continue }
+        let xa = x0 + (ya - y0) * slope
+        let xb = x0 + (yb - y0) * slope
+        framed_segment(mut delta[row * stride..(row + 1) * stride], std.f32.min(xa, xb), std.f32.max(xa, xb), (yb - ya) * turn)
+    }
+}
+
+/// Área media de `max(x - lado, 0)` a lo largo del tramo.
+@inline(always)
+priv fn framed_ramp(x: f32, lo: f32, hi: f32, span: f32, half: f32) -> f32 {
+    if half == 0.0f32 { return std.f32.max(x - lo, 0.0f32) }
+    let d = std.f32.min(std.f32.max(x - lo, 0.0f32), span)
+    d * d * half + std.f32.max(x - hi, 0.0f32)
+}
+
+/// Reparte en una subfila el área que un lado, de `lo` a `hi` en horizontal y `dy` de alto, deja a su derecha en cada
+/// subcelda.
+@inline @overflow(wrap)
+priv fn framed_segment(mut line: [f32], lo: f32, hi: f32, dy: f32) {
+    let width = line.len() - 1
+    let span = hi - lo
+    let half: f32 = if span > 1e-6f32 { 0.5f32 / span } else { 0.0f32 }
+    let first = std.num.min(std.f32.max(lo.floor(), 0.0f32).to_u64(), width)
+    let last = std.num.min(std.f32.max(hi.ceil(), 0.0f32).to_u64(), width)
+    let before = framed_ramp(first.to_f32(), lo, hi, span, half)
+    // Lo que el lado cubre a la izquierda de la ventana entra en su primera subcelda.
+    let previous = 0.0f32
+    for cell in first..last + 1 {
+        let after = framed_ramp(cell.to_f32() + 1.0f32, lo, hi, span, half)
+        let value = after - before
+        line[cell] += dy * (value - previous)
+        previous = value
+        before = after
+    }
+}
+
+/// Suma al lote la cobertura de `outer` menos `inner`, por `density`.
+@inline
+pub fn SubWorker.add_contours(mut w: SubWorker, outer: [geom.Point], inner: Option<[geom.Point]>, density: f32) {
+    if inner is .None && w.add_speck(outer, density) { return }
+    w.add_window(outer, inner, density)
+}
+
+/// Lo que no es una mota: con su ventana de diferencias.
+priv fn SubWorker.add_window(mut w: SubWorker, outer: [geom.Point], inner: Option<[geom.Point]>, density: f32) {
+    let band = w.band_region()
+    let acc = std.mem.replace(mut w.accumulator, Accumulator.new())
+    if acc.open(outer, band) {
+        acc.add(outer, 1.0)
+        if inner is .Some(hole) { acc.add(hole, -1.0) }
+        w.emit_window(acc, density)
+    }
+    w.accumulator = acc
+}
+
+/// Una figura diminuta va entera a la subcelda de su centro.
+@inline
+priv fn SubWorker.add_speck(mut w: SubWorker, p: [geom.Point], density: f32) -> bool {
+    let origin = p[0]
+    let x = 0.0
+    let y = 0.0
+    for q in p {
+        if !((q.x - origin.x).abs() <= SPECK_SIZE && (q.y - origin.y).abs() <= SPECK_SIZE) { return false }
+        x += q.x
+        y += q.y
+    }
+    let n = p.len().to_f64()
+    x = x / n
+    y = y / n
+    let area = signed_area(p).abs() * 0.5 * density.to_f64()
+    if x.is_finite() && y.is_finite() && area.is_finite() { w.add_subcell(x.floor().to_i32(), y.floor().to_i32(), area.to_f32()) }
+    true
+}
+
+@overflow(wrap)
+priv fn SubWorker.emit_window(mut w: SubWorker, acc: Accumulator, density: f32) {
+    let stride = acc.width + 1
+    let px0 = acc.ox / 4
+    let py0 = acc.oy / 4
+    let delta = acc.delta.view_of()
+    let columns = acc.width / 4
+    for row in 0..acc.height / 4 {
+        let lines = delta[row * stride * 4..(row + 1) * stride * 4]
+        let running: [f32; 4] = [0.0f32; 4]
+        for column in 0..columns {
+            // La caja de una tira inclinada está casi toda vacía.
+            if quiet_pixel(lines, stride, column * 4, running) { continue }
+            let cells = unpack_pixel(lines, stride, column * 4, mut running, density)
+            let inked = false
+            for i in 0..16u64 { inked = inked || cells[i] > 0.0f32 }
+            if inked { w.add_batch_cells(px0 + column.to_i32(), py0 + row.to_i32(), cells) }
+        }
+    }
+}
+
+/// Si el píxel no tiene ningún lado ni le llega tinta de su izquierda.
+@inline @overflow(wrap)
+fn quiet_pixel(lines: [f32], stride: u64, first: u64, running: [f32; 4]) -> bool {
+    let edges = false
+    for sub in 0..4u64 {
+        let row = lines[sub * stride + first..sub * stride + first + 4]
+        for i in 0..4u64 { edges = edges || row[i] != 0.0f32 }
+    }
+    !edges && running[0] <= COVER_FLOOR && running[1] <= COVER_FLOOR && running[2] <= COVER_FLOOR && running[3] <= COVER_FLOOR
+}
+
+/// Las 16 subceldas de un píxel a partir de sus cuatro subfilas de diferencias, con la suma corrida de cada una.
+@inline @overflow(wrap)
+fn unpack_pixel(lines: [f32], stride: u64, first: u64, mut running: [f32; 4], density: f32) -> [f32; 16] {
+    let cells: [f32; 16] = [0.0f32; 16]
+    // Las cuatro subfilas avanzan a la vez: cada una suma en su orden.
+    for sub in 0..4u64 {
+        let row = lines[sub * stride + first..sub * stride + first + 4]
+        let total = running[sub]
+        for i in 0..4u64 {
+            total += row[i]
+            let cover = if total < 0.0f32 { 0.0f32 } else if total > 1.0f32 { 1.0f32 } else { total }
+            cells[sub * 4 + i] = if cover > COVER_FLOOR { cover * density } else { 0.0f32 }
+        }
+        running[sub] = total
+    }
+    cells
+}
+
+/// Matriz de usuario a subpíxeles.
+fn to_subpixels(m: geom.Matrix) -> geom.Matrix { m.then(geom.Matrix.scale(4.0, 4.0)) }
+
+/// Contorno exterior con las esquinas recortadas del trazo de `rect` con medio ancho `r`, en coordenadas de usuario: así
+/// un sesgo las deforma como pide el PDF.
+priv fn cut_contour(m4: geom.Matrix, rect: RectF, r: f64, corner: Corner, device_r: f64) -> Contour needs { libm.Libm } {
+    let x0 = rect.x0.to_f64()
+    let y0 = rect.y0.to_f64()
+    let x1 = rect.x1.to_f64()
+    let y1 = rect.y1.to_f64()
+    let steps: u64 = 1
+    if corner == .Round { steps = std.num.min(std.num.max((device_r * 8.0).sqrt().ceil().to_u64(), 2), MAX_ARC_STEPS) }
+    let out = Contour { points: [geom.Point { x: 0.0, y: 0.0 }; 68], len: 0 }
+    // Las esquinas en orden, cada una con el arco que le toca.
+    let cx: [f64; 4] = [x1, x0, x0, x1]
+    let cy: [f64; 4] = [y1, y1, y0, y0]
+    for quarter in 0..4u64 {
+        for i in 0..steps + 1 {
+            let turn = quarter.to_f64() + i.to_f64() / steps.to_f64()
+            let at = libm.Libm.sincos(turn * FRAC_PI_2)
+            out.push(m4.apply(geom.Point { x: cx[quarter] + r * at.cos, y: cy[quarter] + r * at.sin }))
+        }
+    }
+    out
+}
+
+/// Lo más que la matriz estira una longitud (su mayor valor singular): con escalas muy distintas, un radio pequeño en un
+/// eje es grande en el otro.
+priv fn max_stretch(m: geom.Matrix) -> f64 {
+    let sum = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d
+    let det = m.determinant()
+    let gap = geom.max(sum * sum - 4.0 * det * det, 0.0).sqrt()
+    ((sum + gap) * 0.5).sqrt()
+}
+
+/// Lo que comparten los anillos de una rejilla: se calcula una vez.
+@derive(Copy) pub struct Rings {
+    /// De usuario a subpíxeles.
+    m4: geom.Matrix
+    /// Medio ancho del trazo, en usuario.
+    r: f64
+    corner: Corner
+    /// El mayor radio de esquina que resulta en píxeles.
+    device_r: f64
+    /// Si el trazo es finísimo, el ancho en subceldas de los lados a lo largo de `x` y de `y`: un sesgo los hace
+    /// distintos.
+    hair: Option<[f64; 2]>
+}
+
+pub fn Rings.new(frame: geom.Matrix, r: f64, corner: Corner) -> Rings needs { libm.Libm } {
+    let m4 = to_subpixels(frame)
+    let det = m4.determinant().abs()
+    let along_x = 2.0 * r * det / libm.Libm.hypot(m4.a, m4.b)
+    let along_y = 2.0 * r * det / libm.Libm.hypot(m4.c, m4.d)
+    let thin = along_x <= HAIR_WIDTH && along_y <= HAIR_WIDTH
+    let hair: Option<[f64; 2]> = .None
+    if thin { hair = .Some([along_x, along_y]) }
+    Rings { m4, r, corner, device_r: r * max_stretch(frame), hair }
+}
+
+/// El trazo de un rectángulo de usuario.
+@inline
+pub fn SubWorker.draw_ring(mut w: SubWorker, rings: Rings, rect: RectF) needs { libm.Libm } {
+    let r = rings.r
+    let x0 = rect.x0.to_f64()
+    let y0 = rect.y0.to_f64()
+    let x1 = rect.x1.to_f64()
+    let y1 = rect.y1.to_f64()
+    // El anillo de un trazo finísimo: sus cuatro lados como segmentos.
+    if rings.hair is .Some(widths) {
+        if x1 - x0 > 2.0 * r && y1 - y0 > 2.0 * r {
+            w.add_hair_quad(framed_quad(rings.m4, x0, y0, x1, y1), widths)
+            return
+        }
+    }
+    w.draw_wide_ring(rings, rect)
+}
+
+/// El anillo como dos contornos: el exterior menos el hueco.
+priv fn SubWorker.draw_wide_ring(mut w: SubWorker, rings: Rings, rect: RectF) needs { libm.Libm } {
+    let r = rings.r
+    let x0 = rect.x0.to_f64() + r
+    let y0 = rect.y0.to_f64() + r
+    let x1 = rect.x1.to_f64() - r
+    let y1 = rect.y1.to_f64() - r
+    let hollow = x1 > x0 && y1 > y0
+    let inner: [geom.Point; 4] = [geom.Point { x: 0.0, y: 0.0 }; 4]
+    if hollow { inner = framed_quad(rings.m4, x0, y0, x1, y1) }
+    if rings.corner == .Miter || rings.device_r < CUT_RADIUS {
+        let outer = framed_quad(rings.m4, rect.x0.to_f64() - r, rect.y0.to_f64() - r, rect.x1.to_f64() + r, rect.y1.to_f64() + r)
+        if hollow { w.add_contours(outer[0..4], .Some(inner[0..4]), 1.0f32) } else { w.add_contours(outer[0..4], .None, 1.0f32) }
+        return
+    }
+    let outer = cut_contour(rings.m4, rect, r, rings.corner, rings.device_r)
+    if hollow { w.add_contours(outer.points[0..outer.len], .Some(inner[0..4]), 1.0f32) } else { w.add_contours(outer.points[0..outer.len], .None, 1.0f32) }
+}
+
+/// Píxeles por em en la línea de base.
+pub fn em_scale(r: geom.Matrix) -> f64 needs { libm.Libm } { libm.Libm.hypot(r.a, r.b) }
+
+/// Un trozo de rótulo girado: el paralelogramo de su tinta con su densidad.
+priv fn SubWorker.draw_tilted_piece(mut w: SubWorker, m4: geom.Matrix, piece: LabelPiece) {
+    let quad = framed_quad(m4, piece.min_x, piece.min_y, piece.max_x, piece.max_y)
+    let area = (piece.max_x - piece.min_x) * (piece.max_y - piece.min_y)
+    w.add_contours(quad[0..4], .None, (piece.area_em / area).to_f32())
+}
+
+/// Rótulos muy diminutos con matriz no alineada: por trozos sin huecos.
+pub fn SubWorker.draw_tilted_label_run(mut w: SubWorker, tables: GlyphTables, items: [scene.RunGlyph], r: geom.Matrix, px_per_em: f64, color: [f32; 3]) {
+    w.ensure_batch_color(color)
+    let m4 = to_subpixels(r)
+    tables.label_pieces(items, px_per_em) { piece => w.draw_tilted_piece(m4, piece) }
+}
+
+/// Letra diminuta con matriz no alineada: la rejilla de áreas de cada glifo, celda a celda.
+pub fn SubWorker.draw_tilted_glyphs(mut w: SubWorker, tables: GlyphTables, items: [scene.RunGlyph], r: geom.Matrix, color: [f32; 3]) needs { libm.Libm } {
+    w.ensure_batch_color(color)
+    let m4 = to_subpixels(r)
+    let sx = em_scale(r)
+    let sy = libm.Libm.hypot(r.c, r.d)
+    for item in items {
+        let .Some(at) = tables.area(item.glyph) else { continue }
+        if tables.areas[at].area_em <= 0.0f32 { continue }
+        let bbox = tables.areas[at].bbox
+        let max_dev = geom.max(bbox.width() * sx, bbox.height() * sy)
+        let from: u64 = if max_dev >= 0.45 { 0 } else if max_dev >= 0.20 { CELLS4 } else { CELLS2 }
+        let g: u64 = if max_dev >= 0.45 { 8 } else if max_dev >= 0.20 { 4 } else { 2 }
+        let cw = bbox.width() / g.to_f64()
+        let ch = bbox.height() / g.to_f64()
+        let x = item.x.to_f64()
+        for i in 0..g * g {
+            let area_em = tables.areas[at].cells[from + i]
+            if area_em <= 0.0f32 { continue }
+            let xa = x + bbox.x0() + (i % g).to_f64() * cw
+            let ya = bbox.y0() + (i / g).to_f64() * ch
+            let quad = framed_quad(m4, xa, ya, xa + cw, ya + ch)
+            w.add_contours(quad[0..4], .None, (area_em.to_f64() / (cw * ch)).to_f32())
+        }
+    }
+}

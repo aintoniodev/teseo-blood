@@ -9,7 +9,7 @@
 //! - `skip motivo`: Rust no prepara la escena o entra en pánico; los tres registros van vacíos.
 //!
 //! Casos, separados por tabuladores: `pdf RUTA PAGINA LADO`, `gen SEMILLA`, `wide SEMILLA`, `nest SEMILLA`,
-//! `nestx N`, `mesh SEMILLA`, `under SEMILLA`, `sub N`, `capas SEMILLA`.
+//! `nestx N`, `figs SEMILLA`, `figx N`, `figt N`, `tabla SEMILLA`, `tabla-cmyk SEMILLA`, `pareja SEMILLA` (`ramp_scenes.rs`), `mesh SEMILLA`, `under SEMILLA`, `sub N`, `capas SEMILLA`.
 //! `under` es una malla sobre un dibujo: su respuesta completa es la de `mesh::Mesh::render`.
 //! También `memo SEMILLA` y `memo-pdf RUTA PAGINA LADO`; estos dos dejan vacía la respuesta del camino general.
 //!
@@ -28,6 +28,8 @@ mod memo_scenes;
 mod gen_scene;
 #[path = "images.rs"]
 mod images;
+#[path = "muestras.rs"]
+pub(crate) mod muestras;
 
 /// Tope de todas las imágenes Flate juntas: el de Rust, salvo en los casos `mat`.
 static TOTAL_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(256 << 20);
@@ -35,10 +37,14 @@ static TOTAL_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub(crate) fn total_limit() -> u64 {
     TOTAL_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
+#[path = "shapegen.rs"]
+mod shapegen;
 #[path = "nestgen.rs"]
 mod nestgen;
 #[path = "mesh_scenes.rs"]
 mod mesh_scenes;
+#[path = "ramp_scenes.rs"]
+mod ramp_scenes;
 #[path = "sub.rs"]
 mod sub;
 #[path = "shrink_cases.rs"]
@@ -52,8 +58,33 @@ mod layers_scenes;
 /// Las ramas de `layers` que ha tomado el caso: las marca `build.rs` en la copia de `layers.rs`.
 static MARKS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Veces que se toma cada camino de las figuras giradas, en el orden de `comparar/girado.py` (ver `build.rs`).
+pub(crate) static TURNS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+
+pub(crate) fn turn(which: usize) {
+    TURNS[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn mark(name: &str) {
     MARKS.lock().unwrap_or_else(|e| e.into_inner()).insert(name.into());
+}
+
+/// Las ramas nuevas del mosaico anidado que alcanza el caso: `build.rs` las apunta en la copia de `nest`.
+pub(crate) static BRANCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const HIT_NAMES: [&str; 21] = [
+    "figuras-celda", "figuras-repetida", "figuras-sin-presupuesto", "curvas", "curva-rechazada", "tope-capas-o-bordes",
+    "tope-cortes", "sin-trabajo-o-bytes", "muchos-rectos", "tope-trapecios", "sin-sitio-trapecios", "casilla-mixta",
+    "recorte-trapecios", "recorte-casilla-sin-trabajo", "textura-trapecios", "textura-gastada", "tramo-agotado",
+    "tramo-en-trapecio", "recorte-de-figuras", "recorte-de-figuras-agotado", "escala-mayor",
+];
+
+#[inline]
+pub(crate) fn branch(k: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if BRANCHES.load(Relaxed) & (1 << k) == 0 {
+        BRANCHES.fetch_or(1 << k, Relaxed);
+    }
 }
 
 use super::{band, density, hatch, knockout, layers, mandelbrot, memo, mesh, nest, plan, shrink, stream_image, subpixel};
@@ -141,6 +172,20 @@ fn general(scene: &Scene, view: &View) -> Result<Image, Error> {
     band::render_bands(scene, &plan, view, None)
 }
 
+/// Las imágenes de la escena que se han cortado al dibujar.
+fn cut_images(scene: &Scene) -> u64 {
+    scene.images.iter().filter(|i| matches!(&i.data, crate::scene::ImageData::Flate { cut, .. } if cut.is_set())).count() as u64
+}
+
+/// Una respuesta de `render`, y detrás, si hay alguna cortada, cuántas.
+fn drawn_answer(scene: &Scene, result: Result<Image, Error>) -> Vec<u8> {
+    let mut out = answer(result);
+    if cut_images(scene) != 0 {
+        out.extend_from_slice(format!(" cortadas {}", cut_images(scene)).as_bytes());
+    }
+    out
+}
+
 fn answer(result: Result<Image, Error>) -> Vec<u8> {
     match result {
         Ok(image) => {
@@ -174,16 +219,35 @@ fn materialized_case(seed: u64) -> Result<Answers, String> {
     let (case, limit, total) = images::small_limits(seed);
     let volcado = dumped(&case.scene, &case.view, limit, total)?;
     TOTAL_LIMIT.store(total.into(), std::sync::atomic::Ordering::Relaxed);
+    MARKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let done = case.scene.validate().and_then(|()| stream_image::materialize_within(&case.scene, &case.view, limit.into()));
     TOTAL_LIMIT.store(256 << 20, std::sync::atomic::Ordering::Relaxed);
     let (way, answer) = match done {
         Ok(out) => ("general materialize", images::serialize(out.as_ref().unwrap_or(&case.scene))),
         Err(e) => ("general materialize-error", format!("E {e}").into_bytes()),
     };
-    Ok((way.into(), volcado, answer.clone(), answer))
+    let mut answer = answer;
+    answer.extend_from_slice(format!(" cortadas {}", cut_images(&case.scene)).as_bytes());
+    let seen: Vec<String> = MARKS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    Ok((format!("{way} {}", seen.join(" ")), volcado, answer.clone(), answer))
+}
+
+/// La escena `img` en modo exacto: la semilla 1 del volcado la distingue.
+fn exact_case(seed: u64) -> Result<Answers, String> {
+    let case = images::generated(seed);
+    let volcado = dumped(&case.scene, &case.view, 1, 1)?;
+    MARKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let options = Options { mode: crate::render::Mode::Exact { samples: 1, seed: 1 }, ..Options::default() };
+    let mut out = answer(crate::render::exact::render(&case.scene, &case.view, &options));
+    out.extend_from_slice(format!(" cortadas {}", cut_images(&case.scene)).as_bytes());
+    let seen: Vec<String> = MARKS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| format!("exacto-{m}")).collect();
+    Ok((format!("general {}", seen.join(" ")), volcado, out.clone(), out))
 }
 
 fn case(fields: &[&str]) -> Result<Answers, String> {
+    if fields[0] == "exa" {
+        return exact_case(fields[1].parse().unwrap());
+    }
     if fields[0] == "mat" {
         return materialized_case(fields[1].parse().unwrap());
     }
@@ -205,6 +269,11 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
         "big" => images::big(fields[1].parse::<u64>().unwrap() % images::BIG),
         "nest" => nestgen::case(fields[1].parse().unwrap()),
         "nestx" => nestgen::special(fields[1].parse::<u32>().unwrap() % nestgen::SPECIAL),
+        "figs" => shapegen::case(fields[1].parse().unwrap()),
+        "figx" => shapegen::special(fields[1].parse::<u32>().unwrap() % shapegen::SPECIAL),
+        "figt" => shapegen::limit(fields[1].parse().unwrap()),
+        "tabla" | "tabla-cmyk" => ramp_scenes::table(fields[1].parse().unwrap(), fields[0] == "tabla-cmyk"),
+        "pareja" => ramp_scenes::pair(fields[1].parse().unwrap()),
         "sub" => sub::case(fields[1].parse().unwrap()),
         "shrink" => shrink_cases::scene(fields[1].parse().unwrap()),
         _ => gen_scene::generated(fields[1].parse().unwrap()),
@@ -223,9 +292,10 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
     }
     let volcado = dumped(scene, view, 1, 0)?;
     MARKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    BRANCHES.store(0, std::sync::atomic::Ordering::Relaxed);
     // En `capas` el oráculo se compara como lo demás: su núcleo es esa función.
-    let way = if special_function(scene) && fields[0] != "capas" && !fields[0].starts_with("memo") { "batch" } else { route(scene, view).unwrap_or("general") };
-    let full = answer(super::render(scene, view, &Options::default()));
+    let way = if special_function(scene) && fields[0] != "capas" && !fields[0].starts_with("tabla") && !fields[0].starts_with("memo") { "batch" } else { route(scene, view).unwrap_or("general") };
+    let full = drawn_answer(scene, super::render(scene, view, &Options::default()));
     // Las de grupos repetidos solo se comparan enteras: por el camino general algunas tardan segundos.
     if fields[0].starts_with("memo") {
         let kind = memo::recognize(scene, view).map_or("", |m| m.kind());
@@ -234,11 +304,13 @@ fn case(fields: &[&str]) -> Result<Answers, String> {
     let drawn = general(scene, view);
     let mut seen: Vec<String> = gen_scene::features(scene).into_iter().chain(marks).collect();
     seen.extend(MARKS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+    let hits = BRANCHES.load(std::sync::atomic::Ordering::Relaxed);
+    seen.extend((0..HIT_NAMES.len()).filter(|k| hits & (1 << k) != 0).map(|k| HIT_NAMES[k].to_string()));
     if let ("fold", Ok(image)) = (fields[0], &drawn) {
         let near = fold::close(&case, image);
         seen.push(if near { "general-cerca-del-exacto" } else { "general-lejos-del-exacto" }.into());
     }
-    let general = answer(drawn);
+    let general = drawn_answer(scene, drawn);
     Ok((format!("{way} {}", seen.join(" ")), volcado, full, general))
 }
 
@@ -266,6 +338,8 @@ fn cases(args: &[String]) {
         let (way, seen) = what.split_once(' ').unwrap_or((&what, ""));
         println!("{n} {way} {} {seen}", started.elapsed().as_millis());
     }
+    let hits: Vec<String> = TURNS.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed).to_string()).collect();
+    eprintln!("CUENTAS {}", hits.join(" "));
 }
 
 pub fn main() {
@@ -304,6 +378,7 @@ pub fn main() {
             let answer = shrink_cases::stream(&args[1], args[2].parse().unwrap(), args[3].parse().unwrap());
             std::io::stdout().write_all(&answer).unwrap();
         }
+        "muestras" => muestras::run(args[1].parse().unwrap(), args[2].parse().unwrap()),
         "flujo" => flujo_cases::cases(&args[1]),
         "shrink-cut" => shrink_cases::cuts(&args[1]),
         "shrink-sort" => shrink_cases::sorts(&args[1]),

@@ -1,0 +1,672 @@
+/// Cobertura de la unión de las agujas con una línea por fila de píxeles, y tres donde una no basta.
+///
+/// Es la misma cuenta que `union`: cada aguja se corta con líneas que la cruzan (horizontales las empinadas, verticales las
+/// tumbadas), cada línea es un mapa de bits y la unión es un «o» de bits. Lo que cambia es el reparto de las muestras. En un
+/// ovillo de agujas de milésimas de píxel, el error sale de lo gruesas que son las muestras a lo largo de la línea, no de
+/// cuántas líneas hay: una línea de 1024 muestras por píxel se acerca más que tres de 384 y cuesta un corte en vez de tres.
+///
+/// Una línea por fila falla donde la cobertura cambia dentro del píxel: bordes inclinados, agujas cortas y peines que avanzan
+/// una separación por fila. Cada baldosa de 8 × 8 píxeles pasa dos pruebas, y la que no pasa alguna se rehace con las tres
+/// líneas de siempre:
+///   - la segunda diferencia de la cobertura entre las filas de encima, propia y de debajo, en todos sus píxeles;
+///   - en una de sus filas, una segunda línea a un tercio de píxel de la del centro: lo único que ve un peine regular, que en
+///     la línea del centro sale igual en todas las filas.
+///
+/// Las agujas repetidas con las mismas coordenadas, bit a bit, se quitan antes: la unión no cambia.
+namespace density
+
+/// Octetos de cada píxel a lo largo de cada línea, a ocho muestras por octeto: dos líneas de caché.
+priv const CELL: u64 = 128
+/// Nivel de cobertura plena de un píxel.
+pub const SINGLE_FULL: u32 = 1024
+/// Líneas en que se numera cada fila de píxeles; la del centro es la segunda.
+priv const THIRDS: u64 = 3
+/// Filas de píxeles de una banda, múltiplo de `BLOCK`: el mapa de bits de una de 1000 píxeles ocupa 3,7 MB.
+priv const STRIP: u64 = 24
+/// Lado de las baldosas que se comprueban y se rehacen.
+priv const BLOCK: u64 = 8
+/// Filas de comprobación de una banda.
+priv const PROBES: u64 = 3
+/// Líneas de una banda: una por fila, una más por fila de comprobación y las de las filas de encima y de debajo.
+priv const STRIP_LINES: u64 = 29
+/// Líneas de `bits` donde van las de comprobación (un tercio de píxel por encima del centro) y, detrás, las de guarda.
+priv const PROBE_LINES: u64 = 24
+priv const GUARD_LINES: u64 = 27
+/// Segunda diferencia entre filas, en muestras, desde la que una línea no basta: 16 niveles de 255. El error de la línea del
+/// centro en un borde recto es como mucho la cuarta parte.
+priv const BEND: i32 = 64
+/// Lo que la línea de comprobación puede separarse de la del centro, en muestras: 40 niveles de 255 en un píxel…
+priv const APART: i32 = 160
+/// … y 6 de media en los de la baldosa.
+priv const APART_MEAN: i32 = 24
+/// Lado mayor de página. Las posiciones van en muestras con `FRACTION` bits de fracción, en enteros de 64: sobran bits.
+pub const MAX_SIDE: u64 = 4000
+priv const FRACTION: i64 = 32
+/// Ancho máximo, en muestras, de un corte de `Span`: con las siete muestras de antes en su primer octeto, cabe en una palabra de
+/// 64 que empiece en ese octeto.
+priv const THIN: f64 = 50.0
+/// `d_left` de un `Span` que en realidad es una aguja de `rough`.
+priv const ROUGH: i64 = -0x4000_0000_0000_0000
+/// Píxeles a cada lado del centro de un grupo de filas a los que puede llegar una aguja en ese grupo. Su lado largo avanza como mucho
+/// un píxel y pico por fila y hay cuatro hasta el borde; su corte no llega a un píxel, y otro es del redondeo del centro.
+priv const NEAR: u64 = 7
+/// Agujas que prepara un hilo de una vez.
+priv const PORTION: u64 = 2048
+/// Sitios de la tabla que se miran antes de dar una aguja por nueva: acota el trabajo aunque las claves choquen adrede.
+/// Una repetida que se escape solo cuesta marcarla otra vez.
+priv const MAX_PROBES: u64 = 16
+
+/// Los cortes de media aguja, de la punta a la base o al revés, con las líneas `[from, to)`: el corte de la línea `from + n` son las
+/// muestras de `(left + n * d_left) >> FRACTION` a `(right + n * d_right) >> FRACTION`, sin la última, con el techo ya sumado. En todas
+/// sus líneas `left <= right` y la palabra que marca cae dentro de la línea.
+@derive(Copy) pub struct Span { from: u32, to: u32, left: i64, right: i64, d_left: i64, d_right: i64 }
+
+/// Las medias agujas de una familia que ha preparado un hilo y, por banda, cuáles la cruzan: `list[starts[b]..starts[b + 1]]`. Las agujas
+/// anchas o que se salen de la página van enteras en `rough`, y su `Span` solo dice cuál es (en `left`) y sus líneas.
+pub struct Side { spans: Vec<Span>, rough: Vec<Slanted>, starts: Vec<u32>, list: Vec<u32> }
+
+/// Lo que prepara un hilo.
+pub struct Share { steep: Side, flat: Side }
+
+@derive(Copy) pub struct SideView { pub spans: [Span], pub rough: [Slanted], pub starts: [u32], pub list: [u32] }
+
+priv fn Side.view(s: Side) -> SideView from { s } { SideView { spans: s.spans.view_of(), rough: s.rough.view_of(), starts: s.starts.view_of(), list: s.list.view_of() } }
+
+/// Lo que ven los hilos que preparan las agujas.
+@derive(Copy) pub struct PrepareJob {
+    pub loops: [LoopsView]
+    /// Tandas de agujas: el lote en los 32 bits altos y la primera en los bajos.
+    pub portions: [u64]
+    /// Número que precede a la primera aguja de cada lote.
+    pub bases: [u64]
+    /// Tabla de agujas vistas, por clave: los 32 bits altos de la clave y el número de la aguja más uno, o 0.
+    pub seen: [std.sync.Atomic<u64>]
+    pub grid: Grid
+    /// Cortes y agujas hasta ahora.
+    pub totals: [std.sync.Atomic<u64>]
+    pub out: [std.sync.Mutex<Vec<Share>>]
+}
+
+/// Cobertura de las dos familias, de 0 a `SINGLE_FULL`, con cuatro píxeles por palabra; la tumbada va por columnas. Una familia
+/// vacía no ocupa nada.
+pub struct Covered { pub steep: Vec<std.sync.Atomic<u64>>, pub flat: Vec<std.sync.Atomic<u64>> }
+
+/// La unión de las agujas de `loops` en una página de lados hasta `MAX_SIDE`. `.None` si pasan de los topes de memoria o de
+/// tiempo.
+pub fn cover_single(pool: par.Pool, loops: [LoopsView], grid: Grid) -> Option<Covered> needs { par.Par, Jobs } {
+    let portions: Vec<u64> = Vec.new()
+    let bases: Vec<u64> = Vec.new()
+    let count: u64 = 0
+    for w in 0..loops.len() {
+        bases.push(count)
+        let from: u64 = 0
+        while from < loops[w].needles.len() {
+            portions.push((w << 32) | from)
+            from += PORTION
+        }
+        count += loops[w].needles.len()
+    }
+    // Más agujas que claves de 32 bits: muy por encima del tope.
+    if count >= 0xFFFF_FFFF { return .None }
+    let size: u64 = 1024
+    while size < 2 * std.num.min(count, MAX_TRIANGLES) { size *= 2 }
+    let seen = std.Vec.zeroed_atomic_u64(size)
+    let totals = std.Vec.zeroed_atomic_u64(2)
+    let done: Vec<std.sync.Mutex<Vec<Share>>> = Vec.new_linear()
+    done.push_linear(std.sync.Mutex.new(Vec.new()))
+    let sums = totals.view_of()
+    let job = PrepareJob {
+        loops, portions: portions.view_of(), bases: bases.view_of(), seen: seen.view_of(), grid, totals: sums, out: done.view_of()
+    }
+    pool.each(portions.len(), Jobs.draw(), Drawing.Prepare(job))
+    let excess = beyond(sums)
+    let shares: Vec<Share> = Vec.new()
+    for m in move done { shares = std.sync.Mutex.into_inner(move m) }
+    if excess { return .None }
+    let sides: Vec<SideView> = Vec.new()
+    for i in 0..shares.len() { sides.push(shares[i].steep.view()) }
+    for i in 0..shares.len() { sides.push(shares[i].flat.view()) }
+    let words = par.parts(grid.width * grid.height, 4)
+    let some_steep = false
+    let some_flat = false
+    for i in 0..shares.len() {
+        some_steep = some_steep || shares[i].steep.spans.len() > 0
+        some_flat = some_flat || shares[i].flat.spans.len() > 0
+    }
+    let steep = std.Vec.zeroed_atomic_u64(if some_steep { words } else { 0 })
+    let flat = std.Vec.zeroed_atomic_u64(if some_flat { words } else { 0 })
+    let strips = StripJob {
+        sides: sides.view_of(), shares: shares.len(), grid, bands: if some_steep { par.parts(grid.height, STRIP) } else { 0 }
+        steep: steep.view_of(), flat: flat.view_of()
+    }
+    pool.each(strips.bands + (if some_flat { par.parts(grid.width, STRIP) } else { 0 }), Jobs.draw(), Drawing.Strips(strips))
+    .Some(Covered { steep, flat })
+}
+
+priv fn beyond(totals: [std.sync.Atomic<u64>]) -> bool {
+    totals[0].load(.Relaxed) > MAX_CUTS || totals[1].load(.Relaxed) > MAX_TRIANGLES
+}
+
+@inline(always)
+priv fn pair_bits(x: f32, y: f32) -> u64 { x.to_bits().to_u64() | (y.to_bits().to_u64() << 32) }
+
+@inline(always) @overflow(wrap)
+priv fn stir(h: u64) -> u64 {
+    let k = h * 0x9E37_79B9_7F4A_7C15u64
+    k ^ (k >> 29)
+}
+
+/// `true` si otra aguja con los mismos bits ya está en la tabla. Si dos hilos dan a la vez con la misma, gana uno: cuál se
+/// queda no cambia la unión.
+@overflow(wrap)
+priv fn repeated(job: PrepareJob, n: [f32; 6], number: u64) -> bool {
+    let p = pair_bits(n[0], n[1])
+    let q = pair_bits(n[2], n[3])
+    let r = pair_bits(n[4], n[5])
+    let key = stir(stir(stir(p) ^ q) ^ r)
+    let mine = (key & 0xFFFF_FFFF_0000_0000u64) | (number + 1)
+    let mask = job.seen.len() - 1
+    let at = key & mask
+    for _ in 0..MAX_PROBES {
+        let found = job.seen[at].load(.Relaxed)
+        if found == 0 {
+            // Las coordenadas ya estaban escritas antes de repartir el trabajo: basta con el orden de la propia palabra.
+            let (old, won) = job.seen[at].compare_exchange(0u64, mine, .Relaxed, .Relaxed)
+            if won { return false }
+            found = old
+        }
+        if (found ^ mine) >> 32 == 0 {
+            let other = needle_at(job, (found & 0xFFFF_FFFF) - 1)
+            if pair_bits(other[0], other[1]) == p && pair_bits(other[2], other[3]) == q && pair_bits(other[4], other[5]) == r { return true }
+        }
+        at = (at + 1) & mask
+    }
+    false
+}
+
+/// La aguja de ese número, contando los lotes seguidos.
+@inline
+priv fn needle_at(job: PrepareJob, number: u64) -> [f32; 6] {
+    let w = job.bases.len() - 1
+    while w > 0 && job.bases[w] > number { w -= 1 }
+    job.loops[w].needles[number - job.bases[w]]
+}
+
+/// El trabajo de un hilo: quita las repetidas, reparte las demás entre las dos familias y anota las bandas que cruza cada una.
+pub fn prepare(job: PrepareJob, t: par.Task) needs { std.Unsafe } {
+    let steep = Side.new()
+    let flat = Side.new()
+    let full = false
+    while t.next() is .Some(piece) {
+        if full { continue }
+        let w = job.portions[piece] >> 32
+        let from = job.portions[piece] & 0xFFFF_FFFF
+        let needles = job.loops[w].needles
+        let cuts: u64 = 0
+        let count: u64 = 0
+        for i in from..std.num.min(needles.len(), from + PORTION) {
+            let n = needles[i]
+            if repeated(job, n, job.bases[w] + i) { continue }
+            let across = SINGLE_FULL.to_f32()
+            let upright = is_steep(n)
+            let found = if upright {
+                Slanted.new([n[0], n[1]], [n[2], n[3]], [n[4], n[5]], job.grid.height * THIRDS, across)
+            } else {
+                Slanted.new([n[1], n[0]], [n[3], n[2]], [n[5], n[4]], job.grid.width * THIRDS, across)
+            }
+            let .Some(slanted) = found else { continue }
+            cuts += (slanted.to - slanted.from).to_u64()
+            count += 1
+            if upright { steep.add(slanted, job.grid.width) } else { flat.add(slanted, job.grid.height) }
+        }
+        let _ = job.totals[0].fetch_add(cuts, .Relaxed)
+        let _ = job.totals[1].fetch_add(count, .Relaxed)
+        full = beyond(job.totals)
+    }
+    if full || steep.spans.len() + flat.spans.len() == 0 { return }
+    let mine: Vec<Share> = Vec.new()
+    mine.push(Share { steep: by_band(move steep, job.grid.height), flat: by_band(move flat, job.grid.width) })
+    job.out[0].with { mut v =>
+        while mine.try_pop() is .Some(s) { v.push(move s) }
+    }
+}
+
+priv fn Side.new() -> Side { Side { spans: Vec.new(), rough: Vec.new(), starts: Vec.new(), list: Vec.new() } }
+
+/// Añade una aguja, de punta a base, en una página de `width` píxeles a lo ancho de sus líneas.
+priv fn Side.add(mut s: Side, t: Slanted, width: u64) {
+    let limit = (width * SINGLE_FULL.to_u64()).to_f64()
+    if Span.of(t, 0, limit) is .Some(upper) && Span.of(t, 1, limit) is .Some(lower) {
+        if upper.from < upper.to { s.spans.push(upper) }
+        if lower.from < lower.to { s.spans.push(lower) }
+        return
+    }
+    s.spans.push(Span { from: t.from, to: t.to, left: s.rough.len().to_i64(), right: 0, d_left: ROUGH, d_right: 0 })
+    s.rough.push(t)
+}
+
+/// La mitad `half` de la aguja. `.None` si algún corte se sale de las `limit` muestras de la línea o es ancho: los dos lados son
+/// rectas, y basta con mirar los extremos.
+@overflow(wrap)
+pub fn Span.of(t: Slanted, half: u64, limit: f64) -> Option<Span> {
+    let from = if half == 0 { t.from } else { t.middle }
+    let to = if half == 0 { t.middle } else { t.to }
+    if from >= to { return .Some(Span { from: 0, to: 0, left: 0, right: 0, d_left: 0, d_right: 0 }) }
+    let anchor = if half == 0 { t.a } else { t.b }
+    let d0 = t.long.to_f64()
+    let d1 = (if half == 0 { t.upper } else { t.lower }).to_f64()
+    let k = from.to_f64()
+    let x0 = t.a[0].to_f64() + (k - t.a[1].to_f64()) * d0
+    let x1 = anchor[0].to_f64() + (k - anchor[1].to_f64()) * d1
+    let turns = to - from - 1
+    let y0 = x0 + d0 * turns.to_f64()
+    let y1 = x1 + d1 * turns.to_f64()
+    // En la punta los dos lados se tocan: decide la suma de los extremos.
+    let swapped = x0 + y0 > x1 + y1
+    let left = if swapped { x1 } else { x0 }
+    let left_end = if swapped { y1 } else { y0 }
+    let right = if swapped { x0 } else { x1 }
+    let right_end = if swapped { y0 } else { y1 }
+    let most = limit - 64.0
+    if !(left >= 1.0 && left_end >= 1.0 && right >= 1.0 && right_end >= 1.0 && left < most && left_end < most && right < most && right_end < most
+        && right - left < THIN && right_end - left_end < THIN) { return .None }
+    let unit = (1i64 << FRACTION).to_f64()
+    // Con una sola línea la pendiente sobra, y puede ser cualquiera, hasta `ROUGH`; con más, el avance no pasa del ancho de la página.
+    let d_left = if turns == 0 { 0i64 } else { ((if swapped { d1 } else { d0 }) * unit).to_i64() }
+    let d_right = if turns == 0 { 0i64 } else { ((if swapped { d0 } else { d1 }) * unit).to_i64() }
+    // El techo: la muestra `i` está dentro si `ceil(l) <= i < ceil(r)`.
+    let up = (1i64 << FRACTION) - 1
+    let l = (left * unit).to_i64() + up
+    let r = (right * unit).to_i64() + up
+    // Si el redondeo de las coordenadas cruza los lados junto a la punta, el derecho se corre lo justo.
+    let n = turns.to_i64()
+    let gap = (l + n * d_left) - (r + n * d_right)
+    let over = std.num.max(std.num.max(l - r, gap), 0i64)
+    .Some(Span { from, to, left: l, right: r + over, d_left, d_right })
+}
+
+/// Primera y última banda que miran alguna línea de la aguja, contando la fila de guarda de cada lado.
+@inline(always) @overflow(wrap)
+priv fn bands_of(t: Span, bands: u64) -> (u64, u64) {
+    let tall = (STRIP * THIRDS).to_u32()
+    let first = (if t.from >= 2 { t.from - 2 } else { 0u32 }) / tall
+    let last = (t.to + 1) / tall
+    (first.to_u64(), std.num.min(last.to_u64(), bands - 1))
+}
+
+/// Anota las bandas que cruza cada `Span`.
+priv fn by_band(move side: Side, height: u64) -> Side {
+    let Side { spans, rough, .. } = move side
+    let bands = par.parts(height, STRIP)
+    let starts: Vec<u32> = std.Vec.filled(bands + 1, 0u32)
+    for i in 0..spans.len() {
+        let (first, last) = bands_of(spans[i], bands)
+        for b in first..last + 1 { starts[b + 1] += 1 }
+    }
+    for b in 0..bands { starts[b + 1] += starts[b] }
+    let cursors = starts.clone()
+    let list: Vec<u32> = std.Vec.filled(starts[bands].to_u64(), 0u32)
+    for i in 0..spans.len() {
+        let (first, last) = bands_of(spans[i], bands)
+        for b in first..last + 1 {
+            list[cursors[b].to_u64()] = i.to_u32()
+            cursors[b] += 1
+        }
+    }
+    Side { spans, rough, starts, list }
+}
+
+/// Lo que ven los hilos que marcan las bandas: primero las `bands` de la familia empinada y luego las de la tumbada.
+@derive(Copy) pub struct StripJob {
+    /// Las empinadas de cada hilo que preparó y, detrás, las tumbadas.
+    pub sides: [SideView]
+    pub shares: u64
+    pub grid: Grid
+    pub bands: u64
+    pub steep: [std.sync.Atomic<u64>]
+    pub flat: [std.sync.Atomic<u64>]
+}
+
+/// Lo que un hilo reutiliza entre bandas: las líneas de la banda, las que se añaden al rehacer, la cobertura de cada píxel, las baldosas
+/// señaladas, los píxeles cercanos a alguna y, por grupo de filas, lo que los toca (número de lado y puesto en su lista).
+pub struct Desk { bits: Vec<u8>, extra: Vec<u8>, counts: Vec<i32>, flags: Vec<bool>, near: Vec<bool>, hits: Vec<Vec<u64>> }
+
+pub fn Desk.new() -> Desk {
+    Desk { bits: Vec.new(), extra: Vec.new(), counts: Vec.new(), flags: Vec.new(), near: Vec.new(), hits: Vec.new() }
+}
+
+priv fn cleared(mut v: Vec<u8>, len: u64) {
+    let old = std.num.min(v.len(), len)
+    std.slice.fill(mut v[0..old], 0u8)
+    if v.len() < len { v = std.Vec.filled(len, 0u8) }
+}
+
+/// Marca, cuenta y comprueba la banda `piece`.
+pub fn strip(job: StripJob, mut desk: Desk, piece: u64) {
+    let upright = piece < job.bands
+    let sides = if upright { job.sides[0..job.shares] } else { job.sides[job.shares..2 * job.shares] }
+    let index = if upright { piece } else { piece - job.bands }
+    let width = if upright { job.grid.width } else { job.grid.height }
+    let height = if upright { job.grid.height } else { job.grid.width }
+    let out = if upright { job.steep } else { job.flat }
+    let some = false
+    for s in 0..sides.len() { some = some || sides[s].starts[index] < sides[s].starts[index + 1] }
+    if !some { return }
+    let own = std.mem.replace(mut desk, Desk.new())
+    fill_strip(sides, index, width, height, out, mut own)
+    desk = move own
+}
+
+/// Fila de la banda en la que se comprueba el grupo `g` de `BLOCK` filas.
+@inline(always)
+priv fn probe_row(g: u64, rows: u64) -> u64 { std.num.min(g * BLOCK + BLOCK / 2, rows - 1) }
+
+@overflow(wrap)
+priv fn fill_strip(sides: [SideView], index: u64, width: u64, height: u64, out: [std.sync.Atomic<u64>], mut desk: Desk) {
+    let Desk { bits, extra, counts, flags, near, hits } = std.mem.replace(mut desk, Desk.new())
+    let top = index * STRIP
+    let rows = std.num.min(STRIP, height - top)
+    let groups = par.parts(rows, BLOCK)
+    let stride = width * CELL
+    cleared(mut bits, STRIP_LINES * stride)
+    let base = (top * THIRDS).to_u32()
+    for s in 0..sides.len() {
+        let side = sides[s]
+        for k in side.starts[index]..side.starts[index + 1] {
+            let t = side.spans[side.list[k.to_u64()].to_u64()]
+            if t.d_left == ROUGH {
+                mark_rough(mut bits[0..], stride, side.rough[t.left.to_u64()], base, rows, groups, top > 0, top + rows < height)
+            } else {
+                t.mark_strip(mut bits[0..], stride, base, rows, groups, top > 0, top + rows < height)
+            }
+        }
+    }
+    // `counts`: la fila de guarda de encima, las filas y la de debajo. En el borde de la página se repite la propia.
+    if counts.len() != (STRIP + 2) * width { counts = std.Vec.filled((STRIP + 2) * width, 0i32) }
+    for y in 0..rows { count_row(bits.view_of(), y * stride, mut counts, (y + 1) * width, width) }
+    count_row(bits.view_of(), (if top > 0 { GUARD_LINES } else { 0u64 }) * stride, mut counts, 0, width)
+    let below = if top + rows < height { GUARD_LINES + 1 } else { rows - 1 }
+    count_row(bits.view_of(), below * stride, mut counts, (rows + 1) * width, width)
+    let blocks = par.parts(width, BLOCK)
+    if flags.len() != groups * blocks { flags = std.Vec.filled(groups * blocks, false) }
+    let found: [bool; 3] = [false; 3]
+    for g in 0..groups {
+        for b in 0..blocks {
+            let bad = bends(counts.view_of(), width, g * BLOCK, std.num.min(g * BLOCK + BLOCK, rows), b * BLOCK)
+                || strays(bits.view_of(), (PROBE_LINES + g) * stride, counts.view_of(), (probe_row(g, rows) + 1) * width, width, b * BLOCK)
+            flags[g * blocks + b] = bad
+            found[g] = found[g] || bad
+        }
+    }
+    if found[0] || found[1] || found[2] {
+        find_hits(sides, index, base, groups, found, width, flags.view_of(), mut near, mut hits)
+        for g in 0..groups {
+            if !found[g] { continue }
+            let from = g * BLOCK
+            let part = flags[g * blocks..(g + 1) * blocks]
+            redo(sides, hits[g].view_of(), base + (from * THIRDS).to_u32(), std.num.min(BLOCK, rows - from), mut extra, stride, part)
+            for y in from..std.num.min(from + BLOCK, rows) {
+                for x in 0..width {
+                    if !part[x / BLOCK] { continue }
+                    let at = (y - from) * stride + x * CELL
+                    let c = (y + 1) * width + x
+                    counts[c] = (counts[c] + ones(extra.view_of(), at) + ones(extra.view_of(), at + BLOCK * stride) + 1) / 3
+                }
+            }
+        }
+    }
+    // Las filas de una banda empiezan en múltiplo de cuatro píxeles: ninguna palabra es de dos bandas.
+    let first = top * width
+    let i: u64 = 0
+    let len = rows * width
+    let levels = counts[width..width + len]
+    while i < len {
+        let word: u64 = 0
+        for k in 0..std.num.min(4u64, len - i) { word |= levels[i + k].to_u64() << (k * 16) }
+        out[(first + i) / 4].store(word, .Relaxed)
+        i += 4
+    }
+    desk = Desk { bits, extra, counts, flags, near, hits }
+}
+
+/// Muestras marcadas en el píxel que empieza en el octeto `at`.
+@inline(always) @overflow(wrap)
+priv fn ones(bits: [u8], at: u64) -> i32 {
+    let cell = bits[at..at + CELL]
+    let sum: u64 = 0
+    for w in 0..CELL / 8 { sum += std.bytes.load_u64_le(cell, w * 8).popcount() }
+    sum.to_i32()
+}
+
+@overflow(wrap)
+priv fn count_row(bits: [u8], at: u64, mut counts: Vec<i32>, to: u64, width: u64) {
+    for x in 0..width { counts[to + x] = ones(bits, at + x * CELL) }
+}
+
+/// Alguna segunda diferencia entre filas de la baldosa que empieza en la columna `left` pasa de `BEND`. `counts` lleva una fila
+/// de más por encima.
+@overflow(wrap)
+priv fn bends(counts: [i32], width: u64, from: u64, to: u64, left: u64) -> bool {
+    let right = std.num.min(left + BLOCK, width)
+    let most: i32 = 0
+    for y in from..to {
+        let above = counts[y * width + left..y * width + right]
+        let own = counts[(y + 1) * width + left..(y + 1) * width + right]
+        let below = counts[(y + 2) * width + left..(y + 2) * width + right]
+        for x in 0..own.len() {
+            let d = above[x] + below[x] - 2 * own[x]
+            let size = if d < 0 { -d } else { d }
+            most = if size > most { size } else { most }
+        }
+    }
+    most > BEND
+}
+
+/// La línea que empieza en el octeto `line` se aparta de la del centro, ya contada en `counts[own..]`, en la baldosa que empieza
+/// en la columna `left`.
+@overflow(wrap)
+priv fn strays(bits: [u8], line: u64, counts: [i32], own: u64, width: u64, left: u64) -> bool {
+    let right = std.num.min(left + BLOCK, width)
+    let sum: i32 = 0
+    let most: i32 = 0
+    for x in left..right {
+        let d = ones(bits, line + x * CELL) - counts[own + x]
+        let size = if d < 0 { -d } else { d }
+        sum += size
+        most = if size > most { size } else { most }
+    }
+    most > APART || sum > APART_MEAN * (right - left).to_i32()
+}
+
+/// Deja en `hits[g]`, para cada grupo de filas con alguna baldosa señalada, lo que puede tocar alguna: lo que en el centro del grupo, o lo
+/// más cerca de él que llegue, cae a `NEAR` píxeles o menos de una.
+@overflow(wrap)
+priv fn find_hits(sides: [SideView], index: u64, base: u32, groups: u64, found: [bool; 3], width: u64, flags: [bool], mut near: Vec<bool>,
+    mut hits: Vec<Vec<u64>>)
+{
+    if near.len() != PROBES * width { near = std.Vec.filled(PROBES * width, false) }
+    std.slice.fill(mut near[0..], false)
+    let blocks = flags.len() / groups
+    for i in 0..flags.len() {
+        if !flags[i] { continue }
+        let row = i / blocks * width
+        let left = i % blocks * BLOCK
+        std.slice.fill(mut near[row + std.u64.saturating_sub(left, NEAR)..row + std.num.min(left + BLOCK + NEAR, width)], true)
+    }
+    while hits.len() < PROBES { hits.push(Vec.new()) }
+    for g in 0..PROBES { hits[g].truncate(0) }
+    for s in 0..sides.len() {
+        let side = sides[s]
+        for k in side.starts[index]..side.starts[index + 1] {
+            let own = side.list[k.to_u64()].to_u64()
+            let t = side.spans[own]
+            for g in 0..groups {
+                if !found[g] { continue }
+                let middle = base + (g * BLOCK * THIRDS + BLOCK * THIRDS / 2).to_u32()
+                let line = std.num.max(std.num.min(middle, t.to - 1), t.from)
+                let x = if t.d_left == ROUGH {
+                    let n = side.rough[t.left.to_u64()]
+                    (n.a[0] + (line.to_f32() - n.a[1]) * n.long).to_i64()
+                } else {
+                    (t.left + (line - t.from).to_i64() * t.d_left) >> FRACTION
+                }
+                let column = std.num.min(std.num.max(x, 0i64).to_u64() / SINGLE_FULL.to_u64(), width - 1)
+                if near[g * width + column] { hits[g].push((s << 32) | own) }
+            }
+        }
+    }
+}
+
+/// Marca en `extra` las líneas de encima y de debajo del centro de las `rows` filas que empiezan en la línea `base`, con las agujas de
+/// `hits`: las de encima van en las `BLOCK` primeras y las de debajo, detrás. Solo se borran las baldosas señaladas: de las demás no se lee
+/// nada.
+@overflow(wrap)
+priv fn redo(sides: [SideView], hits: [u64], base: u32, rows: u64, mut extra: Vec<u8>, stride: u64, flags: [bool]) {
+    if extra.len() != 2 * BLOCK * stride { extra = std.Vec.filled(2 * BLOCK * stride, 0u8) }
+    for b in 0..flags.len() {
+        if !flags[b] { continue }
+        let left = b * BLOCK * CELL
+        let right = std.num.min(left + BLOCK * CELL, stride)
+        for y in 0..2 * BLOCK { std.slice.fill(mut extra[y * stride + left..y * stride + right], 0u8) }
+    }
+    let below = BLOCK * stride
+    for i in 0..hits.len() {
+        let side = sides[hits[i] >> 32]
+        let t = side.spans[hits[i] & 0xFFFF_FFFF]
+        if t.d_left == ROUGH {
+            let n = side.rough[t.left.to_u64()]
+            mark_lines(mut extra[0..], stride, n, base, 3, rows, 0)
+            mark_lines(mut extra[0..], stride, n, base + 2, 3, rows, BLOCK)
+        } else if t.from <= base && t.to >= base + (rows * THIRDS).to_u32() {
+            // Casi todas cruzan el grupo entero: las dos líneas de cada fila, de una vez.
+            let n = (base - t.from).to_i64()
+            let l = t.left + n * t.d_left
+            let r = t.right + n * t.d_right
+            let at: u64 = 0
+            for _ in 0..rows {
+                mark_thin(mut extra[0..], at, l, r)
+                mark_thin(mut extra[0..], at + below, l + 2 * t.d_left, r + 2 * t.d_right)
+                l += THIRDS.to_i64() * t.d_left
+                r += THIRDS.to_i64() * t.d_right
+                at += stride
+            }
+        } else {
+            t.mark_rows(mut extra[0..], stride, base, rows, 0)
+            t.mark_rows(mut extra[0..], stride, base + 2, rows, BLOCK)
+        }
+    }
+}
+
+/// Marca el corte con la línea `line`, si la cruza, en la línea `row` de `bits`.
+@inline(always) @overflow(wrap)
+priv fn Span.mark(t: Span, mut bits: [u8], stride: u64, line: u32, row: u64) {
+    if line < t.from || line >= t.to { return }
+    let n = (line - t.from).to_i64()
+    mark_thin(mut bits, row * stride, t.left + n * t.d_left, t.right + n * t.d_right)
+}
+
+/// Marca los cortes con la línea `first` y las que la siguen de tres en tres, `count` en total, en las líneas de `bits` desde `row`.
+@inline(always) @overflow(wrap)
+priv fn Span.mark_rows(t: Span, mut bits: [u8], stride: u64, first: u32, count: u64, row: u64) {
+    if t.to <= first { return }
+    // Primera de esas líneas que no queda antes de `from`, y la primera que ya no queda antes de `to`.
+    let tall = THIRDS.to_u32()
+    let skip = if t.from > first { ((t.from - first + tall - 1) / tall).to_u64() } else { 0u64 }
+    let stop = std.num.min(((t.to - first + tall - 1) / tall).to_u64(), count)
+    if skip >= stop { return }
+    let n = (first - t.from).to_i32().to_i64() + (skip * THIRDS).to_i64()
+    let l = t.left + n * t.d_left
+    let r = t.right + n * t.d_right
+    let dl = t.d_left * THIRDS.to_i64()
+    let dr = t.d_right * THIRDS.to_i64()
+    let at = (row + skip) * stride
+    for _ in skip..stop {
+        mark_thin(mut bits, at, l, r)
+        l += dl
+        r += dr
+        at += stride
+    }
+}
+
+/// Marca los cortes con todas las líneas de una banda: las de sus filas, las de comprobación y las de guarda que tenga.
+@inline @overflow(wrap)
+priv fn Span.mark_strip(t: Span, mut bits: [u8], stride: u64, base: u32, rows: u64, groups: u64, above: bool, below: bool) {
+    t.mark_rows(mut bits, stride, base + 1, rows, 0)
+    for g in 0..groups { t.mark(mut bits, stride, base + (probe_row(g, rows) * THIRDS).to_u32(), PROBE_LINES + g) }
+    if above { t.mark(mut bits, stride, base - 2, GUARD_LINES) }
+    if below { t.mark(mut bits, stride, base + (rows * THIRDS).to_u32() + 1, GUARD_LINES + 1) }
+}
+
+/// Lo mismo para una aguja de `rough`.
+@overflow(wrap)
+priv fn mark_rough(mut bits: [u8], stride: u64, t: Slanted, base: u32, rows: u64, groups: u64, above: bool, below: bool) {
+    mark_lines(mut bits, stride, t, base + 1, 3, rows, 0)
+    for g in 0..groups { mark_lines(mut bits, stride, t, base + (probe_row(g, rows) * THIRDS).to_u32(), 3, 1, PROBE_LINES + g) }
+    if above { mark_lines(mut bits, stride, t, base - 2, 3, 1, GUARD_LINES) }
+    if below { mark_lines(mut bits, stride, t, base + (rows * THIRDS).to_u32() + 1, 3, 1, GUARD_LINES + 1) }
+}
+
+/// Marca las muestras de `l >> FRACTION` a `r >> FRACTION`, sin la última y menos de 57, en la línea que empieza en el octeto `line`.
+@inline(always) @overflow(wrap)
+priv fn mark_thin(mut bits: [u8], line: u64, l: i64, r: i64) {
+    let a = (l >> FRACTION).to_u64()
+    let b = (r >> FRACTION).to_u64()
+    let mask = ((1u64 << (b - a)) - 1) << (a & 7)
+    let at = line + (a >> 3)
+    std.bytes.store_u64_le_slice(mut bits, at, std.bytes.load_u64_le(bits, at) | mask)
+}
+
+/// Marca las muestras `[a, b)`, una o más, en la línea que empieza en el octeto `line`.
+@overflow(wrap)
+priv fn mark_wide(mut bits: [u8], line: u64, a: u64, b: u64) {
+    let first = a / 8
+    let last = (b - 1) / 8
+    let head = 0xFFu64 << (a % 8)
+    let tail = 0xFFu64 >> (7 - (b - 1) % 8)
+    if first == last {
+        bits[line + first] |= (head & tail & 0xFF).to_u8()
+    } else {
+        bits[line + first] |= (head & 0xFF).to_u8()
+        std.slice.fill(mut bits[line + first + 1..line + last], 0xFFu8)
+        bits[line + last] |= tail.to_u8()
+    }
+}
+
+/// Marca los cortes de la aguja con las líneas `first`, `first + step`… (`count`) en las líneas de `bits` desde `row`, corte a corte
+/// y recortados a la línea: lo que no cabe en un `Span`.
+@overflow(wrap)
+priv fn mark_lines(mut bits: [u8], stride: u64, t: Slanted, first: u32, step: u32, count: u64, row: u64) {
+    let end = first + step * count.to_u32()
+    for half in 0..2u64 {
+        let from = if half == 0 { t.from } else { t.middle }
+        let to = if half == 0 { t.middle } else { t.to }
+        if from >= to || to <= first || from >= end { continue }
+        // Primera de las líneas pedidas que no queda antes de `from`, y la primera que ya no queda antes de `to`.
+        let skip = if from > first { (from - first + step - 1) / step } else { 0u32 }
+        let stop = std.num.min((to - first + step - 1) / step, count.to_u32())
+        if skip >= stop { continue }
+        let turns = (stop - skip).to_u64()
+        let anchor = if half == 0 { t.a } else { t.b }
+        let short = if half == 0 { t.upper } else { t.lower }
+        let k = (first + skip * step).to_f32()
+        let x0 = t.a[0] + (k - t.a[1]) * t.long
+        let x1 = anchor[0] + (k - anchor[1]) * short
+        let d0 = t.long * step.to_f32()
+        let d1 = short * step.to_f32()
+        let reach = (turns - 1).to_f32()
+        let y0 = x0 + d0 * reach
+        let y1 = x1 + d1 * reach
+        let swapped = x0 + y0 > x1 + y1
+        let left = if swapped { x1 } else { x0 }
+        let right = if swapped { x0 } else { x1 }
+        let d_left = if swapped { d1 } else { d0 }
+        let d_right = if swapped { d0 } else { d1 }
+        let at = (row + skip.to_u64()) * stride
+        for i in 0..turns {
+            let a = whole((left + d_left * i.to_f32()).ceil()).to_u64()
+            let b = std.num.min(whole((right + d_right * i.to_f32()).ceil()).to_u64(), stride * 8)
+            if a < b { mark_wide(mut bits, at, a, b) }
+            at += stride
+        }
+    }
+}

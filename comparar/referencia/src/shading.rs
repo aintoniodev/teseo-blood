@@ -309,7 +309,17 @@ fn shading(o: &mut Vec<u8>, s: &Shading) {
 }
 
 /// El sombreado entero y, si es una malla grande o falla, lo que sale con poco sitio.
-fn parse(o: &mut Vec<u8>, doc: &Document, obj: &Obj) {
+fn parse(o: &mut Vec<u8>, doc: &Document, obj: &Obj, formula: bool) {
+    let _formula = crate::color::cmyk::use_device_formula(formula);
+    match doc.deref(obj) {
+        Ok(v) => {
+            if let Some(dict) = v.as_dict() {
+                let matters = crate::color::Space::formula_matters(doc, dict);
+                writeln!(o, "fm {}", u8::from(matters)).unwrap();
+            }
+        }
+        Err(e) => fail(o, &e),
+    }
     let len = match Shading::parse(doc, obj) {
         Ok(s) => {
             shading(o, &s);
@@ -361,8 +371,8 @@ fn walk(v: &Obj, depth: usize, found: &mut Vec<Obj>) {
 fn case(o: &mut Vec<u8>, kind: u8, r: &mut Rd) {
     match kind {
         // Un PDF entero cuyo objeto 1 es el sombreado.
-        b'P' => match Document::from_bytes(r.b.to_vec()) {
-            Ok(doc) => parse(o, &doc, &Obj::Ref(ObjRef { num: 1, r#gen: 0 })),
+        b'P' | b'D' => match Document::from_bytes(r.b.to_vec()) {
+            Ok(doc) => parse(o, &doc, &Obj::Ref(ObjRef { num: 1, r#gen: 0 }), kind == b'D'),
             Err(e) => fail(o, &e),
         },
         // Sombreados de un PDF del disco: ruta y números de objeto.
@@ -386,7 +396,8 @@ fn case(o: &mut Vec<u8>, kind: u8, r: &mut Rd) {
                 let mut found = Vec::new();
                 walk(&v, 0, &mut found);
                 for x in &found {
-                    parse(o, &doc, x);
+                    parse(o, &doc, x, false);
+                    parse(o, &doc, x, true);
                 }
             }
         }

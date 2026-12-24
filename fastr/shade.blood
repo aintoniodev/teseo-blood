@@ -6,6 +6,9 @@
 /// muestras de siempre.
 namespace fastr
 
+/// Sombreados de una escena con tabla de color como mucho.
+const MAX_RAMPS: u64 = 512
+
 /// Puntos que se evalúan de una vez (al menos una fila).
 priv const BATCH_POINTS: u64 = 4096
 /// Lado del bloque en píxeles.
@@ -20,17 +23,21 @@ priv const THRESHOLD: f32 = 0.05f32
 /// Los puntos `start..end` del lote son de este píxel.
 @derive(Copy) pub struct PixelPoints { pub col: i32, pub row: i32, pub start: u64, pub end: u64 }
 
+/// Píxel resuelto con un solo color.
+@derive(Copy) pub struct FlatPixel { pub col: i32, pub row: i32, pub color: [f32; 3] }
+
 /// Memoria de los sombreados y las mallas de un hilo.
 pub struct ShadeScratch {
     pub points: Vec<geom.Point>
     pub pixels: Vec<PixelPoints>
+    pub flat: Vec<FlatPixel>
     pub results: Vec<Option<[f32; 3]>>
     pub mesh_colors: Vec<[f32; 3]>
     pub mesh_cover: Vec<u8>
 }
 
 pub fn ShadeScratch.new() -> ShadeScratch {
-    ShadeScratch { points: Vec.new(), pixels: Vec.new(), results: Vec.new(), mesh_colors: Vec.new(), mesh_cover: Vec.new() }
+    ShadeScratch { points: Vec.new(), pixels: Vec.new(), flat: Vec.new(), results: Vec.new(), mesh_colors: Vec.new(), mesh_cover: Vec.new() }
 }
 
 /// Lo que no cambia entre los lotes de filas de un sombreado.
@@ -40,6 +47,8 @@ pub fn ShadeScratch.new() -> ShadeScratch {
     inv_device: geom.Matrix
     to_domain: Option<geom.Matrix>
     ink: Ink
+    /// La tabla de color, en los axiales y radiales que la usan.
+    ramp: Option<mem.Held<shading.RampTable>>
 }
 
 pub fn Band.draw_shade(b: Band, mut st: BandState, id: scene.ShadingId, to_node: scene.MatrixId, state_id: scene.StateId, ctx: DrawCtx) needs { Draw } fails { error.Error } {
@@ -61,8 +70,13 @@ pub fn Band.draw_shade(b: Band, mut st: BandState, id: scene.ShadingId, to_node:
             if matrix.invert() is .Some(inv) { to_domain = .Some(inv_device.then(inv)) } else { drawable = false }
         }
         if drawable {
-            let paint = ShadePaint { shade, prepared: b.plan.batches[id.index()], inv_device, to_domain, ink }
-            b.shade_bounds(mut st, paint, intersect(s.area, b.top_rect(st)))
+            let prepared = b.plan.batches[id.index()]
+            let bounds = intersect(s.area, b.top_rect(st))
+            let ramp: Option<mem.Held<shading.RampTable>> = .None
+            if to_domain is .None && !bounds.is_empty() && b.plan.ramps.len() != 0 {
+                ramp = prepared.ramp(b.a, b.plan.ramps[id.index()], shade, inv_device)
+            }
+            b.shade_bounds(mut st, ShadePaint { shade, prepared, inv_device, to_domain, ink, ramp }, bounds)
         }
     }
     st.drop_setup(s)
@@ -95,10 +109,11 @@ priv fn Band.shade_bounds(b: Band, mut st: BandState, paint: ShadePaint, bounds:
             let following = grid
             while right < bounds.x1 {
                 following = block_grid(paint, to_domain, block_start(right), row, most)
-                if following != grid { break }
+                if following.side != grid.side || following.bounded != grid.bounded { break }
                 right = block_end(right, bounds.x1)
             }
-            b.paint_slabs(mut st, paint, raster.Region { x0: left, x1: right, y0: top, y1: bottom }, grid)
+            let fine = if grid.bounded { ShadePaint { prepared: paint.prepared.wide(), ..paint } } else { paint }
+            b.paint_slabs(mut st, fine, raster.Region { x0: left, x1: right, y0: top, y1: bottom }, grid.side)
             left = right
             grid = following
         }
@@ -110,7 +125,7 @@ priv fn Band.shade_bounds(b: Band, mut st: BandState, paint: ShadePaint, bounds:
 /// colores sueltos: mientras un píxel mida como mucho celda y media se toma la de su centro, como en una imagen sin
 /// interpolar; más pequeña, se promedia. Se decide por la escala y no sondeando, que daba una respuesta distinta en cada
 /// franja.
-priv fn samples_once(f: ShadeFn, m: geom.Matrix) -> bool {
+fn samples_once(f: ShadeFn, m: geom.Matrix) -> bool {
     let cells = geom.max(m.a.abs() + m.c.abs(), m.b.abs() + m.d.abs())
     f.escape || (f.cipher && cells <= 1.5)
 }
@@ -119,13 +134,17 @@ priv fn samples_once(f: ShadeFn, m: geom.Matrix) -> bool {
 /// Primer borde de bloque después de `v`, sin pasar de `end`.
 @inline priv fn block_end(v: i32, end: i32) -> i32 { imin(block_start(v) + BLOCK, end) }
 
+/// Muestras por lado de un bloque. `bounded`: la función tiene cota ahí, así que un error de 1e-15 en un seno no se
+/// amplifica hasta un color y vale el seno por vectores.
+@derive(Copy) priv struct Fineness { side: u64, bounded: bool }
+
 /// Muestras por lado en el bloque de píxeles `(x, y)`, sin pasar de `most`.
-priv fn block_grid(paint: ShadePaint, to_domain: geom.Matrix, x: i32, y: i32, most: u64) -> u64 needs { libm.Libm } {
+priv fn block_grid(paint: ShadePaint, to_domain: geom.Matrix, x: i32, y: i32, most: u64) -> Fineness needs { libm.Libm } {
     let pixels = geom.Rect.new(x.to_f64(), y.to_f64(), (x + BLOCK).to_f64(), (y + BLOCK).to_f64())
-    let .Some(bend) = block_bend(paint, to_domain, pixels) else { return most }
+    let .Some(bend) = block_bend(paint, to_domain, pixels) else { return Fineness { side: most, bounded: false } }
     // Error ≤ curvatura / (12 g²).
     let needed = (bend / (12.0 * TOLERANCE)).sqrt().ceil()
-    std.num.min(std.num.max(needed.to_u64(), LEAST_GRID), most)
+    Fineness { side: std.num.min(std.num.max(needed.to_u64(), LEAST_GRID), most), bounded: true }
 }
 
 priv fn block_bend(paint: ShadePaint, m: geom.Matrix, pixels: geom.Rect) -> Option<f64> needs { libm.Libm } {
@@ -168,13 +187,34 @@ priv fn push_pixel(paint: ShadePaint, mut points: [geom.Point], n: u64, col: i32
 /// Sitio para `n` puntos.
 priv fn ShadeScratch.make_room(mut s: ShadeScratch, n: u64) {
     s.pixels.truncate(0)
+    s.flat.truncate(0)
     if s.points.len() < n { s.points = std.Vec.filled(n, geom.Point { x: 0.0, y: 0.0 }) }
 }
 
 /// Los colores de los `n` primeros puntos, en `s.results`.
 priv fn evaluate(paint: ShadePaint, mut s: ShadeScratch, n: u64) needs { mem.Mem, libm.Libm } {
     if s.results.len() < n { s.results = std.Vec.filled(n, .None) }
+    if paint.ramp is .Some(ramp) {
+        paint.prepared.ramp_colors(ramp.get()[0], paint.shade, s.points[0..n], mut s.results[0..n])
+        return
+    }
     paint.prepared.colors(paint.shade, s.points[0..n], mut s.results[0..n])
+}
+
+/// El color del píxel si, con la tabla, basta uno.
+priv fn flat_color(paint: ShadePaint, ramp: shading.RampTable, col: i32, row: i32) -> Option<[f32; 3]> {
+    let x = col.to_f64()
+    let y = row.to_f64()
+    let points: [geom.Point; 5] = [
+        geom.Point { x, y }, geom.Point { x: x + 1.0, y }, geom.Point { x, y: y + 1.0 }, geom.Point { x: x + 1.0, y: y + 1.0 }, geom.Point { x: x + 0.5, y: y + 0.5 }
+    ]
+    for i in 0..5u64 {
+        points[i] = paint.inv_device.apply(points[i])
+        if paint.shade.bbox is .Some(box) {
+            if !box.contains(points[i]) { return .None }
+        }
+    }
+    paint.shade.ramp_pixel(ramp, points)
 }
 
 @derive(Copy) priv struct Spot { col: i32, row: i32 }
@@ -278,21 +318,45 @@ priv fn Band.paint_slabs(b: Band, mut st: BandState, paint: ShadePaint, bounds: 
 priv fn Band.paint_rows(b: Band, mut st: BandState, paint: ShadePaint, rows: raster.Region, grid: u64) needs { Draw } {
     st.shade.make_room(rows.width().to_u64() * rows.height().to_u64() * grid * grid)
     let used: u64 = 0
+    let clip = paint.ink.clip
     for row in rows.y0..rows.y1 {
         for col in rows.x0..rows.x1 {
+            // Fuera del recorte no se compone nada: no hace falta su color.
+            if clip.alpha_at(st.bufs.view(clip.buf()), col, row, b.top, b.width) <= 0.0f32 { continue }
+            // Con tabla, los píxeles que se resuelven con un color van aparte.
+            if paint.ramp is .Some(ramp) {
+                if flat_color(paint, ramp.get()[0], col, row) is .Some(color) {
+                    st.shade.flat.push(FlatPixel { col, row, color })
+                    continue
+                }
+            }
             let start = used
             used = push_pixel(paint, mut st.shade.points, start, col, row, grid)
             if used > start { st.shade.pixels.push(PixelPoints { col, row, start, end: used }) }
         }
     }
+    let ink = paint.ink
+    if st.shade.flat.len() != 0 {
+        let layer = st.pop_layer()
+        composite_flat(b, mut layer, st.shade.flat.view_of(), ink, st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf()))
+        st.stack.push(move layer)
+    }
     if used == 0 { return }
     evaluate(paint, mut st.shade, used)
     let layer = st.pop_layer()
-    let ink = paint.ink
     composite_pixels(
         b, mut layer, st.shade.pixels.view_of(), st.shade.results.view_of(), (grid * grid).to_f32(), ink, st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf())
     )
     st.stack.push(move layer)
+}
+
+/// Compone los píxeles de un solo color, cubiertos enteros.
+priv fn composite_flat(b: Band, mut layer: Layer, pixels: [FlatPixel], ink: Ink, clip: [f32], mask: [f32]) {
+    for p in pixels {
+        let clip_a = ink.clip.alpha_at(clip, p.col, p.row, b.top, b.width)
+        let alpha = ink.alpha * clip_a * ink.mask.at(mask, p.col, p.row)
+        if clip_a > 0.0f32 && alpha > 0.0f32 { layer.composite(p.col, p.row, p.color, alpha, ink.blend) }
+    }
 }
 
 /// Promedia las muestras de cada píxel y las compone en la capa.

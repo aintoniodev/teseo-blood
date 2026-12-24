@@ -132,6 +132,13 @@ fn features(scene: &Scene) -> BTreeSet<String> {
             seen.insert(if g.isolated { "group-isolated" } else { "group-non-isolated" }.into());
             if g.knockout {
                 seen.insert("knockout".into());
+                let tiled = node.ops.iter().any(|op| match *op {
+                    Op::Fill { paint, .. } | Op::Stroke { paint, .. } => matches!(scene.paints.get(paint.index()), Some(Paint::Tiling(_))),
+                    _ => false,
+                });
+                if tiled {
+                    seen.insert("knockout-tiling".into());
+                }
             }
         }
         for op in &node.ops {

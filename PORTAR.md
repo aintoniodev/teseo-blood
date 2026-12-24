@@ -115,7 +115,7 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
 - Los trabajos que usan la arena del documento van en `par.Pool` (hilos propios de 64 MiB), con `each`, `share`, `run` o `start`.
   El trabajo es una `@c_fn` obtenida por `@c_symbol`; el paquete declara su símbolo y `"@indirect"` en `ffi`.
   Hay ejemplos en `comparar/platform.blood`. `t.context<T>()` no comprueba el tipo.
-- Los cálculos puros van en `par.map` y `par.rows`. Un cierre paralelo no puede envolver al del llamador: pásalo tal cual.
+- Los cálculos puros van en `par.map` y `par.for_each_job` (trozos que se escriben; su tamaño, de `par.job_len`). Un cierre paralelo no puede envolver al del llamador: pásalo tal cual.
 - Agrupa los elementos pequeños: reclamarlos de uno en uno fue unas 40 veces más lento.
 - `pool.guard` devuelve `false` si el trabajo falla con un trap, pero solo lo contiene dentro de una biblioteca, no en un ejecutable normal.
   Un trap deja envenenado cualquier `std.sync.Mutex` que tuviera cogido. Entre `start` y `join`, un trap del llamador no espera a los
@@ -191,6 +191,8 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
 - `std.f32.min` cuesta unas 8 instrucciones; `if v < 1.0 { v } else { 1.0 }` da lo mismo, también con NaN.
 - Cuenta las imágenes de un solo color de una comparación: coinciden sin probar nada. Para un plan B que ninguna escena alcanza, baja su tope en los dos.
 - Con `v: Vec<Vec<[T; N]>>`, leer `v[i][j][k]` copia el arreglo entero cada vez: `let w = v[i]` y luego `w[j][k]`. Hacía a `sombra_type1` 2,3 veces más lento.
+- Una estructura con un tramo cuyo elemento lleva tramos (`Substitute` con `[Faces]`) hace que otro paquete que solo la alcanza por su
+  contexto dé `view_escapes` en una función que no ha cambiado. Se busca revirtiendo paquetes en copias, y se arregla con `mem.Held` en el campo.
 - Un campo con trozos dentro de trozos deja prestado `..otra` (`LenderKilled`): guárdalo como `mem.Held<T>`. Un campo nuevo con valor por defecto no rompe a los demás.
 - `--emit staticlib` rechaza paquetes con opciones `Link` (`gpu` pide `-lobjc`): se construye una copia sin esa línea, con su propio almacén, no el del original.
 - Solo una biblioteca contiene los traps. Tras uno, reabre lo que pueda tener un cerrojo cogido. Cada arena reserva 32 GiB de direcciones y caben unas 4.000.
@@ -277,6 +279,9 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
   con la opacidad por `tone.alpha`. En `referencia`, los módulos de `src/render` van todos en el mismo `mod render`.
 - `values`: lectores sueltos de `resources.rs` (`get_optional`, `as_number`…). `color`: `Space.parse(d, a, obj)` y `space.to_rgb(valores)`.
 - `gstate`: `OptionalContent.load`, `parse_soft_mask`, estado gráfico y `MeshBudget.take(d, a, obj, leído)`, ya conectado con `shading`.
+- Máscaras de una imagen: `image/{mask,matte}.blood`. Quien lea varios tramos a la vez da a cada uno sus pesos, `image.Ctx { last: image.LastWeights.open(), ..c }`,
+  y los cierra con `last.close(store)`; sin eso, comparten los del almacén. Un `ImageAlpha` que pueda ir con un color de un píxel (`/SMask`, `/Mask`, plantillas) lleva
+  `store.levels(ancho, alto)`, no `AlphaLevels.none()`: con `none()` se dibuja la máscara entera, que redondea distinto. `comparar/mascaras.py` lo compara todo.
 - `image`: un `Store` por página, que se cierra con ella, y `Ctx { d, a, store, pool }`; `image_size`, `parse_mask`, `decode_image`, `jpx_picture`,
   `stencil_path`. Rust se compara con `referencia-image`, otro programa que compila el árbol entero para llegar a lo privado.
 - `builder`: de una página a su `Scene`. Una `builder.Fonts.open(keep)` por proceso; por página, una arena, un `image.Store` y
@@ -309,6 +314,8 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
 - **Lectura en flujo** (`flujo`): `flujo.stream_page(c, page, vista, kit)` antes de `builder.build_scene_for`; `kit` sale de `flujo.warm_up` y dura más que las páginas. Desde 32 MB
   comprimidos dibuja mientras infla (`dots`, el lector directo y el general, en `flujo/stream.blood`) y desde 4 MB prueba `shrinkstream`. Los bloques salen de `builder.BlockReader`, o de
   `builder.BlockFeed` para el directo, y la cola común es `builder/pipeline.blood`. La raíz da además `dots.Heap`, `directo.Jobs` y `flujo.Jobs`. El trazado abierto entre bloques es `builder.OpenPath`. `comparar/flujo.py` lo compara.
+  Quien interpreta un bloque también lo mide y lo reparte en bandas (`fastr.Measurer`, en `fastr/measure.blood`: ahí y no en `flujo` porque lo llama `directo`); la entrega solo completa
+  lo que depende del trazado abierto. `fastr/tables.blood` reparte entre los sombreados de la página las tablas calculadas de antemano. `--solo medidas` y `--solo tablas` los comparan.
 - **Visor** (`visor`): `visor/build.sh SALIDA` deja `teseo-visor`; `VISOR_LTO=off` para probar deprisa. La ventana es `visor/host.m` (AppKit); en Linux solo hay modo
   sin ventana. `comparar/visor.py` compara guiones, capturas (`--shot`) y bancos, y se niega a correr nada que abra una ventana. `host_test.sh SALIDA` prueba los
   gestos de AppKit y `trap_test.sh SALIDA PDF`, que un trap se quede en su azulejo.

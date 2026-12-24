@@ -281,9 +281,11 @@ struct Gathered {
     sections: u64
     /// La xref compacta de la última sección que la dio. Solo cuenta si es la única sección, como en Rust.
     compact: Option<CompactOwned>
+    /// Lo mismo, si la leyeron varios hilos.
+    packed: Option<PackedXref>
 }
 
-fn Gathered.new() -> Gathered { Gathered { entries: Vec.new(), runs: Vec.new(), sections: 0, compact: .None } }
+fn Gathered.new() -> Gathered { Gathered { entries: Vec.new(), runs: Vec.new(), sections: 0, compact: .None, packed: .None } }
 
 struct CompactOwned { entries: Vec<u32>, streams: Vec<u32>, overflow: Vec<XrefEntry>, count: u64 }
 
@@ -337,6 +339,21 @@ priv fn parse_optional_offset(dict: syntax.Dict, key: [u8]) -> Option<u64> fails
     }
 }
 
+/// El trailer que cierra una tabla clásica. `numbered_from_one`: la entrada 0 encabeza un tramo que dice empezar en 1.
+priv fn read_trailer(mut lex: syntax.Lexer, mut found: Gathered, first_run: u64, numbered_from_one: bool) -> Section from {} needs { Io } fails { error.Error } {
+    let obj = lex.parse_object()?
+    let .Dict(dict) = obj else { fail bad_syntax(lex.pos(), "trailer no es diccionario") }
+    let prev = parse_optional_offset(dict, b"Prev")?
+    // La entrada 0 es la única libre de generación 65535: si pasa eso, la tabla está numerada con uno de más. Una
+    // actualización, con `/Prev`, puede liberar el objeto 1 así.
+    if numbered_from_one && prev is .None {
+        let run = found.runs[first_run]
+        found.runs[first_run] = Run { first: 0, ..run }
+    }
+    let xref_stm = parse_optional_offset(dict, b"XRefStm")?
+    Section { trailer: dict, prev, xref_stm }
+}
+
 /// Lee la sección que empieza en `offset` y añade sus entradas a `found`.
 fn parse_section(a: mem.Arena, fl: inflate.Flate, src: source.Source, offset: u64, mut found: Gathered) -> Section from {} needs { Io } fails { error.Error } {
     let data = src.bytes
@@ -355,15 +372,14 @@ fn parse_section(a: mem.Arena, fl: inflate.Flate, src: source.Source, offset: u6
 }
 
 priv fn parse_classic(mut lex: syntax.Lexer, mut found: Gathered) -> Section from {} needs { Io } fails { error.Error } {
+    // El primer tramo de esta sección, y si la entrada 0 encabeza uno que dice empezar en 1.
+    let first_run = found.runs.len()
+    let numbered_from_one = false
     loop {
         match lex.next()? {
             .Keyword(word) => {
                 if word != b"trailer" { fail bad_syntax(lex.pos(), "subsección xref no válida") }
-                let obj = lex.parse_object()?
-                let .Dict(dict) = obj else { fail bad_syntax(lex.pos(), "trailer no es diccionario") }
-                let prev = parse_optional_offset(dict, b"Prev")?
-                let xref_stm = parse_optional_offset(dict, b"XRefStm")?
-                return Section { trailer: dict, prev, xref_stm }
+                return read_trailer(mut lex, mut found, first_run, numbered_from_one)?
             }
             .Int(start) => {
                 if start < 0 || start > 0xFFFFFFFF { fail bad_syntax(lex.pos(), "número de objeto xref no válido") }
@@ -372,14 +388,15 @@ priv fn parse_classic(mut lex: syntax.Lexer, mut found: Gathered) -> Section fro
                     _ => fail bad_syntax(lex.pos(), "cabecera de subsección xref no válida")
                 }
                 let from = found.entries.len()
+                let zero_first = false
                 let i: i64 = 0
                 while i < count {
                     let offset: u64 = match lex.next()? {
                         .Int(n) if n >= 0 => n.to_u64()
                         _ => fail bad_syntax(lex.pos(), "offset xref no válido")
                     }
-                    let generation: u16 = match lex.next()? {
-                        .Int(n) if n >= 0 && n <= 65535 => n.to_u16()
+                    let generation: i64 = match lex.next()? {
+                        .Int(n) if n >= 0 => n
                         _ => fail bad_syntax(lex.pos(), "generación xref no válida")
                     }
                     let flag: [u8] = match lex.next()? {
@@ -387,9 +404,12 @@ priv fn parse_classic(mut lex: syntax.Lexer, mut found: Gathered) -> Section fro
                         _ => fail bad_syntax(lex.pos(), "entrada xref no válida")
                     }
                     if start.to_u64() + i.to_u64() > 0xFFFFFFFF { fail bad_syntax(lex.pos(), "número de objeto xref fuera de rango") }
+                    // La de una entrada libre no se usa: algunos escriben 65536.
                     if flag == b"n" {
-                        found.entries.push(XrefEntry.in_use(offset, generation))
+                        if generation > 65535 { fail bad_syntax(lex.pos(), "generación xref no válida") }
+                        found.entries.push(XrefEntry.in_use(offset, generation.to_u16()))
                     } else if flag == b"f" {
+                        if i == 0 && generation == 65535 { zero_first = true }
                         found.entries.push(XrefEntry.free())
                     } else {
                         fail bad_syntax(lex.pos(), "tipo de entrada xref no válido")
@@ -397,7 +417,10 @@ priv fn parse_classic(mut lex: syntax.Lexer, mut found: Gathered) -> Section fro
                     i += 1
                 }
                 let len = found.entries.len() - from
-                if len != 0 { found.runs.push(Run { first: start.to_u32(), from, len }) }
+                if len != 0 {
+                    if start == 1 && found.runs.len() == first_run && zero_first { numbered_from_one = true }
+                    found.runs.push(Run { first: start.to_u32(), from, len })
+                }
             }
             .Eof => fail bad_syntax(lex.pos(), "tabla xref incompleta")
             _ => fail bad_syntax(lex.pos(), "subsección xref no válida")
@@ -405,23 +428,17 @@ priv fn parse_classic(mut lex: syntax.Lexer, mut found: Gathered) -> Section fro
     }
 }
 
-fn stream_eol(data: [u8], pos: u64) -> u64 fails { error.Error } {
-    if pos < data.len() {
-        if data[pos] == '\r' {
-            return if pos + 1 < data.len() && data[pos + 1] == '\n' { pos + 2 } else { pos + 1 }
+/// Dónde empiezan los datos tras la palabra `stream`. Se toleran blancos antes del fin de línea, y que falte.
+fn stream_eol(data: [u8], pos: u64) -> u64 {
+    let at = pos
+    while at < data.len() && (data[at] == ' ' || data[at] == '\t') { at += 1 }
+    if at < data.len() {
+        if data[at] == '\r' {
+            return if at + 1 < data.len() && data[at + 1] == '\n' { at + 2 } else { at + 1 }
         }
-        if data[pos] == '\n' { return pos + 1 }
+        if data[at] == '\n' { return at + 1 }
     }
-    fail bad_syntax(pos, "falta fin de línea tras stream")
-}
-
-fn validate_stream_tail(a: mem.Arena, data: [u8], end: u64) needs { mem.Mem } fails { error.Error } {
-    if end > data.len() { fail bad_syntax(end, "flujo fuera del archivo") }
-    let lex = syntax.Lexer.new(a, data, end)
-    let closes = match lex.next()? { .Keyword(word) => word == b"endstream", _ => false }
-    if !closes { fail bad_syntax(end, "falta endstream") }
-    let ends = match lex.next()? { .Keyword(word) => word == b"endobj", _ => false }
-    if !ends { fail bad_syntax(lex.pos(), "falta endobj") }
+    pos
 }
 
 /// Las referencias no se admiten en el diccionario de una xref en flujo: aún no hay tabla con que seguirlas.
@@ -565,7 +582,7 @@ priv fn parse_xref_stream(a: mem.Arena, fl: inflate.Flate, src: source.Source, m
     if !is_xref { fail .Invalid("xref en flujo sin /Type /XRef") }
     let has_stream = match lex.next()? { .Keyword(word) => word == b"stream", _ => false }
     if !has_stream { fail bad_syntax(lex.pos(), "falta stream en xref en flujo") }
-    let data_start = stream_eol(data, lex.pos())?
+    let data_start = stream_eol(data, lex.pos())
     let length: u64 = match dict.get(b"Length") {
         .Some(.Int(n)) if n >= 0 => n.to_u64()
         .Some(.Ref(_)) => fail .Invalid("xref en flujo con /Length indirecto")
@@ -573,7 +590,7 @@ priv fn parse_xref_stream(a: mem.Arena, fl: inflate.Flate, src: source.Source, m
     }
     if length > std.u64.MAX - data_start { fail bad_syntax(data_start, "longitud xref en flujo desbordada") }
     let data_end = data_start + length
-    validate_stream_tail(a, data, data_end)?
+    if data_end > data.len() || !ends_stream(data, data_end) { fail bad_syntax(data_end, "falta endstream") }
 
     let .Some(w_obj) = dict.get(b"W") else { fail .Missing("/W en xref en flujo") }
     let widths: [u64; 3] = [0; 3]
@@ -617,8 +634,13 @@ priv fn parse_xref_stream(a: mem.Arena, fl: inflate.Flate, src: source.Source, m
     let flate_name = dict.get(b"Filter") is .Some(.Name(n)) && n == b"FlateDecode"
     let plain = match dict.get(b"DecodeParms") { .None => true, .Some(p) => p is .Null }
     if single_from_zero && flate_name && plain && raw.len() >= STREAMED_XREF_BYTES && index[0].1 <= MAX_DENSE_XREF {
-        let compact = streamed_xref_run(fl, src, data_start, data_end, widths, index[0].1)?
-        found.compact = .Some(compact)
+        let packed = parallel_xref_run(a, fl, raw, widths, index[0].1)
+        if packed is .Some(_) {
+            found.packed = packed
+        } else {
+            let compact = streamed_xref_run(fl, src, data_start, data_end, widths, index[0].1)?
+            found.compact = .Some(compact)
+        }
     } else {
         let chain = filters.parse(a, dict) { x => reject_ref(a, x)? }?
         let decoded = filters.decode_on(fl, chain, raw, filters.Cap.strict(filters.STREAM_LIMIT))?
@@ -631,8 +653,19 @@ priv fn parse_xref_stream(a: mem.Arena, fl: inflate.Flate, src: source.Source, m
 
 /// La tabla definitiva, en la arena `a`.
 fn build_xref(a: mem.Arena, move found: Gathered) -> XrefTable from {} needs { mem.Mem } {
-    let Gathered { entries, runs, sections, compact } = move found
+    let Gathered { entries, runs, sections, compact, packed } = move found
     if sections == 1 {
+        if packed is .Some(p) {
+            let max_num: u32 = 0
+            let i = p.entries.len()
+            while i > 0 {
+                i -= 1
+                if p.entries[i] != 0 { max_num = i.to_u32(); break }
+            }
+            let overflow: [XrefEntry] = a.keep([])
+            let compact = CompactXref { entries: a.hold(p.entries).get(), streams: a.hold(p.streams).get(), overflow }
+            return XrefTable { storage: .Compact(compact), count: p.count, max_num }
+        }
         if move compact is .Some(only) {
             let CompactOwned { entries: packed, streams, overflow, count } = move only
             let max_num: u32 = 0

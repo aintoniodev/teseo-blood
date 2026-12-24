@@ -1,6 +1,6 @@
 """Compara el camino rápido de Blood con el de Rust: bytes de la imagen o texto del error.
 
-    python3 -I comparar/fastr.py BLOOD REFERENCIA [--todo] [--capas] [--solo TEXTO] [--parte K/N]
+    python3 -I comparar/fastr.py BLOOD REFERENCIA [--todo] [--capas] [--nido] [--solo TEXTO] [--parte K/N]
 
 BLOOD es `comparar` compilado y REFERENCIA el binario de `comparar/referencia-fastr`. Rust prepara cada escena, la vuelca
 y la dibuja de dos formas: con `fast::render` y solo por el camino general. Blood dibuja el volcado de las dos, con 1, 2 y
@@ -8,11 +8,14 @@ todos los hilos. Cuando Rust coge una aceleración que aún no está portada, la
 con el nombre de la aceleración, y se compara igualmente la segunda.
 
 Las entradas son páginas del corpus de la arena a dos tamaños (solo se leen), copias truncadas y alteradas de algunas y
-escenas generadas, muchas no válidas. `img`, `mat` y `big` son las imágenes Flate: páginas enteras, `materialize` con
+escenas generadas, muchas no válidas. `tabla` son axiales y radiales con tabla de color y `pareja`, rellenos y trazos
+translúcidos en grupo knockout; sus señas cuentan cada camino (`--solo tabla`, `--solo pareja`). `img`, `mat`, `exa` (en modo exacto) y `big` son las imágenes Flate: páginas enteras, `materialize` con
 topes pequeños y los topes de verdad; con un hilo se comparan con Rust también con un hilo, que infla en serie y da
 otros textos de error. Sin más es una muestra de alrededor de un minuto en un equipo libre. `--todo` recorre todas las páginas
 del corpus y muchas más escenas; `--parte K/N` hace una de cada `N`, para repartirlo. `--solo` deja los casos cuyo nombre
-contiene el texto. `--capas` deja solo las páginas de `layers` (`capas SEMILLA`), y muchas más que la muestra: un minuto
+contiene el texto. `--nido` deja solo los mosaicos anidados: `babel` (el de hoy y otras semillas si está el generador de
+la arena en `TESEO_ARENA`), copias cortadas y alteradas, las escenas `nest`/`nestx` y las de celdas con figuras
+(`figs SEMILLA`, `figx N`, `figt N`); sus señas cuentan los casos que llegan a cada rama. `--capas` deja solo las páginas de `layers` (`capas SEMILLA`), y muchas más que la muestra: un minuto
 largo en un equipo libre; sus señas cuentan los casos de cada rama. `TESEO_CORPUS` cambia la carpeta. Los temporales se borran al acabar.
 """
 import collections
@@ -23,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 CORPUS = os.environ.get("TESEO_CORPUS", "/tmp/teseo-blood/arena/pdf-arena/out")
 CARPETAS = ("conforme", "hostil", "reales")
@@ -33,11 +37,20 @@ HILOS = ("1", "2", None)
 LOTE = 40
 # Los caminos de Rust que Blood ya tiene: ahí `render` tiene que salir igual. Se añade cada aceleración al conectarla.
 PORTADAS = ("general", "knockout", "density", "mandelbrot", "hatch", "stream_image", "nest", "mesh", "subpixel_simple", "subpixel", "shrink", "memo", "layers")
+# Mínimo de casos por cada forma de rescatar una imagen cortada (las marca `build.rs` en la copia de `stream_image.rs`).
+CORTADAS = {"cortada-reducida": 10, "cortada-reducida-gris": 3, "cortada-memoria": 10, "cortada-memoria-gris": 3, "cortada-sin-sitio": 5,
+            "exacto-cortada-memoria": 10, "exacto-cortada-memoria-gris": 3}
 # Páginas del corpus que Rust dibuja con `stream_image`.
 FLATE_REALES = ("issue11931.pdf", "perf_structure_shared_resources.pdf", "perf_structure_transfer_functions.pdf")
 # Semillas de `nest` que Rust tarda de 3 a más de 20 s en dibujar (celdas anidadas sin modelo, que se pintan una a una, o
 # knockout exacto): no cubren nada que no cubran las demás.
 NEST_LENTAS = (6, 11, 26, 84, 88, 104, 125, 198)
+# Lo mismo con las semillas de `figs` hasta 200: de 2 s de procesador a varios minutos en el camino general de Rust.
+FIGS_LENTAS = (1, 3, 9, 16, 18, 24, 28, 32, 34, 36, 42, 43, 46, 52, 56, 58, 60, 61, 63, 76, 82, 85, 92, 95, 99, 101,
+               113, 120, 121, 131, 137, 144, 150, 162, 173, 175, 186, 193)
+# Escenas de `figt` que gastan cada presupuesto: el de formas, el de cortes, el de trapecios, el del píxel y su tramo,
+# y el de la textura.
+FIGT_TOPES = (0, 1, 60034, 306100020, 7070025)
 
 
 def corrompido(data, rng):
@@ -126,6 +139,8 @@ def casos(rust, tmp, todo):
         out.append(("img %d" % seed, "img\t%d" % seed))
     for seed in range(1, 6001 if todo else 201):
         out.append(("mat %d" % seed, "mat\t%d" % seed))
+    for seed in range(1, 6001 if todo else 201):
+        out.append(("exa %d" % seed, "exa\t%d" % seed))
     # Cada una tarda decenas de segundos: sin `--todo`, la que va a su recuadro y la cortada.
     for n in range(7) if todo else (2, 6):
         out.append(("big %d" % n, "big\t%d" % n))
@@ -143,6 +158,13 @@ def casos(rust, tmp, todo):
     for seed in range(1, 6001 if todo else 201):
         if todo or seed not in NEST_LENTAS:
             out.append(("nest %d" % seed, "nest\t%d" % seed))
+    # La tabla de color de axiales y radiales, y los `B` translúcidos por bandas.
+    for seed in range(1, 6001 if todo else 301):
+        out.append(("tabla %d" % seed, "tabla\t%d" % seed))
+    for seed in range(1, 3001 if todo else 101):
+        out.append(("tabla-cmyk %d" % seed, "tabla-cmyk\t%d" % seed))
+    for seed in range(1, 6001 if todo else 301):
+        out.append(("pareja %d" % seed, "pareja\t%d" % seed))
     # El camino de subpíxeles: los 16 temas de `sub.rs`, unas 20.000 operaciones cada uno.
     # De entrada, dos rondas de temas, los 16 rechazos y los cinco lados del umbral.
     subs = list(range(640)) if todo else sorted(set(range(32)) | {10 + 16 * k for k in range(16)} | {14 + 16 * k for k in range(5)})
@@ -154,6 +176,90 @@ def casos(rust, tmp, todo):
             if os.path.exists(path):
                 out.append(("hostil/%s.pdf p1 %d" % (name, lado), "pdf\t%s\t1\t%d" % (path, lado)))
     return out + casos_capas(6000 if todo else 200)
+
+
+ARENA = os.environ.get("TESEO_ARENA", "/tmp/teseo-blood/arena/pdf-arena")
+SEMILLAS_BABEL = (5, 101, 31337)
+
+
+def cifras_cambiadas(data, rng):
+    """Cambia cifras dentro de los flujos Flate sin mover nada del archivo: el flujo nuevo cabe en el sitio del viejo."""
+    out = bytearray(data)
+    flujos = []
+    at = data.find(b"stream\n")
+    while at >= 0:
+        end = data.find(b"endstream", at)
+        if end < 0:
+            break
+        try:
+            d = zlib.decompressobj()
+            plain = d.decompress(data[at + 7 : end])
+            if d.eof:
+                flujos.append((at + 7, end - at - 7 - len(d.unused_data), plain))
+        except zlib.error:
+            pass
+        at = data.find(b"stream\n", end + 9)
+    for start, room, plain in rng.sample(flujos, min(len(flujos), rng.choice((1, 3, 12)))):
+        for _ in range(20):
+            text = bytearray(plain)
+            digits = [i for i, c in enumerate(text) if 48 <= c <= 57]
+            if not digits:
+                break
+            for i in rng.sample(digits, min(len(digits), rng.choice((1, 2, 6)))):
+                text[i] = rng.choice(b"0123456789")
+            packed = zlib.compress(bytes(text), 9)
+            if len(packed) <= room:
+                out[start : start + room] = packed.ljust(room, b"\0")
+                break
+    return bytes(out)
+
+
+def casos_nido(tmp, todo):
+    """Los casos de `--nido`."""
+    rng = random.Random(7)
+    out = []
+    babeles = []
+    for path in (os.path.join(ARENA, "out", "singularidad_babel.pdf"), os.path.join(CORPUS, "singularidad_babel.pdf")):
+        if os.path.exists(path):
+            babeles.append(path)
+    generador = os.path.join(ARENA, "generar.py")
+    python = os.path.join(ARENA, "..", "venv", "bin", "python")
+    if os.path.exists(generador) and os.path.exists(python):
+        for semilla in SEMILLAS_BABEL:
+            carpeta = os.path.join(tmp, "s%d" % semilla)
+            subprocess.run([python, "-I", "generar.py", "babel", "--semilla", str(semilla), "--out", carpeta],
+                           cwd=ARENA, stdout=subprocess.DEVNULL, check=True)
+            babeles.append(os.path.join(carpeta, "singularidad_babel.pdf"))
+    for k, path in enumerate(babeles):
+        for page in (1, 2):
+            for lado in ((200, 500, 992, 1008, 1600) if todo or k == 0 else (110, 420)):
+                out.append(("babel %d p%d %d" % (k, page, lado), "pdf\t%s\t%d\t%d" % (path, page, lado)))
+    for k in range(60 if todo else 24):
+        with open(babeles[k % len(babeles)], "rb") as f:
+            data = f.read()
+        if k % 4 == 0:
+            data = data[: int(len(data) * rng.choice((0.5, 0.9, 0.99, 0.999)))]
+        elif k % 4 == 1:
+            data = corrompido(data, rng)
+        else:
+            data = cifras_cambiadas(data, rng)
+        path = os.path.join(tmp, "babel_mut%d.pdf" % k)
+        with open(path, "wb") as f:
+            f.write(data)
+        out.append(("babel alterado %d" % k, "pdf\t%s\t%d\t%d" % (path, 1 + k % 2, 420)))
+    for n in range(24):
+        out.append(("figx %d" % n, "figx\t%d" % n))
+    for n in FIGT_TOPES:
+        out.append(("figt %d" % n, "figt\t%d" % n))
+    for seed in range(1, 1501 if todo else 201):
+        if todo or seed not in FIGS_LENTAS:
+            out.append(("figs %d" % seed, "figs\t%d" % seed))
+    for n in range(60):
+        out.append(("nestx %d" % n, "nestx\t%d" % n))
+    for seed in range(1, 6001 if todo else 101):
+        if todo or seed not in NEST_LENTAS:
+            out.append(("nest %d" % seed, "nest\t%d" % seed))
+    return out
 
 
 def registros(path):
@@ -249,6 +355,7 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     todo = "--todo" in sys.argv
     capas = "--capas" in sys.argv
+    nido = "--nido" in sys.argv
     opciones = {}
     for name in ("--solo", "--parte"):
         if name in sys.argv:
@@ -263,7 +370,10 @@ def main():
     iguales = collections.Counter()
     fallos = []
     try:
-        elegidos = casos_capas(20000 if todo else 600) if capas else casos(rust, tmp, todo)
+        if nido:
+            elegidos = casos_nido(tmp, todo)
+        else:
+            elegidos = casos_capas(20000 if todo else 600) if capas else casos(rust, tmp, todo)
         todos = [c for c in elegidos if opciones.get("--solo", "") in c[0]]
         if "--parte" in opciones:
             k, n = map(int, opciones["--parte"].split("/"))
@@ -278,7 +388,7 @@ def main():
                     rutas[ruta] += 1
                     rasgos.update(seen)
             # Con un hilo Rust infla en serie y sus textos de error son otros: las imágenes se le piden también así.
-            imagenes = [i for i, (_, line) in enumerate(lote) if line.split("\t")[0] in ("img", "mat", "big")]
+            imagenes = [i for i, (_, line) in enumerate(lote) if line.split("\t")[0] in ("img", "mat", "big", "exa")]
             serie = list(esperado)
             if imagenes:
                 for i, dado in zip(imagenes, rust_lado(rust, tmp, [lote[i] for i in imagenes], "1")):
@@ -309,9 +419,13 @@ def main():
     print("llegan a cada rasgo (casos):", ", ".join("%s %d" % kv for kv in sorted(rasgos.items())))
     print("errores iguales:", "; ".join("%d × %s" % (n, t) for t, n in motivos.most_common()))
     print("saltados:", "; ".join("%d × %s" % (n, t) for t, n in saltos.most_common(12)))
+    # Las imágenes cortadas: sin un mínimo por camino, la comparación no diría nada de ellos.
+    pocos = [k for k, n in CORTADAS.items() if rasgos[k] < n] if not capas and not opciones else []
+    if pocos:
+        print("POCOS CASOS de", ", ".join("%s (%d)" % (k, rasgos[k]) for k in pocos))
     for (nombre, line), hilos, what in fallos[:40]:
         print("DISTINTO %s (%s hilos): %s" % (nombre, hilos or "todos", what))
-    sys.exit(1 if fallos else 0)
+    sys.exit(1 if fallos or pocos else 0)
 
 
 if __name__ == "__main__":

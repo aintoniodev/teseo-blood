@@ -5,16 +5,19 @@
 /// que sigue el modelo de la referencia de la arena.
 ///
 /// Aquí está la compilación de un mosaico anidado a celdas con casillas (`model.rs`). Cada mosaico cuyas celdas se
-/// llenan con rectángulos lisos, trazos de rectángulo y mosaicos hijos periódicos se convierte en una cuadrícula de
+/// llenan con figuras lisas, trazos de rectángulo y mosaicos hijos periódicos se convierte en una cuadrícula de
 /// casillas con la capa visible de cada una. El color medio de la celda sale de las áreas de esa cuadrícula y de la
-/// media de sus hijos, de dentro hacia fuera. Si algo no encaja (curvas, rotaciones, transparencia, huecos) se devuelve
-/// `.None` y la página sigue por el camino general.
+/// media de sus hijos, de dentro hacia fuera. Si algo no encaja (transparencia, huecos, topes) se devuelve `.None` y la
+/// página sigue por el camino general.
 namespace nido
 
 /// Niveles de mosaico dentro de mosaico que se aceptan.
 pub const MAX_DEPTH: u64 = 128
 /// Cortes por eje que se aceptan en una celda.
 priv const MAX_CUTS: u64 = 256
+/// Operaciones que se gastan como mucho en las celdas con figuras de todo el modelo: pasado, las que falten van por el
+/// camino general.
+priv const SHAPE_WORK: u64 = 16777216
 
 /// Fracción de celda (en área) a partir de la cual un píxel usa el color medio: un lado de 6 celdas, el `corte` 600 de la
 /// referencia sobre celdas de 100.
@@ -34,6 +37,8 @@ pub const STRIP_ROWS: u64 = 16
 @derive(Copy) pub enum Slot {
     Solid([f32; 3])
     Child(u32)
+    /// Casilla atravesada por un borde inclinado: sus trapecios.
+    Mixed(u32)
 }
 
 /// La igualdad de Rust: la de los reales, no la de sus bits.
@@ -42,6 +47,7 @@ pub fn Slot.same(a: Slot, b: Slot) -> bool {
     match a {
         .Solid(x) => if b is .Solid(y) { x[0] == y[0] && x[1] == y[1] && x[2] == y[2] } else { false }
         .Child(i) => if b is .Child(j) { i == j } else { false }
+        .Mixed(i) => if b is .Mixed(j) { i == j } else { false }
     }
 }
 
@@ -120,6 +126,11 @@ pub fn Axis.index(x: Axis, value: f64) -> u64 {
     /// Texturas ya pedidas de la celda: ninguna o un juego. Se decide al compilar el modelo, no según qué hilo llegue antes.
     pub textures: [Textures]
     pub children: [Child]
+    /// Trapecios de las casillas mixtas, y los de cada una.
+    pub trapezoids: [Trapezoid]
+    pub ranges: [Range]
+    /// Si ella o alguna descendiente tiene figuras: su recorte cuesta más.
+    pub figures: bool
     /// Color medio exacto de la celda.
     pub mean: [f32; 3]
     pub area: f64
@@ -230,15 +241,19 @@ pub fn Model.shared_table(m: Model, slot: u32) -> SharedTable {
 }
 
 /// Compila los mosaicos de la escena que son anidados y que sabemos evaluar. Los demás se quedan fuera y siguen por el
-/// camino general. Todo vive en `a`.
-pub fn Model.build(a: mem.Arena, s: scene.Scene) -> Model from {} needs { mem.Mem } {
+/// camino general. `page_to_pixel` decide lo fino que se aplanan las curvas. Todo vive en `a`.
+pub fn Model.build_at(a: mem.Arena, s: scene.Scene, page_to_pixel: geom.Matrix) -> Model from {}
+    needs { mem.Mem, libm.Libm }
+{
     // Solo es raíz una celda con hijos: sin un mosaico dentro de otro no hay nada que compilar.
     if !any_nested(s) { return Model.empty(a) }
     let n = s.tilings.len()
-    let b = Builder.new(n)
+    let b = Builder.new(s, page_to_pixel)
     let roots: Vec<u32> = std.Vec.filled(n, 0u32)
     let found = false
     for index in 0..n {
+        // Un mosaico sin hijos no se compila por sí mismo: solo desde su madre.
+        if !nests(s, s.tilings[index]) { continue }
         if b.compile(a, s, index, 0) is .Some(cell) {
             if b.cells.get(cell.to_u64()).children.len() != 0 {
                 roots[index] = cell + 1
@@ -261,15 +276,24 @@ pub fn Model.build(a: mem.Arena, s: scene.Scene) -> Model from {} needs { mem.Me
     Model { cells: kept, roots: a.keep(move roots), shared }
 }
 
+/// El modelo para curvas vistas a su tamaño más grande.
+pub fn Model.build(a: mem.Arena, s: scene.Scene) -> Model from {} needs { mem.Mem, libm.Libm } {
+    Model.build_at(a, s, geom.Matrix.scale(1.0, 1.0))
+}
+
+/// Si la celda del mosaico rellena con otro mosaico.
+priv fn nests(s: scene.Scene, t: scene.Tiling) -> bool {
+    if t.cell.index() >= s.nodes.len() { return false }
+    for op in s.nodes[t.cell.index()].ops {
+        let .Fill { paint, .. } = op else { continue }
+        if paint.index() < s.paints.len() && s.paints[paint.index()] is .Tiling(_) { return true }
+    }
+    false
+}
+
 /// Si alguna celda de mosaico rellena con otro mosaico.
 priv fn any_nested(s: scene.Scene) -> bool {
-    for t in s.tilings {
-        if t.cell.index() >= s.nodes.len() { continue }
-        for op in s.nodes[t.cell.index()].ops {
-            let .Fill { paint, .. } = op else { continue }
-            if paint.index() < s.paints.len() && s.paints[paint.index()] is .Tiling(_) { return true }
-        }
-    }
+    for t in s.tilings { if nests(s, t) { return true } }
     false
 }
 
@@ -308,13 +332,25 @@ priv struct Builder {
     /// `depth`.
     heights: Vec<u64>
     failed: Vec<bool>
+    /// Ver `scales`.
+    scales: Vec<f64>
+    /// Formas de las celdas con figuras.
+    layouts: Layouts
 }
 
-priv fn Builder.new(tilings: u64) -> Builder {
-    Builder { cells: mem.List.new(), done: std.Vec.filled(tilings, 0u32), heights: Vec.new(), failed: std.Vec.filled(tilings, false) }
+priv fn Builder.new(s: scene.Scene, page_to_pixel: geom.Matrix) -> Builder needs { libm.Libm } {
+    let tilings = s.tilings.len()
+    Builder {
+        cells: mem.List.new()
+        done: std.Vec.filled(tilings, 0u32)
+        heights: Vec.new()
+        failed: std.Vec.filled(tilings, false)
+        scales: scales(s, page_to_pixel)
+        layouts: Layouts.new(SHAPE_WORK)
+    }
 }
 
-priv fn Builder.compile(mut b: Builder, a: mem.Arena, s: scene.Scene, id: u64, depth: u64) -> Option<u32> needs { mem.Mem } {
+priv fn Builder.compile(mut b: Builder, a: mem.Arena, s: scene.Scene, id: u64, depth: u64) -> Option<u32> needs { mem.Mem, libm.Libm } {
     if id >= b.done.len() { return .None }
     if b.done[id] != 0 { return .Some(b.done[id] - 1) }
     if depth > MAX_DEPTH || b.failed[id] { return .None }
@@ -323,22 +359,25 @@ priv fn Builder.compile(mut b: Builder, a: mem.Arena, s: scene.Scene, id: u64, d
     cell
 }
 
-priv fn Builder.compile_new(mut b: Builder, a: mem.Arena, s: scene.Scene, id: u64, depth: u64) -> Option<u32> needs { mem.Mem } {
+priv fn Builder.compile_new(mut b: Builder, a: mem.Arena, s: scene.Scene, id: u64, depth: u64) -> Option<u32> needs { mem.Mem, libm.Libm } {
     let tiling = s.tilings[id]
     let bbox = tiling.bbox
     let w = bbox.width()
     let h = bbox.height()
     let periodic = close(tiling.x_step.abs(), w) && close(tiling.y_step.abs(), h)
     if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() && periodic) { return .None }
+    let side = geom.max(w, h)
+    let pixels = if b.scales[id] < 0.0 { std.f64.INFINITY } else { b.scales[id] * side }
+    let flat = tolerance(side, pixels)
     let parsed = Parsed.new()
-    if !b.parse_layers(a, s, tiling.cell, bbox, depth, mut parsed) { return .None }
+    if !b.parse_layers(a, s, tiling.cell, bbox, depth, flat, mut parsed) { return .None }
     let below: u64 = 0
     for i in 0..parsed.children.len() { below = std.num.max(below, b.heights[parsed.children[i].cell.to_u64()]) }
     let height = 1 + below
     if height > MAX_DEPTH { return .None }
-    let cell = finish_cell(a, bbox, parsed)?
+    let held = b.finish_cell(a, bbox, mut parsed)?
     let index = b.cells.len().to_u32()
-    b.cells.push(a, cell.clone())
+    b.cells.push(a, held.get()[0])
     b.heights.push(height)
     b.done[id] = index + 1
     .Some(index)
@@ -351,13 +390,29 @@ priv enum LayerPaint {
 
 priv struct SignedRect { rect: geom.Rect, sign: f64 }
 
-/// Capa de una celda: unión de los rectángulos `rects[from..to]` con su regla de relleno.
-priv struct Layer { from: u64, to: u64, rule: scene.FillRule, paint: LayerPaint }
+/// Capa de una celda: unión de los rectángulos `rects[from..to]` con su regla de relleno, o los contornos
+/// `contours.spans[first..end]` de una que no es solo de rectángulos.
+priv struct Layer { from: u64, to: u64, first: u64, end: u64, rule: scene.FillRule, paint: LayerPaint }
 
 /// Las capas y los hijos de una celda.
-priv struct Parsed { rects: Vec<SignedRect>, layers: Vec<Layer>, children: Vec<Child> }
+priv struct Parsed { rects: Vec<SignedRect>, contours: Contours, layers: Vec<Layer>, children: Vec<Child> }
 
-priv fn Parsed.new() -> Parsed { Parsed { rects: Vec.new(), layers: Vec.new(), children: Vec.new() } }
+priv fn Parsed.new() -> Parsed { Parsed { rects: Vec.new(), contours: Contours.new(), layers: Vec.new(), children: Vec.new() } }
+
+/// Lo que ya pesa una celda, para parar en cuanto una con figuras pase de sus topes. Las de solo rectángulos no tienen
+/// estos.
+pub struct Load { layers: u64, edges: u64, figures: bool }
+
+pub fn Load.new() -> Load { Load { layers: 0, edges: 0, figures: false } }
+
+/// Cuenta una capa de `rects` rectángulos y contornos de `points` puntos; `false` si la celda ya pesa demasiado.
+pub fn Load.add(mut l: Load, rects: u64, points: u64) -> bool {
+    l.layers += 1
+    l.edges += 2 * rects + points
+    l.figures = l.figures || points > 0
+    let heavy = l.layers > MAX_LAYERS || l.edges > MAX_EDGES
+    !(l.figures && heavy)
+}
 
 priv fn Parsed.contains(p: Parsed, layer: u64, x: f64, y: f64) -> bool {
     let winding = 0.0
@@ -375,9 +430,19 @@ priv fn Parsed.contains(p: Parsed, layer: u64, x: f64, y: f64) -> bool {
     }
 }
 
+/// Los rectángulos de un relleno o, si no lo es, sus contornos. `false` si no vale.
+priv fn geometry(
+    s: scene.Scene, path: scene.PathId, to_node: scene.MatrixId, flat: f64, mut out: Parsed,
+) -> bool needs { libm.Libm } {
+    let kept = out.rects.len()
+    if rect_parts(s, path, to_node, mut out.rects) { return true }
+    out.rects.truncate(kept)
+    contours_of(s, path, to_node, flat, mut out.contours)
+}
+
 priv fn Builder.parse_layers(
-    mut b: Builder, a: mem.Arena, s: scene.Scene, node_id: scene.NodeId, bbox: geom.Rect, depth: u64, mut out: Parsed,
-) -> bool needs { mem.Mem } {
+    mut b: Builder, a: mem.Arena, s: scene.Scene, node_id: scene.NodeId, bbox: geom.Rect, depth: u64, flat: f64, mut out: Parsed,
+) -> bool needs { mem.Mem, libm.Libm } {
     if node_id.index() >= s.nodes.len() { return false }
     let node = s.nodes[node_id.index()]
     if node.group is .Some(g) {
@@ -386,23 +451,28 @@ priv fn Builder.parse_layers(
     if node.bbox is .Some(clip) {
         if !(clip.x0() <= bbox.x0() && clip.y0() <= bbox.y0() && clip.x1() >= bbox.x1() && clip.y1() >= bbox.y1()) { return false }
     }
+    let load = Load.new()
     for op in node.ops {
         match op {
             .Fill { path, to_node, rule, paint, state } => {
                 if !plain_state(s, state) { return false }
                 let from = out.rects.len()
-                if !rect_parts(s, path, to_node, mut out.rects) { return false }
+                let first = out.contours.spans.len()
+                if !geometry(s, path, to_node, flat, mut out) { return false }
                 let to = out.rects.len()
+                let end = out.contours.spans.len()
+                // Sin presupuesto para más figuras no se aplana ni una más.
+                if end != first && b.layouts.exhausted() { return false }
                 if paint.index() >= s.paints.len() { return false }
                 match s.paints[paint.index()] {
                     .Rgb(color) => {
                         if !finite_color(color) { return false }
-                        out.layers.push(Layer { from, to, rule, paint: .Solid(clamp_color(color)) })
+                        out.layers.push(Layer { from, to, first, end, rule, paint: .Solid(clamp_color(color)) })
                     }
                     .Tiling(tiling) => {
                         let .Some(child) = b.child(a, s, tiling.index(), depth) else { return false }
                         out.children.push(child)
-                        out.layers.push(Layer { from, to, rule, paint: .Child((out.children.len() - 1).to_u32()) })
+                        out.layers.push(Layer { from, to, first, end, rule, paint: .Child((out.children.len() - 1).to_u32()) })
                     }
                     .Mark => return false
                 }
@@ -414,15 +484,24 @@ priv fn Builder.parse_layers(
                 let from = out.rects.len()
                 if !stroke_rects(s, path, to_node, style, mut out.rects) { return false }
                 if !finite_color(color) { return false }
-                out.layers.push(Layer { from, to: out.rects.len(), rule: .NonZero, paint: .Solid(clamp_color(color)) })
+                let first = out.contours.spans.len()
+                out.layers.push(Layer { from, to: out.rects.len(), first, end: first, rule: .NonZero, paint: .Solid(clamp_color(color)) })
             }
             _ => return false
         }
+        // Antes de aplanar y copiar la capa siguiente.
+        let last = out.layers.len() - 1
+        let points: u64 = 0
+        for c in out.layers[last].first..out.layers[last].end {
+            let span = out.contours.spans[c]
+            points += (span.to - span.from).to_u64()
+        }
+        if !load.add(out.layers[last].to - out.layers[last].from, points) { return false }
     }
     true
 }
 
-priv fn Builder.child(mut b: Builder, a: mem.Arena, s: scene.Scene, tiling: u64, depth: u64) -> Option<Child> needs { mem.Mem } {
+priv fn Builder.child(mut b: Builder, a: mem.Arena, s: scene.Scene, tiling: u64, depth: u64) -> Option<Child> needs { mem.Mem, libm.Libm } {
     let cell = b.compile(a, s, tiling, depth + 1)?
     let inv = s.tilings[tiling].to_node.invert()?
     let det_abs = inv.determinant().abs()
@@ -431,7 +510,10 @@ priv fn Builder.child(mut b: Builder, a: mem.Arena, s: scene.Scene, tiling: u64,
     .Some(Child { cell, inv, det_abs, mean: below.mean, stop_area: STOP_AREA * below.area / det_abs })
 }
 
-priv fn finish_cell(a: mem.Arena, bbox: geom.Rect, p: Parsed) -> Option<Cell> from {} needs { mem.Mem } {
+priv fn Builder.finish_cell(mut b: Builder, a: mem.Arena, bbox: geom.Rect, mut p: Parsed) -> Option<mem.Held<Cell>> needs { mem.Mem } {
+    for i in 0..p.layers.len() {
+        if p.layers[i].first != p.layers[i].end { return b.finish_shapes(a, bbox, mut p) }
+    }
     let xs = cuts(p, bbox.x0(), bbox.x1(), true)?
     let ys = cuts(p, bbox.y0(), bbox.y1(), false)?
     let nx = xs.len() - 1
@@ -452,7 +534,7 @@ priv fn finish_cell(a: mem.Arena, bbox: geom.Rect, p: Parsed) -> Option<Cell> fr
                 .Solid(color) => .Solid(color)
                 .Child(index) => .Child(index)
             }
-            let color: [f32; 3] = match slot {
+            let color: [f32; 3] = match p.layers[k].paint {
                 .Solid(color) => color
                 .Child(index) => p.children[index.to_u64()].mean
             }
@@ -462,6 +544,69 @@ priv fn finish_cell(a: mem.Arena, bbox: geom.Rect, p: Parsed) -> Option<Cell> fr
         }
     }
     let area = bbox.width() * bbox.height()
+    let average: [f32; 3] = [(mean[0] / area).to_f32(), (mean[1] / area).to_f32(), (mean[2] / area).to_f32()]
+    let trapezoids: Vec<Trapezoid> = Vec.new()
+    let ranges: Vec<Range> = Vec.new()
+    let figures = b.figures_below(p.children.view_of())
+    .Some(a.hold(a.one(new_cell(a, bbox, move xs, move ys, move slots, p.children.view_of(), move trapezoids, move ranges, average, figures))))
+}
+
+/// Como `finish_cell`, con capas que no son solo de rectángulos.
+priv fn Builder.finish_shapes(mut b: Builder, a: mem.Arena, bbox: geom.Rect, mut p: Parsed) -> Option<mem.Held<Cell>> needs { mem.Mem } {
+    let paint: Vec<Slot> = Vec.with_capacity(p.layers.len())
+    let colors: Vec<[f32; 3]> = Vec.with_capacity(p.layers.len())
+    let outlines: Vec<Outline> = Vec.with_capacity(p.layers.len())
+    let spans: Vec<Range> = Vec.new()
+    for i in 0..p.layers.len() {
+        match p.layers[i].paint {
+            .Solid(color) => {
+                paint.push(.Solid(color))
+                colors.push(color)
+            }
+            .Child(index) => {
+                paint.push(.Child(index))
+                colors.push(p.children[index.to_u64()].mean)
+            }
+        }
+        // La capa como contornos, sea de rectángulos o no.
+        let from = spans.len()
+        for c in p.layers[i].first..p.layers[i].end { spans.push(p.contours.spans[c]) }
+        for k in p.layers[i].from..p.layers[i].to {
+            let r = p.rects[k].rect
+            let x0 = r.x0()
+            let y0 = r.y0()
+            let x1 = r.x1()
+            let y1 = r.y1()
+            let corners: [geom.Point; 4] = [
+                geom.Point { x: x0, y: y0 }, geom.Point { x: x1, y: y0 }, geom.Point { x: x1, y: y1 }, geom.Point { x: x0, y: y1 }
+            ]
+            let base = p.contours.points.len()
+            for j in 0..4u64 { p.contours.points.push(corners[if p.rects[k].sign < 0.0 { 3 - j } else { j }]) }
+            spans.push(Range { from: base.to_u32(), to: (base + 4).to_u32() })
+        }
+        outlines.push(Outline { from, to: spans.len(), rule: p.layers[i].rule })
+    }
+    p.contours.spans = move spans
+    let grid = b.layouts.grid(bbox, mut p.contours, outlines.view_of(), paint.view_of(), colors.view_of())?
+    let Grid { xs, ys, slots, trapezoids, ranges, mean } = move grid
+    let average: [f32; 3] = [mean[0].to_f32(), mean[1].to_f32(), mean[2].to_f32()]
+    let figures = ranges.len() != 0 || b.figures_below(p.children.view_of())
+    .Some(a.hold(a.one(new_cell(a, bbox, move xs, move ys, move slots, p.children.view_of(), move trapezoids, move ranges, average, figures))))
+}
+
+/// Si alguna descendiente tiene figuras.
+priv fn Builder.figures_below(b: Builder, children: [Child]) -> bool needs { mem.Mem } {
+    for child in children {
+        if b.cells.get(child.cell.to_u64()).figures { return true }
+    }
+    false
+}
+
+/// Celda con su cuadrícula ya resuelta.
+priv fn new_cell(
+    a: mem.Arena, bbox: geom.Rect, move xs: Vec<f64>, move ys: Vec<f64>, move slots: Vec<Slot>, below: [Child],
+    move trapezoids: Vec<Trapezoid>, move ranges: Vec<Range>, mean: [f32; 3], figures: bool,
+) -> Cell from {} needs { mem.Mem } {
     let step_x = bbox.width()
     let step_y = bbox.height()
     let kept_x = a.keep(move xs)
@@ -470,9 +615,9 @@ priv fn finish_cell(a: mem.Arena, bbox: geom.Rect, p: Parsed) -> Option<Cell> fr
     let pieces: Vec<Piece> = Vec.new()
     let owner: Vec<u32> = Vec.with_capacity(kept_slots.len())
     pieces_of(kept_x, kept_y, kept_slots, mut pieces, mut owner)
-    let children: Vec<Child> = Vec.with_capacity(p.children.len())
-    for i in 0..p.children.len() { children.push(p.children[i]) }
-    .Some(Cell {
+    let children: Vec<Child> = Vec.with_capacity(below.len())
+    for i in 0..below.len() { children.push(below[i]) }
+    Cell {
         bbox
         step_x
         step_y
@@ -487,20 +632,23 @@ priv fn finish_cell(a: mem.Arena, bbox: geom.Rect, p: Parsed) -> Option<Cell> fr
         owner: a.keep(move owner)
         textures: no_textures(a)
         children: a.keep(move children)
-        mean: [(mean[0] / area).to_f32(), (mean[1] / area).to_f32(), (mean[2] / area).to_f32()]
-        area
-    })
+        trapezoids: a.keep(move trapezoids)
+        ranges: a.keep(move ranges)
+        figures
+        mean
+        area: bbox.width() * bbox.height()
+    }
 }
 
 priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-12 * (1.0 + a.abs() + b.abs()) }
 
 /// El orden de `f64::total_cmp` como un entero sin signo.
-@inline(always) priv fn ordered(x: f64) -> u64 {
+@inline(always) pub fn ordered(x: f64) -> u64 {
     let bits = x.to_bits()
     if bits >> 63 != 0 { ~bits } else { bits | (1u64 << 63) }
 }
 
-@inline(always) priv fn unordered(key: u64) -> f64 {
+@inline(always) pub fn unordered(key: u64) -> f64 {
     std.f64.from_bits(if key >> 63 != 0 { key & ~(1u64 << 63) } else { ~key })
 }
 

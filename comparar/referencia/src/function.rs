@@ -238,6 +238,22 @@ fn evaluate(o: &mut Vec<u8>, f: &Function, plan: &Plan) {
             None => o.extend(b"bend -\n"),
         }
     }
+    if m == 1 {
+        for b in &plan.boxes {
+            for most in [0, 3, 1024] {
+                for (low, high) in [(b[0], b[1]), (0.0, 1.0), (b[3], b[4])] {
+                    match f.cuts(low, high, most) {
+                        Some(c) => {
+                            write!(o, "cortes {} {}", u8::from(c.opaque), c.at.len()).unwrap();
+                            reals(o, &c.at);
+                            o.push(b'\n');
+                        }
+                        None => o.extend(b"cortes -\n"),
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn report(o: &mut Vec<u8>, f: Result<Function, teseo::error::Error>, plan: &Plan) {

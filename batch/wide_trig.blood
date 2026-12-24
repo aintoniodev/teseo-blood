@@ -1,0 +1,89 @@
+/// Seno y coseno en grados de 128 carriles, de cuatro en cuatro (NEON lo parte en parejas). Es la misma reducción de tres
+/// trozos y los mismos polinomios que `kernels.sin_block`, pero también en x86-64 y sin exigir los bits de nadie: su error
+/// absoluto no pasa de 1e-15 hasta 1e6 grados. Por eso solo lo usa quien tiene una cota de lo que la función amplifica
+/// (`Shade` con `bend_bound`), y nunca un programa que itera o cifra.
+namespace batch
+
+priv const WIDEST_ANGLE: f64 = 1.0e6
+priv const RADIANS: f64 = 0.017453292519943295
+priv const PER_QUARTER: f64 = 0.6366197723675813
+/// 1,5·2^52: sumarlo y restarlo redondea al par.
+priv const TO_WHOLE: f64 = 6755399441055744.0
+
+@inline(always) priv fn all4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+/// Seno (o coseno) de cuatro ángulos en grados, de magnitud hasta `WIDEST_ANGLE`.
+@inline(always)
+priv fn trig4(degrees: simd<f64, 4>, cosine: bool) -> simd<f64, 4> {
+    let x = degrees * all4(RADIANS)
+    let quarter = (x * all4(PER_QUARTER) + all4(TO_WHOLE)) - all4(TO_WHOLE)
+    let r = x - quarter * all4(1.5707963267341256)
+    r = r - quarter * all4(6.077100506303966e-11)
+    r = r - quarter * all4(2.0222662487959506e-21)
+    let z = r * r
+    let s = all4(-2.5050760253406864e-8) + z * all4(1.5896909952115502e-10)
+    s = all4(2.755731370707007e-6) + z * s
+    s = all4(-1.984126982985795e-4) + z * s
+    s = all4(8.33333333332249e-3) + z * s
+    let sine = r + (z * r) * (all4(-1.6666666666666632e-1) + z * s)
+    let c = all4(2.0875723212981748e-9) + z * all4(-1.1359647557788195e-11)
+    c = all4(-2.7557314351390664e-7) + z * c
+    c = all4(2.480158728947673e-5) + z * c
+    c = all4(-1.388888888887411e-3) + z * c
+    c = all4(4.1666666666666606e-2) + z * c
+    let cosn = all4(1.0) - (all4(0.5) * z - z * (z * c))
+    // El cuadrante módulo 4, de -2 a 2: impar cambia seno por coseno; el signo sale de cuál es. El coseno es el seno de un
+    // cuadrante más.
+    let turn = if cosine { quarter + all4(1.0) } else { quarter }
+    let fold = turn - all4(4.0) * ((turn * all4(0.25) + all4(TO_WHOLE)) - all4(TO_WHOLE))
+    let odd = std.simd.f64x4.select(fold < all4(0.0), -fold, fold) == all4(1.0)
+    // Con el coseno, un cuadrante par de `turn` es uno impar de `quarter`, y al revés: la elección es la misma.
+    let base = std.simd.f64x4.select(odd, cosn, sine)
+    let negative = (fold == all4(-1.0)) | (fold == all4(2.0)) | (fold == all4(-2.0))
+    std.simd.f64x4.select(negative, -base, base)
+}
+
+/// `out[i] = sin(a[i]°)` o `cos(a[i]°)`. Un bloque con algún ángulo enorme o no finito va entero por la libm.
+fn wide_trig(a: [f64; 128], mut out: [f64; 128], cosine: bool) needs { libm.Libm } {
+    let top = all4(WIDEST_ANGLE)
+    let fits = true
+    for k in 0..32u64 {
+        let v = std.simd.f64x4.load_slice(a[..], k * 4)
+        // Un NaN no cumple ninguna de las dos.
+        if !((v <= top) & (v >= -top)).all() { fits = false }
+    }
+    if !fits {
+        for i in 0..128u64 { out[i] = if cosine { libm.Libm.cos(a[i] * RADIANS) } else { libm.Libm.sin(a[i] * RADIANS) } }
+        return
+    }
+    if cosine {
+        for k in 0..32u64 { std.simd.f64x4.store_slice(trig4(std.simd.f64x4.load_slice(a[..], k * 4), true), mut out[..], k * 4) }
+    } else {
+        for k in 0..32u64 { std.simd.f64x4.store_slice(trig4(std.simd.f64x4.load_slice(a[..], k * 4), false), mut out[..], k * 4) }
+    }
+}
+
+/// El programa es una línea recta de operaciones continuas: ni saltos, ni comparaciones, ni guardas, ni bucles. Entonces
+/// un error de 1e-15 en un seno solo cambia el color lo que diga su derivada; con un `floor` o un `lt` detrás, un seno que
+/// cae justo en el borde podría cambiarlo entero.
+pub fn BatchFunction.is_continuous(b: BatchFunction) -> bool {
+    let .Some(c) = b.compiled else { return false }
+    for op in c[0].ops {
+        let .Node { op: work, guard, .. } = op else { return false }
+        if guard is .Some(_) || !is_continuous_op(work) { return false }
+    }
+    true
+}
+
+priv fn is_continuous_op(op: IrOp) -> bool {
+    match op {
+        .ConstInt(_) | .ConstReal(_) => true
+        .Unary(f, _) => f is .Neg | .Abs | .Sqrt | .Sin | .Cos
+        .Binary(f, _, _) => arithmetic(f) || f is .Div
+        .Fused { outer, inner, .. } => arithmetic(outer) && arithmetic(inner)
+        .Fused3 { outer, mid, inner, .. } => arithmetic(outer) && arithmetic(mid) && arithmetic(inner)
+        _ => false
+    }
+}
+
+priv fn arithmetic(f: function.Op) -> bool { f is .Add | .Sub | .Mul }

@@ -88,13 +88,13 @@ md5 = lambda b: hashlib.md5(b).digest()
 PAD = bytes.fromhex("28bf4e5e4e758a4164004e56fffa01082e2e00b6d0683e802f0ca9fe6453697a")
 
 @functools.lru_cache(maxsize=None)
-def hash_r(revision, salt):
-    h = hashlib.sha256(salt).digest()
+def hash_r(revision, salt, user=b""):
+    h = hashlib.sha256(salt + user).digest()
     if revision == 5:
         return h
     n = 0
     while True:
-        e = cbc_encrypt(h[:16], h[16:32], h * 64)
+        e = cbc_encrypt(h[:16], h[16:32], (h + user) * 64)
         h = (hashlib.sha256, hashlib.sha384, hashlib.sha512)[sum(e[:16]) % 3](e).digest()
         n += 1
         if n >= 64 and e[-1] <= n - 32:
@@ -179,6 +179,12 @@ def encrypted_doc(r, broken):
         enc[b"EncryptMetadata"] = r.choice([b"true", b"false", b"null", b"0"])
         metadata = version < 4 or enc[b"EncryptMetadata"] != b"false"
     wrong = r.random() < .08
+    # Cifrado solo para los adjuntos: sin contraseña que valga, `/StmF` y `/StrF` en `Identity` abren igual.
+    embedded = version == 4 and r.random() < .15
+    if embedded:
+        wrong = True
+    # Solo la contraseña de propietario es la vacía.
+    as_owner = version == 5 and r.random() < .3
     if version != 5:
         bits = 128 if version == 4 else 40
         if version == 2:
@@ -218,6 +224,13 @@ def encrypted_doc(r, broken):
         wrapped = cbc_encrypt(hash_r(revision, ksalt), bytes(16), key)
         enc.update({b"U": hx(check + vsalt + ksalt + r.randbytes(r.choice([0, 0, 3]))), b"UE": hx(wrapped + r.randbytes(r.choice([0, 0, 5]))),
                     b"Length": b"256", b"P": b"-4"})
+        if as_owner:
+            user = r.randbytes(48)
+            check = hash_r(revision, vsalt, user)
+            if wrong:
+                check = bytes([check[0] ^ 1]) + check[1:]
+            wrapped = cbc_encrypt(hash_r(revision, ksalt, user), bytes(16), key)
+            enc.update({b"U": hx(user), b"O": hx(check + vsalt + ksalt), b"OE": hx(wrapped)})
     methods = {b"Identity": "identity"}
     stm = strf = "rc4"
     if version >= 4:
@@ -247,6 +260,14 @@ def encrypted_doc(r, broken):
             if pick is not None:
                 enc[key_name] = name(pick)
             picks.append("identity" if pick is None else methods.get(pick))
+        if embedded:
+            picks = []
+            for key_name in (b"StmF", b"StrF"):
+                if r.random() < .5:
+                    enc[key_name] = b"/Identity"
+                else:
+                    enc.pop(key_name, None)
+                picks.append("identity")
         stm, strf = picks
     if broken:
         for _ in range(r.choice([1, 1, 1, 2, 3])):

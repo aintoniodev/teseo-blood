@@ -1,0 +1,527 @@
+/// Reconstrucción del índice de un fichero dañado. Portado de `src/document/recover.rs`.
+///
+/// ISO 32000 no dice qué hacer cuando la xref no cuadra: se recorre el fichero una vez en busca de `N G obj`, `trailer` y
+/// flujos de objetos, y gana la definición más adelantada en el fichero, como en una actualización incremental.
+namespace document
+
+/// Bytes que se leen como mucho para un diccionario suelto (`trailer`, xref).
+priv const DICT_WINDOW: u64 = 65536
+/// Diccionarios de `trailer` o de xref en flujo que se leen como mucho.
+priv const MAX_TRAILERS: u64 = 64
+/// Definiciones de objeto que se guardan como mucho.
+priv const MAX_FOUND: u64 = 8000000
+/// Bytes de flujos de objetos que se descomprimen como mucho.
+priv const MAX_PACKED_BYTES: u64 = 1073741824
+/// Bytes que se miran como mucho en busca del cierre de una cadena.
+priv const MAX_STRING: u64 = 65536
+/// Las arenas de paso se cambian al pasar de este tamaño.
+priv const SCRATCH_LIMIT: u64 = 8388608
+
+@derive(Copy) priv struct Found { num: u32, generation: u16, offset: u64 }
+
+priv struct Scan {
+    objects: Vec<Found>
+    /// Posición tras cada palabra `trailer`.
+    trailers: Vec<u64>
+    /// Índices en `objects` de los que mencionan `/ObjStm`, `/XRef` o `/Catalog`.
+    object_streams: Vec<u64>
+    xref_streams: Vec<u64>
+    catalogs: Vec<u64>
+}
+
+/// Definición de un objeto y la posición que decide cuál manda.
+@derive(Copy) priv struct Definition { num: u32, at: u64, entry: XrefEntry }
+
+@inline priv fn blank(b: u8) -> bool { b == 0x00 || b == 0x09 || b == 0x0a || b == 0x0c || b == 0x0d || b == 0x20 }
+
+@inline priv fn breaks(b: u8) -> bool {
+    blank(b) || b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+@inline priv fn starts(data: [u8], at: u64, word: [u8]) -> bool {
+    at + word.len() <= data.len() && data[at..at + word.len()] == word
+}
+
+/// El número que termina justo antes de `end`, y dónde empieza.
+priv fn number_before(data: [u8], end: u64) -> Option<(u64, u64)> {
+    let start = end
+    while start > 0 && end - start <= 10 && data[start - 1] >= '0' && data[start - 1] <= '9' { start -= 1 }
+    if start == end || end - start > 10 { return .None }
+    let value: u64 = 0
+    for d in data[start..end] { value = value * 10 + (d - '0').to_u64() }
+    .Some((value, start))
+}
+
+priv fn space_before(data: [u8], end: u64) -> u64 {
+    let at = end
+    while at > 0 && blank(data[at - 1]) { at -= 1 }
+    at
+}
+
+/// La cabecera `N G obj` cuyo `obj` está en `at`.
+priv fn object_header(data: [u8], at: u64) -> Option<Found> {
+    if at + 3 < data.len() && !breaks(data[at + 3]) { return .None }
+    let end = space_before(data, at)
+    if end == at { return .None }
+    let (generation, start) = number_before(data, end)?
+    let before = space_before(data, start)
+    if before == start { return .None }
+    let (num, offset) = number_before(data, before)?
+    if num > 0xFFFFFFFF { return .None }
+    let gen: u16 = if generation > 65535 { 65535 } else { generation.to_u16() }
+    .Some(Found { num: num.to_u32(), generation: gen, offset })
+}
+
+/// Dónde acaba la cadena que se abre en `at`, si se cierra cerca.
+priv fn string_end(data: [u8], at: u64) -> Option<u64> {
+    let end = std.num.min<u64>(data.len(), std.u64.saturating_add(at, MAX_STRING))
+    let depth: u64 = 0
+    let i = at
+    while i < end {
+        let b = data[i]
+        if b == '\\' { i += 1 }
+        else if b == '(' { depth += 1 }
+        else if b == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Si tras `end` viene `endstream`. Se saltan como mucho 64 blancos: una `/Length` que caiga al principio de megas de
+/// blancos no los recorre cada vez.
+fn ends_stream(data: [u8], end: u64) -> bool {
+    if end > data.len() { return false }
+    let at = end
+    while at < data.len() && at - end < 64 && blank(data[at]) { at += 1 }
+    starts(data, at, b"endstream") && (at + 9 >= data.len() || breaks(data[at + 9]))
+}
+
+/// Fin de los datos según un `/Length` directo que caiga en `endstream`. El diccionario está entre `dict_at` y la palabra
+/// `stream`, en `at`.
+priv fn declared_end(a: mem.Arena, data: [u8], dict_at: u64, at: u64) -> Option<u64> needs { mem.Mem } {
+    let lex = syntax.Lexer.new(a, data[0..at], dict_at)
+    let parsed = try lex.parse_object()
+    let .Ok(obj) = parsed else { return .None }
+    let .Dict(dict) = obj else { return .None }
+    let .Some(value) = dict.get(b"Length") else { return .None }
+    let .Int(n) = value else { return .None }
+    if n < 0 { return .None }
+    let start = stream_eol(data, at + 6)
+    let length = n.to_u64()
+    if length > std.u64.MAX - start { return .None }
+    let end = start + length
+    if end <= data.len() && ends_stream(data, end) { .Some(end) } else { .None }
+}
+
+/// Dónde se sigue tras unos datos sin `/Length` que valga: tras `endstream`, o en la cabecera de un objeto a principio de
+/// línea si falta.
+priv fn next_mark(data: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < data.len() {
+        let b = data[at]
+        if b == 'e' && starts(data, at, b"endstream") { return .Some(at + 9) }
+        if b == 'o' && starts(data, at, b"obj") {
+            if object_header(data, at) is .Some(found) {
+                if found.offset > 0 && (data[found.offset - 1] == '\r' || data[found.offset - 1] == '\n') {
+                    return .Some(closing(data, at) ?? found.offset)
+                }
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Tras el `endstream` que venga antes que el siguiente `stream`: entonces lo que hay desde `from` sigue siendo dato del
+/// flujo.
+priv fn closing(data: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at + 6 <= data.len() {
+        if data[at] == 's' && data[at..at + 6] == b"stream" {
+            return if at >= 3 && data[at - 3..at] == b"end" { .Some(at + 6) } else { .None }
+        }
+        at += 1
+    }
+    .None
+}
+
+@derive(Copy) priv enum Attached {
+    /// No queda ningún final en el fichero.
+    Nothing
+    /// Antes empieza otro PDF, que ya no se salta a ciegas.
+    Other
+    At(u64)
+}
+
+/// Fin de un PDF adjunto que empieza en `from`: tras el `%%EOF` después del que se cierra su flujo.
+priv fn attached_end(data: [u8], from: u64) -> Attached {
+    if from >= data.len() { return .Nothing }
+    let at = from + 1
+    while at + 5 <= data.len() {
+        if data[at] == '%' {
+            if data[at..at + 5] == b"%PDF-" { return .Other }
+            let end = at + 5
+            if data[at..end] == b"%%EOF" && ends_stream(data, end) {
+                let after = end
+                while after < data.len() && blank(data[after]) { after += 1 }
+                return .At(after + 9)
+            }
+        }
+        at += 1
+    }
+    .Nothing
+}
+
+/// Los bytes que pueden empezar algo que `scan` mira.
+priv fn interesting() -> [bool; 256] {
+    let t: [bool; 256] = [false; 256]
+    // o e % ( s t /
+    let marks: [u64; 7] = [111, 101, 37, 40, 115, 116, 47]
+    for b in marks { t[b] = true }
+    t
+}
+
+priv fn scan(data: [u8]) -> Scan needs { mem.Mem } {
+    let out = Scan { objects: Vec.new(), trailers: Vec.new(), object_streams: Vec.new(), xref_streams: Vec.new(), catalogs: Vec.new() }
+    let table = interesting()
+    let n = data.len()
+    let at: u64 = 0
+    // Tras una búsqueda fallida ya no se vuelve a buscar.
+    let marks = true
+    let attached = true
+    // Tras una cadena sin cerrar, no se buscan más en lo ya mirado.
+    let strings_from: u64 = 0
+    // Dónde empieza el diccionario del objeto abierto.
+    let body: Option<u64> = .None
+    let scratch = mem.Arena.open()
+    while at < n && out.objects.len() < MAX_FOUND {
+        let b = data[at]
+        if !table[b.to_u64()] {
+            at += 1
+            continue
+        }
+        if b == 'o' && starts(data, at, b"obj") {
+            if object_header(data, at) is .Some(found) {
+                out.objects.push(found)
+                body = .Some(at + 3)
+            }
+        } else if b == 'e' && starts(data, at, b"endobj") {
+            body = .None
+        } else if b == '%' {
+            // Lo que va en un comentario o en una cadena no es un objeto.
+            while at < n && data[at] != '\r' && data[at] != '\n' { at += 1 }
+            continue
+        } else if b == '(' && body is .Some(_) && at >= strings_from {
+            if string_end(data, at) is .Some(end) {
+                at = end
+                continue
+            }
+            strings_from = std.u64.saturating_add(at, MAX_STRING)
+        } else if b == 's' && starts(data, at, b"stream") {
+            // Los datos de un flujo no se miran: pueden llevar otro PDF.
+            let before = space_before(data, at)
+            if before >= 2 && data[before - 2] == '>' && data[before - 1] == '>' {
+                let declared: Option<u64> = .None
+                if body is .Some(dict_at) {
+                    if scratch.used() > SCRATCH_LIMIT {
+                        scratch.close()
+                        scratch = mem.Arena.open()
+                    }
+                    declared = declared_end(scratch, data, dict_at, at)
+                }
+                body = .None
+                if declared is .Some(end) {
+                    at = end
+                    continue
+                }
+                let start = stream_eol(data, at + 6)
+                if attached && start < n && starts(data, start, b"%PDF") {
+                    match attached_end(data, start) {
+                        .At(end) => {
+                            at = end
+                            continue
+                        }
+                        .Other => {}
+                        .Nothing => attached = false
+                    }
+                }
+                if marks {
+                    if next_mark(data, at + 6) is .Some(next) {
+                        at = next
+                        continue
+                    }
+                    marks = false
+                }
+            }
+        } else if b == 't' && starts(data, at, b"trailer") {
+            out.trailers.push(at + 7)
+        } else if b == '/' {
+            note_name(mut out, data, at)
+        }
+        at += 1
+    }
+    scratch.close()
+    out
+}
+
+priv fn named(data: [u8], at: u64, name: [u8]) -> bool {
+    starts(data, at, name) && (at + name.len() >= data.len() || breaks(data[at + name.len()]))
+}
+
+priv fn note_name(mut scan: Scan, data: [u8], at: u64) {
+    if scan.objects.len() == 0 { return }
+    let last = scan.objects.len() - 1
+    if named(data, at, b"/ObjStm") { note(mut scan.object_streams, last) }
+    else if named(data, at, b"/XRef") { note(mut scan.xref_streams, last) }
+    else if named(data, at, b"/Catalog") { note(mut scan.catalogs, last) }
+}
+
+priv fn note(mut list: Vec<u64>, index: u64) {
+    if list.len() == 0 || list[list.len() - 1] != index { list.push(index) }
+}
+
+/// Claves de todos los `trailer` y xref en flujo; manda el último.
+priv fn scan_trailer(a: mem.Arena, scan: Scan, data: [u8]) -> syntax.Dict from {} needs { mem.Mem } {
+    // La posición por dos, más uno si es un objeto: el orden de las parejas de Rust.
+    let places: Vec<u64> = []
+    for p in scan.trailers { places.push(p * 2) }
+    for i in scan.xref_streams { places.push(scan.objects[i].offset * 2 + 1) }
+    places.sort_unstable()
+    let trailer = syntax.Merger.new()
+    let taken: u64 = 0
+    let k = places.len()
+    while k > 0 && taken < MAX_TRAILERS {
+        k -= 1
+        taken += 1
+        let start = places[k] / 2
+        let is_object = places[k] % 2 == 1
+        let end = std.num.min<u64>(data.len(), std.u64.saturating_add(start, DICT_WINDOW))
+        let lex = syntax.Lexer.new(a, data[0..end], start)
+        if is_object && !skip_header(mut lex) { continue }
+        let parsed = try lex.parse_object()
+        if parsed is .Ok(.Dict(dict)) { trailer.add_missing(a, dict) }
+    }
+    trailer.finish(a)
+}
+
+/// Salta `N G obj`: tres tokens legibles.
+priv fn skip_header(mut lex: syntax.Lexer) -> bool needs { mem.Mem } {
+    for _i in 0..3 {
+        let t = try lex.next()
+        if t is .Err(_) { return false }
+    }
+    true
+}
+
+/// La tabla dispersa de las definiciones: de cada número manda la posterior en el orden `(num, at)`.
+///
+/// Los empates (un object stream que cita dos veces el mismo número) quedan como los deje el `sort_unstable_by_key` de
+/// Rust.
+priv fn sparse_table(a: mem.Arena, definitions: Vec<Definition>) -> XrefTable from {} needs { mem.Mem } {
+    let n = definitions.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    std.slice.sort_by_key(mut order.slice_mut(0, n), |i: u64| -> (u64, u64) { (definitions[i].num.to_u64(), definitions[i].at) })
+    let tied = false
+    for k in 1..n {
+        let x = definitions[order[k - 1]]
+        let y = definitions[order[k]]
+        if x.num == y.num && x.at == y.at { tied = true; break }
+    }
+    if tied {
+        // El rango de cada clave entre las distintas, con la posición detrás, en el orden de partida.
+        let ranked: Vec<u64> = std.Vec.filled(n, 0)
+        let rank: u64 = 0
+        for k in 0..n {
+            if k > 0 {
+                let x = definitions[order[k - 1]]
+                let y = definitions[order[k]]
+                if x.num != y.num || x.at != y.at { rank += 1 }
+            }
+            ranked[order[k]] = (rank << 32) | order[k]
+        }
+        ipnsort.sort_packed(mut ranked.slice_mut(0, n))
+        for k in 0..n { order[k] = ranked[k] & 0xFFFFFFFF }
+    }
+    let entries: Vec<SparseEntry> = Vec.with_capacity(n)
+    for k in 0..n {
+        let d = definitions[order[k]]
+        if entries.len() > 0 && entries[entries.len() - 1].num == d.num {
+            entries[entries.len() - 1] = SparseEntry { num: d.num, entry: d.entry }
+        } else {
+            entries.push(SparseEntry { num: d.num, entry: d.entry })
+        }
+    }
+    let count = entries.len()
+    let max_num: u32 = if count == 0 { 0 } else { entries[count - 1].num }
+    let held = a.keep(move entries)
+    XrefTable { storage: .Sparse(held), count, max_num }
+}
+
+/// Los objetos que van dentro de flujos de objetos, como mucho `room`.
+priv fn compressed(doc: Document, scan: Scan, room: u64) -> Vec<Definition> needs { Io } {
+    let out: Vec<Definition> = []
+    let inflated: u64 = 0
+    let scratch = mem.Arena.open()
+    for index in scan.object_streams {
+        let found = scan.objects[index]
+        // Sustituido por otra definición posterior.
+        if doc.xref.get(found.num).offset() != found.offset { continue }
+        if scratch.used() > SCRATCH_LIMIT {
+            scratch.close()
+            scratch = mem.Arena.open()
+        }
+        if !add_packed(doc, scratch, found, room, mut out, mut inflated) { break }
+    }
+    scratch.close()
+    out
+}
+
+/// Los de un flujo; `.false` si ya no se añaden más.
+priv fn add_packed(doc: Document, a: mem.Arena, found: Found, room: u64, mut out: Vec<Definition>, mut inflated: u64) -> bool needs { Io } {
+    let loaded = try doc.object_stream_for_index(a, found.num)
+    match move loaded {
+        .Ok(stream) => {
+            inflated = std.u64.saturating_add(inflated, stream.data.len())
+            if inflated > MAX_PACKED_BYTES { return false }
+            for i in 0..stream.pairs.len() {
+                if out.len() >= room { return false }
+                let entry = XrefEntry.compressed(found.num, i.to_u32())
+                out.push(Definition { num: stream.pairs[i].num, at: found.offset, entry })
+            }
+            true
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn is_catalog(obj: syntax.Obj) -> bool {
+    let .Dict(dict) = obj else { return false }
+    match dict.get(b"Type") { .Some(.Name(n)) => n == b"Catalog", _ => false }
+}
+
+priv fn resolves_to_catalog(doc: Document, a: mem.Arena, r: syntax.ObjRef) -> bool needs { Io } {
+    let resolved = try doc.resolve(a, r)
+    match resolved { .Ok(obj) => is_catalog(obj.clone()), .Err(_) => false }
+}
+
+priv fn looks_like_catalog(a: mem.Arena, data: [u8], from: u64, end: u64) -> bool needs { mem.Mem } {
+    let lex = syntax.Lexer.new(a, data[0..end], from)
+    if !skip_header(mut lex) { return false }
+    let parsed = try lex.parse_object()
+    match parsed { .Ok(obj) => is_catalog(obj.clone()), .Err(_) => false }
+}
+
+/// Un catálogo entre los objetos sueltos (el último) o los comprimidos.
+priv fn find_catalog(doc: Document, scan: Scan, definitions: Vec<Definition>) -> Option<syntax.ObjRef> needs { Io } {
+    // Cada candidato se lee solo hasta el objeto siguiente: leerlos hasta el final, con cadenas sin cerrar, sería
+    // cuadrático.
+    let data = doc.src[0].bytes
+    let scratch = mem.Arena.open()
+    defer scratch.close()
+    let k = scan.catalogs.len()
+    while k > 0 {
+        k -= 1
+        let i = scan.catalogs[k]
+        let found = scan.objects[i]
+        let end = if i + 1 < scan.objects.len() { scan.objects[i + 1].offset } else { data.len() }
+        if scratch.used() > SCRATCH_LIMIT {
+            scratch.close()
+            scratch = mem.Arena.open()
+        }
+        if !looks_like_catalog(scratch, data, found.offset, std.num.max(end, found.offset)) { continue }
+        let r = syntax.ObjRef { num: found.num, gen: found.generation }
+        if resolves_to_catalog(doc, scratch, r) { return .Some(r) }
+    }
+    let j = definitions.len()
+    while j > 0 {
+        j -= 1
+        if definitions[j].entry.tag() != 2 { continue }
+        if scratch.used() > SCRATCH_LIMIT {
+            scratch.close()
+            scratch = mem.Arena.open()
+        }
+        let r = syntax.ObjRef { num: definitions[j].num, gen: 0 }
+        if resolves_to_catalog(doc, scratch, r) { return .Some(r) }
+    }
+    .None
+}
+
+/// Abre el documento ignorando su xref. `known` es la xref que sí se leyó: lo que da por libre no reaparece.
+fn recover(a: mem.Arena, fl: inflate.Flate, held: [source.Source], known: Option<XrefTable>) -> Document from {} needs { Io } fails { error.Error } {
+    let data = held[0].bytes
+    let found = scan(data)
+    if found.objects.len() == 0 { fail .Missing("objetos") }
+    let definitions: Vec<Definition> = Vec.with_capacity(found.objects.len())
+    for i in 0..found.objects.len() {
+        let f = found.objects[i]
+        definitions.push(Definition { num: f.num, at: f.offset, entry: XrefEntry.in_use(f.offset, f.generation) })
+    }
+    let dict = scan_trailer(a, found, data)
+    let objects = cache_open(MAX_OBJSTM_CACHE)
+    errdefer cache_close(objects)
+    let table = sparse_table(a, definitions)
+    let first = new_document(a, a.hold(held), objects, fl)
+    // Ya no se repara otra vez, y la generación de una referencia no se exige.
+    // En la arena: un documento suelto quedaría prestado de lo que se le pasa.
+    let doc: [Document] = a.hold(a.one(Document { xref: table, dict, incremental: true, lenient: true, ..first })).get()
+    let len = held[0].len()
+    let opened = crypt.Decryption.open(a, doc[0].dict.clone(), len, { obj => try doc[0].deref(a, obj) })?
+    let ready: [Document] = a.hold(a.one(Document { crypt: opened, ..doc[0] })).get()
+    let room = std.u64.saturating_sub(MAX_FOUND, definitions.len())
+    let packed = compressed(ready[0], found, room)
+    for i in 0..packed.len() { definitions.push(packed[i]) }
+    if known is .Some(kept) {
+        let w: u64 = 0
+        for i in 0..definitions.len() {
+            if kept.get(definitions[i].num).tag() != XrefEntry.free().tag() {
+                definitions[w] = definitions[i]
+                w += 1
+            }
+        }
+        definitions.truncate(w)
+    }
+    let rebuilt = sparse_table(a, definitions)
+    let done: [Document] = a.hold(a.one(Document { xref: rebuilt, ..ready[0] })).get()
+    if done[0].root_is_readable() { return done[0] }
+    let chosen = with_root(a, done[0], found, definitions)?
+    a.hold(a.one(Document { dict: chosen, ..done[0] })).get()[0]
+}
+
+/// El trailer con `/Root` puesto en el catálogo que se encuentre.
+priv fn with_root(a: mem.Arena, doc: Document, scan: Scan, definitions: Vec<Definition>) -> syntax.Dict from {} needs { Io } fails { error.Error } {
+    let root = find_catalog(doc, scan, definitions)
+    let .Some(r) = root else { fail .Missing("Root") }
+    let again = syntax.Merger.new()
+    again.add_missing(a, doc.dict)
+    again.insert(a, b"Root", syntax.Obj.Ref(r))
+    again.finish(a)
+}
+
+/// Dónde empieza cada `endstream` y cada `endobj`.
+fn stream_marks(data: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = data.len()
+    for at in 0..n {
+        if data[at] == 'e' && (starts(data, at, b"endstream") || starts(data, at, b"endobj")) { out.push(at) }
+    }
+    out
+}
+
+/// Fin de los datos de un flujo cuya `/Length` no vale: antes del primer `endstream` o `endobj`, o del fin del fichero.
+fn stream_end_at(data: [u8], marks: [u64], start: u64) -> u64 {
+    let low: u64 = 0
+    let high = marks.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if marks[mid] < start { low = mid + 1 } else { high = mid }
+    }
+    let cut = if low < marks.len() { marks[low] } else { data.len() }
+    let end = cut
+    if end >= start + 2 && data[end - 2] == '\r' && data[end - 1] == '\n' { end -= 2 }
+    else if end > start && (data[end - 1] == '\n' || data[end - 1] == '\r') { end -= 1 }
+    end
+}

@@ -26,19 +26,6 @@ priv fn Planes.room(mut p: Planes, bytes: u64) -> mem.Arena {
     p.a.on(p.shard)
 }
 
-/// El predictor entrega cada byte una sola vez, en cualquier orden.
-@derive(Copy) priv struct Plane { to: u64, room: u64 }
-
-@c_fn("fastr_plane") pub fn fastr_plane(arg: u64) -> u64 {
-    provide { std.Unsafe } { provide { inflate.Sys } {
-        let s = inflate.Slice.of(arg)
-        let p = s.context<Plane>()
-        assert s.pos + s.bytes.len() <= p.room
-        let _ = inflate.Sys.copy(p.to + s.pos, s.bytes)
-    } }
-    1
-}
-
 priv fn is_flate(image: scene.ImageSource) -> bool { image.data is .Flate { .. } }
 
 /// La escena con las imágenes Flate que se dibujan ya decodificadas o reducidas. Lo nuevo vive en `a`.
@@ -67,9 +54,12 @@ pub fn materialize_within(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.
         let lazy = is_flate(s.images[index])
         let expected = expected_bytes(s.images[index].width, s.images[index].height)?
         if crowded is .Some(plan) && is_plain(s.images[index]) && expected <= limit {
-            let loaded = load(mut planes, s.images[index], plan.shrink(index))?
-            images[index] = scene.ImageSource { width: loaded.width, height: loaded.height, data: loaded.data, ..s.images[index] }
-            continue
+            // Una cortada no se puede leer así: sigue por el camino de siempre.
+            let shrunk = try load(mut planes, s.images[index], plan.shrink(index))
+            if shrunk is .Ok(loaded) {
+                images[index] = scene.ImageSource { width: loaded.width, height: loaded.height, data: loaded.data, ..s.images[index] }
+                continue
+            }
         }
         if lazy && expected > limit {
             if place(t.fl, mut planes, s, index, view)? is .Some(found) {
@@ -103,33 +93,22 @@ pub fn materialize_within(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.
 /// Los píxeles de una imagen ya decodificada.
 @derive(Copy) priv struct Loaded { width: u32, height: u32, data: scene.ImageData }
 
-priv fn replacement_for_fast(fl: inflate.Flate, mut planes: Planes, image: scene.ImageSource, view: surface.View, limit: u64) -> Option<Loaded> needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
+priv fn replacement_for_fast(fl: inflate.Flate, mut planes: Planes, image: scene.ImageSource, view: surface.View, limit: u64) -> Option<Loaded> needs { inflate.Io, filters.PredictorJobs, exactr.Jobs, Jobs, mem.Mem } fails { error.Error } {
     if image.width == 0 || image.height == 0 { return .None }
-    let .Flate { source: from_file, from, to, predictor, .. } = image.data else { return .None }
+    let .Flate { source: from_file, from, to, predictor, cut } = image.data else { return .None }
     let expected = expected_bytes(image.width, image.height)?
     if expected <= limit {
         if from > to || to > from_file.bytes.len() { fail .Invalid("rango de imagen no válido") }
-        let rgb = decode_in_memory(fl, planes.room(expected), from_file.bytes[from..to], predictor, expected)?
-        return .Some(Loaded { width: image.width, height: image.height, data: .Rgb(rgb) })
+        let a = planes.room(expected)
+        if exactr.read_samples(a, fl, from_file.bytes[from..to], predictor, expected, cut)? is .Some(rgb) {
+            return .Some(Loaded { width: image.width, height: image.height, data: .Rgb(rgb) })
+        }
+        return .Some(Loaded { width: 1, height: 1, data: exactr.flat_gray(a) })
     }
-    .Some(reduce_fallback(fl, mut planes, image, from_file, from, to, predictor, view, expected)?)
+    .Some(reduce_fallback(fl, mut planes, image, from_file, from, to, predictor, cut, view, expected)?)
 }
 
-priv fn short_stream() fails { error.Error } { fail .Invalid("imagen RGB truncada: el flujo Flate termina antes que la imagen") }
-
-priv fn decode_in_memory(fl: inflate.Flate, a: mem.Arena, input: [u8], predictor: Option<filters.Predictor>, expected: u64) -> [u8] from {} needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
-    if predictor is .Some(p) {
-        let out = a.zeroed<u8>(expected)
-        if !filters.inflate_predicted(fl, input, p, expected, Jobs.plane(), Plane { to: mem.address(a, out), room: expected })? { short_stream()? }
-        return out
-    }
-    let data = fl.inflate_limited(input, .Some(expected), expected)?
-    if data.len() < expected { short_stream()? }
-    data.truncate(expected)
-    a.keep(move data)
-}
-
-priv fn reduce_fallback(fl: inflate.Flate, mut planes: Planes, image: scene.ImageSource, from_file: source.Source, from: u64, to: u64, predictor: Option<filters.Predictor>, view: surface.View, expected: u64) -> Loaded needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
+priv fn reduce_fallback(fl: inflate.Flate, mut planes: Planes, image: scene.ImageSource, from_file: source.Source, from: u64, to: u64, predictor: Option<filters.Predictor>, cut: scene.Cut, view: surface.View, expected: u64) -> Loaded needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
     let src_w = image.width.to_u64()
     let src_h = image.height.to_u64()
     let src_side = std.num.max(src_w, src_h).to_f64()
@@ -148,7 +127,7 @@ priv fn reduce_fallback(fl: inflate.Flate, mut planes: Planes, image: scene.Imag
     let ay = 1.0 / target_h.to_f64()
     let job = StreamJob {
         source: from_file, from, to, predictor, src_w, src_h, out_w: target_w, out_h: target_h, transposed: false
-        ax, cx: 0.0, ay, cy: 0.0, pixel_area: ax * ay, expected
+        ax, cx: 0.0, ay, cy: 0.0, pixel_area: ax * ay, expected, cut
     }
     let reduced = run_reduction(fl, job)?
     let room = planes.room(target_w * target_h * 3)
@@ -285,11 +264,11 @@ priv fn place(fl: inflate.Flate, mut planes: Planes, s: scene.Scene, index: u64,
     let .Some(map) = AxisMap.new(op_to_device, area.x0, area.y0) else { return .None }
     let .Some(to_page) = view.page_to_pixel.invert() else { return .None }
     let picture = s.images[index]
-    let .Flate { source: from_file, from, to, predictor, .. } = picture.data else { return .None }
+    let .Flate { source: from_file, from, to, predictor, cut } = picture.data else { return .None }
     let job = StreamJob {
         source: from_file, from, to, predictor, src_w: picture.width.to_u64(), src_h: picture.height.to_u64()
         out_w: area.width, out_h: area.height, transposed: map.transposed, ax: map.ax, cx: map.cx, ay: map.ay, cy: map.cy
-        pixel_area: map.pixel_area, expected: expected_bytes(picture.width, picture.height)?
+        pixel_area: map.pixel_area, expected: expected_bytes(picture.width, picture.height)?, cut
     }
     let replacement = placed_image(fl, mut planes, job, area)?
     let unit_to_device = geom.Matrix.new(area.width.to_f64(), 0.0, 0.0, -area.height.to_f64(), area.x0.to_f64(), (area.y0 + area.height).to_f64())
@@ -314,4 +293,10 @@ priv fn placed_image(fl: inflate.Flate, mut planes: Planes, job: StreamJob, area
         .Masked { rgb, alpha: scene.ImageAlpha { width, height, interpolate: false, replaces_soft_mask: false, data: room.keep(move alpha), levels: scene.AlphaLevels.none() } }
     }
     scene.ImageSource { width, height, interpolate: false, data }
+}
+
+/// Si no se ha cortado ninguna al dibujar.
+fn whole(s: scene.Scene) -> bool {
+    for image in s.images { if image.data is .Flate { cut, .. } && cut.is_set() { return false } }
+    true
 }

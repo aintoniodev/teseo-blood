@@ -1,0 +1,123 @@
+/// `/Matte` de una `/SMask` (ISO 32000-1, 11.6.5.3): los colores de la imagen vienen ya mezclados con un color de fondo y
+/// hay que deshacer la mezcla. Portado de `src/content/image_mask/matte.rs`.
+namespace image
+
+/// Píxeles que se deshacen de cada vez.
+priv const MATTE_CHUNK: u64 = 16384
+
+/// Deshace la mezcla de `rgb`, un plano del almacén de `size` píxeles que todavía no tiene nadie más. La cuenta se hace en
+/// RGB: es la de la norma en gris y RGB, y aproximada en los demás espacios.
+pub fn undo_matte(c: Ctx, dict: syntax.Dict, size: (u32, u32), rgb: [u8], alpha: scene.ImageAlpha) needs { Io } fails { error.Error } {
+    // La norma exige las mismas medidas que la imagen.
+    if alpha.width != size.0 || alpha.height != size.1 { return }
+    let .Some(matte) = matte_color(c, dict)? else { return }
+    let pixels = std.num.min(rgb.len() / 3, alpha.data.len())
+    let some: Vec<u8> = Vec.filled(std.num.min(pixels, MATTE_CHUNK) * 3, 0u8)
+    let at: u64 = 0
+    while at < pixels {
+        let n = std.num.min(pixels - at, MATTE_CHUNK)
+        unblend_row(rgb[at * 3..(at + n) * 3], alpha.data[at..at + n], matte, mut some[0..n * 3])
+        c.store.overwrite(rgb, at * 3, some[0..n * 3])
+        at += n
+    }
+}
+
+/// Si hay que deshacer un `/Matte`: la `/SMask` lo trae y mide lo que la imagen, de `size` píxeles, como exige la norma.
+pub fn matte_applies(c: Ctx, dict: syntax.Dict, size: (u32, u32)) -> bool needs { Io } fails { error.Error } {
+    let .Some(soft) = values.get_optional(c.d, c.a, dict, b"SMask")? else { return false }
+    let .Stream(found) = soft else { return false }
+    let mask = found[0].dict
+    if values.get_optional(c.d, c.a, mask, b"Matte")? is .None { return false }
+    let measured = try image_size(c, mask)
+    if measured is .Ok(m) { m.0 == size.0 && m.1 == size.1 } else { false }
+}
+
+/// Deshace la mezcla de una imagen ya leída entera (las JPX) y la reduce.
+pub fn finish_matte(c: Ctx, dict: syntax.Dict, source: scene.ImageSource, wanted: Option<Shrink>) -> scene.ImageSource from {} needs { Io } fails { error.Error } {
+    if source.data is .Masked { rgb, alpha } { undo_matte(c, dict, (source.width, source.height), rgb, alpha)? }
+    shrunk_masked(c, source, wanted)
+}
+
+/// La imagen, ya sin la mezcla, reducida con su alfa a lo que pide `wanted`. El plano de color entero se suelta.
+pub fn shrunk_masked(c: Ctx, source: scene.ImageSource, wanted: Option<Shrink>) -> scene.ImageSource from {} needs { Io } {
+    let whole = c.a.hold(c.a.one(source.clone())).get()
+    let .Some(shrink) = wanted else { return whole[0] }
+    let size = (source.width, source.height)
+    let .Some(target) = shrink.target(size) else { return whole[0] }
+    let .Masked { rgb, alpha } = source.data else { return whole[0] }
+    if alpha.width != size.0 || alpha.height != size.1 { return whole[0] }
+    // Lo escondido guarda el color del fondo: sin peso, para que no tiña.
+    let weights: Option<Weights> = .None
+    if (try weights_of(c.store, size, alpha.data)) is .Ok(w) { weights = .Some(w) }
+    let small = plane_shrunk(rgb, size, target, 3, weights)
+    c.store.release_weights(weights)
+    c.store.release(rgb)
+    let small_alpha = plane_shrunk(alpha.data, size, target, 1, .None)
+    scene.ImageSource {
+        width: target.0
+        height: target.1
+        interpolate: source.interpolate
+        data: .Masked {
+            rgb: c.store.keep(move small)
+            alpha: scene.ImageAlpha {
+                width: target.0, height: target.1, interpolate: alpha.interpolate, replaces_soft_mask: alpha.replaces_soft_mask
+                // Los niveles de la grande no valen.
+                data: c.store.keep(move small_alpha), levels: c.store.levels(target.0, target.1)
+            }
+        }
+    }
+}
+
+priv fn plane_shrunk(plane: [u8], size: (u32, u32), target: (u32, u32), channels: u64, weights: Option<Weights>) -> Vec<u8> needs { std.Unsafe } {
+    let reducer = AreaReducer.new(size, target, channels)
+    reducer.weighted(weights)
+    let step = size.0.to_u64() * channels
+    let at: u64 = 0
+    while at + step <= plane.len() {
+        reducer.push(plane[at..at + step])
+        at += step
+    }
+    reducer.take()
+}
+
+/// `c = m + (c' - m) / α`. Donde no hay alfa el color no se ve.
+@overflow(wrap)
+fn unblend_row(rgb: [u8], alpha: [u8], matte: [f32; 3], mut out: [u8]) {
+    let base: [f32; 3] = [matte[0] * 255.0f32, matte[1] * 255.0f32, matte[2] * 255.0f32]
+    for i in 0..alpha.len() {
+        let a = alpha[i]
+        let part = a.to_f32() / 255.0f32
+        for ch in 0..3u64 {
+            let v = rgb[i * 3 + ch]
+            out[i * 3 + ch] = if a == 0 { v } else { rounded_byte(base[ch] + (v.to_f32() - base[ch]) / part) }
+        }
+    }
+}
+
+/// `v.round().clamp(0.0, 255.0) as u8`.
+@inline
+priv fn rounded_byte(v: f32) -> u8 {
+    if !(v > 0.0f32) { return 0 }
+    if v >= 255.0f32 { return 255 }
+    let whole = v.to_u32()
+    if v - whole.to_f32() >= 0.5f32 { (whole + 1).to_u8() } else { whole.to_u8() }
+}
+
+/// El color de fondo, en RGB. `.None` si no lo hay o no encaja con la imagen.
+priv fn matte_color(c: Ctx, dict: syntax.Dict) -> Option<[f32; 3]> needs { Io } fails { error.Error } {
+    let .Some(soft) = values.get_optional(c.d, c.a, dict, b"SMask")? else { return .None }
+    let .Stream(found) = soft else { return .None }
+    let .Some(matte) = values.get_optional(c.d, c.a, found[0].dict, b"Matte")? else { return .None }
+    let given = values.parse_number_array(c.d, c.a, matte, "Matte")?
+    // Solo una JPX puede no traer `/ColorSpace`: el espacio sale del número de componentes, como al leerla.
+    let .Some(named) = values.get_optional(c.d, c.a, dict, b"ColorSpace")? else {
+        if given.len() == 1 { return color.Space.Gray.to_rgb(given.view_of())? }
+        if given.len() == 3 { return color.Space.Rgb.to_rgb(given.view_of())? }
+        if given.len() == 4 { return color.Space.Cmyk.to_rgb(given.view_of())? }
+        return .None
+    }
+    let space = color.Space.parse(c.d, c.a, named)?
+    if space is .Indexed(indexed) { space = indexed[0].base }
+    if given.len() != space.components() { return .None }
+    space.to_rgb(given.view_of())?
+}

@@ -5,7 +5,9 @@
 BLOOD es `comparar` compilado y REFERENCIA el binario de `comparar/referencia-acel1`. Rust prepara cada caso, lo deja en un
 archivo que Blood vuelve a leer y los dos escriben una línea por caso. Blood corre con 1 hilo, con 2 y con todos. Las
 entradas son las páginas del corpus de la arena (solo se leen), los `singularidad_*.pdf` a varios tamaños, y escenas y
-contenidos generados alrededor de cada umbral. `TESEO_CORPUS` cambia la carpeta del corpus. Los temporales se borran al
+contenidos generados alrededor de cada umbral. La referencia cuenta además cuántas veces toma Rust cada camino nuevo, y
+con `density,dots` ninguno puede quedar a cero. `TESEO_CORPUS` cambia la carpeta del corpus y `TESEO_HOY` la de los
+ficheros del generador de hoy. Los temporales se borran al
 acabar; con `--guardar DIR` se dejan allí los casos y las salidas.
 """
 import collections
@@ -21,6 +23,9 @@ import time
 import zlib
 
 CORPUS = os.environ.get("TESEO_CORPUS", "/tmp/teseo-blood/arena/pdf-arena/out")
+
+# Los ficheros del generador de la arena de hoy, si están.
+HOY = os.environ.get("TESEO_HOY", "/tmp/teseo-blood/arena/pdf-arena/out")
 
 IDENTIDAD = "1,0,0,1,0,0"
 
@@ -224,7 +229,7 @@ def densidad_generados(azar, tmp):
     menudos = [[(x, x), (x + d, x), (x, x + d)] for x in (10.0, 30.0) for d in (0.02, 0.049, 0.05, 0.051, 0.2)]
     caso(base + trazado(menudos))
     caso(base + trazado([[(5.0, 5.0), (15.0, 15.0), (25.0, 25.0)]]))
-    # Dominancia de un octavo alrededor de 0,4.
+    # Una parte de las agujas con la misma dirección y el resto repartida.
     for parte in (0.30, 0.39, 0.399, 0.401, 0.41, 0.8):
         corte = int(5000 * parte)
         caso(trazado(bola(5000, giro=lambda i: 0.2 + (i % 17) * 0.02 if i < corte else 0.9 + i * 2.399963)))
@@ -268,7 +273,7 @@ def densidad_generados(azar, tmp):
     caso(base + ["m 10 10", "l 90 10", "l 90 90", "l 40 40", "l 90 90", "l 10 90", "h"])
     caso(["l 1 1"] + base)
     caso(["m 10 10", "l 90 10", "l 10 10", "h"] * 5000)
-    # Órdenes que la comprobación por muestreo tiene que rechazar (o calcular).
+    # Agujas que caen unas sobre otras: peines, repetidas, abanicos y filas.
     caso(trazado([aguja(200.0, 20.0 + i * 0.07, 0.0, 180.0, 0.02) for i in range(5000)]))
     caso(trazado([aguja(200.0, 200.0, 0.3, 150.0, 0.05)] * 5000))
     peine = [aguja(200.0, 20.0 + (i // 2) * 0.14, 0.0, 180.0, 0.03) if i % 2 == 0 else
@@ -288,6 +293,28 @@ def densidad_generados(azar, tmp):
     for envoltura in ("alpha:0.999", "alpha:1", "alpha:0", "stroke_alpha:0.5", "blend", "mask", "clip:0,0,400,400",
                       "rootbbox:0,0,400,400", "rootgroup", "extra"):
         caso(base, envoltura=envoltura)
+    # La unión: agujas repetidas y casi repetidas, a 45 grados, menudas sin área y pinchos de ida y vuelta.
+    una = aguja(200.0, 200.0, 0.7853981633974483, 150.0, 0.05)
+    caso(trazado([una] * 4200))
+    caso(trazado([aguja(200.0, 200.0 + i * 1e-7, 0.3, 150.0, 0.05) for i in range(4200)]))
+    for giro in (0.7853981633974483, 0.7755, 0.7953, 2.356194490192345):
+        caso(trazado([aguja(200.0, 20.0 + i * 0.08, giro, 150.0, 0.06) for i in range(4500)]))
+    menuda = [[(x * 6.0 + 2, y * 6.0 + 2), (x * 6.0 + 2.01, y * 6.0 + 2), (x * 6.0 + 2, y * 6.0 + 2.01)]
+              for y in range(66) for x in range(66)]
+    for n in (1, 90, 400, len(menuda)):
+        caso(trazado(bola(4500)) + trazado(menuda[:n]))
+    caso(trazado(bola(4500)) + trazado([[(x, y), (x + 0.034, y), (x, y + 0.034)] for (x, y), _, _ in menuda]))
+    for lado in (0.3, 0.7, 1.0, 1.5):
+        caso(trazado(bola(4500)) + trazado([[(5.0 + i, 5.0), (5.0 + i + lado, 5.0), (5.0 + i, 5.0 + lado)] for i in range(300)]))
+    caso(trazado(bola(4500)) + ["m 10 10", "l 90 10", "l 40 10", "h"])
+    caso(trazado(bola(4500)) + ["m 10 10", "l 90 10", "l 40 10", "l 40 60", "h"])
+    caso(trazado(bola(4500)) + ["m 10 10", "l 90 90", "l 40 40", "h"])
+    for lejos in ("999999", "1000001", "2e6", "1e39"):
+        caso(trazado(bola(4500)) + ["m %s 10" % lejos, "l 90 10", "l 40 40", "h"])
+    # Topes de las baldosas, con cuadros del mismo sentido que las agujas: caben, sobran agujas, sobran lazos.
+    largas = bola(4200, largo=400.0, medio=0.1, ancho=900.0, centro=(500.0, 500.0))
+    for n in (990, 1015, 1030):
+        caso(trazado(largas) + trazado([cuadro(0, 0, 1024, 1024)[::-1]] * n), 1024, 1024)
     # Mezclas al azar.
     for _ in range(40):
         ancho, alto = azar.choice(((400, 400), (300, 500), (640, 200), (129, 1025), (900, 900)))
@@ -330,6 +357,67 @@ def nube(azar, n, ancho, alto, largo=0.0):
         else:
             partes.append(trazo(x, y))
     return b"".join(partes)
+
+
+def figuras_al_azar(semilla):
+    """Lo mismo que `content` de `dots/random_tests.rs`: figuras de todas las clases con matrices, cizallas y recortes."""
+    estado = semilla
+
+    def entre(lo, hi):
+        nonlocal estado
+        estado = (estado ^ estado << 13) & (2**64 - 1)
+        estado ^= estado >> 7
+        estado = (estado ^ estado << 17) & (2**64 - 1)
+        return lo + (hi - lo) * (estado >> 11) / 2**53
+
+    def elige(n):
+        return int(entre(0.0, n))
+
+    def figura(x, y):
+        lado = entre(3.0, 7.0)
+        clase = elige(5)
+        if clase == 0:
+            j, w = elige(3), entre(1.0, 4.0)
+            x1, y1 = x + entre(-lado, lado), y + entre(-lado, lado)
+            return f"{j} J {w:.2f} w {x:.2f} {y:.2f} m {x1:.2f} {y1:.2f} l S\n"
+        if clase == 1:
+            w = lado * (1.0, -1.0)[elige(2)]
+            h = entre(2.0, 7.0) * (1.0, -1.0)[elige(2)]
+            return f"{x:.2f} {y:.2f} {w:.2f} {h:.2f} re f\n"
+        if clase == 2:
+            y1, x2 = y + entre(0.0, 2.0), x + entre(0.0, lado / 2.0)
+            return f"{x:.2f} {y:.2f} m {x + lado:.2f} {y1:.2f} l {x2:.2f} {y + lado:.2f} l h f\n"
+        if clase == 3:
+            return (f"{x:.2f} {y:.2f} m {x + lado:.2f} {y:.2f} l {x + lado:.2f} {y + lado:.2f} l "
+                    f"{x:.2f} {y + lado:.2f} l f\n")
+        estrella = ""
+        for k in range(5):
+            giro = k * 4.0 * math.pi / 5.0
+            estrella += f"{x + lado * math.cos(giro):.2f} {y + lado * math.sin(giro):.2f} {'m' if k == 0 else 'l'} "
+        return estrella + ("f\n", "f*\n")[elige(2)]
+
+    texto = ""
+    for celda in range(36):
+        x, y = (celda % 6) * 33.0, (celda // 6) * 33.0
+        color = f"{entre(0.0, 1.0):.2f} {entre(0.0, 1.0):.2f} {entre(0.0, 1.0):.2f}"
+        giro = entre(0.0, 6.3)
+        seno, coseno = math.sin(giro), math.cos(giro)
+        cx, cy = x + 16.0, y + 16.0
+        texto += "q "
+        if celda % 3 == 0:
+            texto += f"{cx:.2f} {cy - 4.0:.2f} 14 9 re W n "
+        texto += f"{color} RG {color} rg "
+        cizalla = celda % 4 == 1
+        k = 0.4 if cizalla else 0.0
+        texto += f"{coseno:.5f} {seno:.5f} {-seno + k:.5f} {coseno:.5f} {cx:.2f} {cy:.2f} cm\n"
+        for _ in range(3):
+            fx, fy = entre(-8.0, 4.0), entre(-8.0, 4.0)
+            una = figura(fx, fy)
+            while cizalla and una.endswith("S\n"):
+                una = figura(fx, fy)
+            texto += una
+        texto += "Q\n"
+    return texto
 
 
 def puntos_generados(azar, tmp):
@@ -454,6 +542,122 @@ def puntos_generados(azar, tmp):
     for capas in (2, 3):
         rejilla = b"".join(trazo(x * 64 + 3, y * 64 + 3) for y in range(64) for x in range(64))
         caso(cabeza + b"".join(b"%.2f G " % (i / 10) + rejilla for i in range(capas)), 4096, 4096)
+    def relleno(x, y, w, h, op=b"f"):
+        return b"%s %s %s %s re %s\n" % (cifra(x), cifra(y), cifra(w), cifra(h), op)
+
+    def figura(puntos, op=b"f", cierra=True):
+        partes = [b"%s %s m" % (cifra(puntos[0][0]), cifra(puntos[0][1]))]
+        partes += [b"%s %s l" % (cifra(x), cifra(y)) for x, y in puntos[1:]]
+        return b" ".join(partes + ([b"h"] if cierra else []) + [op]) + b"\n"
+
+    def motas(n, lado, ancho=200, alto=150):
+        return b"".join(relleno(azar.uniform(-1, ancho + 1), azar.uniform(-1, alto + 1), lado * azar.uniform(0.5, 1.5),
+                                lado * azar.uniform(0.5, 1.5)) for _ in range(n))
+
+    def rejilla(n):
+        return b"".join(relleno(azar.randint(-3, 198), azar.randint(-3, 148), azar.randint(1, 5), azar.randint(-4, 4) or 1,
+                                azar.choice((b"f", b"F", b"f*"))) for _ in range(n))
+
+    def poligonos(n, radio, vertices=(3, 4, 5, 8), op=b"f"):
+        partes = []
+        for _ in range(n):
+            x, y = azar.uniform(0, 200), azar.uniform(0, 150)
+            angulos = sorted(azar.uniform(0, 6.2831853) for _ in range(azar.choice(vertices)))
+            partes.append(figura([(x + radio * math.cos(a), y + radio * math.sin(a)) for a in angulos], op,
+                                 azar.random() < 0.7))
+        return b"".join(partes)
+
+    suelo = rejilla(400)
+    caso(suelo)
+    for n in (199, 200, 201):
+        caso(rejilla(n))
+    caso(b"0 0 0 rg " + suelo + b"1 0 0 rg " + rejilla(100) + b"0.5 g " + rejilla(100) + b"0 0 0 1 k " + rejilla(50))
+    caso(b"/DeviceRGB cs 0 1 0 sc " + suelo + b"/DeviceGray cs " + rejilla(30) + b"/DeviceCMYK cs " + rejilla(30))
+    caso(b"".join(b"%d g " % (i % 2) + rejilla(5) for i in range(100)))
+    caso(b"".join(b"%.3f %.3f 0 rg " % (i / 90, i / 70) + rejilla(5) for i in range(70)))
+    for lado in (0.005, 0.05, 0.12, 0.2, 0.3):
+        caso(motas(900, lado))
+        caso(suelo + motas(300, lado))
+    for radio in (0.01, 0.12, 0.2, 0.4):
+        caso(poligonos(500, radio))
+        caso(suelo + poligonos(200, radio, op=b"f*"))
+    caso(suelo + poligonos(6, 9.0) + rejilla(20))
+    caso(suelo + poligonos(3, 30.0, (3,)))
+    caso(suelo + poligonos(400, 3.0))
+    caso(suelo + poligonos(1, 0.2, (9,)) + rejilla(20))
+    caso(suelo + figura([(10, 10), (50, 40), (10, 40), (50, 10)]) + figura([(60, 10), (90, 90), (70, 95)], b"f*"))
+    caso(suelo + figura([(10, 10), (190, 10), (100, 10.05)]) + rejilla(10))
+    caso(suelo + figura([(10.0, 10.0), (190.0, 140.0), (190.02, 140.0)]) + rejilla(10))
+    caso(suelo + figura([(10, 10), (10, 20), (30, 20), (30, 10)]) + figura([(40, 10), (60, 10), (60, 20), (40, 20)], b"F"))
+    for mal in (b"1 1 m 2 2 l h f", b"1 1 m 2 2 l 3 1 l h h f", b"1 1 m 5 5 l 9 1 l h 20 20 m 25 25 l 29 21 l h f",
+                b"1 1 2 2 re 3 3 1 1 re f", b"1 1 2 2 re n", b"1 1 2 2 re f f", b"f", b"f*", b"5 5 m 9 9 l 8 1 l S f",
+                b"5 5 m 9 5 l f", b"1e300 0 1 1 re f", b"0 0 1e300 1e300 re f", b"0 0 100000 100000 re f",
+                b"-100000000000000 0 1 100000000000000 re f", b"1 2 3 re f", b"1 2 3 4 re fx"):
+        caso(suelo + mal + b"\n" + rejilla(20))
+    # Figuras por operadores, o partidas entre dos flujos.
+    caso(suelo + b"3 3 m 9 3 l 9 9 l f 20 20 m 30 20 l 30 30 l 20 30 l h f " * 20)
+    entero = rejilla(300) + poligonos(200, 0.2)
+    for corte in range(len(entero) // 2, len(entero) // 2 + 40, 3):
+        caso([entero[:corte], entero[corte:]])
+    caso([suelo + b"3 3 m 9 3 l", b"9 9 l h f " + suelo])
+    caso([suelo + b"3 3 m 9 3 l", b"5 5 2 2 re f " + suelo])
+    caso([suelo + b"3 3 m", b"9 3 2 2 re f"])
+    # Matrices: a escala, vueltas, giros y cizallas, que hacen polígonos de las cajas.
+    mota_fina = motas(600, 0.12, 100, 75)
+    for m in ((1, 0, 0, -1, 0, 150), (2, 0, 0, -2, 0, 300), (0, 1, -1, 0, 200, 0), (0.6, 0.8, -0.8, 0.6, 90, -10),
+              (1, 0.3, 0, 1, 0, 0), (1e200, 0, 0, 1e200, 0, 0), (float("nan"), 0, 0, 1, 0, 0), (0, 0, 0, 0, 0, 0)):
+        caso(mota_fina, matriz=m)
+        caso(suelo, matriz=m)
+        caso(b"q " + numeros(m).replace(",", " ").encode() + b" cm " + mota_fina + b"Q " + rejilla(20))
+    # Presupuesto de área: fondos enteros sobre un lienzo de 40×40.
+    pocas = b"".join(relleno(azar.randint(0, 38), azar.randint(0, 38), 1, 1) for _ in range(220))
+    for n in (60, 64, 65, 70):
+        caso(b"".join(relleno(0, 0, 40, 40) for i in range(n)) + pocas, 40, 40)
+        caso(b"".join(figura([(0, 0), (40, 0), (40, 40), (20, 41), (0, 40)]) for _ in range(n)) + pocas, 40, 40)
+    # Presupuesto de lados fuera de la rejilla: 150 píxeles en 200×150.
+    for n in (1, 30, 36, 37, 38, 39, 60):
+        caso(suelo + b"".join(relleno(5 + i % 20 * 9 + 0.3, 5 + i // 20 * 9 + 0.3, 1.0, 1.0) for i in range(n)))
+    for n in (1, 3, 8):
+        caso(suelo + b"".join(figura([(5.3, 9.3 + 9 * i), (105.3, 10.3 + 9 * i), (55, 14.3 + 9 * i)]) for i in range(n)))
+        caso(suelo + b"".join(relleno(0.3, 3.3 + 9 * i, 500, 3) for i in range(n)))
+    caso(suelo + relleno(-50, -50, 400, 400) + relleno(300.3, 10.3, 90, 90) + relleno(10.001, 10.001, 100, 100))
+    # Recortes: sus lados solo cuentan donde algo queda a medio pintar.
+    for recorte in (b"20 30 100 60 re W n", b"20.3 30.3 100.4 60.4 re W n", b"20.05 30.05 150 100 re W* n",
+                    b"10.3 10.3 m 150.3 10.3 l 150.3 100.3 l 10.3 100.3 l h W n"):
+        caso(suelo + b"q " + recorte + b" " + rejilla(300) + motas(300, 0.12) + b"Q " + suelo)
+        caso(suelo + b"q " + recorte + b" " + relleno(0, 0, 200, 150) + b"Q " + rejilla(20))
+        caso(b"q " + recorte + b" " + motas(900, 0.3) + b"Q ")
+    caso(suelo + b"".join(b"q %.3f 3.3 9 9 re W n Q " % (i * 0.37) for i in range(1100)) + rejilla(30))
+    caso(suelo + b"20 30 100 60 re W " + relleno(1, 1, 2, 2))
+    # Extremos planos y cuadrados.
+    for j in (b"0", b"2"):
+        for w in (b"0.05", b"0.2", b"0.5", b"1", b"3"):
+            caso(j + b" J " + w + b" w\n" + nube(azar, 400, 200, 150, 0.3))
+            caso(j + b" J " + w + b" w\n" + nube(azar, 250, 200, 150, 6) + suelo)
+        for largo in (0.0, 0.0001, 0.1, 0.24, 0.26, 2.0):
+            caso(j + b" J 2 w\n" + b"".join(trazo(x % 20 * 9 + 4.5, x // 20 * 9 + 4.5, x % 20 * 9 + 4.5 + largo, x // 20 * 9 + 4.5)
+                                            for x in range(220)))
+        caso(j + b" J 2 w\n" + b"".join(trazo(x % 20 * 9 + 4, x // 20 * 9 + 4, x % 20 * 9 + 7, x // 20 * 9 + 7)
+                                        for x in range(220)))
+    caso(b"2 J 4 w\n" + nube(azar, 400, 200, 150, 3), matriz=(1, 0.4, 0, 1, 0, 0))
+    # Trazos, rellenos y cambios de estado mezclados al azar.
+    sueltas = (lambda: rejilla(azar.randint(1, 8)), lambda: motas(azar.randint(1, 20), azar.choice((0.05, 0.12, 0.3))),
+               lambda: poligonos(azar.randint(1, 8), azar.choice((0.1, 0.2, 2.0))), lambda: nube(azar, 3, 200, 150, 0.4),
+               lambda: azar.choice((b"q ", b"Q ", b"0 J ", b"1 J ", b"2 J ", b"0.3 w ", b"2 w ", b"1 0 0 rg ", b"0.5 g ",
+                                    b"0 0 1 RG ", b"1 0 0 1 3.5 4 cm ", b"20 20 90 70 re W n ", b"5 5 m ", b"9 9 l ", b"h ",
+                                    b"f ", b"S ", b"n ")))
+    for _ in range(80):
+        caso(rejilla(220) + b"".join(azar.choice(sueltas)() for _ in range(azar.randint(1, 30))))
+    for _ in range(30):
+        texto = rejilla(230) + poligonos(60, 0.2) + motas(60, 0.1)
+        at = azar.randrange(len(texto) // 4, len(texto))
+        caso(texto[:at] + azar.choice((b"", b" ", b"x", b"9", b"\n")) + texto[at + azar.choice((0, 1, 7)):])
+    caso(cabeza + b"".join(rejilla(1) + trazo(i % 200, i % 150) for i in range(60000)))
+    # Las figuras al azar de `dots/random_tests.rs`, a su tamaño y a otro.
+    for semilla in range(1, 9):
+        texto = b"900 900 1 1 re f\n" * 4096 + figuras_al_azar(semilla).encode()
+        caso(texto, 600, 600, (3, 0, 0, -3, 0, 600))
+        caso(texto, 800, 800, (4, 0, 0, -4, 0, 800))
     # Mezclas al azar.
     piezas = (b"q", b"Q", b"1 J", b"0 J", b"2 w", b"0.2 w", b"9 w", b"1 0 0 RG", b"0.5 G", b"20 20 80 60 re W n", b"1 0 0 1 3 4 cm",
               b"0 1 -1 0 150 0 cm", b"5 5 m", b"9 9 l", b"h", b"S", b"n")
@@ -489,11 +693,17 @@ def paginas(solo):
 
 def singularidades(solo):
     casos = []
-    for nombre, lados in (("oraculo", (992, 257, 64)), ("ovillo", (992, 511, 1700)), ("fractal", (300,)),
+    for nombre, lados in (("oraculo", (992, 257, 64)), ("ovillo", (511, 1700)), ("fractal", (300,)),
                           ("babel", (300,)), ("guiones", (300,))):
         ruta = os.path.join(CORPUS, f"singularidad_{nombre}.pdf")
         if os.path.exists(ruta) and "paginas" in solo:
             casos += [f"page\t{ruta}\t1\t{lado}" for lado in lados]
+    # Los dos de hoy que van por aquí: el del corpus a un lado y el del generador de hoy al otro.
+    for carpeta, lado in ((CORPUS, 992), (HOY, 1008)):
+        for nombre, modo, orden in (("ovillo", "page", "paginas"), ("helipuerto", "raws", "dots")):
+            ruta = os.path.join(carpeta, f"singularidad_{nombre}.pdf")
+            if os.path.exists(ruta) and orden in solo:
+                casos.append(f"{modo}\t{ruta}\t1\t{lado}")
     return casos
 
 
@@ -572,6 +782,7 @@ def main():
         if r.returncode != 0:
             sys.exit(f"la referencia ha fallado: {r.stderr.decode('utf-8', 'replace')[-2000:]}")
         esperado = [h.split(" ", 1)[1] for h in r.stdout.decode().splitlines()]
+        rutas = dict(x.split("=") for x in r.stderr.decode().rsplit("RUTAS ", 1)[-1].split())
         assert len(esperado) == len(casos)
         t_rust = time.time() - inicio
         diferencias = 0
@@ -597,6 +808,10 @@ def main():
                         print(f"DIFERENCIA hilos={hilos} caso {n}: {caso[:200]}\n  rust  {a[:300]}\n  blood {b[:300]}")
         print(f"{len(casos)} casos, {diferencias} diferencias, con 1, 2 y todos los hilos "
               f"({', '.join(f'{k}: {v}' for k, v in sorted(cuenta.items()))}; {time.time() - inicio:.0f} s, Rust {t_rust:.0f} s)")
+        print("caminos nuevos en Rust: " + " ".join(f"{k}={v}" for k, v in rutas.items()))
+        sin = [k for k, v in rutas.items() if v == "0"]
+        if {"density", "dots"} <= solo and sin:
+            sys.exit("caminos que ningún caso toma: " + " ".join(sin))
         sys.exit(1 if diferencias else 0)
     finally:
         if guardar is None:

@@ -65,6 +65,10 @@ mod content {
     pub mod operands;
     #[allow(dead_code)]
     pub mod inline;
+    /// Solo se ve desde `content`.
+    pub fn past_end(rest: &[u8]) -> usize {
+        inline::past_end(rest)
+    }
     pub mod interp {
         include!(concat!(env!("OUT_DIR"), "/known_operator.rs"));
     }
@@ -248,6 +252,23 @@ fn end(o: &mut Vec<u8>, e: Option<Error>, pos: usize) {
     writeln!(o, " @{pos}").unwrap();
 }
 
+/// En un diccionario ancho, lo que da cada clave buscada y una que no está.
+fn lookups(o: &mut Vec<u8>, d: &teseo::syntax::Dict) {
+    if d.iter().count() <= 32 {
+        return;
+    }
+    o.extend(b" g");
+    for (k, _) in d.iter() {
+        match d.get(k) {
+            Some(v) => dump(o, v),
+            None => o.push(b'?'),
+        }
+    }
+    if d.get(b"no esta").is_none() {
+        o.push(b'.');
+    }
+}
+
 fn objects(o: &mut Vec<u8>, f: &[u8]) {
     for i in 0..f.len().saturating_sub(4) {
         if &f[i..i + 4] == b" obj" {
@@ -255,6 +276,9 @@ fn objects(o: &mut Vec<u8>, f: &[u8]) {
             let r = lx.parse_object();
             if let Ok(x) = &r {
                 dump(o, x);
+                if let Obj::Dict(d) = x {
+                    lookups(o, d);
+                }
             }
             end(o, r.err(), lx.pos());
         }

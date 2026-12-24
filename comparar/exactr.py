@@ -215,6 +215,17 @@ def knockout_pdfs():
     cell = "/PatternType 1 /PaintType 1 /TilingType 1 /XStep 4 /YStep 4"
     user = ko + " /Resources << /Pattern << /P0 6 0 R >> >>"
     yield pdf("", page, [(user, "/Pattern cs /P0 scn 0 0 20 20 re f"), (cell, "1 0 0 rg 0 0 2 2 re f")])
+    # Mosaicos como un solo elemento: a medias, con mezcla, con máscara de celdas que se pisan y con celdas translúcidas.
+    user = " /Resources << /ExtGState << %s >> /Pattern << /P0 6 0 R >> >>" % STATES
+    own = " /Resources << /ExtGState << %s >> >>" % STATES
+    for group in (ko, ko_over):
+        for box, step, body in (("0 0 4 4", 4, "1 0 0 rg 0 0 2 2 re f"), ("0 0 6 6", 4, "/Half gs 1 0 0 rg 0 0 5 5 re f 0 0 1 rg 3 3 3 3 re f"),
+                                ("0 0 5.3 3.7", 3.1, "/Scr gs 0 .4 1 rg 1 1 m 5 0 l 3 4 l f 1 0 0 RG .7 w 0 2 m 5 2.5 l S"),
+                                ("0 0 4 4", 5, "/None gs 0 0 4 4 re f")):
+            tiled = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [%s] /XStep %s /YStep %s%s" % (box, step, step, own)
+            for paint in ("/Half gs /Pattern cs /P0 scn 0 0 20 20 re f", "0 1 0 rg 0 0 9 20 re f /Mul gs /Pattern cs /P0 scn 3 3 m 19 5 l 9 18 l f",
+                          "0 0 1 rg 0 0 20 9 re f /Pattern CS /P0 SCN 5 w /Scr gs 3 3 m 17 16 l S .2 g 8 8 4 4 re f"):
+                yield pdf("", page, [(group + user, paint), (tiled, body)])
     for group in (ko, plain):
         yield pdf("", "q 5 0 0 5 0 0 cm /F0 Do Q", [(group, "0 w 0 2 m 4 2 l 2 0 m 2.5 4 l S")])
 

@@ -29,7 +29,7 @@ nuevo: `Mark`, `alpha_is_shape`, `skipped`, `cut`, `Converted`, `Calibrated`, lo
 | `FunctionKind.Converted`, `Function.converted` | `function/function.blood` |
 | `SoftMaskAction.Broken` | `gstate/soft_mask.blood` |
 | `parse_array` devuelve también «con defectos» | `content/operands.blood` |
-| `par.for_each_job`, con su prueba | `par/pure.blood` |
+| `par.for_each_job` (escribe en su trozo; sustituye a `par.rows`) y `job_len`, con su prueba | `par/pure.blood` |
 | `59endobj` | `syntax/syntax.blood` |
 | Los avisos se leen después de dibujar | `teseo/page.blood` |
 | Los formatos nuevos de volcado | `comparar/{scene,scenedump,interp,content,function,image,charstrings}.blood`, `scene.py` |
@@ -43,6 +43,33 @@ nuevo: `Mark`, `alpha_is_shape`, `skipped`, `cut`, `Converted`, `Calibrated`, lo
   elemento del trozo sin copiarlo (como `fastr.materialize_within`).
 - Los espacios de color están en el paquete `function` y su lectura en `color`, los dos en `namespace color`. No ha
   hecho falta añadir dependencias.
+
+## Comprobaciones
+
+Con `export PATH="$HOME/.blood/bin:$PATH" BLOOD_JOBS=2`:
+
+| Orden | Resultado |
+|---|---|
+| `blood check comparar.main`, `teseo`, `visor`, `pliego` | `ok: check` las cuatro |
+| `blood build comparar.main -o comparar/comparar.bin --release` | `ok: built` |
+| `blood test <paquete> --release --timeout=300`, los 55 paquetes con pruebas y `nido` | 0 fallos, 0 rechazadas |
+| `cargo build --release -j3` en las once `comparar/referencia*` | terminan bien |
+
+Las pruebas se han pasado paquete a paquete: `blood test` de todo a la vez estuvo 32 minutos compilando sin escribir
+nada y lo paré.
+
+Pruebas tocadas: `builder/interp_tests` ya no exige que `AIS` se rechace (el Rust nuevo tampoco); comprueba que se
+apunta en la escena y que con `B` transparente da «no admitido». `color_tests`, `stream_tests`, `scene_tests` y
+`nest_draw_tests` solo añaden los campos y ramas nuevos; `par_tests` gana la prueba de `for_each_job`.
+
+## Dudas
+
+- `raster` y `accum` tienen un caso en el que Blood entra en trampa (`raster/dense.blood:275`, `huge_strips`) donde el
+  Rust nuevo ya no entra en pánico. Es de `trazos` y conviene que sea lo primero de esa pieza.
+- `AlphaLevels` está declarado pero nadie lo llena: la forma de la caché puede cambiar al portar `levels.rs`.
+- El volcado de `Converted` en `charstrings` y `function` solo enseña la marca y el número de componentes del espacio,
+  no el espacio entero.
+- Una compilación del comparador llegó a 2,04 GB de memoria, algo por encima del tope de 2 GB; la última, 1,5 GB.
 
 ## Comparadores
 
@@ -122,8 +149,6 @@ diferencias y de qué ficheros de Rust cambiaron; no se ha aislado caso por caso
 | `recuperacion` | `gstate/soft_mask.blood` | dar `Broken` (`content/extgstate.rs`) | nadie la da |
 | `recuperacion` | `builder/builder.blood` | `blank_mask` para `Broken` | error «máscara suave dañada» |
 | `recuperacion` | `content/operands.blood` | leer arrays sin `]` o con basura | el error de siempre |
-| `imagenes` | `scene/types.blood` (`AlphaLevels`) | pedir los niveles (`image_masked/levels.rs`) | siempre `none()` |
-| `jpx` | `par/pure.blood` | usar `for_each_job` | nadie la llama |
 | `color` | `color/color.blood` | leer `CalGray`/`CalRGB` como `Calibrated` | espacio de dispositivo |
 | `color` | `function/space.blood` | CMYK medido, `formula_matters`, modo de máscara | resta del negro |
 | `color` | `function/function.blood` | evaluar `Converted` en su modo (`device_formula`) | una sola fórmula |

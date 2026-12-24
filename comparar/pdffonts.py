@@ -325,7 +325,9 @@ BASEFONTS = [b"Helvetica", b"Helvetica-Bold", b"Helvetica-Oblique", b"Arial", b"
              b"Times-Roman", b"Times#20New#20Roman", b"TimesNewRomanPS-ItalicMT", b"Courier", b"CourierNew,Bold", b"Symbol",
              b"ZapfDingbats", b"Wingdings", b"Wingdings2", b"Wingdings3", b"Webdings", b"MSGothic", b"MS-Mincho",
              b"Verdana", b"Garamond", b"Consolas", b"Cambria", b"Calibri", b"SimSun", b"Unknown", b"F#ff#fe", b"",
-             b"Marlett", b"MonotypeSorts", b"Sans", b"Serif", b"Mono", b"Black"]
+             b"Marlett", b"MonotypeSorts", b"Sans", b"Serif", b"Mono", b"Black", b"ArialNarrow", b"ArialNarrow,BoldItalic",
+             b"Impact", b"Helvetica-Condensed", b"RobotoCondensed-Bold", b"Univers-Cond", b"Times-Condensed", b"Arial,Bold",
+             b"Helvetica-BoldOblique", b"Times-Bold", b"Times-BoldItalic"]
 
 GLYPHS = [b"A", b"B", b"space", b"a", b"zero", b"fi", b"fl", b"f_f_i", b"uni0041", b"uni00410042", b"u1F600", b"g3",
           b"G5", b"glyph2", b"index1", b"cid7", b"alpha", b"Euro", b".notdef", b"nbspace", b"a1", b"a100", b"bullet",
@@ -418,12 +420,33 @@ def descriptor(pdf, embed):
         body += b" /StemV " + number() + b" /ItalicAngle " + pick(b"0", b"-12", b"12") + b" /FontWeight " + pick(b"400", b"700", b"900")
     if R.random() < 0.2:
         body += b" /FontName /" + pick(*BASEFONTS)
+    if R.random() < 0.25:
+        body += b" /FontStretch " + pick(b"/Condensed", b"/SemiCondensed", b"/Normal", b"/Expanded", b"/Condense", junk())
     if R.random() < embed:
         body += program_entry(pdf)
     return b" /FontDescriptor " + pdf.add(body + b" >>")
 
 
+def text_named_font(pdf):
+    """TrueType cuyos nombres no dicen ningún carácter: el glifo sale de su `ToUnicode` (o, si no, del código)."""
+    program = truetype([(3, 1, format6(0x41, pick([1, 2, 3], [3, 2, 1], [2, 0, 3])))])
+    codes = R.sample(range(65, 75), R.randrange(1, 7))
+    names = [pick(b"g2", b"G5", b"zz", b"index1", b"cid7", b"a1", b"space", b".notdef", b"uni0041", b"B", b"\xff") for _ in codes]
+    diffs = b" ".join(b"%d /%s" % (c, n.replace(b"\xff", b"#ff")) for c, n in zip(codes, names))
+    enc = b" /Encoding << /Differences [" + diffs + b"] >>"
+    body = b"".join(b"1 beginbfchar <%02x> <%s> endbfchar\n" % (c, pick(b"0041", b"0042", b"0043", b"0044", b"00410042", b"", b"D83DDE00"))
+                    for c in codes + [65, 66])
+    text = pick(b" /ToUnicode " + pdf.stream(body), b" /ToUnicode " + pdf.stream(body), b"", b" /ToUnicode /Identity-H", b" /ToUnicode 99 0 R")
+    if R.random() < 0.1:
+        enc = b""
+    descriptor = pdf.add(b"<< /Type /FontDescriptor /Flags " + pick(b"32", b"32", b"32", b"4") + b" /FontFile2 " + pdf.stream(program) + b" >>")
+    subtype = pick(b"TrueType", b"TrueType", b"TrueType", b"Type1")
+    return pdf.add(b"<< /Type /Font /Subtype /" + subtype + b" /BaseFont /T /FontDescriptor " + descriptor + enc + text + b" >>")
+
+
 def simple_font(pdf):
+    if R.random() < 0.12:
+        return text_named_font(pdf)
     subtype = pick(b"Type1", b"TrueType", b"TrueType", b"MMType1", b"Type1C", b"")
     body = b"<< /Type /Font" + (b" /Subtype /" + subtype if subtype else b"")
     if R.random() < 0.9:

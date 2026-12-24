@@ -242,6 +242,7 @@ fn resolve(d: &mut Dict) -> Result<Option<usize>, Error> {
 
 fn image<const B: bool>(o: &mut Vec<u8>, lex: &mut Lexer<'_, B>) -> bool {
     let rest = lex.rest();
+    writeln!(o, "P {} {}", crate::content::past_end(rest), rest.len()).unwrap();
     match inline::read(rest, resolve) {
         Ok(found) => {
             o.extend(b"I <");

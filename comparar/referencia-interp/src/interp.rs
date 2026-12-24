@@ -526,6 +526,12 @@ fn page(o: &mut Vec<u8>, tree: &PageTree, doc: &Document, number: u32, side: u32
             for line in scene.warnings() {
                 write!(o, "\n! {line}").unwrap();
             }
+            // Cuántas marcas de piezas omitidas se han pintado de gris, y si queda alguna por decidir.
+            let gray = scene.paints.iter().filter(|p| **p == Paint::Rgb([0.75; 3])).count();
+            let left = scene.paints.iter().filter(|p| matches!(p, Paint::Mark)).count();
+            if gray + left > 0 {
+                write!(o, "\n~ marcas={gray}/{left}").unwrap();
+            }
         }
     }
     o.push(b'\n');

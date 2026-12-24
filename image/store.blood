@@ -22,6 +22,11 @@ pub bundle Io = { document.Io, libm.Libm, std.tasks.Tasks }
     pub a: mem.Arena
     pub store: Store
     pub pool: par.Pool
+    /// Lo que se lea está en una máscara de luminosidad: CMYK se convierte como allí (`function/cmyk.blood`).
+    pub device_formula: bool = false
+    /// Dónde quedan los pesos de la última máscara. Quien lee varios tramos a la vez da a cada uno los suyos:
+    /// `Ctx { last: suyos, ..c }`. Sin decir nada, los del almacén.
+    pub last: LastWeights = LastWeights { h: 0 }
 }
 
 /// El almacén de píxeles de una página. Son bits: se pasa a otros hilos tal cual.
@@ -32,11 +37,13 @@ pub bundle Io = { document.Io, libm.Libm, std.tasks.Tasks }
 // Palabras de la cabecera del almacén. Los cerrojos ocupan ocho cada uno.
 priv const S_LOCK: u64 = 0
 priv const S_WLOCK: u64 = 8
-priv const S_ALL: u64 = 16
-priv const S_BYTES: u64 = 17
-priv const S_WEIGHTS: u64 = 18
-priv const S_WKEY: u64 = 19
-priv const S_WSOFT: u64 = 20
+// Las cuatro de los pesos van juntas y en el orden de `L_*`: son un `LastWeights`.
+priv const S_ALL: u64 = 19
+priv const S_BYTES: u64 = 20
+/// La arena de los niveles de las máscaras, si alguien la ha pedido.
+priv const S_ARENA: u64 = 21
+/// Dos palabras para `address_of`, con el cerrojo cogido.
+priv const S_VIA: u64 = 22
 priv const S_BUCKETS: u64 = 24
 priv const BUCKETS: u64 = 256
 priv const S_WORDS: u64 = 280
@@ -52,7 +59,15 @@ priv const B_HEIGHT: u64 = 6
 priv const B_FLAGS: u64 = 7
 priv const B_LEN: u64 = 8
 priv const B_VIA: u64 = 10
-priv const B_HEADER: u64 = 96
+/// Los niveles de una máscara: un `scene.AlphaLevels`.
+priv const B_LEVELS: u64 = 12
+priv const B_HEADER: u64 = 128
+
+// Palabras de un `LastWeights`; el cerrojo ocupa las ocho primeras.
+priv const L_WEIGHTS: u64 = 8
+priv const L_KEY: u64 = 9
+priv const L_SOFT: u64 = 10
+priv const L_WORDS: u64 = 11
 
 // Palabras de un bloque de pesos.
 priv const W_REFS: u64 = 0
@@ -100,6 +115,57 @@ pub fn Store.clear(s: Store) needs { Io } {
     set_word(s.h, S_BYTES, 0)
     for i in 0..BUCKETS { set_word(s.h, S_BUCKETS + i, 0) }
     s.forget_weights()
+    let arena = word(s.h, S_ARENA)
+    if arena != 0 {
+        std.ffi.Ptr.from_raw<mem.Arena>(arena).read().close()
+        document.Heap.free(arena)
+        set_word(s.h, S_ARENA, 0)
+    }
+}
+
+/// Sitio para los niveles de una máscara de `width` por `height`, que vive lo que el almacén, como su plano. Solo los
+/// pide una con más de 4096 celdas (`MAX_PIECES` de `fastr/image.blood`), bordes incluidos.
+pub fn Store.levels(s: Store, width: u32, height: u32) -> scene.AlphaLevels from {} needs { Io } {
+    if (width.to_u64() + 1) * (height.to_u64() + 1) <= 4096 { return scene.AlphaLevels.none() }
+    lock(s.h)
+    defer unlock(s.h)
+    let at = word(s.h, S_ARENA)
+    if at == 0 {
+        at = document.Heap.calloc(1, std.mem.size_of<mem.Arena>())
+        assert at != 0
+        std.ffi.MutPtr.from_raw<mem.Arena>(at).write(mem.Arena.open_shards(1))
+        set_word(s.h, S_ARENA, at)
+    }
+    scene.AlphaLevels.new(std.ffi.Ptr.from_raw<mem.Arena>(at).read())
+}
+
+/// Suelta un plano que solo tiene quien llama. Si no es del almacén, no hace nada.
+pub fn Store.release(s: Store, plane: [u8]) needs { Io } {
+    lock(s.h)
+    defer unlock(s.h)
+    let at = address_of(s.h + S_VIA * 8, plane)
+    let before: u64 = 0
+    let e = word(s.h, S_ALL)
+    while e != 0 && e + B_HEADER != at {
+        before = e
+        e = word(e, B_NEXT)
+    }
+    if e == 0 { return }
+    if before == 0 { set_word(s.h, S_ALL, word(e, B_NEXT)) } else { set_word(before, B_NEXT, word(e, B_NEXT)) }
+    set_word(s.h, S_BYTES, word(s.h, S_BYTES) - word(e, B_LEN))
+    document.Heap.free(e)
+}
+
+/// Escribe `bytes` desde `at` en un plano del almacén que aún no tiene nadie más. Quien lo leía en trozos no vuelve a
+/// leer lo ya escrito: así se deshace un `/Matte` sin una segunda copia, que puede ser de gigas.
+fn Store.overwrite(s: Store, plane: [u8], at: u64, bytes: [u8]) needs { Io } {
+    assert at <= plane.len() && bytes.len() <= plane.len() - at
+    if bytes.len() == 0 { return }
+    lock(s.h)
+    defer unlock(s.h)
+    let to = address_of(s.h + S_VIA * 8, plane) + at
+    let from = address_of(s.h + S_VIA * 8, bytes)
+    let _ = mem.Sys.copy(to, from, bytes.len())
 }
 
 pub fn Store.close(s: Store) needs { Io } {
@@ -153,6 +219,36 @@ priv fn published(s: Store, at: u64) -> [u8] from {} needs { Io } {
     block_bytes(at)
 }
 
+/// Un plano que se llena donde se quedará: montarlo aparte y copiarlo al final doblaba el pico.
+@derive(Copy) pub struct Room { priv at: u64, priv filled: u64 }
+
+pub fn Room.none() -> Room { Room { at: 0, filled: 0 } }
+
+/// `len` bytes a cero, aún fuera del almacén: se entregan con `seal` o se sueltan con `discard`.
+pub fn Store.room(_s: Store, len: u64) -> Room needs { Io } {
+    let at = document.Heap.calloc(1, B_HEADER + len)
+    assert at != 0
+    set_word(at, B_LEN, len)
+    Room { at, filled: 0 }
+}
+
+/// Los bytes siguientes; los que no quepan se pierden.
+pub fn Room.push(mut r: Room, line: [u8]) needs { mem.Mem } {
+    let len = line.len()
+    if len != 0 && r.filled + len <= word(r.at, B_LEN) {
+        let from = address_of(r.at + B_VIA * 8, line)
+        let _ = mem.Sys.copy(r.at + B_HEADER + r.filled, from, len)
+    }
+    r.filled += len
+}
+
+pub fn Store.seal(s: Store, r: Room) -> [u8] from {} needs { Io } {
+    let _ = slice_at(r.at + B_VIA * 8, r.at + B_HEADER, word(r.at, B_LEN))
+    published(s, r.at)
+}
+
+pub fn Room.discard(r: Room) needs { Io } { document.Heap.free(r.at) }
+
 // La caché de máscaras.
 
 /// Qué máscara es: su objeto, si es `/SMask` y a qué tamaño se leyó.
@@ -189,7 +285,7 @@ priv fn alpha_of(e: u64) -> scene.ImageAlpha from {} needs { std.Unsafe } {
         interpolate: (flags & 1) != 0
         replaces_soft_mask: (flags & 2) != 0
         data: block_bytes(e)
-        levels: scene.AlphaLevels.none()
+        levels: std.ffi.Ptr.from_raw<scene.AlphaLevels>(e + B_LEVELS * 8).read()
     }
 }
 
@@ -212,6 +308,9 @@ pub fn Store.insert_mask(s: Store, key: MaskKey, width: u32, height: u32, interp
     set_word(at, B_HEIGHT, height.to_u64())
     let flags: u64 = if interpolate { 1 } else { 0 }
     set_word(at, B_FLAGS, if replaces { flags | 2 } else { flags })
+    // Van con el plano: las imágenes que comparten la máscara comparten sus niveles.
+    assert std.mem.size_of<scene.AlphaLevels>() <= B_HEADER - B_LEVELS * 8
+    std.ffi.MutPtr.from_raw<scene.AlphaLevels>(at + B_LEVELS * 8).write(s.levels(width, height))
     lock(s.h)
     let first = find(s.h, key)
     if first == 0 {
@@ -275,38 +374,62 @@ pub fn Store.release_weights(s: Store, weights: Option<Weights>) needs { Io } {
     unlock(s.h)
 }
 
-/// Olvida los pesos guardados.
-pub fn Store.forget_weights(s: Store) needs { Io } {
+/// Los pesos de la última máscara, mientras se leen las que la comparten: uno por tramo de imágenes.
+@derive(Copy) pub struct LastWeights { priv h: u64 }
+
+pub fn LastWeights.open() -> LastWeights needs { Io } {
+    let h = document.Heap.calloc(L_WORDS, 8)
+    assert h != 0 && mem.Sys.lock_init(h, 0) == 0
+    LastWeights { h }
+}
+
+/// Los suelta. Nadie puede estar usándolos.
+pub fn LastWeights.close(l: LastWeights, s: Store) needs { Io } {
+    if l.h == 0 { return }
+    forget(s, l.h)
+    let _ = document.Heap.mutex_destroy(l.h)
+    document.Heap.free(l.h)
+}
+
+priv fn forget(s: Store, slot: u64) needs { Io } {
     lock(s.h)
-    let at = word(s.h, S_WEIGHTS)
+    let at = word(slot, L_WEIGHTS)
     if at != 0 { drop_reference(at) }
-    set_word(s.h, S_WEIGHTS, 0)
+    set_word(slot, L_WEIGHTS, 0)
     unlock(s.h)
 }
 
-/// Coge el cerrojo de los pesos: se calculan con él, como en Rust.
-pub fn Store.lock_weights(s: Store) needs { Io } { lock(s.h + S_WLOCK * 8) }
-pub fn Store.unlock_weights(s: Store) needs { Io } { unlock(s.h + S_WLOCK * 8) }
+/// Olvida los pesos que guarda el almacén.
+pub fn Store.forget_weights(s: Store) needs { Io } { forget(s, s.h + S_WLOCK * 8) }
+
+/// Dónde guarda `c` los últimos pesos.
+priv fn Ctx.slot(c: Ctx) -> u64 { if c.last.h != 0 { c.last.h } else { c.store.h + S_WLOCK * 8 } }
+
+/// Coge el cerrojo de los pesos: se calculan con él, y quien comparte la máscara espera.
+fn Ctx.lock_weights(c: Ctx) needs { Io } { lock(c.slot()) }
+fn Ctx.unlock_weights(c: Ctx) needs { Io } { unlock(c.slot()) }
 
 /// Los pesos guardados, si son de la máscara `reference`, con una referencia más.
-pub fn Store.cached_weights(s: Store, reference: syntax.ObjRef, soft: bool) -> Option<Weights> from {} needs { Io } {
-    lock(s.h)
-    defer unlock(s.h)
-    let at = word(s.h, S_WEIGHTS)
+fn Ctx.cached_weights(c: Ctx, reference: syntax.ObjRef, soft: bool) -> Option<Weights> from {} needs { Io } {
+    let slot = c.slot()
+    lock(c.store.h)
+    defer unlock(c.store.h)
+    let at = word(slot, L_WEIGHTS)
     let flag: u64 = if soft { 1 } else { 0 }
-    if at == 0 || word(s.h, S_WKEY) != ref_word(reference) || word(s.h, S_WSOFT) != flag { return .None }
+    if at == 0 || word(slot, L_KEY) != ref_word(reference) || word(slot, L_SOFT) != flag { return .None }
     set_word(at, W_REFS, word(at, W_REFS) + 1)
     .Some(weights_at(at))
 }
 
 /// Deja `w` como los últimos pesos.
-pub fn Store.cache_weights(s: Store, reference: syntax.ObjRef, soft: bool, w: Weights) needs { Io } {
-    lock(s.h)
-    defer unlock(s.h)
-    let old = word(s.h, S_WEIGHTS)
+fn Ctx.cache_weights(c: Ctx, reference: syntax.ObjRef, soft: bool, w: Weights) needs { Io } {
+    let slot = c.slot()
+    lock(c.store.h)
+    defer unlock(c.store.h)
+    let old = word(slot, L_WEIGHTS)
     if old != 0 { drop_reference(old) }
     set_word(w.block, W_REFS, word(w.block, W_REFS) + 1)
-    set_word(s.h, S_WEIGHTS, w.block)
-    set_word(s.h, S_WKEY, ref_word(reference))
-    set_word(s.h, S_WSOFT, if soft { 1 } else { 0 })
+    set_word(slot, L_WEIGHTS, w.block)
+    set_word(slot, L_KEY, ref_word(reference))
+    set_word(slot, L_SOFT, if soft { 1 } else { 0 })
 }

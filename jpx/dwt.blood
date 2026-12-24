@@ -5,6 +5,8 @@ namespace jpx
 priv const EXTEND: u64 = 4
 /// Columnas que se filtran a la vez, para no recorrer la memoria a saltos.
 priv const LANES: u64 = 16
+/// Filas mínimas de una banda: con menos no compensa otro hilo.
+priv const BAND: u64 = 64
 
 const ALPHA: f32 = -1.5861343
 const BETA: f32 = -0.052980117
@@ -12,20 +14,42 @@ const GAMMA: f32 = 0.8829111
 const DELTA: f32 = 0.44350685
 const K: f32 = 1.2301741
 
-/// Los dos pasos de la 5/3 sobre `line`, cuya muestra `k` es la coordenada `start + k`.
+/// Los vecinos de la muestra `i` de un lado son la `i - 1` y la `i` del otro si este va detrás, o la `i` y la `i + 1`
+/// si va delante. Los extremos quedan sin hacer: los márgenes lo absorben.
 @overflow(wrap)
-priv fn lift_row_int(mut line: [i32], start: u64) {
-    let len = line.len()
-    let k = 1 + ((start + 1) & 1)
-    while k + 1 < len {
-        line[k] = line[k] - ((line[k - 1] + line[k + 1] + 2) >> 2)
-        k += 2
+priv fn lift_row_int(mut even: [i32], mut odd: [i32], odd_first: u64) {
+    let n = even.len() - 1
+    {
+        let to = 1 - odd_first
+        let before = odd[0..n]
+        let after = odd[1..1 + n]
+        for i in 0..n { even[to + i] = even[to + i] - ((before[i] + after[i] + 2) >> 2) }
     }
-    k = 1 + (start & 1)
-    while k + 1 < len {
-        line[k] = line[k] + ((line[k - 1] + line[k + 1]) >> 1)
-        k += 2
-    }
+    let before = even[0..n]
+    let after = even[1..1 + n]
+    for i in 0..n { odd[odd_first + i] = odd[odd_first + i] + ((before[i] + after[i]) >> 1) }
+}
+
+/// `x -= factor * (anterior + siguiente)` en las muestras de `line` desde `to`, redondeando el producto antes de restar,
+/// como en Rust.
+@overflow(wrap)
+@inline(always)
+priv fn step_row(mut line: [f32], to: u64, other: [f32], factor: f32) {
+    let n = other.len() - 1
+    let before = other[0..n]
+    let after = other[1..1 + n]
+    for i in 0..n { line[to + i] = line[to + i] - factor * (before[i] + after[i]) }
+}
+
+@overflow(wrap)
+priv fn lift_row_float(mut even: [f32], mut odd: [f32], odd_first: u64) {
+    let high = scale_of(1)
+    for i in 0..even.len() { even[i] = even[i] * K }
+    for i in 0..odd.len() { odd[i] = odd[i] * high }
+    step_row(mut even, 1 - odd_first, odd, DELTA)
+    step_row(mut odd, odd_first, even, GAMMA)
+    step_row(mut even, 1 - odd_first, odd, BETA)
+    step_row(mut odd, odd_first, even, ALPHA)
 }
 
 @overflow(wrap)
@@ -47,19 +71,6 @@ priv fn lift_columns_int(mut line: [[i32; 16]], start: u64) {
         let x = line[k]
         for j in 0..16 { x[j] = x[j] + ((before[j] + after[j]) >> 1) }
         line[k] = x
-        k += 2
-    }
-}
-
-/// `x[k] -= factor * (x[k-1] + x[k+1])` en las coordenadas de paridad `parity`, redondeando el producto antes de
-/// restar, como en Rust.
-@overflow(wrap)
-@inline(always)
-priv fn step_row(mut line: [f32], start: u64, parity: u64, factor: f32) {
-    let len = line.len()
-    let k = 1 + ((start + 1 + parity) & 1)
-    while k + 1 < len {
-        line[k] = line[k] - factor * (line[k - 1] + line[k + 1])
         k += 2
     }
 }
@@ -89,15 +100,6 @@ priv fn scale_of(at: u64) -> f32 {
 }
 
 @overflow(wrap)
-priv fn lift_row_float(mut line: [f32], start: u64) {
-    for k in 0..line.len() { line[k] = line[k] * scale_of(start + k) }
-    step_row(mut line, start, 0, DELTA)
-    step_row(mut line, start, 1, GAMMA)
-    step_row(mut line, start, 0, BETA)
-    step_row(mut line, start, 1, ALPHA)
-}
-
-@overflow(wrap)
 priv fn lift_columns_float(mut line: [[f32; 16]], start: u64) {
     for k in 0..line.len() {
         let scale = scale_of(start + k)
@@ -120,106 +122,272 @@ fn reflect(at: i64, len: u64) -> u64 {
     (if m < other { m } else { other }).to_u64()
 }
 
-/// Deshace un nivel sobre `data`, ya entrelazado, de `width` x `height` cuya esquina está en `(x0, y0)`: primero las
-/// filas y luego las columnas. Solo importa la paridad de la primera coordenada de `line`: `EXTEND` es par.
+/// Separa las muestras alternas de `line`.
 @overflow(wrap)
-fn inverse_int(mut data: [i32], width: u64, height: u64, x0: u64, y0: u64) {
-    if width == 0 || height == 0 { return }
+priv fn apart<T: std.Copy + std.Storable>(line: [T], mut first: [T], mut second: [T]) {
+    let n = first.len()
+    let from = line[0..2 * n]
+    let other = second.len()
+    if other < n { return }
+    for i in 0..n {
+        first[i] = from[2 * i]
+        second[i] = from[2 * i + 1]
+    }
+}
+
+/// Lo contrario de `apart`.
+@overflow(wrap)
+priv fn join<T: std.Copy + std.Storable>(mut line: [T], first: [T], second: [T]) {
+    let n = line.len() / 2
+    let a = first[0..n]
+    let b = second[0..n]
+    for i in 0..n {
+        line[2 * i] = a[i]
+        line[2 * i + 1] = b[i]
+    }
+}
+
+/// Filtra las filas de `rows`, de `width` muestras que empiezan en `x0`.
+@overflow(wrap)
+priv fn horizontal_int(mut rows: [i32], width: u64, x0: u64) {
     if width == 1 {
         if x0 % 2 == 1 {
-            for y in 0..height { data[y] = data[y] / 2 }
+            for y in 0..rows.len() { rows[y] = rows[y] / 2 }
         }
-    } else {
-        let row: Vec<i32> = std.Vec.filled(width + 2 * EXTEND, 0)
-        let line = row.items.slice_mut(0, row.len())
-        for y in 0..height {
-            let base = y * width
-            for k in 0..width + 2 * EXTEND { line[k] = data[base + reflect(k.to_i64() - EXTEND.to_i64(), width)] }
-            lift_row_int(mut line, x0 + EXTEND)
-            for i in 0..width { data[base + i] = line[EXTEND + i] }
-        }
+        return
     }
+    let first = x0 & 1
+    // La fila extendida, con una muestra de más si hace falta para que sea par: cae más allá del margen.
+    let pairs = (width + 2 * EXTEND + 1) / 2
+    let line: Vec<i32> = Vec.filled(2 * pairs, 0)
+    let even: Vec<i32> = Vec.filled(pairs, 0)
+    let odd: Vec<i32> = Vec.filled(pairs, 0)
+    let sources: [u64; 9] = [0; 9]
+    for k in 0..EXTEND {
+        sources[k] = reflect(k.to_i64() - EXTEND.to_i64(), width)
+        sources[EXTEND + k] = reflect((width + k).to_i64(), width)
+    }
+    for y in 0..rows.len() / width {
+        let row_at = y * width
+        for k in 0..EXTEND {
+            line[k] = rows[row_at + sources[k]]
+            line[EXTEND + width + k] = rows[row_at + sources[EXTEND + k]]
+        }
+        let _ = std.slice.copy_from(mut line.slice_mut(EXTEND, EXTEND + width), rows[row_at..row_at + width])
+        if first == 0 {
+            apart(line, mut even.slice_mut(0, pairs), mut odd.slice_mut(0, pairs))
+        } else {
+            apart(line, mut odd.slice_mut(0, pairs), mut even.slice_mut(0, pairs))
+        }
+        lift_row_int(mut even.slice_mut(0, pairs), mut odd.slice_mut(0, pairs), first)
+        if first == 0 { join(mut line.slice_mut(0, 2 * pairs), even, odd) } else { join(mut line.slice_mut(0, 2 * pairs), odd, even) }
+        let _ = std.slice.copy_from(mut rows[row_at..row_at + width], line[EXTEND..EXTEND + width])
+    }
+}
+
+/// Filtra las filas de `rows`, de `width` muestras que empiezan en `x0`.
+@overflow(wrap)
+priv fn horizontal_float(mut rows: [f32], width: u64, x0: u64) {
+    if width == 1 {
+        if x0 % 2 == 1 {
+            for y in 0..rows.len() { rows[y] = rows[y] / 2.0 }
+        }
+        return
+    }
+    let first = x0 & 1
+    // La fila extendida, con una muestra de más si hace falta para que sea par: cae más allá del margen.
+    let pairs = (width + 2 * EXTEND + 1) / 2
+    let line: Vec<f32> = Vec.filled(2 * pairs, 0.0)
+    let even: Vec<f32> = Vec.filled(pairs, 0.0)
+    let odd: Vec<f32> = Vec.filled(pairs, 0.0)
+    let sources: [u64; 9] = [0; 9]
+    for k in 0..EXTEND {
+        sources[k] = reflect(k.to_i64() - EXTEND.to_i64(), width)
+        sources[EXTEND + k] = reflect((width + k).to_i64(), width)
+    }
+    for y in 0..rows.len() / width {
+        let row_at = y * width
+        for k in 0..EXTEND {
+            line[k] = rows[row_at + sources[k]]
+            line[EXTEND + width + k] = rows[row_at + sources[EXTEND + k]]
+        }
+        let _ = std.slice.copy_from(mut line.slice_mut(EXTEND, EXTEND + width), rows[row_at..row_at + width])
+        if first == 0 {
+            apart(line, mut even.slice_mut(0, pairs), mut odd.slice_mut(0, pairs))
+        } else {
+            apart(line, mut odd.slice_mut(0, pairs), mut even.slice_mut(0, pairs))
+        }
+        lift_row_float(mut even.slice_mut(0, pairs), mut odd.slice_mut(0, pairs), first)
+        if first == 0 { join(mut line.slice_mut(0, 2 * pairs), even, odd) } else { join(mut line.slice_mut(0, 2 * pairs), odd, even) }
+        let _ = std.slice.copy_from(mut rows[row_at..row_at + width], line[EXTEND..EXTEND + width])
+    }
+}
+
+/// Filtra las columnas de una banda: las filas `from..` de una imagen de `height` filas que empieza en la fila `y0`.
+/// `above` y `below` son las `EXTEND` filas vecinas tal como estaban antes de filtrar. Da lo mismo que filtrarlas
+/// enteras: lo que se estropea en los extremos de cada tramo no pasa de los márgenes.
+@overflow(wrap)
+priv fn vertical_int(mut rows: [i32], width: u64, from: u64, y0: u64, height: u64, above: [i32], below: [i32]) {
+    if height == 1 {
+        if y0 % 2 == 1 {
+            for x in 0..rows.len() { rows[x] = rows[x] / 2 }
+        }
+        return
+    }
+    let count = rows.len() / width
     let empty: [i32; 16] = [0; 16]
-    let columns: Vec<[i32; 16]> = std.Vec.filled(height + 2 * EXTEND, empty)
+    let columns: Vec<[i32; 16]> = Vec.filled(count + 2 * EXTEND, empty)
     let line = columns.items.slice_mut(0, columns.len())
     let left: u64 = 0
     while left < width {
-        let count = std.num.min<u64>(LANES, width - left)
-        if height == 1 {
-            if y0 % 2 == 1 {
-                for j in 0..count { data[left + j] = data[left + j] / 2 }
-            }
-        } else {
-            for k in 0..height + 2 * EXTEND {
-                let from = left + reflect(k.to_i64() - EXTEND.to_i64(), height) * width
-                if count == LANES {
-                    let source = data[from..from + 16]
-                    let x: [i32; 16] = [0; 16]
-                    for j in 0..16 { x[j] = source[j] }
-                    line[k] = x
-                } else {
-                    for j in 0..count { line[k][j] = data[from + j] }
-                }
-            }
-            lift_columns_int(mut line, y0 + EXTEND)
-            for i in 0..height {
-                let to = i * width + left
-                let x = line[EXTEND + i]
-                for j in 0..count { data[to + j] = x[j] }
-            }
+        let lanes = std.num.min<u64>(LANES, width - left)
+        for k in 0..EXTEND {
+            let y = reflect((from + k).to_i64() - EXTEND.to_i64(), height)
+            line[k] = lane_of(rows, above, below, y, from, count, width, left, lanes, 0)
+            let z = reflect((from + count + k).to_i64(), height)
+            line[EXTEND + count + k] = lane_of(rows, above, below, z, from, count, width, left, lanes, 0)
+        }
+        for i in 0..count { line[EXTEND + i] = lane_at(rows, i * width + left, lanes, 0) }
+        lift_columns_int(mut line, y0 + from + EXTEND)
+        for i in 0..count {
+            let to = i * width + left
+            let x = line[EXTEND + i]
+            if lanes == LANES { put_lane(mut rows[to..to + 16], x) } else { put_some(mut rows[to..to + lanes], x) }
         }
         left += LANES
     }
 }
 
-/// Deshace un nivel sobre `data`, ya entrelazado, de `width` x `height` cuya esquina está en `(x0, y0)`: primero las
-/// filas y luego las columnas. Solo importa la paridad de la primera coordenada de `line`: `EXTEND` es par.
+/// Filtra las columnas de una banda: las filas `from..` de una imagen de `height` filas que empieza en la fila `y0`.
+/// `above` y `below` son las `EXTEND` filas vecinas tal como estaban antes de filtrar. Da lo mismo que filtrarlas
+/// enteras: lo que se estropea en los extremos de cada tramo no pasa de los márgenes.
 @overflow(wrap)
-fn inverse_float(mut data: [f32], width: u64, height: u64, x0: u64, y0: u64) {
-    if width == 0 || height == 0 { return }
-    if width == 1 {
-        if x0 % 2 == 1 {
-            for y in 0..height { data[y] = data[y] / 2.0 }
+priv fn vertical_float(mut rows: [f32], width: u64, from: u64, y0: u64, height: u64, above: [f32], below: [f32]) {
+    if height == 1 {
+        if y0 % 2 == 1 {
+            for x in 0..rows.len() { rows[x] = rows[x] / 2.0 }
         }
-    } else {
-        let row: Vec<f32> = std.Vec.filled(width + 2 * EXTEND, 0.0)
-        let line = row.items.slice_mut(0, row.len())
-        for y in 0..height {
-            let base = y * width
-            for k in 0..width + 2 * EXTEND { line[k] = data[base + reflect(k.to_i64() - EXTEND.to_i64(), width)] }
-            lift_row_float(mut line, x0 + EXTEND)
-            for i in 0..width { data[base + i] = line[EXTEND + i] }
-        }
+        return
     }
+    let count = rows.len() / width
     let empty: [f32; 16] = [0.0; 16]
-    let columns: Vec<[f32; 16]> = std.Vec.filled(height + 2 * EXTEND, empty)
+    let columns: Vec<[f32; 16]> = Vec.filled(count + 2 * EXTEND, empty)
     let line = columns.items.slice_mut(0, columns.len())
     let left: u64 = 0
     while left < width {
-        let count = std.num.min<u64>(LANES, width - left)
-        if height == 1 {
-            if y0 % 2 == 1 {
-                for j in 0..count { data[left + j] = data[left + j] / 2.0 }
-            }
-        } else {
-            for k in 0..height + 2 * EXTEND {
-                let from = left + reflect(k.to_i64() - EXTEND.to_i64(), height) * width
-                if count == LANES {
-                    let source = data[from..from + 16]
-                    let x: [f32; 16] = [0.0; 16]
-                    for j in 0..16 { x[j] = source[j] }
-                    line[k] = x
-                } else {
-                    for j in 0..count { line[k][j] = data[from + j] }
-                }
-            }
-            lift_columns_float(mut line, y0 + EXTEND)
-            for i in 0..height {
-                let to = i * width + left
-                let x = line[EXTEND + i]
-                for j in 0..count { data[to + j] = x[j] }
-            }
+        let lanes = std.num.min<u64>(LANES, width - left)
+        for k in 0..EXTEND {
+            let y = reflect((from + k).to_i64() - EXTEND.to_i64(), height)
+            line[k] = lane_of(rows, above, below, y, from, count, width, left, lanes, 0.0)
+            let z = reflect((from + count + k).to_i64(), height)
+            line[EXTEND + count + k] = lane_of(rows, above, below, z, from, count, width, left, lanes, 0.0)
+        }
+        for i in 0..count { line[EXTEND + i] = lane_at(rows, i * width + left, lanes, 0.0) }
+        lift_columns_float(mut line, y0 + from + EXTEND)
+        for i in 0..count {
+            let to = i * width + left
+            let x = line[EXTEND + i]
+            if lanes == LANES { put_lane(mut rows[to..to + 16], x) } else { put_some(mut rows[to..to + lanes], x) }
         }
         left += LANES
+    }
+}
+
+/// `lanes` muestras seguidas desde `at`.
+@overflow(wrap)
+@inline(always)
+priv fn lane_at<T: std.Copy + std.Storable>(rows: [T], at: u64, lanes: u64, zero: T) -> [T; 16] {
+    let x: [T; 16] = [zero; 16]
+    if lanes == LANES {
+        let source = rows[at..at + 16]
+        for j in 0..16 { x[j] = source[j] }
+    } else {
+        for j in 0..lanes { x[j] = rows[at + j] }
+    }
+    x
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn put_lane<T: std.Copy + std.Storable>(mut target: [T], x: [T; 16]) {
+    if target.len() != 16 { return }
+    for j in 0..16 { target[j] = x[j] }
+}
+
+@overflow(wrap)
+priv fn put_some<T: std.Copy + std.Storable>(mut target: [T], x: [T; 16]) {
+    for j in 0..std.num.min<u64>(target.len(), 16) { target[j] = x[j] }
+}
+
+/// Las columnas `left..` de la fila `y` de la imagen, que está en la banda o en uno de sus márgenes.
+@overflow(wrap)
+priv fn lane_of<T: std.Copy + std.Storable>(rows: [T], above: [T], below: [T], y: u64, from: u64, count: u64, width: u64, left: u64, lanes: u64, zero: T) -> [T; 16] {
+    if y < from {
+        lane_at(above, (y + EXTEND - from) * width + left, lanes, zero)
+    } else if y >= from + count {
+        lane_at(below, (y - from - count) * width + left, lanes, zero)
+    } else {
+        lane_at(rows, (y - from) * width + left, lanes, zero)
+    }
+}
+
+/// Copia de las filas vecinas a cada corte entre bandas de `rows` filas: las `EXTEND` de antes y las `EXTEND` de
+/// después, seguidas. Las que caen fuera de la imagen no las lee nadie.
+priv fn margins<T: std.Copy + std.Storable>(data: [T], width: u64, rows: u64, zero: T) -> Vec<T> {
+    let height = data.len() / width
+    let cuts = par.parts(height, rows) - 1
+    let out: Vec<T> = Vec.filled(cuts * 2 * EXTEND * width, zero.clone())
+    for c in 0..cuts {
+        let from = (c + 1) * rows - EXTEND
+        let to = std.num.min(from + 2 * EXTEND, height)
+        let at = c * 2 * EXTEND * width
+        let len = (to - from) * width
+        let lines = data[from * width..to * width]
+        for k in 0..len { out[at + k] = lines[k] }
+    }
+    out
+}
+
+/// Las columnas de la banda `i` de bandas de `rows` filas, con los márgenes que guardó `margins`.
+priv fn vertical_band_int(mut band: [i32], width: u64, i: u64, rows: u64, y0: u64, height: u64, edges: [i32]) {
+    let side = EXTEND * width
+    let above = if i == 0 { edges[0..0] } else { edges[(2 * i - 2) * side..(2 * i - 1) * side] }
+    let below = if 2 * i * side >= edges.len() { edges[0..0] } else { edges[(2 * i + 1) * side..(2 * i + 2) * side] }
+    vertical_int(mut band, width, i * rows, y0, height, above, below)
+}
+
+/// Las columnas de la banda `i` de bandas de `rows` filas, con los márgenes que guardó `margins`.
+priv fn vertical_band_float(mut band: [f32], width: u64, i: u64, rows: u64, y0: u64, height: u64, edges: [f32]) {
+    let side = EXTEND * width
+    let above = if i == 0 { edges[0..0] } else { edges[(2 * i - 2) * side..(2 * i - 1) * side] }
+    let below = if 2 * i * side >= edges.len() { edges[0..0] } else { edges[(2 * i + 1) * side..(2 * i + 2) * side] }
+    vertical_float(mut band, width, i * rows, y0, height, above, below)
+}
+
+/// Deshace un nivel sobre `data`, ya entrelazado, de `width` x `height` cuya esquina está en `(x0, y0)`: primero las
+/// filas y luego las columnas, por bandas entre los hilos.
+fn inverse_int(pool: par.Pool, mut data: [i32], width: u64, height: u64, x0: u64, y0: u64) needs { std.tasks.Tasks } {
+    if width == 0 || height == 0 { return }
+    let area = width * height
+    let share = par.parts(height, pool.threads() * 2)
+    let rows = par.job_len(pool, height, std.num.max(BAND, par.parts(share, 8) * 8))
+    par.for_each_job(pool, mut data[0..area], width * rows) { _i, mut band => horizontal_int(mut band, width, x0) }
+    let edges = margins(data[0..area], width, rows, 0)
+    par.for_each_job(pool, mut data[0..area], width * rows) { i, mut band =>
+        vertical_band_int(mut band, width, i, rows, y0, height, edges)
+    }
+}
+
+/// Deshace un nivel sobre `data`, ya entrelazado, de `width` x `height` cuya esquina está en `(x0, y0)`: primero las
+/// filas y luego las columnas, por bandas entre los hilos.
+fn inverse_float(pool: par.Pool, mut data: [f32], width: u64, height: u64, x0: u64, y0: u64) needs { std.tasks.Tasks } {
+    if width == 0 || height == 0 { return }
+    let area = width * height
+    let share = par.parts(height, pool.threads() * 2)
+    let rows = par.job_len(pool, height, std.num.max(BAND, par.parts(share, 8) * 8))
+    par.for_each_job(pool, mut data[0..area], width * rows) { _i, mut band => horizontal_float(mut band, width, x0) }
+    let edges = margins(data[0..area], width, rows, 0.0)
+    par.for_each_job(pool, mut data[0..area], width * rows) { i, mut band =>
+        vertical_band_float(mut band, width, i, rows, y0, height, edges)
     }
 }

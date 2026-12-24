@@ -7,6 +7,14 @@ De cada bloque entregado se comparan todas las tablas, el trazado unido, el que 
 acabó, el final que se deja al intérprete general (bytes, estado y fuente) y cuántos bloques se repitieron. Cada contenido va
 en serie y con 1, 2 y 8 intérpretes. (En serie y con hilos pueden cambiar los últimos bits de una matriz, también en Rust.)
 
+Con hilos, cada bloque se interpreta suponiendo la matriz que dejó el último aceptado en ese momento, así que cuáles se repiten
+depende de la carrera, también en Rust, y con ello la numeración de las tablas, dónde se corta tras repetir y si se llega a
+dejar un final. Lo que se dibuja no. Por eso, si las tablas no salen iguales, se comparan las operaciones una tras otra, cada
+una por sus valores (trazado entero, matriz, color, estilo, glifos): la huella acumulada tiene que coincidir cada 32
+operaciones y en todos los cortes comunes, y al final tienen que ser las mismas, con el mismo estado y el mismo trazado abierto.
+Lo único que no se mira ahí es el signo de un cero en un color, que en Rust también cambia: un
+color igual a otro anterior reutiliza el suyo. Esos casos se cuentan como «otro reparto». En serie no hay carrera y todo se compara tal cual.
+
 Casos: los contenidos de los PDF dados, pasados por este intérprete midan lo que midan, con varios tamaños de bloque;
 contenidos generados con cada operador que admite, cada uno que no, operandos de más, de menos y de otra clase, números
 largos, `q` y `Q` sin pareja y fuentes que faltan o van incrustadas; contenidos pequeños cortados en todas las posiciones; y
@@ -61,7 +69,9 @@ def glyf_font():
         body += data + b"\0" * (-len(data) % 4)
     return out + body
 
-def kit():
+MANY_FONTS = 6000
+EMBEDDED = range(1000, 1020)
+def kit(many=0):
     objects = []
     def add(body):
         objects.append(body if isinstance(body, bytes) else body.encode("latin-1"))
@@ -79,6 +89,9 @@ def kit():
              "Mal": "7", "Lejos": "999 0 R", "F#201": add(base % ("Type1", "Courier", "")), "": add(base % ("Type1", "Helvetica-Bold", ""))}
     spaces = {"Gris": "/DeviceGray", "Rojo": "/DeviceRGB", "Cuatro": "[/DeviceCMYK]", "Lista": "[/DeviceRGB]", "Cal": "[/CalGray << /WhitePoint [0.95 1 1.09] >>]",
               "Icc": "[/ICCBased %s]" % stream("/N 3 /Alternate /DeviceRGB", b"no es un perfil"), "Dibujo": "/Pattern", "Malo": "[/Nada 3]"}
+    # Muchos nombres para pocas fuentes: varios caen en el mismo cubo del índice.
+    # Unas pocas van incrustadas, que solo se admiten entre las 32 primeras que pide la página: tomar una por otra se nota.
+    for i in range(many): fonts["N%d" % i] = fonts["F4" if i in EMBEDDED else "F1"]
     pairs = lambda d: " ".join("/%s %s" % kv for kv in d.items())
     content = stream("", b"n")
     page = add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << %s >> /ColorSpace << %s >> >> /Contents %s >>" % (pairs(fonts), pairs(spaces), content))
@@ -92,6 +105,9 @@ def kit():
 
 KIT = os.path.join(root, "kit.pdf")
 open(KIT, "wb").write(kit())
+# Aparte, porque abrirlo cuesta: solo lo usan los casos de `planes`.
+MANY = os.path.join(root, "fuentes.pdf")
+open(MANY, "wb").write(kit(MANY_FONTS))
 
 # ---------------------------------------------------------------- contenidos generados
 
@@ -201,7 +217,9 @@ class Case:
     __slots__ = ("name", "pdf", "page", "raws", "block", "after", "stop", "trim", "racy", "modes")
     def __init__(self, name, raws, block, after=0, pdf=KIT, page=1, stop=0, trim="-", racy=False, modes=MODES):
         self.name, self.raws, self.block, self.after, self.pdf, self.page, self.stop, self.trim, self.racy, self.modes = name, raws, block, after, pdf, page, stop, trim, racy, modes
-    def lines(self, raws): return ["\t".join(map(str, (self.pdf, self.page, raws, self.block, self.after, m, "h", self.stop, self.trim))) for m in self.modes]
+    def lines(self, raws):
+        # Lo que se quita del trazado abierto depende de los cortes: con hilos no se quita, para poder comparar trazados enteros.
+        return ["\t".join(map(str, (self.pdf, self.page, raws, self.block, self.after, m, "h", self.stop, self.trim if m == "0" else "-"))) for m in self.modes]
 
 def generated():
     r = random.Random(a.semilla)
@@ -236,6 +254,26 @@ def every_cut():
     for i, data in enumerate(SMALL):
         for size in range(1, len(data) + 2): yield Case("bloque %d/%d" % (i, size), raws_of([data]), size, trim="-r"[size % 2])
         for at in range(0, len(data) + 1, 1 if a.todo else 3): yield Case("flujos %d/%d" % (i, at), raws_of([data[:at], data[at:]]), 1 << 16)
+
+def planes():
+    """Un plano dentro de `q … cm`: la matriz que se supone es la del último bloque aceptado, y solo así se aceptan los demás."""
+    r = random.Random(a.semilla + 3)
+    # Trazar con solo parte del estilo puesta obliga a repetir el bloque: en los grandes se pone siempre entero.
+    style_now = lambda: "%s w %d J 1 j 10 M [] 0 d " % (r.choice(["-2", "-0.5", "3", "-0"]), r.randint(0, 2))
+    small_ones, big_ones = (200, 40) if a.todo else (30, 8)
+    for i in range(small_ones + big_ones):
+        # Un `q` abierto se retiene hasta 64 KB: solo por encima llegan a aceptarse bloques de dentro del plano.
+        out, big = [], i >= small_ones
+        for _ in range(1 if big else r.randint(1, 3)):
+            out.append("q %s 0 0 %s %s %s cm" % (r.choice(["2", "0.5", ".24", "-1"]), r.choice(["2", "0.24", "-1"]), r.randint(0, 99), r.randint(0, 99)))
+            for _ in range(60000 if big else r.randint(200, 900)):
+                out.append(r.choice([lambda: "%s re f" % operands(r, 4), lambda: (style_now() if big else "") + "%s m %s l S" % (operands(r, 2), operands(r, 2)), lambda: "%s rg" % " ".join(small(r) for _ in range(3)),
+                                     lambda: style_now() if big else "%s w" % r.choice(["-2", "-0.5", "3", "-0"]), lambda: "BT /N%d 7 Tf %s Td (AB) Tj ET" % (r.randrange(1020, MANY_FONTS), operands(r, 2)),
+                                     lambda: "q 1 0 0 1 3 4 cm 0 0 5 5 re %s Q" % ("f" if big else "S")])())
+            out.append("Q")
+        yield Case("plano %s%d" % ("grande " if big else "", i), raws_of(["\n".join(out).encode()], 1), r.choice([70_000, 100_000]) if big else r.choice([64, 200, 1000, 4000]), pdf=MANY)
+    text = "BT " + " ".join("/N%d 9 Tf (A) Tj" % n for n in [*EMBEDDED, *r.sample(range(MANY_FONTS), MANY_FONTS), *EMBEDDED]) + " ET"
+    for size in (300, 5000): yield Case("fuentes, bloque %d" % size, raws_of([text.encode()]), size, pdf=MANY)
 
 def heavy():
     """Más allá de los topes: final de más de 1 MiB, resto retenido de más de 64 KiB, y más bloques que huecos."""
@@ -319,6 +357,23 @@ def explain(x, y):
 
 def ending(text): return "fin " + text.rsplit("fin ", 1)[1].split(" ")[0]
 
+def steps(text): return dict(tuple(x.split("/")) for line in text.split("\n") if line.startswith(" pasos=") for x in line[7:].split(",") if x)
+def after(text): return [([""] + [x for x in text.split("\n") if x.startswith(mark)])[-1] for mark in (" abierto=", " estado=")]
+def whole(text): return ending(text) == "fin Completed" and " final=0:" in text
+
+def same_drawing(case, x, y, partial):
+    """Si dos salidas con hilos y otro reparto dibujan lo mismo: la explicación de lo que cambia, o nada. `partial`: ese
+    contenido no se acaba, y dónde se para depende de la carrera."""
+    p, q = steps(x), steps(y)
+    common = p.keys() & q.keys()
+    wrong = [int(n) for n in common if p[n] != q[n]]
+    seen["puntos"] = seen.get("puntos", 0) + len(common)
+    if wrong: return "otra operación antes de la %d" % min(wrong)
+    if partial: return None
+    if not whole(x) or not whole(y): return "acaba distinto: Blood %s y Rust %s" % (ending(x), ending(y))
+    if max(map(int, p), default=0) != max(map(int, q), default=0): return "otro número de operaciones"
+    if after(x) != after(y): return "otro estado al acabar"
+
 def judge(case, blood, rust):
     """Las diferencias de un caso, que trae una salida por modo, y cuántas salidas distintas se dan por carrera."""
     bad, raced = [], 0
@@ -328,11 +383,10 @@ def judge(case, blood, rust):
         if "ABORTA" in x or "COLGADO" in x or "PANIC" in y or "COLGADO" in y or "ABORTA" in y or "fin " not in x or "fin " not in y:
             bad.append("%s hilos: Blood %s, Rust %s" % (m, x[-60:].strip(), y[-60:].strip()))
         elif x == y: continue
-        elif fails and m != "0" and "fin Stopped" in (ending(x), ending(y)) and "fin Completed" not in (ending(x), ending(y)):
-            cu, cv = (("\n" + z.rsplit("fin ", 1)[0].rstrip("\n")).split("\nc ")[1:] for z in (x, y))
-            n = min(len(cu), len(cv))
-            if cu[:n] == cv[:n]: raced += 1
-            else: bad.append("%s hilos, parado: %s" % (m, explain(x, y)))
+        elif m != "0":
+            why = same_drawing(case, x, y, fails or not whole(rust[0]))
+            if why: bad.append("%s hilos: %s; %s" % (m, why, explain(x, y)))
+            else: raced += 1
         else: bad.append("%s hilos: %s" % (m, explain(x, y)))
     return bad, raced
 
@@ -357,7 +411,7 @@ def work(batch):
 def batches():
     """Tandas de casos, sin acumular más de 16 MB de contenidos."""
     batch, size = [], 0
-    for source in (generated, every_cut, heavy, from_pdfs, big):
+    for source in (generated, every_cut, planes, heavy, from_pdfs, big):
         for c in source():
             if a.solo not in c.name: continue
             batch.append(c); size += len(c.raws or b"") + (1 << 25 if c.raws is None else 0)
@@ -369,7 +423,13 @@ seen = {}
 def account(done):
     global total, failed
     for c, blood, rust, (bad, raced) in done:
-        seen["carreras"] = seen.get("carreras", 0) + raced
+        seen["otro reparto"] = seen.get("otro reparto", 0) + raced
+        if c.name.startswith("plano grande"):
+            for side, texts in (("Blood", blood), ("Rust", rust)):
+                for text in texts[1:]:
+                    key = "plano: repetidos en " + side
+                    seen[key] = seen.get(key, 0) + int((text.rsplit("repetidos=", 1) + ["0"])[1].split("\n")[0])
+            seen["plano: bloques"] = seen.get("plano: bloques", 0) + sum(("\n" + t).count("\nc ") for t in rust[1:])
         for text in rust:
             end = text.split("fin ")[1].split("\n")[0].split(" ")[0] if "fin " in text else "nada"
             tail = "final=0:" not in text and end == "Completed"
@@ -392,4 +452,8 @@ try:
 finally: shutil.rmtree(root, ignore_errors=True)
 seen.pop(None, None)
 print("casos: %d, diferencias: %d (%s) en %.0f s" % (total, failed, ", ".join("%s %d" % kv for kv in sorted(seen.items())), time.time() - t0))
+# Los bloques de un plano se aceptan suponiendo la matriz del anterior: cuántos depende de la carrera, pero tantos como en Rust.
+mine, theirs, blocks = (seen.get(k, 0) for k in ("plano: repetidos en Blood", "plano: repetidos en Rust", "plano: bloques"))
+if mine > (theirs + blocks) // 2:
+    print("Blood repite %d de los %d bloques de los planos, y Rust %d" % (mine, blocks, theirs)); failed += 1
 sys.exit(1 if failed or not total else 0)

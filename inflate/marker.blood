@@ -340,12 +340,118 @@ fn marker_legacy(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: f
     end
 }
 
+/// Copia de hasta 32 valores que no se solapa en bloques de 16. `span` va del origen a 64 bytes tras el destino.
+@inline(always) @overflow(wrap)
+fn copy_near(mut span: [u8], dist: u64, length: u64) {
+    if span.len() < dist + 64 { return }
+    std.simd.u8x32.store(std.simd.u8x32.load(span, 0), mut span, dist)
+    if length > 16 { std.simd.u8x32.store(std.simd.u8x32.load(span, 32), mut span, dist + 32) }
+}
+
+/// Bucle de los bloques en que alternan literales y copias cortas: cada vuelta lee hasta dos literales o un literal y una
+/// copia. Es `marker_legacy` con la recarga sin ramas y las copias de 32 en 32 bytes; acepta y rechaza lo mismo. Los bits
+/// por encima de `bitcount` pueden ser los siguientes del flujo: los quita quien llama.
+@inline(never) @overflow(wrap)
+fn marker_mixed(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: flate.BitReader, mut eob: bool) -> BatchEnd fails { error.Error } {
+    let input = bits.input
+    let in_len = input.len()
+    let values = buf.len() / 2
+    if in_len < 8 { return .Input }
+    if values < 512 { return .Room }
+    let in_limit = in_len - 8
+    let limit = values - 512
+    let pos = bits.pos
+    let bitbuf = bits.bitbuf
+    let bitcount = bits.bitcount
+    let at = out
+    let end = BatchEnd.Input
+    while pos <= in_limit {
+        if at > limit { end = .Room; break }
+        flate.refill(input, mut pos, mut bitbuf, mut bitcount)
+        let e = t.litlen[bitbuf & 2047]
+        if e & 0xF000_0000 == 0 {
+            // Tras un literal de la tabla primaria quedan al menos 45 bits válidos, y tras dos, 34.
+            let nb = (e & 255).to_u64()
+            bitbuf >>= nb & 63
+            bitcount -= nb
+            set_value(mut buf, at, ((e >> 8) & 255).to_u64())
+            at += 1
+            e = t.litlen[bitbuf & 2047]
+            if e & 0xF000_0000 == 0 {
+                let nb2 = (e & 255).to_u64()
+                bitbuf >>= nb2 & 63
+                bitcount -= nb2
+                set_value(mut buf, at, ((e >> 8) & 255).to_u64())
+                at += 1
+                continue
+            }
+            // Una copia gasta 48 como mucho.
+            if bitcount < 48 {
+                if pos > in_limit { break }
+                flate.refill(input, mut pos, mut bitbuf, mut bitcount)
+            }
+        }
+        if e & flate.SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((bitbuf >> 11) & 15)) & 8191] }
+        let total = (e & 255).to_u64()
+        if e & (flate.INVALID | flate.EOB) != 0 {
+            if e & flate.INVALID != 0 { bad("flate: código literal/longitud no válido")? }
+            bitbuf >>= total & 63
+            bitcount -= total
+            eob = true
+            break
+        }
+        if e & flate.LENGTH == 0 {
+            bitbuf >>= total & 63
+            bitcount -= total
+            set_value(mut buf, at, ((e >> 8) & 255).to_u64())
+            at += 1
+            continue
+        }
+        let extra = ((e >> 17) & 15).to_u64()
+        let length = ((e >> 8) & 0x1FF).to_u64() + ((bitbuf >> ((total - extra) & 63)) & ((1u64 << extra) - 1))
+        bitbuf >>= total & 63
+        bitcount -= total
+        let d = t.dist[bitbuf & 255]
+        if d & flate.SUBTABLE != 0 { d = t.dist_sub[((d >> 8).to_u64() + ((bitbuf >> 8) & 127)) & 4095] }
+        if d & flate.INVALID != 0 { bad("flate: código de distancia no válido")? }
+        let dtotal = (d & 255).to_u64()
+        let dextra = ((d >> 23) & 15).to_u64()
+        let dist = ((d >> 8) & 0x7FFF).to_u64() + ((bitbuf >> ((dtotal - dextra) & 63)) & ((1u64 << dextra) - 1))
+        bitbuf >>= dtotal & 63
+        bitcount -= dtotal
+        if dist <= at && dist >= 16 && length <= 32 {
+            copy_near(mut buf[(at - dist) * 2..at * 2 + 64], dist * 2, length)
+        } else {
+            write_match(mut buf, at, dist, length)
+        }
+        at += length
+    }
+    bits.pos = pos
+    bits.bitbuf = bitbuf
+    bits.bitcount = bitcount
+    out = at
+    end
+}
+
 /// Decodifica en `u16` hasta el fin del bloque.
 @overflow(wrap)
 pub fn decode_marker_huffman(mut bits: flate.BitReader, t: flate.DecodeTables, mut w: Wide) fails { error.Error } {
     if bits.input.len() >= 8 {
         if t.use_combined {
             if marker_combined(t, mut w, mut bits)? { return }
+        } else if t.mixed {
+            loop {
+                w.ensure(ROOM)
+                let size = w.v.len()
+                let len = w.len
+                let eob = false
+                let step = marker_mixed(t, mut w.v.slice_mut(0, size), mut len, mut bits, mut eob)?
+                w.len = len
+                if step == .Room { continue }
+                bits.bitbuf &= (1u64 << (bits.bitcount & 63)) - 1
+                if eob { return }
+                break
+            }
         } else {
             loop {
                 w.ensure(ROOM)
@@ -465,44 +571,47 @@ fn narrow(mut dest: [u8], values: [u8]) {
     }
 }
 
-/// Los cuatro valores de `word` pasados por la tabla.
-@inline(always) @overflow(wrap)
-fn look4(lut: [u8], w: u64) -> u64 {
-    lut[w & 0xFFFF].to_u64() | (lut[(w >> 16) & 0xFFFF].to_u64() << 8) | (lut[(w >> 32) & 0xFFFF].to_u64() << 16)
-        | (lut[w >> 48].to_u64() << 24)
-}
+/// Bytes bajos y altos de los ocho `u16` de un vector, en su mitad de abajo o en la de arriba; 255 da cero.
+priv const LOW_FIRST: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255]
+priv const LOW_LAST: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14]
+priv const HIGH_FIRST: [u8; 16] = [1, 3, 5, 7, 9, 11, 13, 15, 255, 255, 255, 255, 255, 255, 255, 255]
+priv const HIGH_LAST: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 1, 3, 5, 7, 9, 11, 13, 15]
 
-/// Sustituye las marcas de `values` usando la ventana completa. Los valores se leen de 32 en 32: sin marcas se
-/// estrechan; con alguna, el grupo entero pasa por la tabla, sin una rama por valor.
+/// Sustituye las marcas de `values` usando la ventana completa. De 16 en 16: los bytes bajos, que ya son la salida de los
+/// literales, se escriben juntos, y después se corrige cada marca. En texto con muchas copias hay pocas marcas, pero
+/// repartidas por casi todos los grupos.
 @inline(never) @overflow(wrap)
 fn resolve(lut: [u8], values: [u8], mut dest: [u8]) {
     let n = dest.len()
     if lut.len() != LUT_BYTES || values.len() != n * 2 { return }
     let table = lut[0..LUT_BYTES]
+    let low0 = std.simd.u8x16.from_array(LOW_FIRST)
+    let low1 = std.simd.u8x16.from_array(LOW_LAST)
+    let high0 = std.simd.u8x16.from_array(HIGH_FIRST)
+    let high1 = std.simd.u8x16.from_array(HIGH_LAST)
     let i: u64 = 0
-    while i + 32 <= n {
-        let v = values[i * 2..i * 2 + 64]
-        let d = i
-        let w0 = std.bytes.load_u64_le(v, 0)
-        let w1 = std.bytes.load_u64_le(v, 8)
-        let w2 = std.bytes.load_u64_le(v, 16)
-        let w3 = std.bytes.load_u64_le(v, 24)
-        let w4 = std.bytes.load_u64_le(v, 32)
-        let w5 = std.bytes.load_u64_le(v, 40)
-        let w6 = std.bytes.load_u64_le(v, 48)
-        let w7 = std.bytes.load_u64_le(v, 56)
-        if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) & 0xFF00_FF00_FF00_FF00 == 0 {
-            std.bytes.store_u64_le_slice(mut dest, d, narrow4(w0) | (narrow4(w1) << 32))
-            std.bytes.store_u64_le_slice(mut dest, d + 8, narrow4(w2) | (narrow4(w3) << 32))
-            std.bytes.store_u64_le_slice(mut dest, d + 16, narrow4(w4) | (narrow4(w5) << 32))
-            std.bytes.store_u64_le_slice(mut dest, d + 24, narrow4(w6) | (narrow4(w7) << 32))
-        } else {
-            std.bytes.store_u64_le_slice(mut dest, d, look4(table, w0) | (look4(table, w1) << 32))
-            std.bytes.store_u64_le_slice(mut dest, d + 8, look4(table, w2) | (look4(table, w3) << 32))
-            std.bytes.store_u64_le_slice(mut dest, d + 16, look4(table, w4) | (look4(table, w5) << 32))
-            std.bytes.store_u64_le_slice(mut dest, d + 24, look4(table, w6) | (look4(table, w7) << 32))
+    while i + 16 <= n {
+        let v = values[i * 2..i * 2 + 32]
+        let a = std.simd.u8x16.load(v, 0)
+        let b = std.simd.u8x16.load(v, 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(a, low0) | std.simd.u8x16.swizzle(b, low1), mut dest, i)
+        let high = std.simd.u8x16.swizzle(a, high0) | std.simd.u8x16.swizzle(b, high1)
+        let marks = (high != std.simd.u8x16.splat(0)).bitmask()
+        if marks != 0 {
+            // Las dos primeras, sin preguntar si hay segunda: pasar un literal por la tabla lo deja igual.
+            let k = marks.trailing_zeros().to_u64() & 15
+            dest[i + k] = table[value(v, k)]
+            marks &= marks - 1
+            let k2 = marks.trailing_zeros().to_u64() & 15
+            dest[i + k2] = table[value(v, k2)]
+            marks &= marks.wrapping_sub(1)
+            while marks != 0 {
+                let k3 = marks.trailing_zeros().to_u64() & 15
+                dest[i + k3] = table[value(v, k3)]
+                marks &= marks - 1
+            }
         }
-        i += 32
+        i += 16
     }
     while i < n {
         dest[i] = table[value(values, i)]

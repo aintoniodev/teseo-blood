@@ -1,0 +1,412 @@
+/// Recorrido vectorial de los bloques de una malla: el mismo de `rasterize_corners` y `refine_samples`, pero descarta las
+/// celdas de cuatro en cuatro con la misma condición con la que ellos las descartan una a una. Las que quedan van en el mismo
+/// orden y con las mismas cuentas `f32` (`holds4` y `cover_pair` las hacen por carriles; el resto son `cover_cell` y
+/// `cover_samples`), así que la visibilidad es idéntica.
+///
+/// Solo con tablas de posiciones finitas (`DevicePoints.clean`): sin NaN ni infinitos, la caja de una celda es la de sus
+/// cuatro vértices tal cual.
+namespace fastr
+
+/// Hasta 33 vértices de una fila, por coordenadas, con sitio para leer un vector de más.
+struct RowXY { x: [f32; 40], y: [f32; 40] }
+
+priv fn RowXY.new() -> RowXY { RowXY { x: [0.0f32; 40], y: [0.0f32; 40] } }
+
+/// Si todas las posiciones posibles son finitas y menores que 2^22: la parte entera se saca sumando 2^23.
+pub fn DevicePoints.clean(d: DevicePoints) -> bool {
+    match d {
+        .Points(_) => false
+        .Axis { x, y, .. } => tame(x) && tame(y)
+        .CompactAxis { x, y, .. } => tame(x) && tame(y)
+    }
+}
+
+/// Las tablas son monótonas: basta con los extremos.
+priv fn tame(t: [f32]) -> bool {
+    if t.len() != 65536 { return false }
+    t[0].abs() < 4194304.0f32 && t[65535].abs() < 4194304.0f32
+}
+
+/// `n` vértices seguidos de una fila, por coordenadas. Para las mallas empaquetadas, sin pasar por pares.
+@inline(always) @overflow(wrap)
+priv fn read_xy(d: DevicePoints, cols: u64, row: u64, col: u64, n: u64, mut out: RowXY) {
+    if d is .Axis { raw, x, y } {
+        let at = (row * cols + col) * 7
+        let bytes = raw[at..at + n * 7]
+        let xs = x[0..65536]
+        let ys = y[0..65536]
+        for i in 0..std.num.min(n, 40) {
+            let w = std.bytes.load_u32_be(bytes, i * 7)
+            out.x[i] = xs[(w >> 16).to_u64()]
+            out.y[i] = ys[(w & 0xffff).to_u64()]
+        }
+        return
+    }
+    let pairs: [[f32; 2]; 33] = [[0.0f32; 2]; 33]
+    d.read_row(cols, row, col, mut pairs[0..n])
+    for i in 0..std.num.min(n, 33) {
+        out.x[i] = pairs[i][0]
+        out.y[i] = pairs[i][1]
+    }
+}
+
+@inline(always) priv fn near4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a < b, a, b) }
+@inline(always) priv fn far4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a > b, a, b) }
+
+/// Las cajas de las celdas `i..i + 4`.
+@derive(Copy) priv struct Box4 { x0: simd<f32, 4>, y0: simd<f32, 4>, x1: simd<f32, 4>, y1: simd<f32, 4> }
+
+@inline(always) @overflow(wrap)
+priv fn boxes4(up: RowXY, down: RowXY, i: u64) -> Box4 {
+    let a = std.simd.f32x4.load_slice(up.x[..], i)
+    let b = std.simd.f32x4.load_slice(up.x[..], i + 1)
+    let c = std.simd.f32x4.load_slice(down.x[..], i)
+    let d = std.simd.f32x4.load_slice(down.x[..], i + 1)
+    let e = std.simd.f32x4.load_slice(up.y[..], i)
+    let f = std.simd.f32x4.load_slice(up.y[..], i + 1)
+    let g = std.simd.f32x4.load_slice(down.y[..], i)
+    let h = std.simd.f32x4.load_slice(down.y[..], i + 1)
+    Box4 {
+        x0: near4(near4(a, b), near4(c, d)), y0: near4(near4(e, f), near4(g, h))
+        x1: far4(far4(a, b), far4(c, d)), y1: far4(far4(e, f), far4(g, h))
+    }
+}
+
+/// `v.floor()` con `0 <= v < 2^23`.
+@inline(always)
+priv fn floor4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let big = std.simd.f32x4.splat(8388608.0f32)
+    let near = (v + big) - big
+    std.simd.f32x4.select(near > v, near - std.simd.f32x4.splat(1.0f32), near)
+}
+
+/// Lo que `corner_hits` sabe de cuatro celdas: cuáles contienen alguna esquina de la tesela, cuáles una sola, y cuál es.
+@derive(Copy) priv struct Hits4 { any: u32, lone: u32, x: simd<f32, 4>, y: simd<f32, 4> }
+
+/// `any` es un bit por celda cuya caja contiene alguna esquina de la tesela: lo mismo que un `corner_span` no vacío.
+@inline(always)
+priv fn corner_hits(b: Box4, x0: simd<f32, 4>, y0: simd<f32, 4>, x1: simd<f32, 4>, y1: simd<f32, 4>) -> Hits4 {
+    // Los carriles con `b.x1 < x0` no cumplen la primera condición, valga lo que valga `floor4` en ellos.
+    let right = floor4(near4(b.x1, x1))
+    let low = floor4(near4(b.y1, y1))
+    let any = ((b.x1 >= x0) & (b.x0 <= x1) & (b.y1 >= y0) & (b.y0 <= y1) & (right >= b.x0) & (low >= b.y0)).bitmask()
+    // La última columna y la última fila de la caja; si las anteriores ya caen fuera (de ella o de la tesela), es la única.
+    let one = std.simd.f32x4.splat(1.0f32)
+    let lone = ((right - one < far4(b.x0, x0)) & (low - one < far4(b.y0, y0))).bitmask()
+    Hits4 { any, lone: any & lone, x: right, y: low }
+}
+
+/// Qué triángulo de cada celda cubre el punto `(x, y)` de su carril: `[segundo, primero]`, un bit por celda. Las mismas cuentas
+/// que `edges` y `Edges.holds`, en el mismo orden.
+@inline(always) @overflow(wrap)
+priv fn holds4(up: RowXY, down: RowXY, i: u64, x: simd<f32, 4>, y: simd<f32, 4>) -> [u32; 2] {
+    let ax = std.simd.f32x4.load_slice(up.x[..], i)
+    let ay = std.simd.f32x4.load_slice(up.y[..], i)
+    let bx = std.simd.f32x4.load_slice(down.x[..], i)
+    let by = std.simd.f32x4.load_slice(down.y[..], i)
+    let cx = std.simd.f32x4.load_slice(up.x[..], i + 1)
+    let cy = std.simd.f32x4.load_slice(up.y[..], i + 1)
+    let dx = std.simd.f32x4.load_slice(down.x[..], i + 1)
+    let dy = std.simd.f32x4.load_slice(down.y[..], i + 1)
+    [inside4(bx, by, cx, cy, dx, dy, x, y), inside4(ax, ay, bx, by, cx, cy, x, y)]
+}
+
+@inline(always) @overflow(wrap)
+priv fn inside4(
+    ax: simd<f32, 4>, ay: simd<f32, 4>, bx: simd<f32, 4>, by: simd<f32, 4>, cx: simd<f32, 4>, cy: simd<f32, 4>, x: simd<f32, 4>, y: simd<f32, 4>,
+) -> u32 {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let d = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    let e0 = (by - cy) * x + (cx - bx) * y + (bx * cy - by * cx)
+    let e1 = (cy - ay) * x + (ax - cx) * y + (cx * ay - cy * ax)
+    let e2 = (ay - by) * x + (bx - ax) * y + (ax * by - ay * bx)
+    // `edges` multiplica los coeficientes por el signo del área; hacerlo o no solo cambia el signo de lo que sale.
+    let left = (d > zero) & (e0 >= zero) & (e1 >= zero) & (e2 >= zero)
+    let right = (d < zero) & (e0 <= zero) & (e1 <= zero) & (e2 <= zero)
+    (left | right).bitmask()
+}
+
+/// La tesela como la mira `push_near`: `[-x1, -y1, x0, y0]`.
+@inline(always)
+priv fn tile_edge(x0: f32, y0: f32, x1: f32, y1: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([-x1, -y1, x0, y0]) }
+
+/// `push_children`, descartando antes con una sola comparación las cajas que no tocan el rectángulo de la tesela: esas no
+/// tienen ningún píxel ni esquina en ella.
+@overflow(wrap)
+priv fn push_near(blocks: MeshBlocks, t: MeshTile, edge: simd<f32, 4>, rows: [u64; 64], node: u64, pixels: bool, mut stack: Vec<u64>) {
+    let level = (node >> 32) - 1
+    let below = blocks.levels[level]
+    let start = (node & 0xFFFF_FFFF) * BLOCK_FAN
+    let end = std.num.min(start + BLOCK_FAN, below.len())
+    if start >= end { return }
+    let child = start
+    for b in below[start..end] {
+        let v = std.simd.f32x4.from_array([-b.min_x, -b.min_y, b.max_x, b.max_y])
+        if (v >= edge).bitmask() == 15 && waits(t, rows, b, pixels) { stack.push(block_node(level, child)) }
+        child += 1
+    }
+}
+
+/// Las muestras de un píxel contra los dos triángulos de una celda a la vez: lo mismo que `cover_samples` con `two` y después
+/// con `one`. Comparten la arista `down[0]–up[1]`, la tercera de `two` y la primera de `one`: sus coeficientes son los mismos
+/// salvo el signo, y cambiar el signo de todos los términos cambia el del resultado redondeado y nada más.
+@inline(always) @overflow(wrap)
+priv fn cover_pair(two: Edges, one: Edges, same: bool, key: u32, px: f32, py: f32, xs: [f32], ys: [f32], mut vis: [u32]) -> u32 {
+    let n = vis.len()
+    if xs.len() < n || ys.len() < n { return 0 }
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let none = std.simd.u32x4.splat(0)
+    let unit_lane = std.simd.u32x4.splat(1)
+    let low = std.simd.u32x4.splat(key)
+    let high = std.simd.u32x4.splat(key + 1)
+    let vx = std.simd.f32x4.splat(px)
+    let vy = std.simd.f32x4.splat(py)
+    let a = two.c
+    let b = one.c
+    let a0 = std.simd.f32x4.splat(a[0])
+    let a1 = std.simd.f32x4.splat(a[1])
+    let a2 = std.simd.f32x4.splat(a[2])
+    let a3 = std.simd.f32x4.splat(a[3])
+    let a4 = std.simd.f32x4.splat(a[4])
+    let a5 = std.simd.f32x4.splat(a[5])
+    let a6 = std.simd.f32x4.splat(a[6])
+    let a7 = std.simd.f32x4.splat(a[7])
+    let a8 = std.simd.f32x4.splat(a[8])
+    let b3 = std.simd.f32x4.splat(b[3])
+    let b4 = std.simd.f32x4.splat(b[4])
+    let b5 = std.simd.f32x4.splat(b[5])
+    let b6 = std.simd.f32x4.splat(b[6])
+    let b7 = std.simd.f32x4.splat(b[7])
+    let b8 = std.simd.f32x4.splat(b[8])
+    let counts = none
+    let at: u64 = 0
+    while at + 4 <= n {
+        let x = vx + std.simd.f32x4.load_slice(xs, at)
+        let y = vy + std.simd.f32x4.load_slice(ys, at)
+        let shared = a6 * x + a7 * y + a8
+        let in_two = (a0 * x + a1 * y + a2 >= zero) & (a3 * x + a4 * y + a5 >= zero) & (shared >= zero)
+        let side = if same { shared >= zero } else { shared <= zero }
+        let in_one = (b3 * x + b4 * y + b5 >= zero) & (b6 * x + b7 * y + b8 >= zero) & side
+        let old = std.simd.u32x4.load_slice(vis, at)
+        let hit = (in_two | in_one) & (old == none)
+        std.simd.u32x4.store_slice(std.simd.u32x4.select(hit, std.simd.u32x4.select(in_two, high, low), old), mut vis, at)
+        counts = counts + std.simd.u32x4.select(hit, unit_lane, none)
+        at += 4
+    }
+    std.simd.u32x4.reduce_add(counts)
+}
+
+/// `refine_cell` con los dos triángulos a la vez cuando los dos pueden tocar el píxel. Pide un número de muestras múltiplo de
+/// cuatro.
+@overflow(wrap)
+fn refine_cell_wide(j: RefineJob, cell: u64, up: [[f32; 2]; 2], down: [[f32; 2]; 2], mut rows: [u64; 64], first: [u64], mut left: [u32], mut vis: [u32]) -> u64 {
+    let t = j.tile
+    let s = pixel_span(t, cell_box(up[0], up[1], down[0], down[1]))
+    if !s.hits(rows) { return 0 }
+    let n = j.xs.len()
+    let two = edges(down[0], up[1], down[1])
+    let one = edges(up[0], down[0], up[1])
+    let two_box = triangle_box(down[0], up[1], down[1])
+    let one_box = triangle_box(up[0], down[0], up[1])
+    // El coeficiente compartido es el mismo o el opuesto según hacia dónde gire cada triángulo.
+    let same = two.c[6] == one.c[0] && two.c[7] == one.c[1] && two.c[8] == one.c[2]
+    let key = (cell * 2 + 1).to_u32()
+    let done: u64 = 0
+    for lr in s.from..s.to + 1 {
+        let bits = rows[lr] & s.mask
+        let y = (t.y0 + lr).to_f32()
+        while bits != 0 {
+            let lc = bits.trailing_zeros()
+            bits &= bits - 1
+            let bit = 1u64 << lc
+            let x = (t.x0 + lc).to_f32()
+            let local = first[lr] + (j.flags[lr] & (bit - 1)).popcount()
+            let with_two = two.ok && box_meets_pixel(two_box, x, y)
+            let with_one = one.ok && box_meets_pixel(one_box, x, y)
+            let hit: u32 = 0
+            if with_two && with_one {
+                hit = cover_pair(two, one, same, key, x, y, j.xs, j.ys, mut vis[local * n..local * n + n])
+            } else if with_two {
+                hit = cover_samples(two, key + 1, x, y, j.xs, j.ys, mut vis[local * n..local * n + n])
+            } else if with_one {
+                hit = cover_samples(one, key, x, y, j.xs, j.ys, mut vis[local * n..local * n + n])
+            }
+            left[local] -= hit
+            if left[local] == 0 {
+                rows[lr] &= ~bit
+                done += 1
+            }
+        }
+    }
+    done
+}
+
+/// `rasterize_corners`, descartando de cuatro en cuatro.
+@overflow(wrap)
+pub fn rasterize_corners_wide(blocks: MeshBlocks, d: DevicePoints, t: MeshTile, mut stack: Vec<u64>, mut vis: [u32]) {
+    let rows: [u64; 64] = [0; 64]
+    for lr in 0..t.h { rows[lr] = ones(t.w) }
+    let left = t.w * t.h
+    let up = RowXY.new()
+    let down = RowXY.new()
+    let x0 = std.simd.f32x4.splat(t.x0.to_f32())
+    let y0 = std.simd.f32x4.splat(t.y0.to_f32())
+    let x1 = std.simd.f32x4.splat((t.x0 + t.w - 1).to_f32())
+    let y1 = std.simd.f32x4.splat((t.y0 + t.h - 1).to_f32())
+    let edge = tile_edge(t.x0.to_f32(), t.y0.to_f32(), (t.x0 + t.w - 1).to_f32(), (t.y0 + t.h - 1).to_f32())
+    stack.truncate(0)
+    stack.push(block_node(blocks.levels.len() - 1, 0))
+    while stack.try_pop() is .Some(node) {
+        if !waits(t, rows, blocks.levels[node >> 32][node & 0xFFFF_FFFF], false) { continue }
+        if node >> 32 != 0 {
+            push_near(blocks, t, edge, rows, node, false, mut stack)
+            continue
+        }
+        let r = block_range(blocks.cells_x, blocks.cells_y, node)
+        let end = r[1]
+        while end > r[0] {
+            let row = (end - 1) / blocks.cells_x
+            let start = std.num.max(r[0], row * blocks.cells_x)
+            let n = end - start
+            let col = start - row * blocks.cells_x
+            read_xy(d, blocks.cols, row, col, n + 1, mut up)
+            read_xy(d, blocks.cols, row + 1, col, n + 1, mut down)
+            let group = (n + 3) / 4
+            while group > 0 {
+                group -= 1
+                let base = group * 4
+                let found = corner_hits(boxes4(up, down, base), x0, y0, x1, y1)
+                let hits = found.any
+                // Los carriles que pasan de la última celda no cuentan.
+                if n - base < 4 { hits &= (1u32 << (n - base).to_u32()) - 1 }
+                if hits == 0 { continue }
+                let xs: [f32; 4] = std.simd.f32x4.to_array(found.x)
+                let ys: [f32; 4] = std.simd.f32x4.to_array(found.y)
+                let covers = if hits & found.lone != 0 { holds4(up, down, base, found.x, found.y) } else { [0u32, 0u32] }
+                while hits != 0 {
+                    let lane = 31 - hits.leading_zeros()
+                    let bit = 1u32 << lane
+                    let i = base + lane.to_u64()
+                    hits &= ~bit
+                    if found.lone & bit != 0 {
+                        // Una celda con una sola esquina: ya se sabe si la cubre.
+                        if (covers[0] | covers[1]) & bit == 0 { continue }
+                        let lc = xs[lane.to_u64()].to_u64() - t.x0
+                        let lr = ys[lane.to_u64()].to_u64() - t.y0
+                        let place = 1u64 << (lc & 63)
+                        if rows[lr & 63] & place == 0 { continue }
+                        rows[lr & 63] &= ~place
+                        vis[lr * t.w + lc] = ((start + i) * 2 + 1).to_u32() + if covers[0] & bit != 0 { 1 } else { 0 }
+                        left -= 1
+                        if left == 0 { return }
+                        continue
+                    }
+                    left -= cover_cell(
+                        t, start + i, [[up.x[i], up.y[i]], [up.x[i + 1], up.y[i + 1]]], [[down.x[i], down.y[i]], [down.x[i + 1], down.y[i + 1]]]
+                        mut rows, mut vis
+                    )
+                    if left == 0 { return }
+                }
+            }
+            end = start
+        }
+    }
+}
+
+/// `refine_samples`, descartando las celdas sin píxeles pendientes de cuatro en cuatro.
+@overflow(wrap)
+pub fn refine_samples_wide(blocks: MeshBlocks, d: DevicePoints, j: RefineJob, mut scratch: RefineScratch, mut stack: Vec<u64>, mut vis: [u32]) {
+    let t = j.tile
+    let rows: [u64; 64] = [0; 64]
+    let active: u64 = 0
+    for lr in 0..t.h {
+        rows[lr] = j.flags[lr]
+        scratch.first[lr] = active
+        active += rows[lr].popcount()
+    }
+    if active == 0 || j.xs.len() == 0 { return }
+    scratch.left.truncate(0)
+    for _i in 0..active { scratch.left.push(j.xs.len().to_u32()) }
+    let pairs = j.xs.len() % 4 == 0 && j.ys.len() == j.xs.len()
+    let up = RowXY.new()
+    let down = RowXY.new()
+    let x0 = std.simd.f32x4.splat(t.x0.to_f32())
+    let y0 = std.simd.f32x4.splat(t.y0.to_f32())
+    let x1 = std.simd.f32x4.splat((t.x0 + t.w).to_f32())
+    let y1 = std.simd.f32x4.splat((t.y0 + t.h).to_f32())
+    let edge = tile_edge(t.x0.to_f32(), t.y0.to_f32(), (t.x0 + t.w).to_f32(), (t.y0 + t.h).to_f32())
+    stack.truncate(0)
+    stack.push(block_node(blocks.levels.len() - 1, 0))
+    while stack.try_pop() is .Some(node) {
+        if !waits(t, rows, blocks.levels[node >> 32][node & 0xFFFF_FFFF], true) { continue }
+        if node >> 32 != 0 {
+            push_near(blocks, t, edge, rows, node, true, mut stack)
+            continue
+        }
+        let r = block_range(blocks.cells_x, blocks.cells_y, node)
+        let end = r[1]
+        while end > r[0] {
+            let row = (end - 1) / blocks.cells_x
+            let start = std.num.max(r[0], row * blocks.cells_x)
+            let n = end - start
+            let col = start - row * blocks.cells_x
+            read_xy(d, blocks.cols, row, col, n + 1, mut up)
+            read_xy(d, blocks.cols, row + 1, col, n + 1, mut down)
+            let group = (n + 3) / 4
+            while group > 0 {
+                group -= 1
+                let base = group * 4
+                let b = boxes4(up, down, base)
+                // Los cuadrados de la tesela, cerrados, son `[x0, x1] × [y0, y1]`.
+                let hits = ((b.x1 >= x0) & (b.x0 <= x1) & (b.y1 >= y0) & (b.y0 <= y1)).bitmask()
+                if n - base < 4 { hits &= (1u32 << (n - base).to_u32()) - 1 }
+                while hits != 0 {
+                    let i = base + (31 - hits.leading_zeros()).to_u64()
+                    hits &= ~(1u32 << (i - base).to_u32())
+                    active -= if pairs { refine_cell_wide(
+                        j, start + i, [[up.x[i], up.y[i]], [up.x[i + 1], up.y[i + 1]]], [[down.x[i], down.y[i]], [down.x[i + 1], down.y[i + 1]]]
+                        mut rows, scratch.first.view_of(), mut scratch.left[..], mut vis
+                    ) } else { refine_cell(
+                        j, start + i, [[up.x[i], up.y[i]], [up.x[i + 1], up.y[i + 1]]], [[down.x[i], down.y[i]], [down.x[i + 1], down.y[i + 1]]]
+                        mut rows, scratch.first.view_of(), mut scratch.left[..], mut vis
+                    ) }
+                    if active == 0 { return }
+                }
+            }
+            end = start
+        }
+    }
+}
+
+/// `[x mínima, y mínima, x máxima, y máxima]` en crudo de `n >= 4` vértices empaquetados seguidos.
+@overflow(wrap)
+pub fn raw_extent(bytes: [u8], n: u64) -> [u32; 4] {
+    let half = std.simd.u32x4.splat(16)
+    let low = std.simd.u32x4.splat(0xffff)
+    let x0 = low
+    let y0 = low
+    let x1 = std.simd.u32x4.splat(0)
+    let y1 = x1
+    let at: u64 = 0
+    while at < n && n >= 4 {
+        // El último grupo repite vértices del anterior: a un mínimo no le importa.
+        let from = std.num.min(at, n - 4) * 7
+        let v = bytes[from..from + 25]
+        let w = std.simd.u32x4.from_array([std.bytes.load_u32_be(v, 0), std.bytes.load_u32_be(v, 7), std.bytes.load_u32_be(v, 14), std.bytes.load_u32_be(v, 21)])
+        let x = w >> half
+        let y = w & low
+        x0 = std.simd.u32x4.min(x0, x)
+        x1 = std.simd.u32x4.max(x1, x)
+        y0 = std.simd.u32x4.min(y0, y)
+        y1 = std.simd.u32x4.max(y1, y)
+        at += 4
+    }
+    let a: [u32; 4] = std.simd.u32x4.to_array(x0)
+    let b: [u32; 4] = std.simd.u32x4.to_array(y0)
+    let c: [u32; 4] = std.simd.u32x4.to_array(x1)
+    let d: [u32; 4] = std.simd.u32x4.to_array(y1)
+    [
+        std.num.min(std.num.min(a[0], a[1]), std.num.min(a[2], a[3])), std.num.min(std.num.min(b[0], b[1]), std.num.min(b[2], b[3]))
+        std.num.max(std.num.max(c[0], c[1]), std.num.max(c[2], c[3])), std.num.max(std.num.max(d[0], d[1]), std.num.max(d[2], d[3]))
+    ]
+}

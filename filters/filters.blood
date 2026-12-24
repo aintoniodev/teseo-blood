@@ -102,7 +102,7 @@ pub fn parse(a: mem.Arena, dict: syntax.Dict, deref: (syntax.Obj) -> syntax.Obj 
             .Null => {}
             .Dict(d) => for e in d.entries {
                 let value = deref(e.value)?
-                entries.push(a, syntax.Entry { key: e.key, value })
+                entries.push(a, syntax.Entry { key: e.key, value, link: e.link })
             }
             _ => fail .Invalid("elemento de /DecodeParms no válido")
         }
@@ -114,11 +114,17 @@ pub fn parse(a: mem.Arena, dict: syntax.Dict, deref: (syntax.Obj) -> syntax.Obj 
 
 /// Aplica la cadena de filtros a `raw`.
 pub fn decode(chain: [Filter], raw: [u8], cap: Cap) -> Vec<u8> fails { error.Error } {
+    let partial = false
+    decode_noting(chain, raw, cap, mut partial)?
+}
+
+/// Como `decode`, poniendo `partial` si algún filtro solo pudo entregar una parte. En Rust es `take_partial`, por hilo.
+pub fn decode_noting(chain: [Filter], raw: [u8], cap: Cap, mut partial: bool) -> Vec<u8> fails { error.Error } {
     let n = chain.len()
     if n == 0 { return cap.apply(raw.to_vec())? }
-    let data = decode_one(chain[0], raw, if n == 1 { cap } else { cap.intermediate() })?
+    let data = decode_one(chain[0], raw, if n == 1 { cap } else { cap.intermediate() }, mut partial)?
     for i in 1..n {
-        let next = decode_one(chain[i], data[0..data.len()], if i == n - 1 { cap } else { cap.intermediate() })?
+        let next = decode_one(chain[i], data[0..data.len()], if i == n - 1 { cap } else { cap.intermediate() }, mut partial)?
         data = move next
     }
     data
@@ -127,38 +133,72 @@ pub fn decode(chain: [Filter], raw: [u8], cap: Cap) -> Vec<u8> fails { error.Err
 /// Como `decode`, con los hilos y los búferes de `fl`: los Flate de 8 MiB o más se reparten entre núcleos y los demás
 /// reutilizan las tablas. El resultado y los errores son los mismos.
 pub fn decode_on(fl: inflate.Flate, chain: [Filter], raw: [u8], cap: Cap) -> Vec<u8> needs { inflate.Io } fails { error.Error } {
+    let partial = false
+    decode_on_noting(fl, chain, raw, cap, mut partial)?
+}
+
+/// Como `decode_on`, poniendo `partial` si algún filtro solo pudo entregar una parte.
+pub fn decode_on_noting(fl: inflate.Flate, chain: [Filter], raw: [u8], cap: Cap, mut partial: bool) -> Vec<u8> needs { inflate.Io } fails { error.Error } {
     let n = chain.len()
     if n == 0 { return cap.apply(raw.to_vec())? }
-    let data = one_on(fl, chain[0], raw, if n == 1 { cap } else { cap.intermediate() })?
+    let data = one_on(fl, chain[0], raw, if n == 1 { cap } else { cap.intermediate() }, mut partial)?
     for i in 1..n {
-        let next = one_on(fl, chain[i], data[0..data.len()], if i == n - 1 { cap } else { cap.intermediate() })?
+        let next = one_on(fl, chain[i], data[0..data.len()], if i == n - 1 { cap } else { cap.intermediate() }, mut partial)?
         data = move next
     }
     data
 }
 
-priv fn one_on(fl: inflate.Flate, filter: Filter, input: [u8], cap: Cap) -> Vec<u8> needs { inflate.Io } fails { error.Error } {
-    if filter.name != b"FlateDecode" { return decode_one(filter, input, cap)? }
+priv fn one_on(fl: inflate.Flate, filter: Filter, input: [u8], cap: Cap, mut partial: bool) -> Vec<u8> needs { inflate.Io } fails { error.Error } {
+    if filter.name != b"FlateDecode" { return decode_one(filter, input, cap, mut partial)? }
     let predictor = Predictor.parse(filter.parms)?
     let limit = encoded(predictor, cap.bytes)
-    let data = if input.len() >= PARALLEL_INFLATE_THRESHOLD {
-        fl.inflate_limited(input, .None, limit)?
+    let inflated = if input.len() >= PARALLEL_INFLATE_THRESHOLD {
+        try fl.inflate_limited(input, .None, limit)
     } else {
-        fl.serial(input, .None, limit)?
+        try fl.serial(input, .None, limit)
+    }
+    let data = match move inflated {
+        .Ok(out) => move out
+        .Err(error) => salvaged(input, limit, error, mut partial)?
     }
     unpredict(move data, predictor, cap)?
 }
 
-priv fn decode_one(filter: Filter, input: [u8], cap: Cap) -> Vec<u8> fails { error.Error } {
+/// Un flujo dañado vale hasta donde se entienda; si no se entiende nada, su error.
+priv fn salvaged(input: [u8], limit: u64, error: error.Error, mut partial: bool) -> Vec<u8> fails { error.Error } {
+    let (part, complete) = flate.salvage(input, limit)
+    if part.len() == 0 { fail error.clone() }
+    if !complete { partial = true }
+    part
+}
+
+/// Lo que se pueda leer, hasta `expected` bytes, de un Flate que ha fallado; `.None` si no es Flate.
+pub fn salvage_predicted(input: [u8], predictor: Option<Predictor>, expected: u64) -> Option<Vec<u8>> {
+    // Sin cabecera zlib no hay imagen dañada, sino algo que no es Flate.
+    let header = try flate.parse_zlib_header(input)
+    if header is .Err(_) { return .None }
+    let limit = encoded(predictor, expected)
+    let (data, _) = flate.salvage(input, limit)
+    data.truncate(limit)
+    if predictor is .Some(p) {
+        let applied = try p.apply(mut data)
+        if applied is .Err(_) { data.clear() }
+    }
+    data.truncate(expected)
+    .Some(move data)
+}
+
+priv fn decode_one(filter: Filter, input: [u8], cap: Cap, mut partial: bool) -> Vec<u8> fails { error.Error } {
     let parms = filter.parms
     let name = filter.name
     // El cifrado ya lo quita quien entrega los bytes del flujo (7.4.10).
     if name == b"Crypt" { return cap.apply(input.to_vec())? }
-    if name == b"FlateDecode" { return flate_stage(input, parms, cap)? }
+    if name == b"FlateDecode" { return flate_stage(input, parms, cap, mut partial)? }
     if name == b"LZWDecode" { return lzw_stage(input, parms, cap)? }
     if name == b"BrotliDecode" { return brotli_stage(input, parms, cap)? }
-    if name == b"ASCIIHexDecode" { return cap.apply(ascii_hex(input, cap.bytes)?)? }
-    if name == b"ASCII85Decode" { return cap.apply(ascii_base85(input, cap.bytes)?)? }
+    if name == b"ASCIIHexDecode" { return cap.apply(ascii_hex(input, cap.bytes, mut partial)?)? }
+    if name == b"ASCII85Decode" { return cap.apply(ascii_base85(input, cap.bytes, mut partial)?)? }
     if name == b"RunLengthDecode" { return cap.apply(run_length(input, cap.bytes))? }
     if name == b"JBIG2Decode" {
         let globals: [u8] = if parms.get(b"JBIG2Globals") is .Some(.Str(bytes)) { bytes } else { b"" }
@@ -176,10 +216,14 @@ priv fn encoded(predictor: Option<Predictor>, decoded: u64) -> u64 {
     match predictor { .Some(p) => p.encoded_limit(decoded), .None => decoded }
 }
 
-priv fn flate_stage(input: [u8], parms: syntax.Dict, cap: Cap) -> Vec<u8> fails { error.Error } {
+priv fn flate_stage(input: [u8], parms: syntax.Dict, cap: Cap, mut partial: bool) -> Vec<u8> fails { error.Error } {
     let predictor = Predictor.parse(parms)?
     let limit = encoded(predictor, cap.bytes)
-    let data = flate.inflate_limited(input, .None, limit)?
+    let inflated = try flate.inflate_limited(input, .None, limit)
+    let data = match move inflated {
+        .Ok(out) => move out
+        .Err(error) => salvaged(input, limit, error, mut partial)?
+    }
     unpredict(move data, predictor, cap)?
 }
 

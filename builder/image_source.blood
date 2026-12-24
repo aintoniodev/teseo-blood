@@ -78,16 +78,26 @@ priv fn masked_data(c: image.Ctx, dict: syntax.Dict, input: image.Input, header:
     let data = if whole is .Some(components) { load_image(c, dict, input, header, components)? }
         else { image.decode_image(c, dict, input, header.size, header.bits, target, weights)? }
     let .Rgb(rgb) = data else { fail .Unsupported("Image con máscara sin muestras") }
+    let plain_rgb = c.a.hold(rgb).get()
+    // Reducidas, las medidas ya no son las del `/Matte`.
+    if target is .None { image.undo_matte(c, dict, header.size, plain_rgb, alpha)? }
     .Masked { rgb: c.a.hold(rgb).get(), alpha: boxed(c.a, alpha).get()[0] }
 }
 
 /// Lee una imagen; con `shrink`, reducida a lo que pide lo que se dibuja.
-fn parse_image_source(c: image.Ctx, dict: syntax.Dict, input: image.Input, shrink: Option<image.Shrink>) -> scene.ImageSource from {}
+pub fn parse_image_source(c: image.Ctx, dict: syntax.Dict, input: image.Input, asked: Option<image.Shrink>) -> scene.ImageSource from {}
     needs { image.Io } fails { error.Error }
 {
-    let header = image_header(c, dict)?
+    let header = image_dims(c, dict, input)?
     let interpolate = image.parse_interpolate(c, dict)?
-    if image.is_jpx(c, dict)? { return image.jpx_picture(c, dict, input, interpolate, shrink)? }
+    // `/Matte` se deshace con las muestras enteras; se reduce después.
+    let matte = image.matte_applies(c, dict, header.size)?
+    let wanted: Option<image.Shrink> = if matte { asked } else { .None }
+    let shrink: Option<image.Shrink> = if matte { .None } else { asked }
+    if image.is_jpx(c, dict)? {
+        let whole = c.a.one(image.jpx_picture(c, dict, input, interpolate, shrink)?)
+        return image.finish_matte(c, dict, whole[0], wanted)?
+    }
     let alpha = image.parse_mask(c, dict, input, header.size, header.bits, shrink)?
     // Un flujo que se descomprime al dibujar no guarda nada ahora.
     let lazy = alpha is .None && lazy_rgb(c, dict, input, header)?
@@ -111,7 +121,7 @@ fn parse_image_source(c: image.Ctx, dict: syntax.Dict, input: image.Input, shrin
         else { data.push(c.a, image.decode_image(c, dict, input, header.size, header.bits, target, .None)?) }
     }
     let (width, height) = target ?? header.size
-    scene.ImageSource { width, height, interpolate, data: data.get(0) }
+    image.shrunk_masked(c, scene.ImageSource { width, height, interpolate, data: data.get(0) }, wanted)
 }
 
 fn image_header(c: image.Ctx, dict: syntax.Dict) -> ImageHeader needs { image.Io } fails { error.Error } {
@@ -123,6 +133,12 @@ fn image_header(c: image.Ctx, dict: syntax.Dict) -> ImageHeader needs { image.Io
     ImageHeader { size, bits: values.as_integer(v, "BitsPerComponent")? }
 }
 
+/// Como `image_header`, pero si la imagen es un JPEG mandan sus medidas: son las de sus muestras.
+fn image_dims(c: image.Ctx, dict: syntax.Dict, input: image.Input) -> ImageHeader needs { image.Io } fails { error.Error } {
+    let declared = image_header(c, dict)?
+    ImageHeader { size: image.jpeg_size(c, dict, input)? ?? declared.size, bits: declared.bits }
+}
+
 /// Si la imagen, sin máscara, se queda comprimida hasta que se dibuje.
 fn lazy_rgb(c: image.Ctx, dict: syntax.Dict, input: image.Input, header: ImageHeader) -> bool needs { image.Io } fails { error.Error } {
     if plain_components(c, dict, header.bits)? != .Some(3) { return false }
@@ -131,7 +147,9 @@ fn lazy_rgb(c: image.Ctx, dict: syntax.Dict, input: image.Input, header: ImageHe
 
 /// Un flujo de fichero que solo lleva Flate, sin predictor.
 priv fn is_lazy(c: image.Ctx, dict: syntax.Dict, input: image.Input) -> bool needs { image.Io } fails { error.Error } {
-    input is .Stream(_) && is_single_flate_without_predictor(c, dict)?
+    let .Stream(stream) = input else { return false }
+    // Con la cabecera rota se lee ya, para omitirla a tiempo.
+    is_single_flate_without_predictor(c, dict)? && flate.starts_well(c.d.raw_stream(c.a, stream)?)
 }
 
 /// Gris o RGB sin conversión de color. Un flujo RGB que solo lleva Flate se descomprime al dibujar.
@@ -190,26 +208,36 @@ priv fn load_image(c: image.Ctx, dict: syntax.Dict, input: image.Input, header: 
         fail .Invalid("imagen $kind truncada")
     }
     if components == 3 { return .Rgb(c.store.keep(move decoded)) }
-    let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
-    spread_gray(decoded.view_of(), width, height, row, bits, mut rgb)
-    .Rgb(c.store.keep(move rgb))
+    // Directo donde se quedará: montarlo aparte y copiarlo doblaba el pico.
+    let room = c.store.room(width * height * 3)
+    let rgb: Vec<u8> = std.Vec.filled(width * 3, 0u8)
+    for y in 0..height {
+        spread_gray(decoded[y * row..(y + 1) * row], bits, mut rgb.slice_mut(0, width * 3))
+        room.push(rgb.view_of())
+    }
+    .Rgb(c.store.seal(room))
 }
 
-/// Muestras de 1, 2, 4 u 8 bits escaladas a 8 y repetidas en los tres canales; cada fila empieza en un byte.
+/// Una fila de muestras de 1, 2, 4 u 8 bits escaladas a 8 y repetidas en los tres canales; empieza en un byte.
 @overflow(wrap)
-priv fn spread_gray(data: [u8], width: u64, height: u64, row: u64, bits: u64, mut rgb: Vec<u8>) {
-    let max = (1u64 << bits) - 1
-    let to: u64 = 0
-    for y in 0..height {
-        let line = data[y * row..y * row + row]
+priv fn spread_gray(line: [u8], bits: u64, mut rgb: [u8]) {
+    let width = rgb.len() / 3
+    if bits == 8 {
+        let from = line[0..width]
         for x in 0..width {
-            let shift = 8 - bits - (x * bits) % 8
-            let value = (line[x * bits / 8].to_u64() >> shift) & max
-            let gray = (value * 255 / max).to_u8()
-            rgb[to] = gray
-            rgb[to + 1] = gray
-            rgb[to + 2] = gray
-            to += 3
+            rgb[x * 3] = from[x]
+            rgb[x * 3 + 1] = from[x]
+            rgb[x * 3 + 2] = from[x]
         }
+        return
+    }
+    let max = (1u64 << bits) - 1
+    for x in 0..width {
+        let shift = 8 - bits - (x * bits) % 8
+        let value = (line[x * bits / 8].to_u64() >> shift) & max
+        let gray = (value * 255 / max).to_u8()
+        rgb[x * 3] = gray
+        rgb[x * 3 + 1] = gray
+        rgb[x * 3 + 2] = gray
     }
 }

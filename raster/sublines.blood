@@ -1,0 +1,197 @@
+/// Filas densas de un trazo por sublíneas.
+///
+/// El contorno de un trazo se cruza consigo mismo en cada unión y en cada guion corto: cortar la fila en cada cruce
+/// cuesta millones de instrucciones. Aquí la fila se muestrea en `SUBLINES` líneas horizontales y en cada una la
+/// cobertura en `x` es exacta. El error máximo está en los bordes casi horizontales y es de media sublínea, 4 niveles
+/// de 255.
+namespace raster
+
+priv const SUBLINES: u64 = 32
+/// Desplazamientos por arista que se toleran al ordenar por inserción.
+priv const SHIFTS: u64 = 8
+/// Segmentos de un trazado corto como mucho.
+priv const SHORT_PATH: u64 = 16
+/// Lado de la caja de un trazado pequeño como mucho, en píxeles.
+priv const SMALL_SIDE: f64 = 384.0
+
+/// El muestreo compensa en los trazos cortos y pequeños: son los de miles de guiones y curvas sueltos. Uno largo o que
+/// cruza la página conserva el cálculo exacto. No depende de la franja, así que tampoco de los hilos.
+pub fn sublines_apply(path: scene.PathRef, to_device: geom.Matrix) -> bool {
+    let low_x = std.f64.INFINITY
+    let low_y = std.f64.INFINITY
+    let high_x = -std.f64.INFINITY
+    let high_y = -std.f64.INFINITY
+    let count: u64 = 0
+    let segments = path.segments()
+    while segments.next() is .Some(segment) {
+        count += 1
+        if count > SHORT_PATH { return false }
+        let points: [geom.Point; 3] = [geom.Point { x: 0.0, y: 0.0 }; 3]
+        let n: u64 = 0
+        match segment {
+            .Move(p) => {
+                points[0] = p
+                n = 1
+            }
+            .Line(p) => {
+                points[0] = p
+                n = 1
+            }
+            .Cubic(a, b, p) => {
+                points = [a, b, p]
+                n = 3
+            }
+            .Close => {}
+        }
+        for i in 0..n {
+            let p = to_device.apply_vector(points[i])
+            low_x = geom.min(low_x, p.x)
+            low_y = geom.min(low_y, p.y)
+            high_x = geom.max(high_x, p.x)
+            high_y = geom.max(high_y, p.y)
+        }
+    }
+    high_x - low_x <= SMALL_SIDE && high_y - low_y <= SMALL_SIDE
+}
+
+/// `x` de una arista en la sublínea actual y su índice.
+@derive(Copy) priv struct SubCross { x: f64, edge: u32 }
+
+/// Memoria reutilizable entre filas.
+struct Sublines {
+    /// Las aristas ordenadas por su `x` en la sublínea actual.
+    order: Vec<SubCross>
+    /// Cobertura parcial de cada columna.
+    area: Vec<f64>
+    /// Cambio de la cobertura llena al entrar en cada columna.
+    step: Vec<f64>
+    events: Vec<OpenEvent>
+}
+
+fn Sublines.new() -> Sublines { Sublines { order: Vec.new(), area: Vec.new(), step: Vec.new(), events: Vec.new() } }
+
+/// Deja `v` con exactamente `n` ceros.
+priv fn sub_zeros(mut v: Vec<f64>, n: u64) {
+    v.truncate(n)
+    let held = v.len()
+    std.slice.fill(mut v.slice_mut(0, held), 0.0)
+    while v.len() < n { v.push(0.0) }
+}
+
+/// Emite la fila `y` con la cobertura de `edges`, recortada a `width`.
+@overflow(wrap)
+fn Sublines.row(mut s: Sublines, edges: [RowEdge], y: u32, even_odd: bool, width: u64, mut out: Coverage) {
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for e in edges {
+        low = geom.min(low, e.xmin)
+        high = geom.max(high, e.xmax)
+    }
+    let w = width.to_f64()
+    let first_f = low.floor()
+    let first = (if first_f < 0.0 { 0.0 } else if first_f > w { w } else { first_f }).to_u64()
+    s.events.truncate(0)
+    for e in edges { open_span(mut s.events, e.ya, e.yb, e.dir) }
+    let last = width
+    if !right_open(mut s.events) {
+        let last_f = high.ceil()
+        last = (if last_f < 0.0 { 0.0 } else if last_f > w { w } else { last_f }).to_u64()
+    }
+    if last <= first { return }
+    let ncols = last - first
+    sub_zeros(mut s.area, ncols + 1)
+    sub_zeros(mut s.step, ncols + 1)
+    s.order.truncate(0)
+    for i in 0..edges.len() { s.order.push(SubCross { x: 0.0, edge: i.to_u32() }) }
+    for k in 0..SUBLINES {
+        let ys = (k.to_f64() + 0.5) / SUBLINES.to_f64()
+        s.sort_at(edges, ys, k == 0)
+        sub_walk(s.order.view_of(), mut s.area.slice_mut(0, ncols + 1), mut s.step.slice_mut(0, ncols + 1), edges, ys, even_odd, first, ncols)
+    }
+    {
+        let step = s.step.view_of()
+        let area = s.area.slice_mut(0, ncols)
+        let running = 0.0
+        let scale = 1.0 / SUBLINES.to_f64()
+        for c in 0..ncols {
+            running += step[c]
+            area[c] = (area[c] + running) * scale
+        }
+    }
+    out.push_dense_row(y, first.to_u32(), s.area.view_of()[0..ncols])
+}
+
+/// Ordena por `x` en la altura `ys`. De una sublínea a la siguiente el orden casi no cambia y la inserción es lineal;
+/// la primera vez, o si los desplazamientos pasan de `SHIFTS` por arista, ordena entero (estable).
+@overflow(wrap)
+priv fn Sublines.sort_at(mut s: Sublines, edges: [RowEdge], ys: f64, first: bool) {
+    let n = s.order.len()
+    let order = s.order.slice_mut(0, n)
+    for i in 0..n {
+        let e = edges[order[i].edge.to_u64()]
+        // `max` y `min` y no `clamp`: con un NaN no hay pánico.
+        order[i].x = geom.min(geom.max(e.xa + (ys - e.ya) * e.slope, e.xmin), e.xmax)
+    }
+    if !first && sub_insert(mut order, n * SHIFTS) { return }
+    std.slice.sort_by_key(mut order, { c => total_key64(c.x) })
+}
+
+/// Ordena por inserción; falso si haría más de `budget` desplazamientos.
+@overflow(wrap)
+priv fn sub_insert(mut order: [SubCross], budget: u64) -> bool {
+    let left = budget
+    for i in 1..order.len() {
+        let v = order[i]
+        let j = i
+        while j > 0 && order[j - 1].x > v.x {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = v
+        if i - j > left { return false }
+        left -= i - j
+    }
+    true
+}
+
+/// Suma los intervalos interiores de la sublínea `ys`.
+@overflow(wrap)
+priv fn sub_walk(order: [SubCross], mut area: [f64], mut step: [f64], edges: [RowEdge], ys: f64, even_odd: bool, first: u64, ncols: u64) {
+    let winding: i32 = 0
+    let start = 0.0
+    let origin = first.to_f64()
+    for cross in order {
+        let x = cross.x
+        let e = edges[cross.edge.to_u64()]
+        if ys < e.ya || ys >= e.yb { continue }
+        let was = if even_odd { winding & 1 != 0 } else { winding != 0 }
+        winding += e.dir
+        let inside = if even_odd { winding & 1 != 0 } else { winding != 0 }
+        if !was && inside {
+            start = x
+        } else if was && !inside {
+            sub_add(mut area, mut step, start - origin, x - origin, ncols)
+        }
+    }
+    if (if even_odd { winding & 1 != 0 } else { winding != 0 }) {
+        sub_add(mut area, mut step, start - origin, ncols.to_f64(), ncols)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn sub_add(mut area: [f64], mut step: [f64], from: f64, to: f64, ncols: u64) {
+    let n = ncols.to_f64()
+    let a = geom.min(geom.max(from, 0.0), n)
+    let b = geom.min(geom.max(to, 0.0), n)
+    if b <= a { return }
+    let ia = a.to_u64()
+    let ib = b.to_u64()
+    if ia == ib {
+        area[ia] += b - a
+        return
+    }
+    area[ia] += (ia + 1).to_f64() - a
+    step[ia + 1] += 1.0
+    step[ib] -= 1.0
+    area[ib] += b - ib.to_f64()
+}

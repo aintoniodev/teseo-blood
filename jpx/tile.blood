@@ -1,8 +1,7 @@
 /// Decodificación de una tesela: bloques, cuantización (anexo E), ondículas, transformada de color (anexo G) y
 /// desplazamiento de nivel.
 ///
-/// Como Rust, los bloques se decodifican en paralelo (`fill`) y cada componente hace su ondícula en un hilo
-/// (`synthesize`). El trabajo se cobra antes, en `blocks`, y los bloques se colocan en orden: la salida no depende de
+/// Como Rust, los bloques se decodifican en paralelo (`fill`) y cada ondícula se reparte por bandas (`dwt.blood`). El trabajo se cobra antes, en `blocks`, y los bloques se colocan en orden: la salida no depende de
 /// cuántos hilos haya.
 namespace jpx
 
@@ -11,7 +10,7 @@ namespace jpx
 priv const TOGETHER: u64 = 16777216
 
 /// Bloques que se decodifican antes de colocarlos: así no están todos en memoria a la vez.
-priv const BATCH: u64 = 256
+priv const BATCH: u64 = 2048
 
 /// Coeficientes de una tesela: enteros con la ondícula 5/3, reales con 9/7. Solo se usa uno de los dos.
 struct Values {
@@ -111,6 +110,18 @@ priv fn coefficients(tile: Tile, coded: ComponentParams, index: u64, depth: u8, 
     Values { reversible: false, ints: [], floats }
 }
 
+/// Deja las muestras de `from` en `out`, una cada `step` (1 o 2).
+@overflow(wrap)
+@inline(always)
+priv fn spread<T: std.Copy>(mut out: [T], from: [T], step: u64) {
+    let n = from.len()
+    if step == 1 {
+        for i in 0..n { out[i] = from[i] }
+    } else {
+        for i in 0..n { out[2 * i] = from[i] }
+    }
+}
+
 /// Copia la resolución anterior a las posiciones pares de la siguiente.
 priv fn interleave<T: std.Copy>(mut next: [T], rect: Rect, current: [T], low: Rect) {
     let width = rect.width()
@@ -118,9 +129,8 @@ priv fn interleave<T: std.Copy>(mut next: [T], rect: Rect, current: [T], low: Re
     let rows = current.len() / low_width
     for y in 0..rows {
         let v = 2 * (low.y0.to_u64() + y) - rect.y0.to_u64()
-        for x in 0..low_width {
-            next[v * width + 2 * (low.x0.to_u64() + x) - rect.x0.to_u64()] = current[y * low_width + x]
-        }
+        let base = v * width + 2 * low.x0.to_u64() - rect.x0.to_u64()
+        spread(mut next[base..base + 2 * low_width - 1], current[y * low_width..(y + 1) * low_width], 2)
     }
 }
 
@@ -136,7 +146,7 @@ priv fn place<T: std.Copy>(mut out: [T], resolution: Rect, kind: BandKind, r: u6
         let v = step * (block.y0.to_u64() + j) + odd_y - resolution.y0.to_u64()
         let u = step * block.x0.to_u64() + odd_x - resolution.x0.to_u64()
         let base = v * stride + u
-        for i in 0..width { out[base + step * i] = values[j * width + i] }
+        spread(mut out[base..base + step * (width - 1) + 1], values[j * width..(j + 1) * width], step)
     }
 }
 
@@ -229,16 +239,16 @@ priv fn fill(pool: par.Pool, size: Size, tile: Tile, params: TileParams, compone
 }
 
 /// La ondícula inversa de la resolución `r` de un componente.
-priv fn wavelet(tile: Tile, c: u64, r: u64, mut values: Values) {
+priv fn wavelet(pool: par.Pool, tile: Tile, c: u64, r: u64, mut values: Values) needs { std.tasks.Tasks } {
     let rect = tile.components[c].resolutions[r].rect
     let width = rect.width()
     let height = rect.height()
     let x0 = rect.x0.to_u64()
     let y0 = rect.y0.to_u64()
     if values.reversible {
-        inverse_int(mut values.ints.items.slice_mut(0, values.ints.len()), width, height, x0, y0)
+        inverse_int(pool, mut values.ints.items.slice_mut(0, values.ints.len()), width, height, x0, y0)
     } else {
-        inverse_float(mut values.floats.items.slice_mut(0, values.floats.len()), width, height, x0, y0)
+        inverse_float(pool, mut values.floats.items.slice_mut(0, values.floats.len()), width, height, x0, y0)
     }
 }
 
@@ -264,14 +274,9 @@ priv fn synthesize(pool: par.Pool, size: Size, tile: Tile, params: TileParams, r
         let jobs = blocks(tile, reduce, components, r, mut work)
         fill(pool, size, tile, params, components, r, jobs, mut current, zero)
         if r == 0 { continue }
-        // Un tramo de componentes por hilo.
-        let count = components.len()
-        let each = par.parts(count, std.num.max(std.num.min(pool.threads(), count), 1))
-        par.rows(pool, mut current.items.slice_mut(0, count), std.num.max(each, 1)) { i, mut chunk =>
-            for k in 0..chunk.len() {
-                let slot = i * each + k
-                if r <= keep[slot] { wavelet(tile, components[slot], r, mut chunk[k]) }
-            }
+        // Uno tras otro: cada nivel ya se reparte entre los hilos.
+        for slot in 0..components.len() {
+            if r <= keep[slot] { wavelet(pool, tile, components[slot], r, mut current[slot]) }
         }
     }
     let out: Vec<Reconstructed> = []
@@ -370,24 +375,50 @@ priv fn color_transform(mut parts: Vec<Reconstructed>) {
     }
     let reversible = parts[0].values.reversible
     if parts[1].values.reversible != reversible || parts[2].values.reversible != reversible { return }
+    // Fuera de su sitio mientras se calcula: tres trozos sueltos, sin pasar por `parts` en cada muestra.
     if reversible {
-        for i in 0..parts[0].values.ints.len() {
-            let y0 = parts[0].values.ints[i]
-            let y1 = parts[1].values.ints[i]
-            let y2 = parts[2].values.ints[i]
-            let g = y0.wrapping_sub(y2.wrapping_add(y1) >> 2)
-            parts[0].values.ints[i] = y2.wrapping_add(g)
-            parts[1].values.ints[i] = g
-            parts[2].values.ints[i] = y1.wrapping_add(g)
-        }
+        let a = std.mem.replace(mut parts[0].values.ints, [])
+        let b = std.mem.replace(mut parts[1].values.ints, [])
+        let c = std.mem.replace(mut parts[2].values.ints, [])
+        reversible_colour(mut a.items.slice_mut(0, a.len()), mut b.items.slice_mut(0, b.len()), mut c.items.slice_mut(0, c.len()))
+        parts[0].values.ints = move a
+        parts[1].values.ints = move b
+        parts[2].values.ints = move c
     } else {
-        for i in 0..parts[0].values.floats.len() {
-            let y = parts[0].values.floats[i]
-            let cb = parts[1].values.floats[i]
-            let cr = parts[2].values.floats[i]
-            parts[0].values.floats[i] = y + 1.402 * cr
-            parts[1].values.floats[i] = y - 0.34413 * cb - 0.71414 * cr
-            parts[2].values.floats[i] = y + 1.772 * cb
-        }
+        let a = std.mem.replace(mut parts[0].values.floats, [])
+        let b = std.mem.replace(mut parts[1].values.floats, [])
+        let c = std.mem.replace(mut parts[2].values.floats, [])
+        irreversible_colour(mut a.items.slice_mut(0, a.len()), mut b.items.slice_mut(0, b.len()), mut c.items.slice_mut(0, c.len()))
+        parts[0].values.floats = move a
+        parts[1].values.floats = move b
+        parts[2].values.floats = move c
+    }
+}
+
+@overflow(wrap)
+priv fn reversible_colour(mut a: [i32], mut b: [i32], mut c: [i32]) {
+    let n = a.len()
+    if b.len() < n || c.len() < n { return }
+    for i in 0..n {
+        let y1 = b[i]
+        let y2 = c[i]
+        let g = a[i] - ((y2 + y1) >> 2)
+        a[i] = y2 + g
+        b[i] = g
+        c[i] = y1 + g
+    }
+}
+
+@overflow(wrap)
+priv fn irreversible_colour(mut a: [f32], mut b: [f32], mut c: [f32]) {
+    let n = a.len()
+    if b.len() < n || c.len() < n { return }
+    for i in 0..n {
+        let y = a[i]
+        let cb = b[i]
+        let cr = c[i]
+        a[i] = y + 1.402 * cr
+        b[i] = y - 0.34413 * cb - 0.71414 * cr
+        c[i] = y + 1.772 * cb
     }
 }

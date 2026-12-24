@@ -568,9 +568,17 @@ def build(r, objects, depth, m=None, n=None):
         d["Size"] = [s if r.random() < 0.9 else float(s) + 0.5 for s in size]
         if r.random() < 0.4:
             d["Encode"] = [r.choice([0, 1, s - 1, s, -1, 0.5, 100]) for s in size for _ in range(2)]
-            d["Encode"] = flat(tuple(sorted(d["Encode"][i:i + 2])) for i in range(0, 2 * m, 2))
+            # `/Encode` puede ir de mayor a menor: se deja sin ordenar a veces.
+            if r.random() < 0.5:
+                d["Encode"] = flat(tuple(sorted(d["Encode"][i:i + 2])) for i in range(0, 2 * m, 2))
         if r.random() < 0.4:
             d["Decode"] = flat(intervals(r, n, 0.03))
+            if r.random() < 0.4:
+                d["Decode"] = [x for i in range(0, len(d["Decode"]) - 1, 2) for x in d["Decode"][i:i + 2][::-1]]
+        for key in ("Encode", "Decode"):
+            v = d.get(key, [])
+            REVERSED[key] += any(isinstance(a, (int, float)) and isinstance(b, (int, float)) and a > b
+                                 for a, b in zip(v[::2], v[1::2]))
         need = (math.prod(size) * n * bits + 7) // 8
         length = need + r.choice([0, 0, 0, 0, 1, 7, -1, -need])
         stream = r.randbytes(max(length, 0))
@@ -602,6 +610,9 @@ def build(r, objects, depth, m=None, n=None):
             d["Range"] = flat(intervals(r, n, 0.03))
     objects[index] = (d, stream)
     return index
+
+# Cuántas muestreadas salen con algún par de mayor a menor.
+REVERSED = {"Encode": 0, "Decode": 0}
 
 def mutate_graph(r, objects):
     objects = copy.deepcopy(objects)
@@ -781,6 +792,11 @@ def main():
                 wrong = [i for i in range(len(batch)) if i >= len(x) or i >= len(y) or x[i] != y[i]]
                 bad += max(len(wrong), 1)
                 print(f"DISTINTO {group} salida {cb}/{cr}: {len(wrong)} casos, primero {wrong[:5]}")
+                # Con FUNCTION_DETALLE, la primera línea distinta de cada caso.
+                for i in wrong if os.environ.get("FUNCTION_DETALLE") else []:
+                    u, v = (x[i] if i < len(x) else b"").split(b"\n"), (y[i] if i < len(y) else b"").split(b"\n")
+                    j = next((j for j in range(min(len(u), len(v))) if u[j] != v[j]), min(len(u), len(v)))
+                    print("    CASO", (u[j:j + 1] or [b""])[0][:100], "|", (v[j:j + 1] or [b""])[0][:60])
                 if wrong:
                     i = wrong[0]
                     saved = os.path.join(tempfile.gettempdir(), "function-distinto-%s" % group)
@@ -793,6 +809,7 @@ def main():
                     print("  caso en", saved, "linea", j, "\n  blood", [v[:300] for v in left[j:j + 1]], eb[-600:],
                           "\n  rust ", [v[:300] for v in right[j:j + 1]], er[-600:])
         print("  " + note)
+        print(f"  muestreadas con pares de mayor a menor: Encode {REVERSED['Encode']}, Decode {REVERSED['Decode']}")
         counts = ", ".join(f"{len(v)} {k}" for k, v in groups.items())
         print(f"{total} casos ({counts}), {built} funciones evaluadas, {evals} puntos, {bends} cotas, {errors} errores de "
               f"{len(texts)} textos, {lines} lineas, {panics} panicos en Rust, {bad} distintos, {time.time() - t0:.0f} s")

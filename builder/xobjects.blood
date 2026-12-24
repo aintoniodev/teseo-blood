@@ -12,7 +12,9 @@ fn Builder.draw_xobject(mut b: Builder, mut exec: Exec, chunks: [Vec<u8>]) needs
     let at = b.xobject_at(exec.scope, name)?
     let resolved = open_xobject(b.held, b.xobjects, at)?
     if resolved.get()[0] is .Stream(s) { if s[0].dict.get(b"OC") is .Some(layer) { if b.is_hidden(layer) { return } } }
-    b.draw_resolved(mut exec, at, resolved)?
+    let drawn = try b.draw_resolved(mut exec, at, resolved)
+    if drawn is .Err(e) { if is_damage(e) { b.mark_xobject(mut exec, at, resolved) } }
+    drawn?
 }
 
 priv fn open_xobject(held: mem.Held<Context>, xobjects: mem.List<syntax.Obj>, at: u64) -> mem.Held<syntax.Obj> needs { Io } fails { error.Error } {
@@ -70,10 +72,14 @@ priv fn Builder.paint_image(mut b: Builder, mut exec: Exec, id: scene.ImageId) n
 
 /// `BI`: lee la imagen de detrás del operador y la pinta.
 fn Builder.inline_image(mut b: Builder, mut exec: Exec, mut lex: content.Lexer, chunks: [Vec<u8>]) needs { Io } fails { error.Error } {
+    // PENDIENTE(marcas): si la imagen no se entiende, el lector sigue tras su `EI` (`past_end` de `content/inline.rs`).
     let rest = lex.rest(chunks)
     let c = context(b.held)
     let scope = exec.scope
-    let read = content.read(c.a, rest, { dict => b.resolve_inline_space(scope, dict)? })?
+    let tried = try b.read_inline(scope, rest)
+    if tried is .Err(_) { lex.advance(chunks, content.past_end(rest)) }
+    let found = tried?
+    let read = found.get()[0]
     lex.advance(chunks, read.end)
     if exec.hidden() { return }
     let data = rest[read.data_start..read.data_end]
@@ -81,12 +87,17 @@ fn Builder.inline_image(mut b: Builder, mut exec: Exec, mut lex: content.Lexer, 
     b.place_inline(mut exec, held, data)?
 }
 
+priv fn Builder.read_inline(b: Builder, scope: values.ResourceScopeId, rest: [u8]) -> mem.Held<content.Inline> needs { Io } fails { error.Error } {
+    let a = context(b.held).a
+    boxed(a, content.read(a, rest, { dict => b.resolve_inline_space(scope, dict)? })?)
+}
+
 priv fn Builder.place_inline(mut b: Builder, mut exec: Exec, held: mem.Held<syntax.Dict>, data: [u8]) needs { Io } fails { error.Error } {
     if is_mask(b.held, held.get()[0])? {
         b.inline_stencil(mut exec, held, data)?
         return
     }
-    let images = context(b.held).images()
+    let images = image.Ctx { device_formula: b.device_formula, ..context(b.held).images() }
     let id = b.scene.add_image(images.a, pending_image(images, .None, inline_input(images, held.get()[0], data), b.annotation_bytes is .Some(_))?)
     b.paint_image(mut exec, id)
 }
@@ -137,9 +148,7 @@ priv fn Builder.stencil_xobject(mut b: Builder, mut exec: Exec, at: u64, resolve
     let images = context(b.held).images()
     let a = images.a
     let .Rgb(rgb) = exec.state.fill_color else {
-        let samples = image.stream_samples(images, stream)?
-        let held_dict = boxed(a, stream.dict)
-        b.fill_stencil(mut exec, held_dict, samples.view_of())?
+        b.fill_shared_stencil(mut exec, own, resolved)?
         return
     }
     let optional = b.annotation_bytes is .Some(_)
@@ -160,6 +169,28 @@ priv fn Builder.stencil_xobject(mut b: Builder, mut exec: Exec, at: u64, resolve
     b.paint_image(mut exec, id)
 }
 
+priv const NO_STENCIL: u32 = 0xffffffff
+
+/// Con patrón o degradado: el trazado de cada objeto se hace una vez, y pintarlo mil veces no suma rectángulos.
+priv fn Builder.fill_shared_stencil(mut b: Builder, mut exec: Exec, own: Option<syntax.ObjRef>, resolved: mem.Held<syntax.Obj>) needs { Io } fails { error.Error } {
+    let known: Option<u32> = if own is .Some(r) { b.stencil_paths.lookup(r) } else { .None }
+    let id = known ?? NO_STENCIL
+    if known is .None {
+        let path = traced_stencil(context(b.held).images(), resolved)?
+        if path.verbs.len() != 0 { id = b.scene.paths.add_slice(path.verbs.view_of(), path.points.view_of()).id }
+        if own is .Some(r) { b.stencil_paths.insert(r, id) }
+    }
+    if id == NO_STENCIL { return }
+    // Si la pintura está dañada, la marca la pone `Do`.
+    b.push_paint(mut exec, scene.PathId.of(id), exec.state.ctm, true, false, .NonZero)?
+}
+
+priv fn traced_stencil(c: image.Ctx, resolved: mem.Held<syntax.Obj>) -> scene.PathBuilder needs { Io } fails { error.Error } {
+    let .Stream(found) = resolved.get()[0] else { fail .Invalid("XObject no es un flujo") }
+    let samples = image.stream_samples(c, found[0])?
+    image.stencil_path(c, found[0].dict, samples.view_of())?
+}
+
 priv fn Builder.inline_stencil(mut b: Builder, mut exec: Exec, held: mem.Held<syntax.Dict>, data: [u8]) needs { Io } fails { error.Error } {
     if !exec.shows_fill() { return }
     let dict = held.get()[0]
@@ -173,7 +204,8 @@ priv fn Builder.inline_stencil(mut b: Builder, mut exec: Exec, held: mem.Held<sy
     b.paint_image(mut exec, id)
 }
 
-/// Rellena con la pintura actual los píxeles que la plantilla deja pintar. No toca el trazado en curso.
+/// Rellena con la pintura actual los píxeles que la plantilla deja pintar. No toca el trazado en curso. Si la
+/// pintura está dañada deja la marca de su forma.
 priv fn Builder.fill_stencil(mut b: Builder, mut exec: Exec, held: mem.Held<syntax.Dict>, samples: [u8]) needs { Io } fails { error.Error } {
     let path = image.stencil_path(context(b.held).images(), held.get()[0], samples)?
     if path.verbs.len() == 0 { return }

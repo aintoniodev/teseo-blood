@@ -7,7 +7,9 @@ funciones de los PDF. Casos: todos los programas de tipo 4 de los PDF y sus muta
 operadores, bucles de periodo 1 a 9, pasos de escape escritos de varias maneras, trampas y ciclos, ceros con
 signo (`ceros`) y trampas con el umbral justo en el valor de un punto (`umbral`). De cada uno salen el programa compilado
 entero con todas las optimizaciones y con cada una apagada, los reconocimientos, los colores de cientos de puntos con sus
-bits y los errores. Los tipos 0, 2 y 3 no se compilan: van punto a punto por `eval`, que compara `function.py`.
+bits y los errores. Los casos `recto` van por el motor entero, como el dibujo: programas largos de enteros al azar,
+con restos, divisores, desplazamientos, dominios, límites y mutaciones; salen el camino, las celdas de la tabla, si la
+comparten dos funciones y los colores antes y después de calcularla. Los tipos 0, 2 y 3 no se compilan: van punto a punto por `eval`, que compara `function.py`.
 """
 import argparse, collections, concurrent.futures as cf, math, os, random, re, struct, subprocess, sys, tempfile, time
 
@@ -431,6 +433,134 @@ def mutated(r, cases, scale):
         out.append(b"P" + u32(len(full)) + full)
     return out
 
+# Programas largos, rectos y de enteros (`straight.rs`), por el motor entero.
+
+def straight_round(r):
+    """Una ronda `x y -> y z` de forma al azar, con `z` en [0, 4096), como la de las pruebas de Rust."""
+    k, c, s = r.randrange(4096), 1 + r.randrange(4095), 1 + r.randrange(11)
+    poly = r.choice([
+        f"dup dup mul {k} add", f"dup {c} mul {k} sub", f"dup -{s} bitshift {k} xor", f"dup not {c} and",
+        f"dup {s} bitshift 1 index sub abs", f"dup neg {c} idiv {k} or", f"dup {k} sub -{c} mod neg",
+        f"dup 2 copy pop mul {c} mod", f"{k} 1 index sub", f"dup {c} mul 1 index -{s} bitshift xor cvi",
+        f"dup floor truncate ceiling round {k} add", f"dup 1 idiv {c} -1 idiv add", f"dup {c} 1 mod add {k} -1 mod or",
+        f"dup 5 3 add 2 mul 7 sub mul 100 -3 bitshift xor", f"dup 1 index 0 copy pop 1 index 3 1 roll xor",
+    ])
+    mix = r.choice(["add", "sub", "xor", "or", "and"])
+    rest = r.choice(["4095 and", "4093 mod abs", "-4096 mod abs", "-1 bitshift 4095 and", "not 4095 and",
+                     "3 idiv 4095 and", "1 index 1 mod add 4095 and", "0 bitshift 4096 mod abs", "-7 idiv abs 4095 and"])
+    roll = r.choice(["3 -1 roll", "3 2 roll", "2 index exch", "3 5 roll"])
+    drop = " 3 -1 roll pop" if roll == "2 index exch" else ""
+    return f"{poly} {roll} exch {mix} {rest}{drop}"
+
+# Lo que no se compila, o casi: cada uno va en medio del programa, sobre la pila `x y`.
+ODD = ["dup 100000 mul 100000 mul pop", "1 index mod", "dup 0 idiv pop", "dup 0 mod pop", "dup 2147483647 add pop",
+       "2147483647 1 add pop", "dup -2147483648 idiv pop", "dup -2147483648 mod pop", "dup 2147483647 idiv 2147483647 mod add",
+       "dup 32 bitshift add", "dup -32 bitshift add", "dup 31 bitshift pop", "dup -31 bitshift add", "1 31 bitshift add",
+       "-8 -1 bitshift add", "dup 40000000 mul pop", "dup neg abs not pop", "-2147483648 neg pop", "-2147483648 abs pop",
+       "-2147483648 -1 idiv pop", "-2147483648 -1 mod pop", "3 1000000 bitshift add", "dup 5 index pop",
+       "dup 300 copy", "0 0 roll", "1 index -1 index pop", "cvr", "0.5 add", "dup 0 gt {1 add} if", "true pop", "dup sin pop"]
+
+STRAIGHT_TAILS = ["exch 4095 div exch 4095 div 1 2 index sub", "exch 4095 div exch 4095 div dup 2 index mul",
+                  "exch 4095 div exch 4095 div add 2 div dup dup", "exch 4095 div sin exch 4095 div cos 1 index mul",
+                  "exch 0 div exch dup", "exch 4095 div exch 4095 div dup 0.5 gt {pop 0} if 1",
+                  "pop dup 4095 div exch 2000 sub ln exch 7", "exch pop dup dup", "exch 4095 div exch sqrt 64 div 0"]
+
+def straight_text(r, rounds, opening=None, odd=None, tail=None):
+    opening = opening or r.choice(["cvi exch cvi exch", "truncate cvi exch floor cvi exch", "cvi exch floor cvi exch",
+                                   "exch cvi exch cvi", "floor floor cvi exch truncate cvi exch"])
+    body = [straight_round(r) for _ in range(rounds)]
+    if odd is not None:
+        body.insert(r.randrange(len(body) + 1), odd)
+    tail = tail or r.choice(STRAIGHT_TAILS)
+    return "{ %s %s %s }" % (opening, " ".join(body), tail)
+
+def straight_points(r, hi, count=90):
+    xs = []
+    for _ in range(count):
+        k = r.random()
+        if k < 0.55:
+            xs.append(float(r.randrange(int(min(hi, 1e6)) + 1)) + r.choice([0.0, 0.25, 0.5]))
+        elif k < 0.8:
+            xs.append(float(r.randrange(4)))
+        elif k < 0.9:
+            xs.append(r.choice([0.0, -0.0, hi, hi + 3.0, -5.0, hi - 0.5]))
+        else:
+            xs.append(r.choice([float("nan"), float("inf"), float("-inf"), 1e300, 0.999999]))
+    return xs
+
+def whole(r, first, second, domain, rng, points=300, samples=0, pixels=0, flags=1, values=None):
+    values = values or straight_points(r, domain[0][1])
+    body = (bytes([flags]) + u32(points) + u32(samples) + u32(pixels) + u32(len(values)) + doubles(values)
+            + pairs(domain) + pairs(rng) + u32(len(first.encode())) + first.encode() + second.encode())
+    return b"R" + u32(len(body)) + body
+
+def straight_cases(r, scale):
+    out = []
+    unit = [(0.0, 1.0)] * 3
+
+    def one(text, other=None, top=None, rng=None, domain=None, flags=None, points=None):
+        top = top if top is not None else r.choice([1.0, 7.0, 40.0, 100.0, 255.0])
+        domain = domain or [(0.0, float(top)), (0.0, float(r.choice([top, 3, 33, 100])))]
+        cells = (int(min(domain[0][1], 1e7)) + 1) * (int(min(domain[1][1], 1e7)) + 1)
+        samples = r.choice([cells, cells - 1, cells + 1, 4 * cells, 0])
+        pixels = r.choice([cells, cells // 2, 0, 1 << 20])
+        out.append(whole(r, text, other if other is not None else text, domain, rng or unit,
+                         points or r.choice([1, 2, 63, 64, 65, 300, 700]), samples % (1 << 32), pixels,
+                         r.choice([1, 1, 1, 0, 3]) if flags is None else flags))
+
+    for _ in range(int(60 * scale)):
+        text = straight_text(r, r.choice([230, 260, 400]))
+        other = r.choice([text, text, straight_text(r, 230), text.replace("4095 and", "4094 and", 1),
+                          text.replace(" add ", " sub ", 1), text.replace("4095 div", "4094 div", 1)])
+        one(text, other)
+    for odd in ODD:
+        for _ in range(max(1, int(2 * scale))):
+            one(straight_text(r, r.choice([240, 300]), odd=odd))
+    for tail in STRAIGHT_TAILS:
+        one(straight_text(r, 240, tail=tail), flags=1)
+    for text in [straight_text(r, 240)]:
+        # Dominios que no valen, y rangos de salida distintos.
+        for domain in [[(-1.0, 40.0), (0.0, 40.0)], [(0.0, 2147483647.0), (0.0, 3.0)], [(0.0, 2147483646.0), (0.0, 3.0)],
+                       [(0.5, 40.7), (2.25, 9.0)], [(0.0, 5000.0), (0.0, 5000.0)], [(7.0, 7.0), (0.0, 0.0)],
+                       [(0.0, 3000.0), (0.0, 1500.0)]]:
+            one(text, domain=domain, flags=0 if domain[0][1] > 2000 else 1)
+        for rng in [[(0.2, 0.4)] * 3, [(1.0, 0.0)] * 3, [(-9.0, 9.0), (0.5, 0.5), (0.0, 1.0)]]:
+            one(text, rng=rng)
+    # El corte de las 2000 instrucciones, y colas demasiado largas o con saltos.
+    for count in [1994, 1995, 1996, 1997, 1998, 1999, 2000, 2001, 2002, 2003]:
+        one("{ cvi exch cvi exch %s add dup dup }" % ("dup pop " * (count // 2) + "not " * (count % 2)))
+    for long in [995, 999, 1000, 1001, 1500]:
+        one("{ cvi exch cvi exch %s cvr %s add dup dup }" % ("dup pop " * 1100, "dup pop " * long))
+    one("{ cvi exch cvi exch %s cvr 0 gt {1} {2} ifelse dup dup }" % ("dup pop " * 1100))
+    # Rondas reconocidas con una rara en medio (resto largo) y sin ella.
+    known = "dup dup mul 7 add 3 -1 roll add 4093 mod "
+    odd = "dup dup mul 9 add 3 -1 roll exch sub 4095 and "
+    for before, after in [(100, 400), (100, 100), (2, 700), (400, 2)]:
+        text = "{ cvi exch cvi exch %s%s%sexch 4095 div exch 4095 div dup }" % (known * before, odd, known * after)
+        one(text, text, top=100)
+        one(text.replace(odd, known), top=100)
+        one(text, text.replace("9 add", "11 add"), top=60)
+    # Mutaciones de un programa recto.
+    words = ["add", "sub", "mul", "and", "or", "xor", "not", "neg", "abs", "mod", "idiv", "bitshift", "cvi", "floor",
+             "pop", "dup", "exch", "index", "copy", "roll", "0", "1", "-1", "2", "4095", "2147483647", "-2147483648",
+             "40000", "0.5", "div", "{", "}", "if", "ceiling", "round", "truncate"]
+    base = straight_text(r, 220)
+    for _ in range(int(150 * scale)):
+        tokens = base.split(" ")
+        for _ in range(r.choice([1, 1, 2, 4])):
+            i = r.randrange(1, len(tokens) - 1)
+            k = r.randrange(4)
+            if k == 0:
+                del tokens[i]
+            elif k == 1:
+                tokens.insert(i, r.choice(words))
+            elif k == 2:
+                tokens[i] = r.choice(words)
+            else:
+                tokens[i:i] = tokens[i:i + r.randrange(1, 9)]
+        one(" ".join(tokens), base, flags=r.choice([0, 1]), points=70)
+    return out
+
 def extract(rust, folders, work):
     """Los objetos función de los PDF, en dos procesos. Un PDF sin `FunctionType` a la vista, sin objetos comprimidos y sin
     nombres con `#` no puede tener ninguna: se salta sin abrirlo (`diccionario_ancho.pdf` tarda muchos minutos)."""
@@ -510,9 +640,10 @@ def main():
             "escape": escape_cases(r, a.scale),
             "ceros": zero_cases(r, a.scale),
             "umbral": edge_traps(r, a.scale),
+            "recto": straight_cases(r, a.scale),
         }
         cycles = cycle_cases(r, a.scale)
-        groups["mutados"] = mutated(r, [c for g in groups.values() for c in g if len(c) < 200000], a.scale)
+        groups["mutados"] = mutated(r, [c for g in groups.values() for c in g if c[:1] == b"P" and len(c) < 200000], a.scale)
         groups["certificados"] = cycles
         if not a.pdf and "reales" in a.only.split(","):
             raise SystemExit("FALLO: `reales` necesita las carpetas de PDF")
@@ -575,6 +706,11 @@ def main():
                                      ("certificados", rb"^ q"), ("de mas periodo", rb"^ q[2-8]"),
                                      ("escapes", rb"^escape 1"), ("errores", rb"^E "), ("fundidos", rb" [fg]\d"), ("panicos de Rust", rb"^PANIC")]:
                     seen[key] += len(re.findall(pattern, orr, re.M))
+                for key, pattern in [("camino recto", rb"^camino recto"), ("camino rondas", rb"^camino rondas"),
+                                     ("camino compilado", rb"^camino compilado"), ("camino escalar", rb"^camino escalar"),
+                                     ("tablas", rb"^tabla 1$"), ("compartidas", rb"^compartir 1"),
+                                     ("sin compartir", rb"^compartir 0"), ("con celdas", rb"^celdas \d")]:
+                    seen[key] += len(re.findall(pattern, orr, re.M))
                 fused.update(re.findall(rb"^ (t\d [fg][\d,]+)", orr, re.M))
                 seen["puntos"] += sum(int(x) for x in re.findall(rb"^sin color \d+ de (\d+)", orr, re.M))
                 seen["sin color"] += sum(int(x) for x in re.findall(rb"^sin color (\d+) de", orr, re.M))
@@ -596,6 +732,13 @@ def main():
                     print("  caso en", saved, "linea", j, "\n  blood", [v[:300] for v in left[j:j + 1]], eb[-600:],
                           "\n  rust ", [v[:300] for v in right[j:j + 1]], er[-600:])
         print("  " + note)
+        ran = [g for g in groups if not a.only or g in a.only.split(",")]
+        print("  motor entero: " + ", ".join("%d %s" % (seen[k], k) for k in [
+            "camino recto", "camino rondas", "camino compilado", "camino escalar", "tablas", "compartidas", "sin compartir",
+            "con celdas"]))
+        if "recto" in ran and not all(seen[k] for k in ["camino recto", "camino rondas", "camino compilado", "tablas",
+                                                       "compartidas", "sin compartir"]):
+            raise SystemExit("FALLO: algún camino del motor entero no se ha probado")
         kinds = collections.Counter(x[:4].decode() for x in fused)
         print("  fusiones distintas (tipo y operadores): " + ", ".join("%s %d" % x for x in sorted(kinds.items())))
         print("  segundos Blood/Rust: " + ", ".join("%s %.0f/%.0f" % (g, *t) for g, t in clock.items()))

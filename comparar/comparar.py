@@ -24,6 +24,19 @@ def sopa(r, n):
         if r.random() < .5: out.append(b" ")
     return b"".join(out)
 
+def anchos(r):
+    """Diccionarios de más de 32 claves, con repetidas, nulos y anidados: es donde entra el índice por claves."""
+    out = []
+    for _ in range(r.randint(3, 12)):
+        n = r.choice([31, 32, 33, 34, 40, 64, 65, 100, 300, 1000, 3000])
+        claves = [b"K%d" % i for i in range(n)] + [b"A" * r.randint(1, 9), b"", b"Root", b"Size", b"B#20c"]
+        d = [b"1 0 obj\n<<"]
+        for _ in range(r.randint(n, n * 2)):
+            d += [b"/", r.choice(claves), b" ", r.choice([b"1 ", b"null ", b"2 0 R ", b"/X ", b"(v) ", b"[1 2] ", b"<</K1 3>> ", b"%d " % r.getrandbits(30)])]
+        d.append(b">>\n")
+        out.append(b"".join(d))
+    return b"".join(out)
+
 def muta(r, b):
     b = bytearray(b)
     for _ in range(max(4, len(b) // 400)):
@@ -44,6 +57,8 @@ with tempfile.TemporaryDirectory(prefix="comparar") as t:
     r = random.Random(1)
     for i in range(60):
         f = f"{t}/sopa{i}"; open(f, "wb").write(sopa(r, 6000)); jobs.append(("sintaxis", f))
+    for i in range(40):
+        f = f"{t}/ancho{i}"; open(f, "wb").write(anchos(r) if i < 30 else muta(r, anchos(r))); jobs.append(("sintaxis", f))
     small = [f for f in pdfs if 200 < os.path.getsize(f) < 200_000]
     for i, f in enumerate(r.sample(small, min(300, len(small)))):
         g = f"{t}/mutado{i}"; open(g, "wb").write(muta(r, open(f, "rb").read())); jobs.append(("sintaxis", g))

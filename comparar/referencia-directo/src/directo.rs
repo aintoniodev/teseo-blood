@@ -135,7 +135,105 @@ fn path(s: &mut Sink, verbs: &[u8], points: &[crate::geom::Point]) {
     }
 }
 
-fn chunk(s: &mut Sink, index: usize, c: &OutputChunk, open: &OpenPath<'_>) {
+fn stroke(s: &mut Sink, v: &StrokeStyle) {
+    s.real(v.width);
+    s.w(u64::from(line_cap_code(v.cap)));
+    s.w(u64::from(line_join_code(v.join)));
+    s.real(v.miter_limit);
+    s.real(v.dash_phase);
+    s.w(v.dash.len() as u64);
+    v.dash.iter().for_each(|&d| s.real(d));
+}
+
+fn glyph(s: &mut Sink, g: &RunGlyph, sums: &[u64]) {
+    if g.glyph.0 >= 1 << 30 {
+        let id = g.glyph.0 - (1 << 30);
+        s.w(sums[id as usize / 256]);
+        s.w(u64::from(id % 256));
+    } else {
+        s.w(u64::from(g.glyph.0));
+    }
+    s.single(g.x);
+}
+
+/// La huella acumulada de lo que se dibuja, con cada operación por sus valores: no depende de los cortes ni de lo repetido.
+struct Trace {
+    ops: usize,
+    sum: Sink,
+}
+
+impl Trace {
+    fn path(&mut self, c: &OutputChunk, id: PathId) {
+        match &c.path_override {
+            Some((over, data)) if *over == id => path(&mut self.sum, &data.verbs, &data.points),
+            _ => {
+                let p = &c.scene.paths.spans[id.0 as usize];
+                path(&mut self.sum, &c.scene.paths.verbs[p.verbs.clone()], &c.scene.paths.points[p.points.clone()]);
+            }
+        }
+    }
+    /// Un color igual a otro ya visto toma el suyo, y `-0` es igual a `0`: cuál queda depende de lo que se repita.
+    fn paint(&mut self, p: &Paint) {
+        match p {
+            Paint::Rgb(rgb) => rgb.iter().for_each(|&v| self.sum.single(if v == 0.0 { 0.0 } else { v })),
+            _ => self.sum.w(99),
+        }
+    }
+    fn add(&mut self, out: &mut Vec<u8>, c: &OutputChunk) {
+        let x = &c.scene;
+        let sums = name_sums();
+        let plain = |id: StateId| u64::from(x.states[id.0 as usize] == State::default());
+        write!(out, "\n pasos=").unwrap();
+        for op in &c.ops {
+            match *op {
+                Op::Fill { path, to_node, rule, paint, state } => {
+                    self.sum.w(if rule == FillRule::EvenOdd { 2 } else { 1 });
+                    self.path(c, path);
+                    self.sum.matrix(x.matrices[to_node.0 as usize]);
+                    self.paint(&x.paints[paint.0 as usize]);
+                    self.sum.w(plain(state));
+                }
+                Op::Stroke { path, to_node, style, paint, state } => {
+                    self.sum.w(3);
+                    self.path(c, path);
+                    self.sum.matrix(x.matrices[to_node.0 as usize]);
+                    stroke(&mut self.sum, &x.strokes[style.0 as usize]);
+                    self.paint(&x.paints[paint.0 as usize]);
+                    self.sum.w(plain(state));
+                }
+                Op::Glyphs { run, state } => {
+                    let r = &x.runs[run.0 as usize];
+                    self.sum.w(5);
+                    self.sum.matrix(r.to_node);
+                    self.paint(&x.paints[r.paint.0 as usize]);
+                    self.sum.w(u64::from(r.glyphs.end - r.glyphs.start));
+                    for g in &x.glyphs[r.glyphs.start as usize..r.glyphs.end as usize] {
+                        glyph(&mut self.sum, g, &sums);
+                    }
+                    self.sum.w(plain(state));
+                }
+                _ => self.sum.w(9),
+            }
+            self.ops += 1;
+            if self.ops % 32 == 0 {
+                write!(out, "{}/{},", self.ops, self.sum.h).unwrap();
+            }
+        }
+        write!(out, "{}/{},", self.ops, self.sum.h).unwrap();
+    }
+}
+
+fn name_sums() -> Vec<u64> {
+    NOTED.with(|n| {
+        n.borrow().names.iter().map(|name| {
+            let mut h = Sink { h: 1, verbose: false, out: Vec::new() };
+            h.bytes(name);
+            h.h
+        }).collect()
+    })
+}
+
+fn chunk(s: &mut Sink, index: usize, c: &OutputChunk, open: &OpenPath<'_>, trace: &mut Trace) {
     write!(s.out, "c {index}").unwrap();
     let x = &c.scene;
     s.table("ops", c.ops.len(), |s| {
@@ -177,13 +275,7 @@ fn chunk(s: &mut Sink, index: usize, c: &OutputChunk, open: &OpenPath<'_>) {
     });
     s.table("trazos", x.strokes.len(), |s| {
         for v in &x.strokes {
-            s.real(v.width);
-            s.w(u64::from(line_cap_code(v.cap)));
-            s.w(u64::from(line_join_code(v.join)));
-            s.real(v.miter_limit);
-            s.real(v.dash_phase);
-            s.w(v.dash.len() as u64);
-            v.dash.iter().for_each(|&d| s.real(d));
+            stroke(s, v);
         }
     });
     s.table("series", x.runs.len(), |s| {
@@ -197,23 +289,9 @@ fn chunk(s: &mut Sink, index: usize, c: &OutputChunk, open: &OpenPath<'_>) {
     NOTED.with(|n| {
         let n = n.borrow();
         // Las fuentes se numeran según las pide cada hilo: un glifo suyo se nombra por la fuente y el código.
-        let sums: Vec<u64> = n.names.iter().map(|name| {
-            let mut h = Sink { h: 1, verbose: false, out: Vec::new() };
-            h.bytes(name);
-            h.h
-        }).collect();
-        s.table("glifos", x.glyphs.len(), |s| {
-            for g in &x.glyphs {
-                if g.glyph.0 >= 1 << 30 {
-                    let id = g.glyph.0 - (1 << 30);
-                    s.w(sums[id as usize / 256]);
-                    s.w(u64::from(id % 256));
-                } else {
-                    s.w(u64::from(g.glyph.0));
-                }
-                s.single(g.x);
-            }
-        });
+        let sums = name_sums();
+        trace.add(&mut s.out, c);
+        s.table("glifos", x.glyphs.len(), |s| x.glyphs.iter().for_each(|g| glyph(s, g, &sums)));
         s.table("otros", x.states.len(), |s| {
             s.w((x.clips.len() + x.shadings.len() + x.images.len() + x.tilings.len()) as u64);
             s.w(x.nodes.len() as u64);
@@ -288,12 +366,13 @@ fn case(line: &str) {
     reset_phases();
     let mut count = 0usize;
     let mut total = 0usize;
+    let mut trace = Trace { ops: 0, sum: Sink { h: 1, verbose: false, out: Vec::new() } };
     let on_chunk = |c: OutputChunk, open: OpenPath<'_>| {
         if mode == b'q' {
             total += c.ops.len();
         } else {
             let mut s = Sink { h: 1, verbose: mode == b'v', out: Vec::new() };
-            chunk(&mut s, count, &c, &open);
+            chunk(&mut s, count, &c, &open, &mut trace);
             s.out.push(b'\n');
             flush(&mut s.out);
         }
@@ -350,7 +429,7 @@ pub(crate) fn main() {
     }
 }
 
-/// Blood no prepara los bloques mientras se interpretan: aquí tampoco.
+/// Lo que se prepara al interpretar lo compara `flujo`: aquí nadie lo pide.
 struct NoMeasure;
 
 impl super::Measure for NoMeasure {

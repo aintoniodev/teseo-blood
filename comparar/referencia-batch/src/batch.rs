@@ -4,6 +4,10 @@
 //!
 //! - `P`: `[opciones u8][puntos u32][nv u32][valores f64][nd u32][pares][nr u32][pares][programa]`. Salen el programa
 //!   compilado entero, los reconocimientos y los colores con todas las optimizaciones y con cada una apagada.
+//! - `R`: `[opciones u8][puntos u32][muestras u32][píxeles u32][nv u32][valores f64][nd u32][pares][nr u32][pares]
+//!   [n u32][programa][otro programa]`. El motor entero, como lo usa el dibujo (`Function::batch`): por dónde va, los
+//!   colores, las celdas de la tabla, compartirla con la del otro programa, calcularla y los colores con ella.
+//!   Opciones: 1 calcula las tablas, 2 `batch_fast`.
 //! - `C`: `[factor_x][factor_y][umbral][n u32]` y `n` veces `[cx][cy][zx][zy]`. Salen los certificados de ciclo.
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -249,6 +253,75 @@ fn program(out: &mut String, r: &mut Rd) {
     }
 }
 
+fn path_text(b: &BatchFunction) -> String {
+    match (&b.rounds, &b.straight, &b.compiled) {
+        (Some(_), ..) => "rondas".into(),
+        (_, Some(s), _) => {
+            let [registers, code, exit, tail] = s.probe_shape();
+            format!("recto {registers} {code} {exit} {tail}")
+        }
+        (.., Some(_)) => "compilado".into(),
+        _ => "escalar".into(),
+    }
+}
+
+fn has_table(b: &BatchFunction) -> u8 {
+    u8::from(b.rounds.as_ref().is_some_and(|r| r.probe_table()) || b.straight.as_ref().is_some_and(|s| s.probe_table()))
+}
+
+/// El motor entero, como lo usa el dibujo.
+fn whole(out: &mut String, r: &mut Rd) {
+    let flags = r.u8();
+    let points = r.u32();
+    let samples = r.u32();
+    let pixels = r.u32();
+    let values = r.f64s();
+    let domain = r.pairs();
+    let range = r.pairs();
+    let n = r.u32();
+    let first = r.take(n);
+    let second = r.rest();
+    let load = |text: &[u8]| Function::from_type4(text, &domain, &range);
+    let f = match load(first) {
+        Ok(f) => f,
+        Err(e) => {
+            writeln!(out, "E {e}").unwrap();
+            return;
+        }
+    };
+    let prepare = |f: &Function| if flags & 2 != 0 { f.batch_fast() } else { f.batch() };
+    let mut b = prepare(&f);
+    writeln!(out, "camino {}", path_text(&b)).unwrap();
+    writeln!(out, "cifra {} cara {}", u8::from(b.is_cell_cipher()), u8::from(b.is_costly())).unwrap();
+    let flat = coordinates(&values, points, domain.len());
+    let mut colors = vec![None; points];
+    b.eval_flat(&flat, &mut colors);
+    put_colors(out, &colors);
+    for (s, p) in [(0, 0), (samples, pixels), (pixels, samples), (1 << 22, 1 << 22), (usize::MAX, pixels)] {
+        match b.table_cells(s, p) {
+            Some(cells) => writeln!(out, "celdas {cells}").unwrap(),
+            None => out.push_str("celdas -\n"),
+        }
+    }
+    let wanted = |b: &BatchFunction| flags & 1 != 0 && b.table_cells(samples, pixels).is_some();
+    if let Ok(g) = load(second) {
+        let other = prepare(&g);
+        writeln!(out, "otro {}", path_text(&other)).unwrap();
+        if wanted(&other) {
+            other.fill_table(pixels, 2);
+        }
+        writeln!(out, "compartir {}", u8::from(b.share_table(&other))).unwrap();
+        writeln!(out, "tabla {} {}", has_table(&b), has_table(&other)).unwrap();
+    }
+    if wanted(&b) {
+        b.fill_table(pixels, 2);
+    }
+    writeln!(out, "tabla {}", has_table(&b)).unwrap();
+    colors.fill(None);
+    b.eval_flat(&flat, &mut colors);
+    put_colors(out, &colors);
+}
+
 /// Certificados del punto fijo y del ciclo de más periodo de cada `(cx, cy, zx, zy)`, y si se llega al disco en unos pasos.
 fn cycles(out: &mut String, r: &mut Rd) {
     let trap = Trap::of(r.f64(), r.f64(), r.f64(), 100.0, 0.0);
@@ -289,6 +362,7 @@ pub(crate) fn main() {
         match class {
             b'P' => program(&mut out, &mut r),
             b'C' => cycles(&mut out, &mut r),
+            b'R' => whole(&mut out, &mut r),
             _ => panic!("clase desconocida"),
         }
         stdout.write_all(out.as_bytes()).unwrap();

@@ -1,0 +1,92 @@
+/// La lectura por adelantado de un archivo, en un hilo aparte.
+///
+/// Pedirle al sistema el archivo entero (`F_RDADVISE`, `posix_fadvise`) no es gratis aunque ya esté en su caché: mira
+/// página a página, unos 145 µs por MB en macOS. Aquí lo hace un hilo suelto, con su propio descriptor, y nadie lo
+/// espera. Antes de pedir cada tramo prueba a leer un byte de unos cuantos sitios: si todos llegan al momento, el tramo
+/// ya está en memoria y no se pide.
+///
+/// Es solo un consejo: no cambia ningún byte, y equivocarse en un sentido u otro cuesta tiempo, nada más. El hilo no toca
+/// el mapeo ni el `Source`, así que el documento puede cerrarse antes de que acabe.
+namespace source
+
+/// Hasta aquí se pide en el acto: cuesta menos que crear un hilo.
+priv const AHEAD_INLINE: u64 = 262144
+/// Lo que se pide de una vez.
+const AHEAD_WINDOW: u64 = 8388608
+/// Bytes que se prueban en cada tramo.
+priv const AHEAD_PROBES: u64 = 4
+/// Leer un byte que está en memoria tarda uno o dos microsegundos; traerlo del disco más rápido, más de cincuenta.
+priv const CACHED_NS: u64 = 15000
+
+/// Lo que se le pasa al hilo; lo libera él.
+@derive(Copy) @repr(C) priv struct AheadJob { fd: i32, len: u64 }
+
+/// Pide al sistema que vaya trayendo el archivo entero a su caché, sin esperar a que lo haga ni a que mire si hace falta.
+/// En memoria no hace nada.
+pub fn Source.read_ahead_apart(s: Source) needs { Sys, std.Unsafe } {
+    if s.fd < 0 { return }
+    let len = s.bytes.len()
+    if len <= AHEAD_INLINE { s.read_ahead(); return }
+    // Un descriptor propio: el documento puede cerrarse antes y su número pasar a otro archivo.
+    let fd = Sys.dup(s.fd)
+    if fd < 0 { return }
+    let at = Sys.calloc(1, std.mem.size_of<AheadJob>())
+    if at == 0 { let _ = Sys.close(fd); return }
+    std.ffi.MutPtr.from_raw<AheadJob>(at).write(AheadJob { fd, len })
+    let id: u64 = 0
+    // Sin el hilo se pierde el consejo, nada más.
+    if Sys.create(mut id, 0, Sys.ahead(), at) != 0 {
+        Sys.free(at)
+        let _ = Sys.close(fd)
+        return
+    }
+    let _ = Sys.detach(id)
+}
+
+@c_fn("source_ahead") pub fn ahead_entry(at: u64) -> u64 {
+    provide { std.Unsafe } { provide { Sys } {
+        let job = std.ffi.Ptr.from_raw<AheadJob>(at).read()
+        Sys.free(at)
+        let _ = bring(job.fd, job.len)
+        let _ = Sys.close(job.fd)
+    } }
+    0
+}
+
+/// Recorre el archivo por tramos y pide los que no parecen estar en memoria; dice cuántos. El primero es el del final,
+/// donde están `startxref` y casi siempre la xref.
+fn bring(fd: i32, len: u64) -> u64 needs { Sys } {
+    let windows = (len + AHEAD_WINDOW - 1) / AHEAD_WINDOW
+    let asked: u64 = 0
+    for k in 0..windows {
+        let i = if k == 0 { windows - 1 } else { k - 1 }
+        let from = i * AHEAD_WINDOW
+        let count = std.num.min(AHEAD_WINDOW, len - from)
+        if in_cache(fd, from, count) { continue }
+        asked += 1
+        if !advise_range(fd, from, count) { return asked }
+    }
+    asked
+}
+
+/// Si unos bytes repartidos por el tramo se leen al momento.
+fn in_cache(fd: i32, from: u64, count: u64) -> bool needs { Sys } {
+    let one: Vec<u8> = std.Vec.filled(1, 0u8)
+    for i in 0..AHEAD_PROBES {
+        // El último byte del tramo es la última prueba.
+        let at = from + (count - 1) * i / (AHEAD_PROBES - 1)
+        let start = std.perf.now_ns()
+        try { let _ = Sys.pread(fd, mut one[0..1], at.to_i64())? } catch { std.os.Errno { .. } => { return false } }
+        if std.perf.now_ns() - start > CACHED_NS { return false }
+    }
+    true
+}
+
+/// El consejo para un tramo. `false` si el sistema no lo admite.
+priv fn advise_range(fd: i32, from: u64, count: u64) -> bool needs { Sys } {
+    if std.os.target() is .MacOs {
+        let advisory = ReadAdvisory { offset: from.to_i64(), count: count.to_i32() }
+        return Sys.read_advise(fd, 44, mut advisory) == 0
+    }
+    Sys.fadvise(fd, from.to_i64(), count.to_i64(), 3) == 0
+}

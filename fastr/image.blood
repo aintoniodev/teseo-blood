@@ -129,26 +129,72 @@ pub fn cells_in(low: f64, high: f64, count: u64) -> Cells2 {
 /// Una imagen ya decodificada, con su matriz del dispositivo al cuadrado unidad.
 @derive(Copy) pub struct Picture { pub inv: geom.Matrix, pub rgb: [u8], pub width: u64, pub height: u64, pub alpha: Option<scene.ImageAlpha> }
 
-/// Muestrea un píxel en coordenadas absolutas de dispositivo.
-pub fn Picture.sample(p: Picture, col: i32, row: i32) -> Option<ImagePixel> {
-    let .Some(f) = footprint(p.inv, col, row) else { return .None }
-    if p.alpha is .Some(m) { return p.sample_masked(f, m, col, row) }
-    let cs = cells_in(f.u0, f.u1, p.width)
-    let rs = cells_in(f.v0, f.v1, p.height)
-    if cs.count() > 4096 || rs.count() > 4096 || cs.count() * rs.count() > 4096 { return p.supersample(col, row) }
+/// Lo que miden en común `[low, high]` y la celda `[from, to]`. Ninguno es NaN: `footprint` los descarta.
+@inline(always)
+priv fn shared_length(low: f64, high: f64, from: f64, to: f64) -> f64 {
+    let end = if to < high { to } else { high }
+    let start = if from > low { from } else { low }
+    let length = end - start
+    if length > 0.0 { length } else { 0.0 }
+}
+
+/// Si la imagen está derecha: su huella es un rectángulo y basta multiplicar.
+@inline priv fn Picture.is_straight(p: Picture) -> bool { p.inv.b == 0.0 && p.inv.c == 0.0 }
+
+/// Si `sum / of` cae en un empate al medio, donde multiplicar y recortar podrían redondear distinto.
+@inline
+priv fn is_tie(sum: f64, of: f64) -> bool {
+    let mean = sum / of
+    (mean - mean.floor() - 0.5).abs() < 1e-6
+}
+
+priv fn any_tie(sums: [f64; 3], of: f64) -> bool { is_tie(sums[0], of) || is_tie(sums[1], of) || is_tie(sums[2], of) }
+
+/// El área cubierta y el color sumado por áreas.
+@derive(Copy) priv struct Covered { total: f64, sums: [f64; 3] }
+
+@inline(always) @overflow(wrap)
+priv fn Picture.covered(p: Picture, f: Footprint, cs: Cells2, rs: Cells2, straight: bool) -> Covered {
     let w = p.width.to_f64()
     let h = p.height.to_f64()
     let total = 0.0
     let sums: [f64; 3] = [0.0; 3]
     for r in rs.first..rs.last + 1 {
+        let y0 = r.to_f64() / h
+        let y1 = (r + 1).to_f64() / h
+        let high = if straight { shared_length(f.v0, f.v1, y0, y1) } else { 0.0 }
         for c in cs.first..cs.last + 1 {
-            let area = clipped_area(f, c.to_f64() / w, (c + 1).to_f64() / w, r.to_f64() / h, (r + 1).to_f64() / h)
+            let x0 = c.to_f64() / w
+            let x1 = (c + 1).to_f64() / w
+            let area = if straight { shared_length(f.u0, f.u1, x0, x1) * high } else { clipped_area(f, x0, x1, y0, y1) }
             if area <= 0.0 { continue }
             total += area
             let at = (r * p.width + c) * 3
-            if at + 2 < p.rgb.len() { for ch in 0..3u64 { sums[ch] += p.rgb[at + ch].to_f64() * area } }
+            if at + 2 < p.rgb.len() {
+                let tone = p.rgb[at..at + 3]
+                sums[0] += tone[0].to_f64() * area
+                sums[1] += tone[1].to_f64() * area
+                sums[2] += tone[2].to_f64() * area
+            }
         }
     }
+    Covered { total, sums }
+}
+
+/// Muestrea un píxel en coordenadas absolutas de dispositivo.
+pub fn Picture.sample(p: Picture, col: i32, row: i32) -> Option<ImagePixel> needs { mem.Mem } {
+    let .Some(f) = footprint(p.inv, col, row) else { return .None }
+    if p.alpha is .Some(m) { return p.sample_masked(f, m, col, row) }
+    let cs = cells_in(f.u0, f.u1, p.width)
+    let rs = cells_in(f.v0, f.v1, p.height)
+    if cs.count() > 4096 || rs.count() > 4096 || cs.count() * rs.count() > 4096 { return p.supersample(col, row) }
+    // Con la imagen derecha la huella es un rectángulo y basta multiplicar. Redondea distinto que el recorte, así que en
+    // un borde o en un empate al medio se recorta: los bytes no cambian.
+    let straight = p.is_straight()
+    let sum = if straight { p.covered(f, cs, rs, true) } else { p.covered(f, cs, rs, false) }
+    if straight && (sum.total < f.area * (1.0 - 1e-6) || any_tie(sum.sums, sum.total)) { sum = p.covered(f, cs, rs, false) }
+    let total = sum.total
+    let sums = sum.sums
     if total <= 0.0 { return .None }
     .Some(ImagePixel {
         color: [(sums[0] / total / 255.0).to_f32(), (sums[1] / total / 255.0).to_f32(), (sums[2] / total / 255.0).to_f32()]
@@ -188,13 +234,17 @@ priv const MAX_PIECES: u64 = 4096
 /// Puntos por lado cuando un píxel cubre demasiadas celdas.
 priv const POINTS: u64 = 8
 
-/// Alfa acumulado y color acumulado con su alfa.
-@derive(Copy) priv struct Sum { alpha: f64, color: [f64; 3] }
+/// Área cubierta, alfa acumulado y color acumulado con su alfa.
+@derive(Copy) struct Sum { covered: f64, alpha: f64, color: [f64; 3] }
 
-priv fn Sum.add(mut s: Sum, p: Picture, at: u64, mask: u8, weight: f64) {
+@inline(always)
+priv fn Sum.add(mut s: Sum, tone: [f64; 3], mask: u8, weight: f64) {
     let alpha = weight * mask.to_f64() / 255.0
+    s.covered += weight
     s.alpha += alpha
-    for ch in 0..3u64 { s.color[ch] += p.rgb[at + ch].to_f64() * alpha }
+    s.color[0] += tone[0] * alpha
+    s.color[1] += tone[1] * alpha
+    s.color[2] += tone[2] * alpha
 }
 
 /// El color y la cobertura de un píxel que mide `area` en estas unidades.
@@ -207,55 +257,81 @@ priv fn Sum.pixel(s: Sum, area: f64) -> Option<ImagePixel> {
 }
 
 /// Con el alfa de `mask` dentro de la cobertura.
-priv fn Picture.sample_masked(p: Picture, f: Footprint, mask: scene.ImageAlpha, col: i32, row: i32) -> Option<ImagePixel> {
+priv fn Picture.sample_masked(p: Picture, f: Footprint, mask: scene.ImageAlpha, col: i32, row: i32) -> Option<ImagePixel> needs { mem.Mem } {
     let mw = mask.width.to_u64()
     let mh = mask.height.to_u64()
     if mw == 0 || mh == 0 { return .None }
     let columns = cells_in(f.u0, f.u1, p.width).count() + cells_in(f.u0, f.u1, mw).count()
     let rows = cells_in(f.v0, f.v1, p.height).count() + cells_in(f.v0, f.v1, mh).count()
-    if columns > MAX_PIECES || rows > MAX_PIECES || columns * rows > MAX_PIECES { return p.sample_points(mask, col, row) }
-    p.integrate(f, mask, mw, mh)
+    if columns > MAX_PIECES || rows > MAX_PIECES || columns * rows > MAX_PIECES {
+        // De un solo color, como una plantilla: un nivel promediado de la máscara se integra entero.
+        if p.width == 1 && p.height == 1 { return p.integrate(f, mask_level(mask, f.u1 - f.u0, f.v1 - f.v0)) }
+        return p.sample_points(mask, col, row)
+    }
+    p.integrate(f, mask)
 }
+
+/// Con la imagen derecha las piezas son rectángulos y basta multiplicar. Como en `sample`, en un borde o en un empate al
+/// medio se recorta, para que los bytes no cambien.
+priv fn Picture.integrate(p: Picture, f: Footprint, mask: scene.ImageAlpha) -> Option<ImagePixel> {
+    let straight = p.is_straight()
+    let sum = if straight { p.accumulate(f, mask, true) } else { p.accumulate(f, mask, false) }
+    if straight && (sum.covered < f.area * (1.0 - 1e-6) || any_tie(sum.color, sum.alpha)) { sum = p.accumulate(f, mask, false) }
+    sum.pixel(f.area)
+}
+
+@inline(always) priv fn larger_of(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+@inline(always) priv fn smaller_of(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 
 @inline priv fn edge(i: u64, n: u64) -> f64 { i.to_f64() / n.to_f64() }
 
 /// Suma exacta por áreas: cada pieza es un cruce de una celda de color con una de la máscara.
-priv fn Picture.integrate(p: Picture, f: Footprint, mask: scene.ImageAlpha, mw: u64, mh: u64) -> Option<ImagePixel> {
+///
+/// Lo que no cambia en una fila se calcula una vez; el orden de las sumas es el de Rust. Ningún extremo es NaN, así que
+/// `larger_of` y `smaller_of` dan lo mismo que `max` y `min`.
+@inline(always) @overflow(wrap)
+fn Picture.accumulate(p: Picture, f: Footprint, mask: scene.ImageAlpha, straight: bool) -> Sum {
+    let mw = mask.width.to_u64()
+    let mh = mask.height.to_u64()
     let cs = cells_in(f.u0, f.u1, p.width)
     let rs = cells_in(f.v0, f.v1, p.height)
-    let sum = Sum { alpha: 0.0, color: [0.0; 3] }
+    let sum = Sum { covered: 0.0, alpha: 0.0, color: [0.0; 3] }
     for r in rs.first..rs.last + 1 {
         let top = edge(r, p.height)
         let bottom = edge(r + 1, p.height)
-        let ms = cells_in(geom.max(top, f.v0), geom.min(bottom, f.v1), mh)
+        let ms = cells_in(larger_of(top, f.v0), smaller_of(bottom, f.v1), mh)
         for c in cs.first..cs.last + 1 {
             let left = edge(c, p.width)
             let right = edge(c + 1, p.width)
-            let ns = cells_in(geom.max(left, f.u0), geom.min(right, f.u1), mw)
+            let ns = cells_in(larger_of(left, f.u0), smaller_of(right, f.u1), mw)
             let at = (r * p.width + c) * 3
             if at + 3 > p.rgb.len() { continue }
+            let raw = p.rgb[at..at + 3]
+            let tone: [f64; 3] = [raw[0].to_f64(), raw[1].to_f64(), raw[2].to_f64()]
             for mr in ms.first..ms.last + 1 {
+                let y0 = larger_of(top, edge(mr, mh))
+                let y1 = smaller_of(bottom, edge(mr + 1, mh))
+                if y0 >= y1 { continue }
+                let high = if straight { shared_length(f.v0, f.v1, y0, y1) } else { 0.0 }
                 for mc in ns.first..ns.last + 1 {
-                    let x0 = geom.max(left, edge(mc, mw))
-                    let x1 = geom.min(right, edge(mc + 1, mw))
-                    let y0 = geom.max(top, edge(mr, mh))
-                    let y1 = geom.min(bottom, edge(mr + 1, mh))
-                    if x0 >= x1 || y0 >= y1 { continue }
-                    let area = clipped_area(f, x0, x1, y0, y1)
+                    let x0 = larger_of(left, edge(mc, mw))
+                    let x1 = smaller_of(right, edge(mc + 1, mw))
+                    if x0 >= x1 { continue }
+                    let area = if straight { shared_length(f.u0, f.u1, x0, x1) * high } else { clipped_area(f, x0, x1, y0, y1) }
                     if area > 0.0 {
                         let i = mr * mw + mc
-                        sum.add(p, at, if i < mask.data.len() { mask.data[i] } else { 0 }, area)
+                        sum.add(tone, if i < mask.data.len() { mask.data[i] } else { 0 }, area)
                     }
                 }
             }
         }
     }
-    sum.pixel(f.area)
+    sum
 }
 
 /// Una rejilla de puntos sobre el píxel.
 priv fn Picture.sample_points(p: Picture, mask: scene.ImageAlpha, col: i32, row: i32) -> Option<ImagePixel> {
-    let sum = Sum { alpha: 0.0, color: [0.0; 3] }
+    let sum = Sum { covered: 0.0, alpha: 0.0, color: [0.0; 3] }
     let n = POINTS.to_f64()
     for sy in 0..POINTS {
         for sx in 0..POINTS {
@@ -265,7 +341,7 @@ priv fn Picture.sample_points(p: Picture, mask: scene.ImageAlpha, col: i32, row:
             let r = std.num.min(((1.0 - q.y) * p.height.to_f64()).to_u64(), p.height - 1)
             let at = (r * p.width + c) * 3
             if at + 3 > p.rgb.len() { continue }
-            sum.add(p, at, (mask.at(q.x, q.y) * 255.0f32).round().to_u8(), 1.0)
+            sum.add([p.rgb[at].to_f64(), p.rgb[at + 1].to_f64(), p.rgb[at + 2].to_f64()], (mask.at(q.x, q.y) * 255.0f32).round().to_u8(), 1.0)
         }
     }
     sum.pixel((POINTS * POINTS).to_f64())
@@ -299,7 +375,7 @@ pub fn Band.draw_image(b: Band, mut st: BandState, id: scene.ImageId, to_node: s
     st.drop_clip(clip)
 }
 
-priv fn composite_image(b: Band, mut layer: Layer, p: Picture, area: raster.Region, ink: Ink, clip: [f32], mask: [f32]) {
+priv fn composite_image(b: Band, mut layer: Layer, p: Picture, area: raster.Region, ink: Ink, clip: [f32], mask: [f32]) needs { mem.Mem } {
     for row in area.y0..area.y1 {
         for col in area.x0..area.x1 {
             let clip_a = ink.clip.alpha_at(clip, col, row, b.top, b.width)

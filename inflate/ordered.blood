@@ -23,6 +23,8 @@ namespace inflate
 priv const ORDERED_CHUNK: u64 = 393216
 /// Tope de salida por plan.
 priv const ORDERED_OUTPUT: u64 = 1048576
+/// El mismo con los hilos de un tablón, que son más: lo que está a medias ocupa el doble que su salida.
+priv const BOARD_OUTPUT: u64 = 524288
 /// Tope de bytes inflados sin consumir, contando las decodificaciones en curso.
 priv const AHEAD: u64 = 8388608
 /// Reserva por decodificación en curso.
@@ -52,6 +54,8 @@ priv linear struct Link {
     regions: Vec<par.Region<u64>>
     /// Con lo que decodifica este hilo si no hay otros.
     hands: Vec<Hand>
+    /// Lo que usan los hilos del tablón, si son ellos los que inflan.
+    shared: Vec<std.sync.Mutex<Vec<Hand>>>
 }
 
 /// Salida inflada en orden. `next_slice` presta los bytes sin copiarlos. Hay que acabarla con `close`, que para a los
@@ -87,13 +91,12 @@ pub linear struct OrderedReader {
 /// Infla `input` en paralelo mientras quien llama lo lee en orden.
 pub fn Flate.ordered(fl: Flate, input: [u8]) -> OrderedReader from { input } needs { Io } { fl.ordered_ahead(input, AHEAD) }
 
-/// Igual que `ordered` con `workers` hilos inflando, para quien consume más deprisa de lo que dan los de siempre. El tope de
-/// bytes por delante crece con ellos: cada decodificación en curso reserva lo suyo.
-pub fn Flate.ordered_by(fl: Flate, input: [u8], workers: u64) -> OrderedReader from { input } needs { Io } {
-    if workers <= WORKERS || input.len() < ORDERED_MIN { return fl.ordered(input) }
-    let threads = std.num.min<u64>(fl.threads(), workers)
-    let cfg = Config { expansion_percent: 400, ..Config.of(ORDERED_CHUNK, threads, ORDERED_OUTPUT) }
-    fl.ordered_with(input, cfg, std.num.max<u64>(AHEAD, threads * 5 / 2 * 1048576))
+/// Igual que `ordered`, pero inflan los hilos de un tablón cuando no tienen nada más cercano al final que hacer. `ahead` es el
+/// tope de bytes por delante. Solo puede haber uno abierto por tablón.
+pub fn Flate.ordered_on(fl: Flate, board: par.Board, input: [u8], ahead: u64) -> OrderedReader from { input } needs { Io } {
+    if input.len() < ORDERED_MIN || fl.threads() < 2 { return fl.ordered_with(input, Config.of(ORDERED_CHUNK, 1, ORDERED_OUTPUT), ahead) }
+    let cfg = Config { expansion_percent: 400, ..Config.of(ORDERED_CHUNK, fl.threads(), BOARD_OUTPUT) }
+    fl.ordered_crew(input, cfg, ahead, .Some(board))
 }
 
 /// Igual que `ordered`, con un tope propio de bytes por delante.
@@ -104,7 +107,10 @@ pub fn Flate.ordered_ahead(fl: Flate, input: [u8], ahead: u64) -> OrderedReader 
 }
 
 /// `ordered_ahead` con una configuración dada. Para pruebas.
-pub fn Flate.ordered_with(fl: Flate, input: [u8], cfg: Config, ahead: u64) -> OrderedReader from { input } needs { Io } {
+pub fn Flate.ordered_with(fl: Flate, input: [u8], cfg: Config, ahead: u64) -> OrderedReader from { input } needs { Io } { fl.ordered_crew(input, cfg, ahead, .None) }
+
+/// `ordered_with` con los hilos de `board`, si lo hay.
+fn Flate.ordered_crew(fl: Flate, input: [u8], cfg: Config, ahead: u64, board: Option<par.Board>) -> OrderedReader from { input } needs { Io } {
     // El lector en serie se prepara siempre: aunque trabajen los hilos, es quien sigue si algo falla. Sin cabecera válida
     // da su error a la primera lectura.
     let decoder: Vec<flate.Decoder> = []
@@ -120,7 +126,7 @@ pub fn Flate.ordered_with(fl: Flate, input: [u8], cfg: Config, ahead: u64) -> Or
         adler: 1, piece: Piece.empty(), at: 0, delivered: 0, skip: 0, decoder: move decoder, buf: [], start: 0, end: 0,
         failure: move failure, stats: Stats.zero(),
     }
-    if valid && fl.head != 0 && cfg.threads > 1 { r.open_chain(cfg.threads) }
+    if valid && fl.head != 0 && cfg.threads > 1 { r.open_chain(cfg.threads, board) }
     r
 }
 
@@ -134,7 +140,7 @@ priv fn payload_of(input: [u8]) -> Option<[u8]> from {} needs { Sys, std.Unsafe 
 }
 
 /// Abre la cadena con `workers` hilos, o con ninguno si la va a hacer este.
-priv fn OrderedReader.open_chain(mut r: OrderedReader, workers: u64) needs { Io } {
+priv fn OrderedReader.open_chain(mut r: OrderedReader, workers: u64, board: Option<par.Board>) needs { Io } {
     let payload: [u8] = []
     if payload_of(r.input) is .Some(p) { payload = p } else { return }
     let pool: par.Pool = match r.fl.pool { .Some(p) => p, .None => { return } }
@@ -144,34 +150,46 @@ priv fn OrderedReader.open_chain(mut r: OrderedReader, workers: u64) needs { Io 
     state.decode_reserve = ORDERED_RESERVE
     let cell = new_cell(move state)
     let flags = std.Vec.zeroed_atomic_u64(3)
+    let shared: Vec<std.sync.Mutex<Vec<Hand>>> = Vec.new_linear()
+    let none: Vec<Hand> = []
+    if !(board is .None) { shared.push_linear(std.sync.Mutex.new(move none)) }
     // Los hilos miran lo que guarda el propio lector, que está en el montón y dura hasta `close`.
     let j = Job {
         fl: r.fl, payload, file: r.fl.file_of(payload), cfg: r.cfg, cell: detach(cell.view_of()),
-        flags: detach(flags.view_of()), sig: pool.signal(), out: .Ordered,
+        flags: detach(flags.view_of()), sig: pool.signal(), out: .Ordered, board, hands: detach(shared.view_of()),
     }
-    j.flags[RUNNING].store(workers, .Relaxed)
+    // Los de un tablón no son de esta lectura: se les espera al retirar la etapa.
+    j.flags[RUNNING].store(if board is .None { workers } else { 0 }, .Relaxed)
     let job = context_at(j)
     let regions: Vec<par.Region<u64>> = Vec.new_linear()
     let hands: Vec<Hand> = []
     if workers == 0 {
         hands.push(Hand.new(j, 0))
+    } else if board is .Some(b) {
+        r.fl.enlist(Open { thread: Sys.thread_self(), job })
+        b.offer(par.INFLATE, Sys.unit(), job)
     } else {
         r.fl.enlist(Open { thread: Sys.thread_self(), job })
         regions.push_linear(pool.start(workers, .Run, Sys.worker(), job))
     }
-    r.links.push_linear(Link { cell: move cell, flags: move flags, job, regions: move regions, hands: move hands })
+    r.links.push_linear(Link { cell: move cell, flags: move flags, job, regions: move regions, hands: move hands, shared: move shared })
     r.job = job
     r.phase = .Chain
 }
 
 /// Para a los hilos, los espera y suelta la cadena. Devuelve sus cuentas.
 priv fn Link.close(move k: Link) -> Stats needs { Io } {
-    let Link { cell, flags, job, regions, hands } = move k
+    let Link { cell, flags, job, regions, hands, shared: lent } = move k
     let j = job_at(job)
     j.flags[STOP].store(1, .Release)
     j.sig.notify()
     let shared = regions.len() != 0
     for g in move regions { g.join() }
+    if j.board is .Some(b) {
+        b.retire(par.INFLATE)
+        j.fl.dismiss(job)
+    }
+    for m in move lent { close_hands(move m) }
     if shared { j.fl.dismiss(job) }
     for h in move hands { h.close() }
     let state = close_cell(move cell)
@@ -240,7 +258,7 @@ priv fn OrderedReader.advance(mut r: OrderedReader) needs { Io } {
     let Piece { head, tail, .. } = move used
     r.fl.give_bytes(move head)
     r.fl.give_bytes(move tail)
-    j.sig.notify()
+    if j.board is .Some(b) { b.tell() } else { j.sig.notify() }
     let slot: Vec<Piece> = Vec.with_capacity(1)
     let step = Step.Wait
     loop {
@@ -349,7 +367,7 @@ priv fn OrderedReader.fill(mut r: OrderedReader) needs { Io } fails { error.Erro
                 return
             }
             r.skip = r.delivered
-            r.open_chain(0)
+            r.open_chain(0, .None)
         }
     }
 }

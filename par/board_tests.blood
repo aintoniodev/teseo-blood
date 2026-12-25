@@ -1,0 +1,198 @@
+namespace par
+
+/// Fichas que pasan por las tres etapas de un tablón. En `at`, las que esperan a cada etapa y las acabadas; en `inside`, los
+/// hilos que hay dentro de la que se retira.
+@derive(Copy) pub struct Relay { pub at: [Atomic<u64>], pub want: u64, pub board: Board, pub done: Signal, pub inside: [Atomic<u64>] }
+
+/// Pasa una ficha de `from` a la etapa siguiente y avisa a un hilo, como hacen las etapas de verdad.
+priv fn pass_token(arg: u64, from: u64) -> u64 needs { Threads, std.Unsafe } {
+    let c = offered<Relay>(arg)
+    let left = c.at[from].load(.SeqCst)
+    loop {
+        if left == 0 { return IDLE }
+        let (seen, took) = c.at[from].compare_exchange(left, left - 1, .SeqCst, .SeqCst)
+        if took { break }
+        left = seen
+    }
+    if left > 1 { c.board.tell() }
+    if c.at[from + 1].fetch_add(1, .SeqCst) + 1 == c.want && from == 2 { c.done.notify() } else { c.board.tell() }
+    BUSY
+}
+
+@c_fn("par_test_first") pub fn test_first(arg: u64) -> u64 { provide { std.Unsafe } { provide { Threads } { return pass_token(arg, 0) } }; IDLE }
+@c_fn("par_test_second") pub fn test_second(arg: u64) -> u64 { provide { std.Unsafe } { provide { Threads } { return pass_token(arg, 1) } }; IDLE }
+@c_fn("par_test_third") pub fn test_third(arg: u64) -> u64 { provide { std.Unsafe } { provide { Threads } { return pass_token(arg, 2) } }; IDLE }
+
+/// Tarda, y dice que está dentro.
+@c_fn("par_test_inside") pub fn test_inside(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { Threads } {
+        let c = offered<Relay>(arg)
+        let _ = c.inside[0].fetch_add(1, .SeqCst)
+        let _ = Threads.usleep(300)
+        let _ = c.inside[0].fetch_sub(1, .SeqCst)
+        let _ = c.at[0].fetch_add(1, .SeqCst)
+    } }
+    BUSY
+}
+
+/// Echa las fichas de una en una, dejando que los hilos se duerman, y espera sin ayudar: un aviso perdido la cuelga.
+priv fn relay(threads: u64, tokens: u64, pauses: u64) needs { Par, TestJobs } {
+    let pool = Pool.with_threads(threads)
+    if pauses != 0 { pool.set_pauses(.Some(pauses), .None) }
+    let board = pool.board()
+    let done = pool.signal()
+    let at = zeros(4)
+    let inside = zeros(1)
+    let c = Relay { at, want: tokens, board, done, inside }
+    let team = board.crew(threads)
+    board.offer(INFLATE, TestJobs.first(), c)
+    board.offer(READ, TestJobs.second(), c)
+    board.offer(PAINT, TestJobs.third(), c)
+    for k in 0..tokens {
+        let _ = c.at[0].fetch_add(1, .SeqCst)
+        board.tell()
+        if k % 64 == 0 { let _ = Threads.usleep(200) }
+    }
+    loop {
+        let seen = done.epoch()
+        if val(at, 3) == tokens { break }
+        done.wait(seen, 0)
+    }
+    board.retire(READ)
+    board.retire(INFLATE)
+    board.retire(PAINT)
+    // Retirar lo que no está no hace nada.
+    board.retire(PAINT)
+    let more = board.help()
+    team.dismiss()
+    done.close()
+    board.close()
+    pool.close()
+    assert !more && val(at, 0) == 0 && val(at, 1) == 0 && val(at, 2) == 0
+}
+
+test "un tablón no pierde trabajo ni avisos" {
+    provide { std.Unsafe } { provide { Threads, Indirect, TestJobs } {
+        for threads in [1u64, 2, 8] {
+            relay(threads, 3000, 0)
+            for seed in 1..6u64 { relay(threads, 300, seed) }
+        }
+    } }
+}
+
+/// Tras `retire` no queda nadie dentro de la etapa ni vuelve a entrar.
+priv fn retiring() needs { Par, TestJobs } {
+    let pool = Pool.with_threads(6)
+    let board = pool.board()
+    let done = pool.signal()
+    let at = zeros(4)
+    let inside = zeros(1)
+    let c = Relay { at, want: 0, board, done, inside }
+    let team = board.crew(6)
+    let late: u64 = 0
+    for _ in 0..100 {
+        board.offer(READ, TestJobs.inside(), c)
+        while val(inside, 0) == 0 { let _ = Threads.sched_yield() }
+        board.retire(READ)
+        late += c.inside[0].load(.SeqCst)
+        let times = val(at, 0)
+        let _ = Threads.usleep(100)
+        late += val(at, 0) - times + c.inside[0].load(.SeqCst)
+    }
+    team.dismiss()
+    done.close()
+    board.close()
+    pool.close()
+    assert late == 0
+}
+
+test "retirar una etapa espera a quien está dentro" {
+    provide { std.Unsafe } { provide { Threads, Indirect, TestJobs } { retiring() } }
+}
+
+/// Quien ayuda hace primero lo más cercano al final.
+priv fn nearest_first() needs { Par, TestJobs } {
+    let pool = Pool.with_threads(2)
+    let board = pool.board()
+    let done = pool.signal()
+    let at = zeros(4)
+    let c = Relay { at, want: 9, board, done, inside: at }
+    for i in 0..3 { c.at[i].store(1, .SeqCst) }
+    board.offer(INFLATE, TestJobs.first(), c)
+    board.offer(READ, TestJobs.second(), c)
+    board.offer(PAINT, TestJobs.third(), c)
+    // Lo que contestó cada vez y cómo quedaron las fichas.
+    let log: Vec<u64> = []
+    for _ in 0..7 {
+        log.push(if board.help() { 1 } else { 0 })
+        for i in 0..4 { log.push(val(at, i)) }
+    }
+    assert log == [1u64, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 2, 1, 0, 1, 0, 2, 1, 0, 0, 1, 2, 1, 0, 0, 0, 3, 0, 0, 0, 0, 3]
+    for stage in 0..3u64 { board.retire(stage) }
+    done.close()
+    board.close()
+    pool.close()
+}
+
+test "se hace antes lo más cercano al final" {
+    provide { std.Unsafe } { provide { Threads, Indirect, TestJobs } { nearest_first() } }
+}
+
+/// Pasa una ficha; si no la hay, tarda en decirlo, y mientras tanto `inside` vale 1.
+@c_fn("par_test_sluggish") pub fn test_sluggish(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { Threads } {
+        let c = offered<Relay>(arg)
+        if c.at[0].load(.SeqCst) != 0 {
+            let _ = c.at[0].fetch_sub(1, .SeqCst)
+            let _ = c.at[3].fetch_add(1, .SeqCst)
+            return BUSY
+        }
+        c.inside[0].store(1, .SeqCst)
+        let _ = Threads.usleep(500)
+        c.inside[0].store(0, .SeqCst)
+    } }
+    IDLE
+}
+
+/// Espera a que `v[i]` valga `want`, `ns` como mucho.
+priv fn until(v: [Atomic<u64>], i: u64, want: u64, ns: u64) -> bool needs { Threads } {
+    let from = std.perf.now_ns()
+    loop {
+        let x = v[i].load(.SeqCst)
+        if x == want { return true }
+        if std.perf.now_ns() - from > ns { return false }
+        let _ = Threads.usleep(20)
+    }
+    false
+}
+
+/// El aviso que llega cuando el hilo ya miró y aún no duerme no se pierde.
+priv fn told_while_looking() needs { Par, TestJobs } {
+    let pool = Pool.with_threads(2)
+    let board = pool.board()
+    let done = pool.signal()
+    let at = zeros(4)
+    let inside = zeros(1)
+    let c = Relay { at, want: 0, board, done, inside }
+    board.offer(READ, TestJobs.sluggish(), c)
+    let team = board.crew(1)
+    let lost: u64 = 0
+    for k in 0..30u64 {
+        // Tras cada ficha vuelve a mirar, no encuentra nada y tarda en irse a dormir. Si ya se durmió, vale igual.
+        let _ = until(c.inside, 0, 1, 2000000)
+        let _ = c.at[0].fetch_add(1, .SeqCst)
+        board.tell()
+        if !until(c.at, 3, k + 1, 1000000000) { lost += 1; break }
+    }
+    team.dismiss()
+    board.retire(READ)
+    done.close()
+    board.close()
+    pool.close()
+    // `at` e `inside` se usan aquí para que duren: Blood libera cada uno tras su último uso.
+    assert lost == 0 && val(at, 0) == 0 && val(inside, 0) == 0
+}
+
+test "el aviso que llega mientras un hilo mira no se pierde" {
+    provide { std.Unsafe } { provide { Threads, Indirect, TestJobs } { told_while_looking() } }
+}

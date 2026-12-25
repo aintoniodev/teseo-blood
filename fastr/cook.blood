@@ -24,6 +24,9 @@ pub struct Dabs { pub items: Vec<Dab>, pub offsets: Vec<u32>, pub order: Vec<u32
 
 pub fn Dabs.new() -> Dabs { Dabs { items: [], offsets: [], order: [], bands: [] } }
 
+/// Vacías, con sitio para `n` motas.
+pub fn Dabs.sized(n: u64) -> Dabs { Dabs { items: Vec.with_capacity(n), offsets: [], order: Vec.with_capacity(n), bands: Vec.with_capacity(n) } }
+
 pub fn Dabs.clear(mut d: Dabs) {
     d.items.clear()
     d.offsets.clear()
@@ -49,16 +52,22 @@ pub fn Dabs.clear(mut d: Dabs) {
     pub glyphs: [scene.RunGlyph]
 }
 
-/// Cobertura del lote abierto en un píxel, y el siguiente del mismo lote (0, ninguno; si no, su sitio más uno).
-@derive(Copy) priv struct Smear { cover: [f32; 16], pixel: u32, next: u32 }
+/// Cobertura del lote abierto en un píxel, el siguiente del mismo lote y el siguiente de su casilla de `map` (0, ninguno; si no,
+/// su sitio más uno).
+@derive(Copy) struct Smear { cover: [f32; 16], pixel: u32, next: u32, link: u32 }
 
 /// El lote de una banda.
-@derive(Copy) priv struct Lot { open: bool, color: [f32; 3], first: u32 }
+@derive(Copy) struct Lot { open: bool, color: [f32; 3], first: u32 }
 
-/// Píxeles de página como mucho: el mapa de píxel a mancha es denso, de dos bytes.
+/// Píxeles de página como mucho.
 priv const MAX_PIXELS: u64 = 4194304
-/// Manchas vivas como mucho: caben en el mapa y son 4,7 MB. Con más, el bloque va por el camino de siempre.
+/// Manchas vivas como mucho: caben en el mapa y son 5 MB. Con más, el bloque va por el camino de siempre.
 priv const MAX_SPOTS: u64 = 65535
+/// Casillas del mapa de píxel a mancha, por los bits bajos del píxel. Vivas hay pocas a la vez, así que casi nunca se encadenan
+/// dos; uno denso de la página entera eran 2 MB por hilo.
+const CELLS: u64 = 65536
+/// Manchas para las que se pide sitio de una vez.
+priv const SOME_SPOTS: u64 = 4096
 /// Motas como mucho de un bloque: 20 MB. Con más, el bloque va por el camino de siempre.
 priv const MAX_DABS: u64 = 524288
 
@@ -175,7 +184,10 @@ fn Pan.measure_label(mut p: Pan, t: GlyphTables, items: [scene.RunGlyph], px_per
 pub fn Pan.cook(mut p: Pan, k: Kitchen, s: Raw, mut out: Dabs) -> bool needs { libm.Libm } {
     let pixels = k.view.width.to_u64() * k.view.height.to_u64()
     if pixels > MAX_PIXELS || k.layout.count > 65535 { return false }
-    if p.map.len() < pixels { p.map = std.Vec.filled(pixels, 0u16) }
+    if p.map.len() == 0 {
+        p.map = std.Vec.filled(CELLS, 0u16)
+        p.spots = Vec.with_capacity(SOME_SPOTS)
+    }
     if p.faces.len() == 0 { p.faces = std.Vec.filled(256, Face { boxed: false, box: [0.0; 4], ink: [0.0; 4], area: 0.0 }) }
     p.owners.clear()
     for _ in 0..256u64 { p.owners.push(0) }
@@ -206,7 +218,7 @@ pub fn Kitchen.cook_head(k: Kitchen, path: scene.PathRef, rule: scene.FillRule, 
 
 /// Deja el mapa a cero tras un bloque a medias.
 priv fn Pan.wipe(mut p: Pan) {
-    for s in p.spots.view_of() { p.map[s.pixel.to_u64()] = 0 }
+    for s in p.spots.view_of() { p.map[bin_of(s.pixel.to_u64())] = 0 }
     p.spots.clear()
 }
 
@@ -271,7 +283,7 @@ priv fn put_dab(mut out: Dabs, band: u64, pixel: u64, color: u32, cover: [f32; 1
 }
 
 /// Compone el lote de una banda, si está abierto (`flush_batch`).
-priv fn Pan.close_lot(mut p: Pan, band: u64, mut out: Dabs) {
+fn Pan.close_lot(mut p: Pan, band: u64, mut out: Dabs) {
     if !p.lots[band].open { return }
     p.lots[band].open = false
     p.open -= 1
@@ -280,7 +292,7 @@ priv fn Pan.close_lot(mut p: Pan, band: u64, mut out: Dabs) {
     p.lots[band].first = 0
     while at != 0 {
         let s = p.spots[at.to_u64() - 1]
-        p.map[s.pixel.to_u64()] = 0
+        p.unlink(at, s)
         put_dab(mut out, band, s.pixel.to_u64(), color, s.cover)
         at = s.next
     }
@@ -288,7 +300,7 @@ priv fn Pan.close_lot(mut p: Pan, band: u64, mut out: Dabs) {
 
 /// `ensure_batch_color` de una banda.
 @inline
-priv fn Pan.open_lot(mut p: Pan, band: u64, color: [f32; 3], mut out: Dabs) {
+fn Pan.open_lot(mut p: Pan, band: u64, color: [f32; 3], mut out: Dabs) {
     let lot = p.lots[band]
     if lot.open && lot.color[0] == color[0] && lot.color[1] == color[1] && lot.color[2] == color[2] { return }
     p.close_lot(band, mut out)
@@ -299,14 +311,36 @@ priv fn Pan.open_lot(mut p: Pan, band: u64, color: [f32; 3], mut out: Dabs) {
 /// El sitio en `spots` de la mancha de un píxel de la página, que es de la banda `band` y tiene el lote abierto. Con el mapa
 /// lleno las manchas de más no se apuntan, y `cook_all` abandona el bloque.
 @inline
-priv fn Pan.spot(mut p: Pan, band: u64, pixel: u64) -> u64 {
-    let known = p.map[pixel]
-    if known != 0 { return known.to_u64() - 1 }
+fn Pan.spot(mut p: Pan, band: u64, pixel: u64) -> u64 {
+    let cell = bin_of(pixel)
+    let first = p.map[cell].to_u32()
+    let known = first
+    while known != 0 {
+        let i = known.to_u64() - 1
+        if p.spots[i].pixel == pixel.to_u32() { return i }
+        known = p.spots[i].link
+    }
     let at = p.spots.len()
-    p.spots.push(Smear { cover: [0.0f32; 16], pixel: pixel.to_u32(), next: p.lots[band].first })
+    p.spots.push(Smear { cover: [0.0f32; 16], pixel: pixel.to_u32(), next: p.lots[band].first, link: first })
     p.lots[band].first = (at + 1).to_u32()
-    if at < MAX_SPOTS { p.map[pixel] = (at + 1).to_u16() }
+    if at < MAX_SPOTS { p.map[cell] = (at + 1).to_u16() }
     at
+}
+
+@inline
+priv fn bin_of(pixel: u64) -> u64 { pixel & (CELLS - 1) }
+
+/// Quita del mapa la mancha `s`, que está en el sitio `at` menos uno. Las que no cupieron no están.
+@inline
+priv fn Pan.unlink(mut p: Pan, at: u32, s: Smear) {
+    let cell = bin_of(s.pixel.to_u64())
+    let known = p.map[cell].to_u32()
+    if known == at { p.map[cell] = s.link.to_u16(); return }
+    while known != 0 {
+        let i = known.to_u64() - 1
+        known = p.spots[i].link
+        if known == at { p.spots[i].link = s.link; return }
+    }
 }
 
 /// Las bandas que toca una caja (`rows_of` de `flujo`).

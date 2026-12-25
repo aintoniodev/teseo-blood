@@ -1,0 +1,154 @@
+/// Un equipo de hilos iguales para una tubería de varias etapas.
+///
+/// Con un grupo de hilos por etapa, cada uno espera al de al lado: quien acaba lo suyo duerme aunque la etapa vecina no dé
+/// abasto, y cada pieza cuesta varios despertares. Aquí las etapas ponen su trabajo en un tablón y cada hilo toma siempre
+/// lo que haya de la etapa más cercana al final. Así ninguno para mientras quede algo que hacer, lo que está a medio camino
+/// sale antes de que entre nada nuevo (y no ocupa memoria), y donde despertar es caro se despierta poco.
+///
+/// Una etapa es una función `@c_fn` que hace **un** trozo de trabajo y vuelve: `BUSY` si hizo algo, `IDLE` si no había nada
+/// para ella. Nunca espera. Lo suyo lo lee con `par.offered(arg)`. Si puede acabar en un trap, ella misma lo contiene y
+/// avisa a su etapa: un 0 cuenta como `IDLE`.
+///
+/// ```
+/// let board = pool.board()
+/// board.offer(par.PAINT, Jobs.paint(), ctx)
+/// let team = board.crew(hilos)
+/// // Quien deja trabajo nuevo: cambia el estado y después `board.tell()`.
+/// board.retire(par.PAINT)     // ya no la llama nadie
+/// team.dismiss()
+/// board.close()
+/// ```
+///
+/// **Ningún aviso se pierde.** Un hilo lee la cuenta de avisos, mira todas las etapas y solo entonces duerme (`Signal`).
+/// Todos valen para todo, así que basta despertar a uno; quien encuentra trabajo y ve que queda más, despierta a otro.
+namespace par
+
+/// Las etapas, por orden: la primera es la más cercana al final.
+pub const PAINT: u64 = 0
+pub const READ: u64 = 1
+pub const INFLATE: u64 = 2
+priv const STAGES: u64 = 3
+
+pub const IDLE: u64 = 1
+pub const BUSY: u64 = 2
+
+priv const B_SIGNAL: u64 = 0
+/// Para quien retira una etapa: salió el último que estaba dentro.
+priv const B_EMPTY: u64 = 1
+priv const B_STOP: u64 = 2
+/// Desde aquí, tres palabras por etapa: su función (0, no hay), su contexto y cuántos hilos están dentro.
+priv const B_STAGES: u64 = 3
+priv const E_ENTRY: u64 = 0
+priv const E_CTX: u64 = 1
+priv const E_INSIDE: u64 = 2
+priv const E_LEN: u64 = 3
+
+/// Bits corrientes: cabe en el contexto de una etapa.
+@derive(Copy) pub struct Board { priv at: u64, priv pool: Pool }
+
+/// Los hilos del tablón. Hay que acabarlos con `dismiss`.
+pub linear struct Team { priv board: Board, priv running: Region<Board> }
+
+/// Un tablón vacío. `close` lo libera.
+pub fn Pool.board(pool: Pool) -> Board needs { Threads, std.Unsafe } {
+    let at = block(B_STAGES + STAGES * E_LEN)
+    let w = words(at)
+    set(w, B_SIGNAL, pool.signal().at)
+    set(w, B_EMPTY, pool.signal().at)
+    Board { at, pool }
+}
+
+/// Libera el tablón, ya sin hilos ni etapas.
+pub fn Board.close(b: Board) needs { Threads, std.Unsafe } {
+    let w = words(b.at)
+    b.signal().close()
+    Signal { at: get(w, B_EMPTY) }.close()
+    Threads.free(b.at)
+}
+
+/// El aviso en el que esperan sus hilos.
+pub fn Board.signal(b: Board) -> Signal needs { std.Unsafe } { Signal { at: get(words(b.at), B_SIGNAL) } }
+
+/// Hay trabajo nuevo: despierta a un hilo, si alguno duerme.
+pub fn Board.tell(b: Board) needs { Threads, std.Unsafe } { b.signal().notify_one() }
+
+/// Hay trabajo para todos.
+pub fn Board.tell_all(b: Board) needs { Threads, std.Unsafe } { b.signal().notify() }
+
+/// Pone una etapa, que recibe una copia de `ctx`.
+pub fn Board.offer<C: std.Copy>(b: Board, stage: u64, unit: std.ffi.CFn<fn(u64) -> u64>, ctx: C) needs { Threads, std.Unsafe } {
+    let w = words(b.at)
+    let i = B_STAGES + stage * E_LEN
+    assert stage < STAGES && get(w, i + E_ENTRY) == 0
+    let at = Threads.calloc(1, std.mem.size_of<C>() + 8)
+    assert at != 0
+    std.ffi.MutPtr.from_raw<C>(at).write(ctx.clone())
+    set(w, i + E_CTX, at)
+    w[i + E_ENTRY].store(unit.raw(), .SeqCst)
+    b.tell_all()
+}
+
+/// Lo que se pasó a `offer`. `C` tiene que ser el mismo tipo: nadie lo comprueba.
+pub fn offered<C: std.Copy>(arg: u64) -> C from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<C>(arg).read() }
+
+/// Quita una etapa, si está, y espera a los hilos que aún están en ella.
+///
+/// Un hilo se apunta dentro y luego mira la función; aquí se borra la función y luego se mira cuántos hay dentro. Los cuatro
+/// accesos son `SeqCst`: o él ve que ya no está, o aquí se le ve a él.
+pub fn Board.retire(b: Board, stage: u64) needs { Threads, std.Unsafe } {
+    let w = words(b.at)
+    let i = B_STAGES + stage * E_LEN
+    if w[i + E_ENTRY].swap(0, .SeqCst) == 0 { return }
+    let empty = Signal { at: get(w, B_EMPTY) }
+    loop {
+        let seen = empty.epoch()
+        if w[i + E_INSIDE].load(.SeqCst) == 0 { break }
+        empty.wait(seen, 0)
+    }
+    Threads.free(get(w, i + E_CTX))
+}
+
+/// Hace un trozo del trabajo más cercano al final. `false` si no hay nada. Vale para quien espera otra cosa: que ayude antes
+/// de dormirse.
+pub fn Board.help(b: Board) -> bool needs { Par } {
+    let w = words(b.at)
+    for stage in 0..STAGES {
+        let i = B_STAGES + stage * E_LEN
+        if w[i + E_ENTRY].load(.Relaxed) == 0 { continue }
+        let _ = w[i + E_INSIDE].fetch_add(1, .SeqCst)
+        let entry = w[i + E_ENTRY].load(.SeqCst)
+        let done = if entry == 0 { IDLE } else { Indirect.call(entry, get(w, i + E_CTX)) }
+        if w[i + E_INSIDE].fetch_sub(1, .SeqCst) == 1 && w[i + E_ENTRY].load(.SeqCst) == 0 { Signal { at: get(w, B_EMPTY) }.notify() }
+        if done == BUSY { return true }
+    }
+    false
+}
+
+/// Pone a trabajar a `count` hilos del pool.
+pub fn Board.crew(b: Board, count: u64) -> Team needs { Threads, std.Unsafe } {
+    Team { board: b, running: b.pool.start(count, .Revoke, Threads.board(), b) }
+}
+
+/// Manda parar a los hilos y los espera; a los que no llegaron a empezar, no.
+pub fn Team.dismiss(move t: Team) needs { Threads, std.Unsafe } {
+    let Team { board, running } = move t
+    let w = words(board.at)
+    w[B_STOP].store(1, .SeqCst)
+    board.tell_all()
+    running.join()
+}
+
+@c_fn("par_board") pub fn board_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { Threads, Indirect } { serve_board(Task.of(arg).context<Board>()) } }
+    1
+}
+
+priv fn serve_board(b: Board) needs { Par } {
+    let w = words(b.at)
+    let sig = b.signal()
+    loop {
+        let seen = sig.epoch()
+        if w[B_STOP].load(.SeqCst) != 0 { return }
+        if !b.help() { sig.wait(seen, 0) }
+    }
+}

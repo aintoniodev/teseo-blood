@@ -17,13 +17,13 @@ pub const MARKER_BASE: u64 = 256
 /// Capacidad de cada búfer de salida en `u16`, 16 MiB de direcciones: por encima de lo que produce un trozo salvo con
 /// expansiones enormes. Solo ocupa lo que se llega a escribir, y un búfer que crece a saltos deja en el asignador de
 /// macOS cada bloque soltado (cientos de megas).
-priv const WIDE_BYTES: u64 = 16777216
+const WIDE_BYTES: u64 = 16777216
 
 /// Sitio que deja quien decodifica en el búfer antes de cada tanda: un símbolo escribe como mucho 258 valores y se pasa
 /// en menos de 16.
 priv const ROOM: u64 = 8192
 /// Holgura de cada símbolo.
-priv const SLACK: u64 = 300
+const SLACK: u64 = 300
 
 @cold
 fn bad(what: str) fails { error.Error } { fail .Invalid(what.clone()) }
@@ -34,17 +34,19 @@ fn bad(what: str) fails { error.Error } { fail .Invalid(what.clone()) }
 ///
 /// Los primeros `skip` bytes de `tail` son historia con la que se decodificó y no salida: Rust los quita moviendo el
 /// trozo entero.
-pub struct Body { pub wide: Vec<u8>, pub start: u64, pub len: u64, pub tail: Vec<u8>, pub skip: u64 }
+///
+/// `holes` son los bytes de `tail` que faltan por saber (`sparse.blood`); entonces no hay `wide`.
+pub struct Body { pub wide: Vec<u8>, pub start: u64, pub len: u64, pub tail: Vec<u8>, pub skip: u64, pub holes: Vec<u64> }
 
-pub fn Body.empty() -> Body { Body { wide: [], start: 0, len: 0, tail: [], skip: 0 } }
+pub fn Body.empty() -> Body { Body { wide: [], start: 0, len: 0, tail: [], skip: 0, holes: [] } }
 /// Lo que ya está en bytes.
 pub fn Body.bytes(b: Body) -> [u8] from { b } { b.tail[b.skip..b.tail.len()] }
 /// Lo que está en `u16`.
 pub fn Body.values(b: Body) -> [u8] from { b } { b.wide[b.start * 2..b.len * 2] }
 pub fn Body.size(b: Body) -> u64 { b.len - b.start + b.tail.len() - b.skip }
 /// Bytes que ocupa.
-pub fn Body.memory(b: Body) -> u64 { b.len * 2 + b.tail.len() - b.skip }
-pub fn Body.needs_window(b: Body) -> bool { b.len > b.start }
+pub fn Body.memory(b: Body) -> u64 { b.len * 2 + b.tail.len() - b.skip + b.holes.len() * 8 }
+pub fn Body.needs_window(b: Body) -> bool { b.len > b.start || b.holes.len() != 0 }
 
 @inline(always) @overflow(wrap)
 fn value(v: [u8], i: u64) -> u64 { std.bytes.load_u16_le(v, i * 2).to_u64() }
@@ -63,6 +65,9 @@ pub fn Wide.new(move v: Vec<u8>, estimate: u64) -> Wide {
     if buf.len() < initial * 2 { buf.resize_u8(initial * 2, 0) }
     Wide { v: move buf, len: 0, step: std.num.max<u64>(initial / 4, 16384) }
 }
+
+/// Con el búfer sin tocar: antes de escribir en él hay que prepararlo.
+fn Wide.idle(move v: Vec<u8>) -> Wide { Wide { v, len: 0, step: 16384 } }
 
 /// Empieza con los 32 KiB de historia en `u16` de un trozo anterior: las copias leen de ella y ya no hacen falta marcas
 /// nuevas.
@@ -433,9 +438,45 @@ fn marker_mixed(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: fl
     end
 }
 
+/// Los bloques de literales, con cuatro cursores (`flate/lanes.blood`), hasta donde se pueda.
+priv fn marker_lanes(mut t: flate.DecodeTables, mut w: Wide, mut bits: flate.BitReader) {
+    let rooms = t.take_room()
+    loop {
+        let end: u64 = 0
+        let good = flate.lanes_round(t, bits, WIDE_BYTES, mut rooms[0], mut end)
+        if good == 0 { break }
+        let total: u64 = 0
+        for k in 0..good { total += rooms[0].made[k] }
+        if total == 0 { break }
+        w.ensure(total + SLACK)
+        let size = w.v.len()
+        for k in 0..good {
+            join_wide(rooms[0], k, mut w.v.slice_mut(0, size), w.len)
+            w.len += rooms[0].made[k]
+        }
+        flate.lanes_done(mut t, mut bits, end)
+    }
+    t.room = move rooms
+}
+
+/// Lo del cursor `k`, en `u16` desde el valor `at`: los literales y, en orden, las copias en sus huecos, sin pasarse.
+@overflow(wrap)
+priv fn join_wide(r: flate.LaneRoom, k: u64, mut buf: [u8], at: u64) {
+    let from = k * flate.LANE_STRIDE
+    widen(mut buf, at, r.bytes[from..from + r.made[k]])
+    for m in r.marks[k * flate.LANE_MARKS..k * flate.LANE_MARKS + r.marked[k]] {
+        let start = at + (m >> 32)
+        let dist = m & 0xFFFF
+        for i in start..start + ((m >> 16) & 0xFFFF) {
+            set_value(mut buf, i, if i >= dist { value(buf, i - dist) } else { MARKER_BASE + HISTORY - dist + i })
+        }
+    }
+}
+
 /// Decodifica en `u16` hasta el fin del bloque.
 @overflow(wrap)
-pub fn decode_marker_huffman(mut bits: flate.BitReader, t: flate.DecodeTables, mut w: Wide) fails { error.Error } {
+pub fn decode_marker_huffman(mut bits: flate.BitReader, mut t: flate.DecodeTables, mut w: Wide) fails { error.Error } {
+    if t.literal { marker_lanes(mut t, mut w, mut bits) }
     if bits.input.len() >= 8 {
         if t.use_combined {
             if marker_combined(t, mut w, mut bits)? { return }
@@ -502,8 +543,26 @@ pub fn decode_marker_huffman(mut bits: flate.BitReader, t: flate.DecodeTables, m
 /// Un bloque guardado, valor a valor.
 @overflow(wrap)
 fn widen(mut buf: [u8], at: u64, bytes: [u8]) {
-    for i in 0..bytes.len() { set_value(mut buf, at + i, bytes[i].to_u64()) }
+    let n = bytes.len()
+    let i: u64 = 0
+    let low = std.simd.u8x16.from_array(WIDEN_LOW)
+    let high = std.simd.u8x16.from_array(WIDEN_HIGH)
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load(bytes, i)
+        let to = (at + i) * 2
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, low), mut buf, to)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, high), mut buf, to + 16)
+        i += 16
+    }
+    while i < n {
+        set_value(mut buf, at + i, bytes[i].to_u64())
+        i += 1
+    }
 }
+
+/// Cada byte de una mitad seguido de un cero: 255 da cero.
+priv const WIDEN_LOW: [u8; 16] = [0, 255, 1, 255, 2, 255, 3, 255, 4, 255, 5, 255, 6, 255, 7, 255]
+priv const WIDEN_HIGH: [u8; 16] = [8, 255, 9, 255, 10, 255, 11, 255, 12, 255, 13, 255, 14, 255, 15, 255]
 
 /// Si los últimos 32 KiB de la salida ya no tienen marcas.
 @overflow(wrap)
@@ -654,6 +713,7 @@ pub fn advance_window(mut window: Vec<u8>, body: Body, marks: [u8], mut lut: Vec
         update_window(mut window, bytes.view_of())
     }
     update_window(mut window, body.bytes())
+    if body.holes.len() != 0 { patch_window(mut window, body, marks)? }
 }
 
 /// Últimos 32 KiB de `w` como historia de la continuación, en `u16`. Si hay menos, delante van las marcas de la ventana

@@ -46,6 +46,10 @@ pub fn MeshProgram.takes_quads(p: MeshProgram) -> bool {
 /// Si el rectángulo de dispositivo `[x0, x1] × [y0, y1]` cae entero dentro de las cajas de los nodos de las máscaras, con
 /// holgura de sobra para el redondeo: entonces no hay que mirarlas muestra a muestra. Es una caja en un plano afín, así que
 /// basta con las cuatro esquinas.
+///
+/// Sin giro ni cizalla no hace falta holgura: cada coordenada sale de una multiplicación y una suma por constantes, que con su
+/// redondeo siguen siendo monótonas. Si los dos extremos caen dentro con la misma cuenta que hace cada muestra, caen todas.
+/// Así entran las teselas del borde de la página, que suele ser el de la máscara.
 pub fn MeshProgram.masks_cover(p: MeshProgram, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
     for op in p.root_ops() {
         let .Shade(at) = op else { return false }
@@ -53,6 +57,10 @@ pub fn MeshProgram.masks_cover(p: MeshProgram, x0: f64, y0: f64, x1: f64, y1: f6
         if mask.node == NO_MESH { continue }
         let node = p.nodes[mask.node]
         let .Some(r) = node.bbox else { continue }
+        if node.inv_device.b == 0.0 && node.inv_device.c == 0.0 {
+            if r.contains(node.inv_device.apply(geom.Point { x: x0, y: y0 })) && r.contains(node.inv_device.apply(geom.Point { x: x1, y: y1 })) { continue }
+            return false
+        }
         for x in [x0, x1] {
             for y in [y0, y1] {
                 let m = node.inv_device
@@ -67,66 +75,130 @@ pub fn MeshProgram.masks_cover(p: MeshProgram, x0: f64, y0: f64, x1: f64, y1: f6
     true
 }
 
-/// El color de una malla en las cuatro muestras, y si vale: falso si hay que ir muestra a muestra.
+/// Un vértice de cada muestra, por canales.
+@derive(Copy) priv struct Tips4 { x: simd<f32, 4>, y: simd<f32, 4>, r: simd<f32, 4>, g: simd<f32, 4>, b: simd<f32, 4> }
+
+/// Los cuatro vértices de sus palabras (`shading.vertex_word`), con las mismas tablas que `MeshVertices.get`.
 @inline(always) @overflow(wrap)
-priv fn quad_color(g: MeshColors, geom: u64, q: Quad, mut s: SampleScratch, mut out: Rgb4) -> bool {
-    let at = geom * q.stride + q.index
-    let keys = q.vis[at..at + 4]
-    if keys[0] == 0 || keys[1] == 0 || keys[2] == 0 || keys[3] == 0 { return false }
-    let none: [f32; 4] = [0.0f32; 4]
-    let ax = none
-    let ay = none
-    let bx = none
-    let by = none
-    let cx = none
-    let cy = none
-    let ar = none
-    let ag = none
-    let ab = none
-    let br = none
-    let bg = none
-    let bb = none
-    let cr = none
-    let cg = none
-    let cb = none
-    let px = none
-    let py = none
+priv fn tips4(t: shading.VertexTables, plain: bool, w: [u64; 4]) -> Tips4 {
+    let tx = t.x[0..65536]
+    let ty = t.y[0..65536]
+    let x = std.simd.f32x4.from_array([tx[w[0] >> 48], tx[w[1] >> 48], tx[w[2] >> 48], tx[w[3] >> 48]])
+    let y = std.simd.f32x4.from_array([ty[(w[0] >> 32) & 65535], ty[(w[1] >> 32) & 65535], ty[(w[2] >> 32) & 65535], ty[(w[3] >> 32) & 65535]])
+    let low = std.simd.u32x4.from_array([(w[0] & 0xFFFF_FFFF).to_u32(), (w[1] & 0xFFFF_FFFF).to_u32(), (w[2] & 0xFFFF_FFFF).to_u32(), (w[3] & 0xFFFF_FFFF).to_u32()])
+    let byte = std.simd.u32x4.splat(255)
+    let r = low >> std.simd.u32x4.splat(24)
+    let g = (low >> std.simd.u32x4.splat(16)) & byte
+    let b = (low >> std.simd.u32x4.splat(8)) & byte
+    if !plain {
+        r = through(t.r, r)
+        g = through(t.g, g)
+        b = through(t.b, b)
+    }
+    Tips4 { x, y, r: std.simd.u32x4.to_f32(r), g: std.simd.u32x4.to_f32(g), b: std.simd.u32x4.to_f32(b) }
+}
+
+/// Cada carril por una tabla de bytes.
+priv fn through(table: [u8], v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    let t = table[0..256]
+    std.simd.u32x4.from_array([t[(a[0] & 255).to_u64()].to_u32(), t[(a[1] & 255).to_u64()].to_u32(), t[(a[2] & 255).to_u64()].to_u32(), t[(a[3] & 255).to_u64()].to_u32()])
+}
+
+/// Las palabras de los tres vértices de un triángulo: el par de la arista compartida, `a` y `c`, y el suelto, `b`.
+@derive(Copy) priv struct Words3 { a: u64, b: u64, c: u64 }
+
+@inline(always) @overflow(wrap)
+priv fn words3(g: MeshColors, key: u32) -> Words3 {
+    let tri = (key - 1).to_u64()
     let cells = g.cols - 1
-    let m = g.inv_device
+    let cell = tri >> 1
+    let row = cell / cells
+    let col = cell - row * cells
+    let second = tri & 1
+    if g.vertices is .Packed(p) {
+        let left = ((row + second) * g.cols + col) * 7
+        let lone = ((row + 1 - second) * g.cols + col + second) * 7
+        return Words3 { a: shading.vertex_word(p.bytes, left), b: shading.vertex_word(p.bytes, lone), c: shading.vertex_word(p.bytes, left + 7) }
+    }
+    if g.vertices is .Compact(c) {
+        let w = c.triangle_words(row, col, second)
+        return Words3 { a: w[0], b: w[1], c: w[2] }
+    }
+    Words3 { a: 0, b: 0, c: 0 }
+}
+
+/// Los vértices ya convertidos de una malla sin empaquetar.
+@inline(never) @overflow(wrap)
+priv fn loose_tips(v: [shading.MeshVertex], cols: u64, keys: [u32; 4], mut a: Tips4, mut b: Tips4, mut c: Tips4) {
+    let none = shading.MeshVertex { x: 0.0f32, y: 0.0f32, color: [0; 3] }
+    let p: [shading.MeshVertex; 12] = [none; 12]
     for i in 0..4u64 {
         let tri = (keys[i] - 1).to_u64()
-        let cell = tri >> 1
-        let row = cell / cells
-        let col = cell - row * cells
+        let row = (tri >> 1) / (cols - 1)
+        let left = row * cols + ((tri >> 1) - row * (cols - 1))
         let second = tri & 1
-        let pair = s.vertex_pair(geom, g, row + second, col)
-        let b = s.vertex(geom, g, row + 1 - second, col + second)
-        ax[i] = pair[0].x
-        ay[i] = pair[0].y
-        ar[i] = pair[0].color[0].to_f32()
-        ag[i] = pair[0].color[1].to_f32()
-        ab[i] = pair[0].color[2].to_f32()
-        bx[i] = b.x
-        by[i] = b.y
-        br[i] = b.color[0].to_f32()
-        bg[i] = b.color[1].to_f32()
-        bb[i] = b.color[2].to_f32()
-        cx[i] = pair[1].x
-        cy[i] = pair[1].y
-        cr[i] = pair[1].color[0].to_f32()
-        cg[i] = pair[1].color[1].to_f32()
-        cb[i] = pair[1].color[2].to_f32()
-        px[i] = (m.a * q.x[i] + m.c * q.y[i] + m.e).to_f32()
-        py[i] = (m.b * q.x[i] + m.d * q.y[i] + m.f).to_f32()
+        p[i] = v[left + second * cols]
+        p[4 + i] = v[if second == 0 { left + cols } else { left + 1 }]
+        p[8 + i] = v[left + second * cols + 1]
     }
-    let vax = std.simd.f32x4.from_array(ax)
-    let vay = std.simd.f32x4.from_array(ay)
-    let vbx = std.simd.f32x4.from_array(bx)
-    let vby = std.simd.f32x4.from_array(by)
-    let vcx = std.simd.f32x4.from_array(cx)
-    let vcy = std.simd.f32x4.from_array(cy)
-    let x = std.simd.f32x4.from_array(px)
-    let y = std.simd.f32x4.from_array(py)
+    a = tips_of(p, 0)
+    b = tips_of(p, 4)
+    c = tips_of(p, 8)
+}
+
+priv fn tips_of(p: [shading.MeshVertex; 12], i: u64) -> Tips4 {
+    let v = p[i..i + 4]
+    Tips4 {
+        x: std.simd.f32x4.from_array([v[0].x, v[1].x, v[2].x, v[3].x]), y: std.simd.f32x4.from_array([v[0].y, v[1].y, v[2].y, v[3].y])
+        r: std.simd.f32x4.from_array([v[0].color[0].to_f32(), v[1].color[0].to_f32(), v[2].color[0].to_f32(), v[3].color[0].to_f32()])
+        g: std.simd.f32x4.from_array([v[0].color[1].to_f32(), v[1].color[1].to_f32(), v[2].color[1].to_f32(), v[3].color[1].to_f32()])
+        b: std.simd.f32x4.from_array([v[0].color[2].to_f32(), v[1].color[2].to_f32(), v[2].color[2].to_f32(), v[3].color[2].to_f32()])
+    }
+}
+
+/// El color de una malla en las cuatro muestras, y si vale: falso si hay que ir muestra a muestra.
+@inline(always) @overflow(wrap)
+priv fn quad_color(g: MeshColors, geom: u64, q: Quad, mut out: Rgb4) -> bool {
+    let at = geom * q.stride + q.index
+    let seen = q.vis[at..at + 4]
+    let keys: [u32; 4] = [seen[0], seen[1], seen[2], seen[3]]
+    if keys[0] == 0 || keys[1] == 0 || keys[2] == 0 || keys[3] == 0 { return false }
+    let zero4 = f4(0.0f32)
+    let a = Tips4 { x: zero4, y: zero4, r: zero4, g: zero4, b: zero4 }
+    let b = a
+    let c = a
+    if g.vertices is .Decoded(v) {
+        loose_tips(v, g.cols, keys, mut a, mut b, mut c)
+    } else {
+        let t = match g.vertices {
+            .Packed(p) => p.tables[0]
+            .Compact(k) => k.tables[0]
+            .Decoded(_) => return false
+        }
+        let w0 = words3(g, keys[0])
+        let w1 = words3(g, keys[1])
+        let w2 = words3(g, keys[2])
+        let w3 = words3(g, keys[3])
+        a = tips4(t, g.plain, [w0.a, w1.a, w2.a, w3.a])
+        b = tips4(t, g.plain, [w0.b, w1.b, w2.b, w3.b])
+        c = tips4(t, g.plain, [w0.c, w1.c, w2.c, w3.c])
+    }
+    let m = g.inv_device
+    let x = std.simd.f32x4.from_array([
+        (m.a * q.x[0] + m.c * q.y[0] + m.e).to_f32(), (m.a * q.x[1] + m.c * q.y[1] + m.e).to_f32()
+        (m.a * q.x[2] + m.c * q.y[2] + m.e).to_f32(), (m.a * q.x[3] + m.c * q.y[3] + m.e).to_f32()
+    ])
+    let y = std.simd.f32x4.from_array([
+        (m.b * q.x[0] + m.d * q.y[0] + m.f).to_f32(), (m.b * q.x[1] + m.d * q.y[1] + m.f).to_f32()
+        (m.b * q.x[2] + m.d * q.y[2] + m.f).to_f32(), (m.b * q.x[3] + m.d * q.y[3] + m.f).to_f32()
+    ])
+    let vax = a.x
+    let vay = a.y
+    let vbx = b.x
+    let vby = b.y
+    let vcx = c.x
+    let vcy = c.y
     let zero = f4(0.0f32)
     let d = (vbx - vax) * (vcy - vay) - (vby - vay) * (vcx - vax)
     let inv_d = f4(1.0f32) / d
@@ -138,9 +210,9 @@ priv fn quad_color(g: MeshColors, geom: u64, q: Quad, mut s: SampleScratch, mut 
     if sound.bitmask() != 15 { return false }
     let k = f4(1.0f32 / 255.0f32)
     out = Rgb4 {
-        r: unit4((std.simd.f32x4.from_array(ar) * l0 + std.simd.f32x4.from_array(br) * l1 + std.simd.f32x4.from_array(cr) * l2) * k)
-        g: unit4((std.simd.f32x4.from_array(ag) * l0 + std.simd.f32x4.from_array(bg) * l1 + std.simd.f32x4.from_array(cg) * l2) * k)
-        b: unit4((std.simd.f32x4.from_array(ab) * l0 + std.simd.f32x4.from_array(bb) * l1 + std.simd.f32x4.from_array(cb) * l2) * k)
+        r: unit4((a.r * l0 + b.r * l1 + c.r * l2) * k)
+        g: unit4((a.g * l0 + b.g * l1 + c.g * l2) * k)
+        b: unit4((a.b * l0 + b.b * l1 + c.b * l2) * k)
     }
     true
 }
@@ -215,9 +287,9 @@ priv fn blend4(mode: scene.Blend, b: Rgb4, s: Rgb4) -> Rgb4 {
 }
 
 /// El color final de cuatro muestras, por canales (cuatro rojos, cuatro verdes y cuatro azules), o falso si no se sabe hacer
-/// aquí. Pide `takes_quads` y `masks_cover`. El sitio de `s` donde `eval` lleva sus colores no se toca.
+/// aquí. Pide `takes_quads` y `masks_cover`.
 @inline(always) @overflow(wrap)
-pub fn MeshProgram.eval_quad(p: MeshProgram, q: Quad, mut s: SampleScratch, mut out: [f32; 12]) -> bool {
+pub fn MeshProgram.eval_quad(p: MeshProgram, q: Quad, mut out: [f32; 12]) -> bool {
     let zero = f4(0.0f32)
     let blank = Rgb4 { r: zero, g: zero, b: zero }
     let colors: [Rgb4; 4] = [blank; 4]
@@ -230,7 +302,7 @@ pub fn MeshProgram.eval_quad(p: MeshProgram, q: Quad, mut s: SampleScratch, mut 
         let at = shade.geom
         if known >> at & 1 == 0 {
             let c = blank
-            if !quad_color(p.geoms[at], at, q, mut s, mut c) { return false }
+            if !quad_color(p.geoms[at], at, q, mut c) { return false }
             colors[at & 3] = c
             known |= 1u64 << at
         }
@@ -246,7 +318,7 @@ pub fn MeshProgram.eval_quad(p: MeshProgram, q: Quad, mut s: SampleScratch, mut 
             let m = below.geom
             if known >> m & 1 == 0 {
                 let c = blank
-                if !quad_color(p.geoms[m], m, q, mut s, mut c) { return false }
+                if !quad_color(p.geoms[m], m, q, mut c) { return false }
                 colors[m & 3] = c
                 known |= 1u64 << m
             }

@@ -1,0 +1,257 @@
+/// Trozos de casi todo literales, en bytes desde el principio.
+///
+/// Mientras no se conoce la ventana anterior, `marker` guarda cada byte en un `u16`. En un flujo de literales casi todo se
+/// sabe ya, y ese trozo se escribe, se copia, se mira y se estrecha para unos pocos huecos. Aquí la salida va en bytes y
+/// aparte se apuntan los que faltan: `holes`, con su sitio y la posición de la ventana de la que salen. Son las mismas
+/// marcas, solo las que hay.
+///
+/// Una copia pasa a sus bytes lo que sabe de su origen: el byte, o de qué posición de la ventana sale. Eso lo dice `ring`,
+/// con una entrada por cada uno de los últimos 32 KiB, que lleva la posición a la que se refiere: las viejas no valen y no
+/// hay que borrarlas.
+///
+/// Solo para bloques de `flate/lanes.blood`. Con cualquier otra cosa, lo hecho pasa a `u16` y sigue `fill_wide` desde el
+/// mismo bit, con el mismo resultado y los mismos errores.
+namespace inflate
+
+const RING_SIZE: u64 = 32768
+
+/// Un trozo a medias. `buf` empieza con los 32 KiB de historia, conocidos o no.
+struct Sparse {
+    buf: Vec<u8>
+    out: u64
+    /// `(sitio en buf << 16) | posición en la ventana`, por orden de sitio.
+    holes: Vec<u64>
+    /// Desde aquí no hay ningún hueco.
+    clean: u64
+}
+
+/// Cómo quedó el intento: entero, o hasta dónde llegó el lector para seguir en `u16`.
+enum Tried { Whole(Chunk), Rest(Halfway) }
+@derive(Copy) struct Halfway {
+    /// Posición de bit en el flujo.
+    at: u64
+    /// Dentro de un bloque, con sus tablas puestas; si no, en su cabecera.
+    inside: bool
+    /// Ese bloque es el último.
+    last: bool
+}
+
+/// La entrada de `ring` del sitio `p` si sale de la posición `origin` de la ventana.
+@inline(always) @overflow(wrap)
+priv fn ring_entry(p: u64, origin: u64) -> u32 { ((((p >> 15) + 1) << 15) | origin).to_u32() }
+@inline(always) @overflow(wrap)
+priv fn ring_holds(e: u32, p: u64) -> bool { (e >> 15).to_u64() == (p >> 15) + 1 }
+
+/// Mayor sitio que cabe en una entrada.
+priv const MOST_OUT: u64 = 0x4000_0000
+
+/// Empieza un trozo; `history` son los 32 KiB anteriores en `u16`, o nada si no se conocen.
+@overflow(wrap)
+priv fn Sparse.start(move buf: Vec<u8>, room: u64, history: Option<[u8]>, mut ring: Vec<u32>) -> Sparse {
+    let v = move buf
+    prepare_tail(mut v, HISTORY + room)
+    if ring.len() != RING_SIZE { ring = std.Vec.filled(RING_SIZE, 0u32) }
+    let clean = HISTORY
+    if history is .Some(h) {
+        clean = 0
+        for i in 0..HISTORY {
+            let x = value(h, i)
+            v[i] = (x & 255).to_u8()
+            ring[i] = if x < MARKER_BASE { 0 } else { ring_entry(i, x - MARKER_BASE) }
+            if x >= MARKER_BASE { clean = i + 1 }
+        }
+    } else {
+        for i in 0..HISTORY { ring[i] = ring_entry(i, i) }
+    }
+    Sparse { buf: move v, out: HISTORY, holes: [], clean }
+}
+
+/// Añade lo del cursor `k`: sus literales y, en orden, sus copias.
+@overflow(wrap)
+priv fn Sparse.join(mut s: Sparse, r: flate.LaneRoom, k: u64, mut ring: [u32]) {
+    let size = s.buf.len()
+    let clean = s.clean
+    // Salen mientras se usan: el compilador no presta dos campos a la vez.
+    let holes = std.mem.replace(mut s.holes, [])
+    join_bytes(r, k, mut s.buf.slice_mut(0, size), s.out, mut clean, mut holes, mut ring)
+    s.holes = move holes
+    s.clean = clean
+    s.out += r.made[k]
+}
+
+@overflow(wrap)
+priv fn join_bytes(r: flate.LaneRoom, k: u64, mut buf: [u8], at: u64, mut last: u64, mut holes: Vec<u64>, mut ring: [u32]) {
+    let n = r.made[k]
+    let from = k * flate.LANE_STRIDE
+    let _ = std.slice.copy_from(mut buf[at..at + n], r.bytes[from..from + n])
+    let clean = last
+    for m in r.marks[k * flate.LANE_MARKS..k * flate.LANE_MARKS + r.marked[k]] {
+        let to = at + (m >> 32)
+        let dist = m & 0xFFFF
+        let length = (m >> 16) & 0xFFFF
+        if to - dist >= clean {
+            flate.copy_exact(mut buf, to, dist, length)
+            continue
+        }
+        for i in to..to + length {
+            let src = i - dist
+            let e = ring[src & 32767]
+            if src < clean && ring_holds(e, src) {
+                let origin = (e & 32767).to_u64()
+                ring[i & 32767] = ring_entry(i, origin)
+                holes.push((i << 16) | origin)
+                clean = i + 1
+            } else {
+                buf[i] = buf[src]
+            }
+        }
+    }
+    last = clean
+}
+
+/// Los valores `from..to` de `buf` en `u16`, con sus marcas.
+@overflow(wrap)
+priv fn Sparse.values(s: Sparse, from: u64, to: u64, ring: [u32], mut out: [u8]) {
+    widen(mut out, 0, s.buf[from..to])
+    // De los últimos 32 KiB lo sabe `ring`, también de la historia.
+    for p in std.num.max(from, s.out.saturating_sub(HISTORY))..std.num.min(to, s.clean) {
+        let e = ring[p & 32767]
+        if ring_holds(e, p) { set_value(mut out, p - from, MARKER_BASE + (e & 32767).to_u64()) }
+    }
+}
+
+/// Lo que hereda la continuación, como en `switch_to_bytes` y `history_values`.
+priv fn Sparse.history(s: Sparse, ring: [u32]) -> History {
+    let from = s.out - HISTORY
+    if s.clean <= from { return History { wide: false, data: s.buf[from..s.out].to_vec() } }
+    let data = std.Vec.zeroed_u8(HISTORY * 2)
+    s.values(from, s.out, ring, mut data.slice_mut(0, HISTORY * 2))
+    History { wide: true, data }
+}
+
+/// Pasa a `u16` lo que lleva, detrás de la historia que ya tenga `out`.
+priv fn Sparse.widen_into(s: Sparse, mut out: Wide) {
+    let n = s.out - HISTORY
+    out.ensure(n + SLACK)
+    let at = out.len
+    let size = out.v.len()
+    widen(mut out.v.slice_mut(0, size), at, s.buf[HISTORY..s.out])
+    for h in s.holes { set_value(mut out.v.slice_mut(0, size), at + (h >> 16) - HISTORY, MARKER_BASE + (h & 0xFFFF)) }
+    out.len = at + n
+}
+
+/// Sitio en `u16` para empezar cuando un trozo no puede ir en bytes. Es poco porque muchos son comienzos falsos, que fallan
+/// enseguida; si de verdad hace falta, crece.
+priv const LATE_WIDE: u64 = 65536
+
+/// Un trozo en bytes con sus huecos aparte. Si no puede entero, prepara `wide`, deja en él lo hecho y dice por dónde seguir.
+fn decode_sparse(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config, history: Option<[u8]>, estimate: u64, mut wide: Wide) -> Tried needs { std.Unsafe } fails { error.Error } {
+    let begin = Halfway { at: start_bit, inside: false, last: false }
+    // Por la cabecera ya se sabe si puede ser: tipo 2.
+    if (payload_bits(payload, start_bit + 1, 2) ?? 0) != 2 {
+        wide.prepare(std.num.min(estimate, LATE_WIDE), history)
+        return .Rest(begin)
+    }
+    let ring = std.mem.replace(mut k.ring, [])
+    let rooms = k.tables[0].take_room()
+    let s = Sparse { buf: [], out: HISTORY, holes: [], clean: 0 }
+    let done = try fill_sparse(mut k, mut s, mut rooms[0], mut ring, payload, start_bit, limit, cfg, history, estimate)
+    k.ring = move ring
+    k.tables[0].room = move rooms
+    match move done {
+        .Ok(.Whole(c)) => { return .Whole(move c) }
+        .Ok(.Rest(h)) => {
+            wide.prepare(std.num.min(estimate, LATE_WIDE), history)
+            if s.out > HISTORY { s.widen_into(mut wide) }
+            let Sparse { buf, .. } = move s
+            k.fl.give_bytes(move buf)
+            return .Rest(h)
+        }
+        .Err(e) => {
+            let Sparse { buf, .. } = move s
+            k.fl.give_bytes(move buf)
+            fail e
+        }
+    }
+}
+
+priv fn fill_sparse(
+    mut k: Kit, mut s: Sparse, mut r: flate.LaneRoom, mut ring: Vec<u32>, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config
+    history: Option<[u8]>, estimate: u64,
+) -> Tried needs { std.Unsafe } fails { error.Error } {
+    let bits = reader_at(payload, start_bit)?
+    let base = start_bit >> 3
+    let begun = false
+    loop {
+        let head = Halfway { at: base * 8 + bits.bit_position(), inside: false, last: false }
+        let last = bits.read_bits(1)? != 0
+        if bits.read_bits(2)? != 2 { return .Rest(head) }
+        k.tables[0].build_dynamic_mixed(mut bits)?
+        if !k.tables[0].literal { return .Rest(head) }
+        if !begun {
+            s = Sparse.start(k.fl.take_bytes(), estimate + flate.HUFFMAN_SLACK, history, mut ring)
+            begun = true
+        }
+        loop {
+            let end: u64 = 0
+            let good = flate.lanes_round(k.tables[0], bits, WIDE_BYTES, mut r, mut end)
+            if good == 0 { good = flate.lanes_solo(k.tables[0], bits, mut r, mut end) }
+            let total: u64 = 0
+            for c in 0..good { total += r.made[c] }
+            if total == 0 {
+                if flate.lanes_eob(k.tables[0], mut bits) { break }
+                return .Rest(Halfway { at: base * 8 + bits.bit_position(), inside: true, last })
+            }
+            grow_tail(mut s.buf, s.out + total + flate.HUFFMAN_SLACK)
+            for c in 0..good { s.join(r, c, mut ring[..]) }
+            flate.lanes_done(mut k.tables[0], mut bits, end)
+            if s.out > MOST_OUT { return .Rest(Halfway { at: base * 8 + bits.bit_position(), inside: true, last }) }
+        }
+        let end_bit = base * 8 + bits.bit_position()
+        let expected: Option<u32> = .None
+        if last { expected = .Some(read_adler(payload, base, mut bits, true)?) }
+        if last || reached(limit, end_bit) || s.out - HISTORY > cfg.max_output {
+            let kept: Option<History> = .None
+            if is_capped(last, end_bit, limit) { kept = .Some(s.history(ring)) }
+            let tail = std.mem.replace(mut s.buf, [])
+            tail.truncate(s.out)
+            let holes = std.mem.replace(mut s.holes, [])
+            return .Whole(Chunk {
+                start_bit, end_bit, finished: last, expected_adler: expected
+                body: Body { wide: [], start: 0, len: 0, tail: move tail, skip: HISTORY, holes: move holes }
+                inherits: history is .Some(_), history: move kept
+            })
+        }
+    }
+}
+
+/// Tapa los huecos de `body` con la ventana a la que apuntan, completa o no.
+@overflow(wrap)
+pub fn Body.fill_holes(mut b: Body, window: [u8]) fails { error.Error } {
+    if b.holes.len() == 0 { return }
+    let missing = HISTORY - window.len()
+    let holes = std.mem.replace(mut b.holes, [])
+    for h in holes {
+        let origin = h & 0xFFFF
+        if origin < missing { bad("flate: distancia mayor que lo escrito")? }
+        b.tail[h >> 16] = window[origin - missing]
+    }
+}
+
+/// Los huecos de `body` que caen en `window`, que acaba de recibir su cola; `marks` es la ventana a la que apuntan.
+@overflow(wrap)
+fn patch_window(mut window: Vec<u8>, body: Body, marks: [u8]) fails { error.Error } {
+    let missing = HISTORY - marks.len()
+    let i = body.holes.len()
+    // La posición `p` de la cola está en `p - first` de la ventana.
+    let first = body.tail.len() - std.num.min(window.len(), body.tail.len() - body.skip)
+    let shift = window.len() - (body.tail.len() - first)
+    while i > 0 {
+        i -= 1
+        let at = body.holes[i] >> 16
+        if at < first { break }
+        let origin = body.holes[i] & 0xFFFF
+        if origin < missing { bad("flate: distancia mayor que lo escrito")? }
+        window[at - first + shift] = marks[origin - missing]
+    }
+}

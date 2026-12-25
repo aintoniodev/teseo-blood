@@ -16,8 +16,8 @@ priv const CORNER_COLOR_JUMP: f32 = 24.0f32
 /// Vértices que transforma cada pieza.
 priv const MOVE_CHUNK: u64 = 16384
 
-/// Las posiciones y la jerarquía de una malla, y cuántas celdas tiene por fila y por columna.
-@derive(Copy) priv struct PreparedGeom { points: DevicePoints, blocks: MeshBlocks, clean: bool }
+/// Las posiciones y la jerarquía de una malla. Con `clean` la jerarquía es la de cuadros y de `blocks` solo vale la raíz.
+@derive(Copy) priv struct PreparedGeom { points: DevicePoints, blocks: MeshBlocks, quilt: Quilt, clean: bool }
 
 /// Página lista para dibujarse, con un fondo u otro.
 @derive(Copy) pub struct PreparedMesh { priv program: MeshProgram, priv geoms: [PreparedGeom], priv width: u32, priv height: u32, priv side: u64, priv pool: par.Pool, priv a: mem.Arena, priv quads: bool }
@@ -27,6 +27,9 @@ priv const MOVE_CHUNK: u64 = 16384
 
 /// Las cajas base de la jerarquía, `chunk` filas (o bloques) por pieza.
 @derive(Copy) priv struct BoxesJob { points: DevicePoints, cols: u64, rows: u64, count: u64, chunk: u64, out: std.ffi.MutPtr<MeshBox> }
+
+/// Las cajas de los cuadros, una banda por pieza.
+@derive(Copy) priv struct SquaresJob { points: DevicePoints, cols: u64, rows: u64, out: std.ffi.MutPtr<Hull> }
 
 /// Un pase por las teselas de la página.
 @derive(Copy) priv struct TileJob {
@@ -50,7 +53,7 @@ priv const MOVE_CHUNK: u64 = 16384
     quads: bool
 }
 
-@derive(Copy) priv enum MeshJob { Move(MoveJob), Boxes(BoxesJob), Tiles(TileJob) }
+@derive(Copy) priv enum MeshJob { Move(MoveJob), Boxes(BoxesJob), Squares(SquaresJob), Tiles(TileJob) }
 
 @c_fn("fastr_mesh") pub fn fastr_mesh(arg: u64) -> u64 {
     provide { std.Unsafe } { provide { mem.Sys } {
@@ -58,6 +61,7 @@ priv const MOVE_CHUNK: u64 = 16384
         match t.context<MeshJob>() {
             .Move(j) => while t.next() is .Some(i) { j.piece(i) }
             .Boxes(j) => while t.next() is .Some(i) { write_boxes(j.points, j.cols, j.rows, i * j.chunk, std.num.min((i + 1) * j.chunk, j.count), j.out) }
+            .Squares(j) => while t.next() is .Some(i) { write_squares(j.points, j.cols, j.rows, i, i + 1, j.out) }
             .Tiles(j) => j.work(t)
         }
     } }
@@ -97,13 +101,25 @@ priv fn mesh_blocks(t: Tools, a: mem.Arena, d: DevicePoints, cols: u64, rows: u6
     MeshBlocks.over(a, a.hold(base).get(), cols, rows)
 }
 
+/// Una malla cuyas posiciones se tabulan va por cuadros; las demás, por bloques.
+priv fn mesh_quilt(t: Tools, a: mem.Arena, d: DevicePoints, cols: u64, rows: u64) -> (MeshBlocks, Quilt) from {} needs { par.Par, mem.Mem, Jobs } {
+    if !d.clean() { return (mesh_blocks(t, a, d, cols, rows), Quilt.none(a)) }
+    let size = quilt_size(cols, rows)
+    let squares: [Hull] = a.zeroed(size[0])
+    let job = MeshJob.Squares(SquaresJob { points: d, cols, rows, out: std.ffi.MutPtr.from_raw<Hull>(mem.address(a, squares)) })
+    t.pool.each(size[1], Jobs.mesh(), job)
+    let quilt = Quilt.over(a, squares, cols, rows)
+    (MeshBlocks.lone(a, quilt.root(), cols, rows), quilt)
+}
+
 /// Posiciones de dispositivo y jerarquía de cada malla.
 pub fn MeshPage.prepare(m: MeshPage, t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View) -> PreparedMesh from { m, s } needs { par.Par, mem.Mem, Jobs } {
     let geoms: Vec<PreparedGeom> = Vec.with_capacity(m.specs.len())
     for i in 0..m.specs.len() {
         let spec = m.specs[i]
         let points = device_points(t, a, m.program.geoms[i].vertices, spec.device)
-        geoms.push(PreparedGeom { points, blocks: mesh_blocks(t, a, points, spec.cols, spec.rows), clean: points.clean() })
+        let (blocks, quilt) = mesh_quilt(t, a, points, spec.cols, spec.rows)
+        geoms.push(PreparedGeom { points, blocks, quilt, clean: points.clean() })
     }
     // Las esquinas de una tesela de `side` píxeles son una más.
     let side = std.num.max(tile_corners(), 2) - 1
@@ -113,7 +129,11 @@ pub fn MeshPage.prepare(m: MeshPage, t: Tools, a: mem.Arena, s: scene.Scene, vie
 /// La misma página por el camino sin vectores, para comparar los dos.
 fn PreparedMesh.scalar(m: PreparedMesh, a: mem.Arena) -> PreparedMesh from { m } needs { mem.Mem } {
     let geoms: Vec<PreparedGeom> = Vec.new()
-    for g in m.geoms { geoms.push(PreparedGeom { clean: false, ..g }) }
+    for g in m.geoms {
+        // La jerarquía de bloques de una malla que va por cuadros no se ha hecho.
+        let blocks = if g.clean { MeshBlocks.whole(a, g.points, g.blocks.cols, g.blocks.cells_y + 1) } else { g.blocks }
+        geoms.push(PreparedGeom { clean: false, blocks, ..g })
+    }
     PreparedMesh { geoms: a.keep(move geoms), quads: false, ..m }
 }
 
@@ -184,6 +204,7 @@ priv struct TileScratch {
     sample: SampleScratch
     refine: RefineScratch
     stack: Vec<u64>
+    quilt: QuiltScratch
 }
 
 /// Hace sitio para `n` valores, todos a cero.
@@ -195,7 +216,7 @@ priv fn clear_to<T: std.Copy>(mut v: Vec<T>, n: u64, zero: T) {
 priv fn TileJob.work(j: TileJob, t: par.Task) needs { mem.Mem } {
     let s = TileScratch {
         vis: Vec.new(), samples: Vec.new(), cells: Vec.new(), wide: Vec.new(), colors: Vec.new(), rgb: Vec.new()
-        sample: SampleScratch.new(j.geoms.len()), refine: RefineScratch.new(), stack: Vec.new()
+        sample: SampleScratch.new(j.geoms.len()), refine: RefineScratch.new(), stack: Vec.new(), quilt: QuiltScratch.new()
     }
     s.rgb = std.Vec.filled(j.side * j.side * 3, 0u8)
     let a = j.a.on(t.worker)
@@ -241,7 +262,7 @@ priv fn TileJob.base_tile(j: TileJob, tile: MeshTile, mut marks: [u64; 64], mut 
     for g in 0..j.geoms.len() {
         let e = j.geoms[g]
         if e.clean {
-            rasterize_corners_wide(e.blocks, e.points, corners, mut s.stack, mut s.vis[g * n..(g + 1) * n])
+            quilt_corners(e.quilt, e.points, corners, mut s.quilt, mut s.vis[g * n..(g + 1) * n])
         } else {
             rasterize_corners(e.blocks, e.points, corners, mut s.stack, mut s.vis[g * n..(g + 1) * n])
         }
@@ -254,7 +275,7 @@ priv fn TileJob.base_tile(j: TileJob, tile: MeshTile, mut marks: [u64; 64], mut 
 }
 
 /// El color de una fila de esquinas, de cuatro en cuatro si se puede.
-@overflow(wrap)
+@inline(never) @overflow(wrap)
 priv fn TileJob.corner_row(j: TileJob, corners: MeshTile, row: u64, n: u64, quads: bool, mut s: TileScratch) {
     let y = (corners.y0 + row).to_f64()
     let col: u64 = 0
@@ -264,7 +285,7 @@ priv fn TileJob.corner_row(j: TileJob, corners: MeshTile, row: u64, n: u64, quad
             let x = (corners.x0 + col).to_f64()
             let q = Quad { x: [x, x + 1.0, x + 2.0, x + 3.0], y: [y; 4], vis: s.vis.view_of(), stride: n, index }
             let out: [f32; 12] = [0.0f32; 12]
-            if j.program.eval_quad(q, mut s.sample, mut out) {
+            if j.program.eval_quad(q, mut out) {
                 for i in 0..4u64 {
                     s.colors[index + i] = out[i]
                     s.colors[n + index + i] = out[4 + i]
@@ -288,7 +309,7 @@ priv fn TileJob.corner_row(j: TileJob, corners: MeshTile, row: u64, n: u64, quad
 
 /// Promedia las cuatro esquinas de cada píxel de una fila; da los que tienen un salto de color. `colors` lleva `n` valores por
 /// canal.
-@overflow(wrap)
+@inline(never) @overflow(wrap)
 priv fn average_row(colors: [f32], n: u64, lr: u64, w: u64, mut out: [u8]) -> u64 {
     let calm: [f32; 64] = [0.0f32; 64]
     for ch in 0..3u64 {
@@ -315,7 +336,7 @@ priv fn average_row(colors: [f32], n: u64, lr: u64, w: u64, mut out: [u8]) -> u6
 priv fn is_narrow(b: MeshBlocks) -> bool { b.cells_x < 65536 && b.cells_y < 65536 }
 
 /// Pasa las claves de las `n` esquinas de cada malla a celdas.
-@overflow(wrap)
+@inline(never) @overflow(wrap)
 priv fn TileJob.pack_cells(j: TileJob, n: u64, mut s: TileScratch) {
     let total = n * j.geoms.len()
     if s.cells.len() < total { s.cells = std.Vec.filled(total, 0u32) }
@@ -363,7 +384,7 @@ priv fn corners4(v: [u64; 4], shift: u64) -> Corners4 {
 }
 
 /// Los píxeles de una fila que están junto a un pliegue o a un borde de malla.
-@overflow(wrap)
+@inline(never) @overflow(wrap)
 priv fn TileJob.fold_row(j: TileJob, tile: MeshTile, lr: u64, n: u64, mut s: TileScratch) -> u64 {
     let stride = tile.w + 1
     // Primero, de cuatro en cuatro, los que hay que mirar despacio: casi ninguno.
@@ -415,7 +436,10 @@ priv fn TileJob.is_fold(j: TileJob, tile: MeshTile, lc: u64, lr: u64, n: u64, mu
         if c.bare == 4 { bare = true }
     }
     if !bare { return false }
-    for g in j.geoms { if g.blocks.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.stack) { return true } }
+    for g in j.geoms {
+        let near = if g.clean { g.quilt.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.quilt) } else { g.blocks.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.stack) }
+        if near { return true }
+    }
     false
 }
 
@@ -431,7 +455,7 @@ priv fn TileJob.refine_tile(j: TileJob, tile: MeshTile, flags: [u64], mut s: Til
     for g in 0..j.geoms.len() {
         let e = j.geoms[g]
         if e.clean {
-            refine_samples_wide(e.blocks, e.points, job, mut s.refine, mut s.stack, mut s.samples[g * stride..(g + 1) * stride])
+            quilt_samples(e.quilt, e.points, job, mut s.refine, mut s.quilt, mut s.samples[g * stride..(g + 1) * stride])
         } else {
             refine_samples(e.blocks, e.points, job, mut s.refine, mut s.stack, mut s.samples[g * stride..(g + 1) * stride])
         }
@@ -456,7 +480,7 @@ priv fn TileJob.refine_tile(j: TileJob, tile: MeshTile, flags: [u64], mut s: Til
                         vis: s.samples.view_of(), stride, index
                     }
                     let four: [f32; 12] = [0.0f32; 12]
-                    if j.program.eval_quad(q, mut s.sample, mut four) {
+                    if j.program.eval_quad(q, mut four) {
                         // Ya vienen entre 0 y 1; se suman en el mismo orden que de una en una.
                         for ch in 0..3u64 { for i in 0..4u64 { sums[ch] += four[ch * 4 + i].to_f64() * 255.0 } }
                         index += 4

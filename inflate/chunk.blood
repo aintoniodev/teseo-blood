@@ -28,11 +28,25 @@ struct Kit {
     tables: Vec<flate.DecodeTables>
     /// La tabla de sustitución de marcas.
     lut: Vec<u8>
+    /// Los huecos de los últimos 32 KiB (`sparse.blood`).
+    ring: Vec<u32>
 }
 
-fn Kit.new(fl: Flate) -> Kit needs { std.Unsafe } { Kit { fl, tables: fl.take_tables(), lut: [] } }
+fn Kit.new(fl: Flate) -> Kit needs { std.Unsafe } { Kit { fl, tables: quick_tables(fl), lut: [], ring: [] } }
 fn Kit.close(move k: Kit) needs { std.Unsafe } {
     let Kit { fl, tables, .. } = move k
+    return_tables(fl, move tables)
+}
+
+/// Unas tablas del grupo para un trozo: si falla se tira entero, así que pueden ir por los cuatro cursores.
+fn quick_tables(fl: Flate) -> Vec<flate.DecodeTables> needs { std.Unsafe } {
+    let tables = fl.take_tables()
+    tables[0].quick = true
+    tables
+}
+fn return_tables(fl: Flate, move tables: Vec<flate.DecodeTables>) needs { std.Unsafe } {
+    if tables.len() == 0 { return }
+    tables[0].quick = false
     fl.give_tables(move tables)
 }
 
@@ -43,13 +57,13 @@ fn is_capped(finished: bool, end_bit: u64, limit: Option<u64>) -> bool {
 }
 
 @inline
-priv fn reached(limit: Option<u64>, end_bit: u64) -> bool { if limit is .Some(l) { end_bit >= l } else { false } }
+fn reached(limit: Option<u64>, end_bit: u64) -> bool { if limit is .Some(l) { end_bit >= l } else { false } }
 
 // Lectura de Adler y modo en bytes.
 
 /// El Adler-32 que sigue al último bloque. Con `last_bytes` exige que justo después acabe la entrada: un final de flujo
 /// prematuro es un candidato falso.
-priv fn read_adler(payload: [u8], base: u64, mut bits: flate.BitReader, last_bytes: bool) -> u32 fails { error.Error } {
+fn read_adler(payload: [u8], base: u64, mut bits: flate.BitReader, last_bytes: bool) -> u32 fails { error.Error } {
     bits.align_to_byte()
     let at = base + bits.bit_position() / 8
     if at + 4 > payload.len() { bad("flate: entrada truncada")? }
@@ -58,14 +72,19 @@ priv fn read_adler(payload: [u8], base: u64, mut bits: flate.BitReader, last_byt
     expected
 }
 
-/// Deja `tail` con al menos `min` bytes. Uno sin estrenar se pide ya a cero, que no toca las páginas.
-priv fn prepare_tail(mut tail: Vec<u8>, min: u64) {
-    if tail.len() >= min { return }
+/// Los búferes grandes se piden por múltiplos de esto: así el de un trozo sirve casi siempre para otro sin agrandarlo.
+const TAIL_STEP: u64 = 131072
+
+/// Deja `tail` con al menos `needed` bytes. Uno sin estrenar se pide ya a cero, que no toca las páginas.
+@overflow(wrap)
+fn prepare_tail(mut tail: Vec<u8>, needed: u64) {
+    if tail.len() >= needed { return }
+    let min = if needed < TAIL_STEP { needed } else { (needed + TAIL_STEP - 1) & ~(TAIL_STEP - 1) }
     if tail.cap() == 0 { tail = std.Vec.zeroed_u8(min); return }
     tail.resize_u8(min, 0)
 }
 
-priv fn grow_tail(mut tail: Vec<u8>, needed: u64) {
+fn grow_tail(mut tail: Vec<u8>, needed: u64) {
     let have = tail.len()
     if have < needed { prepare_tail(mut tail, std.num.max<u64>(have + have / 2 + 65536, needed)) }
 }
@@ -108,7 +127,7 @@ priv fn run_bytes(payload: [u8], mut bits: flate.BitReader, mut tables: flate.De
             loop {
                 grow_tail(mut buf, out + slack)
                 let size = buf.len()
-                let step = flate.decode_huffman_block(mut bits, tables, mut buf.slice_mut(0, size), out)?
+                let step = flate.decode_huffman_block(mut bits, mut tables, mut buf.slice_mut(0, size), out)?
                 out = step.end
                 if step.eob { break }
             }
@@ -131,7 +150,7 @@ priv fn span_estimate(payload_len: u64, start_bit: u64, limit: Option<u64>, cfg:
 // Decodificación de un trozo.
 
 /// Lector de bits colocado en `start_bit`; empieza en su byte.
-priv fn reader_at(payload: [u8], start_bit: u64) -> flate.BitReader from { payload } fails { error.Error } {
+fn reader_at(payload: [u8], start_bit: u64) -> flate.BitReader from { payload } fails { error.Error } {
     if start_bit >= payload.len() * 8 { bad("flate: entrada truncada")? }
     let bits = flate.BitReader.new(payload[start_bit >> 3..payload.len()])
     if start_bit & 7 != 0 { let _ = bits.read_bits(start_bit & 7)? }
@@ -161,25 +180,19 @@ priv fn decode_spec_block(mut bits: flate.BitReader, mut tables: flate.DecodeTab
         return last
     }
     if kind == 1 { tables.build_fixed() } else if kind == 2 { tables.build_dynamic_mixed(mut bits)? } else { bad("flate: tipo de bloque 3")? }
-    decode_marker_huffman(mut bits, tables, mut out)?
+    decode_marker_huffman(mut bits, mut tables, mut out)?
     last
 }
 
 /// Decodifica en `u16` desde `start_bit`. Sin `history` la ventana anterior es desconocida y sus bytes salen como
 /// marcas; con ella, el trozo sigue a otro de la misma tanda y copia sus valores, marcas incluidas. `scratch` es el
 /// búfer en que trabaja: si el trozo se lo queda, vuelve vacío.
-priv fn decode_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config, mut scratch: Vec<u8>, history: Option<[u8]>) -> Chunk needs { std.Unsafe } fails { error.Error } {
+fn decode_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config, mut scratch: Vec<u8>, history: Option<[u8]>) -> Chunk needs { std.Unsafe } fails { error.Error } {
     let estimate = std.num.min<u64>(span_estimate(payload.len(), start_bit, limit, cfg), std.u64.saturating_add(cfg.max_output, 65536))
-    // Cuando la estimación por expansión pide varios MiB por hilo en `u16`, se empieza por 512 KiB y se crece solo si de
-    // verdad hacen falta. Así baja la memoria con 10 hilos en los flujos que más reservan.
-    let entries = if estimate >= 4194304 { 262144 } else { estimate }
-    let taken = std.mem.replace(mut scratch, [])
-    let out = match history {
-        .Some(h) => Wide.with_history(move taken, entries, h)
-        .None => Wide.new(move taken, entries)
-    }
+    // Sin preparar: los trozos de literales no pasan por él, y ponerlo a cero son más de 1 MB por hilo.
+    let out = Wide.idle(std.mem.replace(mut scratch, []))
     let hist = if history is .Some(_) { HISTORY } else { 0 }
-    let found = try fill_wide(mut k, payload, start_bit, limit, cfg, mut out, hist, estimate)
+    let found = try fill_wide(mut k, payload, start_bit, limit, cfg, mut out, hist, estimate, history)
     let Wide { v, .. } = move out
     match move found {
         .Ok(c) => {
@@ -194,11 +207,38 @@ priv fn decode_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64
     }
 }
 
-priv fn fill_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config, mut out: Wide, hist: u64, estimate: u64) -> Chunk needs { std.Unsafe } fails { error.Error } {
+/// Deja `out` listo para un trozo que dará unos `estimate` valores.
+fn Wide.prepare(mut out: Wide, estimate: u64, history: Option<[u8]>) {
+    // Cuando la estimación por expansión pide varios MiB por hilo en `u16`, se empieza por 512 KiB y se crece solo si de
+    // verdad hacen falta. Así baja la memoria con 10 hilos en los flujos que más reservan.
+    let entries = if estimate >= 4194304 { 262144 } else { estimate }
+    let taken = std.mem.replace(mut out.v, [])
+    out = match history {
+        .Some(h) => Wide.with_history(move taken, entries, h)
+        .None => Wide.new(move taken, entries)
+    }
+}
+
+priv fn fill_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config, mut out: Wide, hist: u64, estimate: u64, history: Option<[u8]>) -> Chunk needs { std.Unsafe } fails { error.Error } {
     let bits = reader_at(payload, start_bit)?
     let base = start_bit >> 3
+    let from = Halfway { at: start_bit, inside: false, last: false }
+    if k.tables[0].quick {
+        match decode_sparse(mut k, payload, start_bit, limit, cfg, history, estimate, mut out)? {
+            .Whole(c) => { return move c }
+            .Rest(h) => { from = h }
+        }
+        bits = reader_at(payload, from.at)?
+        base = from.at >> 3
+    } else { out.prepare(estimate, history) }
     loop {
-        let last = decode_spec_block(mut bits, mut k.tables[0], mut out)?
+        let last = from.last
+        if from.inside {
+            decode_marker_huffman(mut bits, mut k.tables[0], mut out)?
+            from = Halfway { at: 0, inside: false, last: false }
+        } else {
+            last = decode_spec_block(mut bits, mut k.tables[0], mut out)?
+        }
         let end_bit = base * 8 + bits.bit_position()
         let expected: Option<u32> = .None
         if last { expected = .Some(read_adler(payload, base, mut bits, true)?) }
@@ -207,7 +247,7 @@ priv fn fill_wide(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>,
             if is_capped(last, end_bit, limit) { kept = .Some(History { wide: true, data: history_values(out) }) }
             return Chunk {
                 start_bit, end_bit, finished: last, expected_adler: expected,
-                body: Body { wide: [], start: hist, len: out.len, tail: [], skip: 0 }, inherits: hist > 0, history: move kept,
+                body: Body { wide: [], start: hist, len: out.len, tail: [], skip: 0, holes: [] }, inherits: hist > 0, history: move kept,
             }
         }
         if should_switch(out) {
@@ -241,7 +281,7 @@ priv fn switch_to_bytes(mut k: Kit, payload: [u8], mut bits: flate.BitReader, ou
     }
     // Con historia heredada, parte de la ventana puede ser de otro trozo.
     let first = std.num.min<u64>(hist, from)
-    byte_chunk(start_bit, finish, Body { wide: out.v[first * 2..from * 2].to_vec(), start: 0, len: from - first, tail: move tail, skip: hist.saturating_sub(from) }, hist > 0, move kept)
+    byte_chunk(start_bit, finish, Body { wide: out.v[first * 2..from * 2].to_vec(), start: 0, len: from - first, tail: move tail, skip: hist.saturating_sub(from), holes: [] }, hist > 0, move kept)
 }
 
 priv fn byte_chunk(start_bit: u64, f: ByteFinish, move body: Body, inherits: bool, move history: Option<History>) -> Chunk {
@@ -315,5 +355,5 @@ fn decode_exact(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, w
     if is_capped(finish.finished, finish.end_bit, limit) {
         kept = .Some(History { wide: false, data: buf[finish.out_pos.saturating_sub(HISTORY)..finish.out_pos].to_vec() })
     }
-    byte_chunk(start_bit, finish, Body { wide: [], start: 0, len: 0, tail: move buf, skip: hist }, false, move kept)
+    byte_chunk(start_bit, finish, Body { wide: [], start: 0, len: 0, tail: move buf, skip: hist, holes: [] }, false, move kept)
 }

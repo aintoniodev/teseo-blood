@@ -1,0 +1,716 @@
+/// Visibilidad de una malla por cuadros de 8×8 celdas.
+///
+/// `rasterize_corners` recorre bloques de 32 celdas de una sola fila: tiras largas cuya caja casi no descarta nada y que leen
+/// cada fila de vértices dos veces. Aquí el bloque es un cuadro: su caja es pequeña, se lee una vez y sus celdas se miran de
+/// cuatro en cuatro. Encima hay tres niveles de cajas: tramos de cuadros de una banda, bandas enteras y grupos de bandas.
+///
+/// **El dibujo es el mismo.** Gana el triángulo de mayor índice que cubre cada punto, así que las celdas se visitan de mayor a
+/// menor: las bandas de abajo arriba y, dentro de una, fila a fila cruzando todos sus cuadros. Un cuadro solo se salta si su
+/// caja no toca nada pendiente, y lo pendiente solo mengua. Las cuentas de cada arista son las de `edges` y `Edges.holds`,
+/// con el mismo orden y los mismos redondeos: la arista que comparten los dos triángulos de una celda sale de los mismos
+/// valores, y cambiar de signo un término o el resultado es exacto.
+///
+/// Solo con tablas de posiciones finitas (`DevicePoints.clean`): sin NaN ni infinitos, la caja de una celda es la de sus
+/// cuatro vértices tal cual.
+namespace fastr
+
+/// Celdas por lado de un cuadro: un tramo del almacén compacto.
+priv const SQUARE: u64 = shading.SPAN
+/// Sitio de cada fila de vértices de un cuadro ya leído, y de todas.
+priv const SQUARE_STRIDE: u64 = 12
+priv const SQUARE_ROOM: u64 = 108
+/// Cuadros de un tramo, y bandas de un grupo.
+priv const RUN: u64 = 16
+
+/// Una caja como la mira `meets`: `[-x mínima, -y mínima, x máxima, y máxima]`.
+@derive(Copy) pub struct Hull { pub v: [f32; 4] }
+
+priv fn Hull.empty() -> Hull { Hull { v: [-std.f32.INFINITY; 4] } }
+@inline(always)
+priv fn Hull.of(b: MeshBox) -> Hull { Hull { v: [-b.min_x, -b.min_y, b.max_x, b.max_y] } }
+@inline(always)
+priv fn Hull.box(h: Hull) -> MeshBox { MeshBox { min_x: -h.v[0], min_y: -h.v[1], max_x: h.v[2], max_y: h.v[3] } }
+@inline(always)
+priv fn Hull.join(h: Hull, o: Hull) -> Hull {
+    Hull { v: std.simd.f32x4.to_array(far4(std.simd.f32x4.from_array(h.v), std.simd.f32x4.from_array(o.v))) }
+}
+/// Si la caja toca el rectángulo cerrado de `edge`, que es `[-x1, -y1, x0, y0]`.
+@inline(always)
+priv fn Hull.meets(h: Hull, edge: simd<f32, 4>) -> bool { (std.simd.f32x4.from_array(h.v) >= edge).bitmask() == 15 }
+
+/// Las cajas de una malla. `squares` va por bandas, `wide` por banda; `runs`, `runs_wide` por banda.
+@derive(Copy) pub struct Quilt {
+    pub cols: u64
+    pub cells_x: u64
+    pub cells_y: u64
+    pub wide: u64
+    pub tall: u64
+    pub runs_wide: u64
+    pub squares: [Hull]
+    pub runs: [Hull]
+    pub bands: [Hull]
+    pub tops: [Hull]
+}
+
+/// El de una malla que no va por cuadros.
+pub fn Quilt.none(a: mem.Arena) -> Quilt from {} needs { mem.Mem } {
+    let none: [Hull] = a.zeroed(0)
+    Quilt { cols: 0, cells_x: 0, cells_y: 0, wide: 0, tall: 0, runs_wide: 0, squares: none, runs: none, bands: none, tops: none }
+}
+
+/// Cuántos cuadros tiene una malla, y cuántas bandas.
+pub fn quilt_size(cols: u64, rows: u64) -> [u64; 2] {
+    let tall = shading.ceil_div(rows - 1, SQUARE)
+    [shading.ceil_div(cols - 1, SQUARE) * tall, tall]
+}
+
+/// Los niveles de encima de las cajas de los cuadros.
+pub fn Quilt.over(a: mem.Arena, squares: [Hull], cols: u64, rows: u64) -> Quilt from {} needs { mem.Mem } {
+    let wide = shading.ceil_div(cols - 1, SQUARE)
+    let tall = shading.ceil_div(rows - 1, SQUARE)
+    let runs_wide = shading.ceil_div(wide, RUN)
+    let runs: Vec<Hull> = Vec.with_capacity(tall * runs_wide)
+    let bands: Vec<Hull> = Vec.with_capacity(tall)
+    let tops: Vec<Hull> = Vec.new()
+    for band in 0..tall {
+        let all = Hull.empty()
+        for r in 0..runs_wide {
+            let run = Hull.empty()
+            for h in squares[band * wide + r * RUN..band * wide + std.num.min((r + 1) * RUN, wide)] { run = run.join(h) }
+            runs.push(run)
+            all = all.join(run)
+        }
+        bands.push(all)
+        if band % RUN == 0 { tops.push(all) } else { tops[band / RUN] = tops[band / RUN].join(all) }
+    }
+    Quilt {
+        cols, cells_x: cols - 1, cells_y: rows - 1, wide, tall, runs_wide
+        squares: a.hold(squares).get(), runs: a.keep(move runs), bands: a.keep(move bands), tops: a.keep(move tops)
+    }
+}
+
+/// La caja de toda la malla.
+pub fn Quilt.root(q: Quilt) -> MeshBox {
+    let all = Hull.empty()
+    for h in q.tops { all = all.join(h) }
+    all.box()
+}
+
+/// Las cajas de los cuadros de las bandas `from..to`.
+pub fn write_squares(d: DevicePoints, cols: u64, rows: u64, from: u64, to: u64, out: std.ffi.MutPtr<Hull>) needs { std.Unsafe } {
+    let cells_x = cols - 1
+    let wide = shading.ceil_div(cells_x, SQUARE)
+    for band in from..to {
+        let row = band * SQUARE
+        let tall = std.num.min(rows - 1 - row, SQUARE) + 1
+        for s in 0..wide {
+            let col = s * SQUARE
+            let n = std.num.min(cells_x - col, SQUARE) + 1
+            out.write_at(band * wide + s, Hull.of(d.square_box(cols, row, col, tall, n)))
+        }
+    }
+}
+
+/// Caja de `tall` filas de `n` vértices.
+priv fn DevicePoints.square_box(d: DevicePoints, cols: u64, row: u64, col: u64, tall: u64, n: u64) -> MeshBox {
+    if n == SQUARE + 1 {
+        if d is .Axis { raw, x, y } {
+            // Las tablas son monótonas: los extremos salen de los extremos crudos.
+            let e = square_extent(raw, (row * cols + col) * 7, cols * 7, tall)
+            return MeshBox.empty().with([x[e[0].to_u64()], y[e[1].to_u64()]]).with([x[e[2].to_u64()], y[e[3].to_u64()]])
+        }
+        if d is .CompactAxis { compact, x, y } {
+            // Las dejó hechas el empaquetado.
+            let e = compact.square_extent(row / SQUARE, col / SQUARE)
+            return MeshBox.empty().with([x[e[0].to_u64()], y[e[1].to_u64()]]).with([x[e[2].to_u64()], y[e[3].to_u64()]])
+        }
+    }
+    let out = MeshBox.empty()
+    for r in row..row + tall { out = out.join(d.row_box(cols, r, col, n)) }
+    out
+}
+
+/// Dónde están las coordenadas de dos vértices en 16 bytes, puestas como enteros de 16 bits del procesador y repetidas.
+priv const PAIR_AT: [u8; 16] = [1, 0, 3, 2, 8, 7, 10, 9, 1, 0, 3, 2, 8, 7, 10, 9]
+/// Los dos últimos de nueve, desde el byte 47.
+priv const LAST_AT: [u8; 16] = [3, 2, 5, 4, 10, 9, 12, 11, 3, 2, 5, 4, 10, 9, 12, 11]
+/// Cambia el bit alto de cada entero: así el orden con signo es el de sin signo.
+priv const HIGH_BIT: [u8; 16] = [0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128]
+
+@inline(always)
+priv fn two_vertices(v: [u8], at: u64, order: simd<u8, 16>, flip: simd<u8, 16>) -> simd<i16, 8> {
+    let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(v, at), order) ^ flip)
+    std.simd.i16x8.load(b[..], 0)
+}
+
+/// `[x mínima, y mínima, x máxima, y máxima]` en crudo de `tall` filas de nueve vértices empaquetados desde el byte `at`.
+@overflow(wrap)
+pub fn square_extent(raw: [u8], at: u64, stride: u64, tall: u64) -> [u32; 4] {
+    let order = std.simd.u8x16.from_array(PAIR_AT)
+    let last = std.simd.u8x16.from_array(LAST_AT)
+    let flip = std.simd.u8x16.from_array(HIGH_BIT)
+    let low = std.simd.i16x8.splat(std.i16.MAX)
+    let high = std.simd.i16x8.splat(std.i16.MIN)
+    for r in 0..tall {
+        let v = raw[at + r * stride..at + r * stride + 63]
+        let a = two_vertices(v, 0, order, flip)
+        let b = two_vertices(v, 14, order, flip)
+        let c = two_vertices(v, 28, order, flip)
+        let d = two_vertices(v, 42, order, flip)
+        let e = two_vertices(v, 47, last, flip)
+        low = std.simd.i16x8.min(std.simd.i16x8.min(std.simd.i16x8.min(low, a), std.simd.i16x8.min(b, c)), std.simd.i16x8.min(d, e))
+        high = std.simd.i16x8.max(std.simd.i16x8.max(std.simd.i16x8.max(high, a), std.simd.i16x8.max(b, c)), std.simd.i16x8.max(d, e))
+    }
+    let l: [i16; 8] = std.simd.i16x8.to_array(low)
+    let h: [i16; 8] = std.simd.i16x8.to_array(high)
+    [
+        (std.num.min(l[0], l[2]).to_i32() + 32768).to_u32(), (std.num.min(l[1], l[3]).to_i32() + 32768).to_u32()
+        (std.num.max(h[0], h[2]).to_i32() + 32768).to_u32(), (std.num.max(h[1], h[3]).to_i32() + 32768).to_u32()
+    ]
+}
+
+/// Memoria de un hilo: los cuadros de la banda en curso que tocan algo pendiente, de mayor a menor, y sus vértices.
+pub struct QuiltScratch { priv list: Vec<u64>, priv x: Vec<f32>, priv y: Vec<f32> }
+
+pub fn QuiltScratch.new() -> QuiltScratch { QuiltScratch { list: Vec.new(), x: Vec.new(), y: Vec.new() } }
+
+/// Los vértices de un cuadro, `tall` filas de `n`, cada fila en su sitio.
+@overflow(wrap)
+priv fn load_square(d: DevicePoints, cols: u64, row: u64, col: u64, tall: u64, n: u64, mut xs: [f32], mut ys: [f32]) {
+    if xs.len() < SQUARE_ROOM || ys.len() < SQUARE_ROOM || n > SQUARE + 1 || tall > SQUARE + 1 { return }
+    if d is .Axis { raw, x, y } {
+        let tx = x[0..65536]
+        let ty = y[0..65536]
+        for r in 0..tall {
+            let from = ((row + r) * cols + col) * 7
+            let bytes = raw[from..from + n * 7]
+            let to = r * SQUARE_STRIDE
+            for i in 0..n {
+                let w = std.bytes.load_u32_be(bytes, i * 7)
+                xs[to + i] = tx[(w >> 16).to_u64()]
+                ys[to + i] = ty[(w & 0xffff).to_u64()]
+            }
+        }
+        return
+    }
+    let pairs: [[f32; 2]; 9] = [[0.0f32; 2]; 9]
+    for r in 0..tall {
+        d.read_row(cols, row + r, col, mut pairs[0..n])
+        let to = r * SQUARE_STRIDE
+        for i in 0..n {
+            xs[to + i] = pairs[i][0]
+            ys[to + i] = pairs[i][1]
+        }
+    }
+}
+
+/// Deja en `s` los cuadros de una banda que tocan algo pendiente, ya leídos. `tall` son sus filas de vértices.
+@overflow(wrap)
+priv fn Quilt.gather(q: Quilt, d: DevicePoints, t: MeshTile, edge: simd<f32, 4>, rows: [u64; 64], band: u64, tall: u64, pixels: bool, mut s: QuiltScratch) -> u64 {
+    s.list.truncate(0)
+    let runs = q.runs[band * q.runs_wide..(band + 1) * q.runs_wide]
+    let squares = q.squares[band * q.wide..(band + 1) * q.wide]
+    let r = runs.len()
+    while r > 0 {
+        r -= 1
+        if !runs[r].meets(edge) || !waits(t, rows, runs[r].box(), pixels) { continue }
+        let i = std.num.min((r + 1) * RUN, squares.len())
+        while i > r * RUN {
+            i -= 1
+            if squares[i].meets(edge) { if waits(t, rows, squares[i].box(), pixels) { s.list.push(i) } }
+        }
+    }
+    let n = s.list.len()
+    if s.x.len() < n * SQUARE_ROOM {
+        s.x = std.Vec.filled(n * SQUARE_ROOM, 0.0f32)
+        s.y = std.Vec.filled(n * SQUARE_ROOM, 0.0f32)
+    }
+    for k in 0..n {
+        let col = s.list[k] * SQUARE
+        load_square(
+            d, q.cols, band * SQUARE, col, tall, std.num.min(q.cells_x - col, SQUARE) + 1
+            mut s.x[k * SQUARE_ROOM..(k + 1) * SQUARE_ROOM], mut s.y[k * SQUARE_ROOM..(k + 1) * SQUARE_ROOM]
+        )
+    }
+    n
+}
+
+/// Dos filas de vértices seguidas de un cuadro.
+priv const TWO_ROWS: u64 = 24
+
+/// `v.ceil()` con `0 <= v < 2^23`.
+@inline(always)
+priv fn ceil4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let big = std.simd.f32x4.splat(8388608.0f32)
+    let near = (v + big) - big
+    std.simd.f32x4.select(near < v, near + std.simd.f32x4.splat(1.0f32), near)
+}
+
+/// Los ocho vectores de vértices de las celdas `i..i + 4`: `a` arriba, `b` abajo, `c` arriba a la derecha y `d` abajo a la
+/// derecha.
+@derive(Copy) priv struct Cells4 {
+    ax: simd<f32, 4>, ay: simd<f32, 4>, bx: simd<f32, 4>, by: simd<f32, 4>
+    cx: simd<f32, 4>, cy: simd<f32, 4>, dx: simd<f32, 4>, dy: simd<f32, 4>
+}
+
+@inline(always) @overflow(wrap)
+priv fn cells4(x: [f32], y: [f32], i: u64) -> Cells4 {
+    Cells4 {
+        ax: std.simd.f32x4.load_slice(x, i), ay: std.simd.f32x4.load_slice(y, i)
+        bx: std.simd.f32x4.load_slice(x, i + SQUARE_STRIDE), by: std.simd.f32x4.load_slice(y, i + SQUARE_STRIDE)
+        cx: std.simd.f32x4.load_slice(x, i + 1), cy: std.simd.f32x4.load_slice(y, i + 1)
+        dx: std.simd.f32x4.load_slice(x, i + SQUARE_STRIDE + 1), dy: std.simd.f32x4.load_slice(y, i + SQUARE_STRIDE + 1)
+    }
+}
+
+/// Las aristas de cuatro celdas, por carriles. `s` es la compartida, tal como sale en los dos triángulos antes del signo; `p` y
+/// `q`, las otras dos del segundo; `u` y `v`, las otras dos del primero, estas cuatro ya con el signo de su triángulo. Un
+/// triángulo sin área lleva `-inf` en el término suelto de una arista suya: no cubre nada.
+struct Rims {
+    sa: [f32; 4], sb: [f32; 4], sc: [f32; 4], two: [f32; 4], one: [f32; 4]
+    pa: [f32; 4], pb: [f32; 4], pc: [f32; 4], qa: [f32; 4], qb: [f32; 4], qc: [f32; 4]
+    ua: [f32; 4], ub: [f32; 4], uc: [f32; 4], va: [f32; 4], vb: [f32; 4], vc: [f32; 4]
+}
+
+priv fn Rims.new() -> Rims {
+    let z: [f32; 4] = [0.0f32; 4]
+    Rims { sa: z, sb: z, sc: z, two: z, one: z, pa: z, pb: z, pc: z, qa: z, qb: z, qc: z, ua: z, ub: z, uc: z, va: z, vb: z, vc: z }
+}
+
+@inline(always)
+priv fn Rims.fill(mut r: Rims, k: Cells4) {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let plus = std.simd.f32x4.splat(1.0f32)
+    let minus = std.simd.f32x4.splat(-1.0f32)
+    let never = std.simd.f32x4.splat(-std.f32.INFINITY)
+    // El primero es (a, b, c) y el segundo, (b, c, d).
+    let d1 = (k.bx - k.ax) * (k.cy - k.ay) - (k.by - k.ay) * (k.cx - k.ax)
+    let d2 = (k.cx - k.bx) * (k.dy - k.by) - (k.cy - k.by) * (k.dx - k.bx)
+    let s1 = std.simd.f32x4.select(d1 > zero, plus, minus)
+    let s2 = std.simd.f32x4.select(d2 > zero, plus, minus)
+    r.one = std.simd.f32x4.to_array(s1)
+    r.two = std.simd.f32x4.to_array(s2)
+    r.sa = std.simd.f32x4.to_array(k.by - k.cy)
+    r.sb = std.simd.f32x4.to_array(k.cx - k.bx)
+    r.sc = std.simd.f32x4.to_array(k.bx * k.cy - k.by * k.cx)
+    r.ua = std.simd.f32x4.to_array((k.cy - k.ay) * s1)
+    r.ub = std.simd.f32x4.to_array((k.ax - k.cx) * s1)
+    r.uc = std.simd.f32x4.to_array(std.simd.f32x4.select(d1 == zero, never, (k.cx * k.ay - k.cy * k.ax) * s1))
+    r.va = std.simd.f32x4.to_array((k.ay - k.by) * s1)
+    r.vb = std.simd.f32x4.to_array((k.bx - k.ax) * s1)
+    r.vc = std.simd.f32x4.to_array((k.ax * k.by - k.ay * k.bx) * s1)
+    r.pa = std.simd.f32x4.to_array((k.cy - k.dy) * s2)
+    r.pb = std.simd.f32x4.to_array((k.dx - k.cx) * s2)
+    r.pc = std.simd.f32x4.to_array(std.simd.f32x4.select(d2 == zero, never, (k.cx * k.dy - k.cy * k.dx) * s2))
+    r.qa = std.simd.f32x4.to_array((k.dy - k.by) * s2)
+    r.qb = std.simd.f32x4.to_array((k.bx - k.dx) * s2)
+    r.qc = std.simd.f32x4.to_array((k.dx * k.by - k.dy * k.bx) * s2)
+}
+
+/// Las aristas de una celda repetidas en los cuatro carriles, para mirar cuatro puntos a la vez.
+@derive(Copy) priv struct Spread {
+    sa: simd<f32, 4>, sb: simd<f32, 4>, sc: simd<f32, 4>, two: simd<f32, 4>, one: simd<f32, 4>
+    pa: simd<f32, 4>, pb: simd<f32, 4>, pc: simd<f32, 4>, qa: simd<f32, 4>, qb: simd<f32, 4>, qc: simd<f32, 4>
+    ua: simd<f32, 4>, ub: simd<f32, 4>, uc: simd<f32, 4>, va: simd<f32, 4>, vb: simd<f32, 4>, vc: simd<f32, 4>
+}
+
+@inline(always)
+priv fn Rims.spread(r: Rims, i: u64) -> Spread {
+    let k = i & 3
+    Spread {
+        sa: std.simd.f32x4.splat(r.sa[k]), sb: std.simd.f32x4.splat(r.sb[k]), sc: std.simd.f32x4.splat(r.sc[k])
+        two: std.simd.f32x4.splat(r.two[k]), one: std.simd.f32x4.splat(r.one[k])
+        pa: std.simd.f32x4.splat(r.pa[k]), pb: std.simd.f32x4.splat(r.pb[k]), pc: std.simd.f32x4.splat(r.pc[k])
+        qa: std.simd.f32x4.splat(r.qa[k]), qb: std.simd.f32x4.splat(r.qb[k]), qc: std.simd.f32x4.splat(r.qc[k])
+        ua: std.simd.f32x4.splat(r.ua[k]), ub: std.simd.f32x4.splat(r.ub[k]), uc: std.simd.f32x4.splat(r.uc[k])
+        va: std.simd.f32x4.splat(r.va[k]), vb: std.simd.f32x4.splat(r.vb[k]), vc: std.simd.f32x4.splat(r.vc[k])
+    }
+}
+
+/// Qué puntos cubre el segundo triángulo de la celda, que se pinta encima, y cuáles el primero.
+@derive(Copy) priv struct Held { two: simd<bool, 4>, one: simd<bool, 4> }
+
+@inline(always)
+priv fn Spread.holds(s: Spread, x: simd<f32, 4>, y: simd<f32, 4>) -> Held {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let shared = s.sa * x + s.sb * y + s.sc
+    Held {
+        two: (s.pa * x + s.pb * y + s.pc >= zero) & (s.qa * x + s.qb * y + s.qc >= zero) & (shared * s.two >= zero)
+        one: (s.ua * x + s.ub * y + s.uc >= zero) & (s.va * x + s.vb * y + s.vc >= zero) & (shared * s.one >= zero)
+    }
+}
+
+/// Lo que se suma a una coordenada para las cuatro siguientes.
+priv const NEXT_FOUR: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+
+/// La tesela por carriles: su primera y su última coordenada.
+@derive(Copy) priv struct Frame { x0: simd<f32, 4>, y0: simd<f32, 4>, x1: simd<f32, 4>, y1: simd<f32, 4> }
+
+priv fn Frame.of(t: MeshTile, w: u64, h: u64) -> Frame {
+    Frame {
+        x0: std.simd.f32x4.splat(t.x0.to_f32()), y0: std.simd.f32x4.splat(t.y0.to_f32())
+        x1: std.simd.f32x4.splat((t.x0 + w).to_f32()), y1: std.simd.f32x4.splat((t.y0 + h).to_f32())
+    }
+}
+
+/// Las cajas de cuatro celdas recortadas a la tesela. Donde no la tocan, el mínimo queda por encima del máximo.
+@inline(always)
+priv fn Cells4.clipped(k: Cells4, f: Frame) -> Box4 {
+    Box4 {
+        x0: far4(near4(near4(k.ax, k.cx), near4(k.bx, k.dx)), f.x0), y0: far4(near4(near4(k.ay, k.cy), near4(k.by, k.dy)), f.y0)
+        x1: near4(far4(far4(k.ax, k.cx), far4(k.bx, k.dx)), f.x1), y1: near4(far4(far4(k.ay, k.cy), far4(k.by, k.dy)), f.y1)
+    }
+}
+
+/// Unos de la columna `from` a la `to`, relativas a la tesela.
+@inline(always) @overflow(wrap)
+priv fn columns(from: i32, to: i32) -> u64 { ones((to - from + 1).to_u64() & 127) << (from.to_u64() & 63) }
+
+/// Lo pendiente en cada fila o en las tres siguientes. Como solo mengua, vale aunque se haya mirado antes: de más, nunca de menos.
+@inline(never) @overflow(wrap)
+priv fn look_ahead(rows: [u64; 64], mut near: [u64; 64]) {
+    let v = rows[0..64]
+    for i in 0..61u64 { near[i] = v[i] | v[i + 1] | v[i + 2] | v[i + 3] }
+    near[61] = v[61] | v[62] | v[63]
+    near[62] = v[62] | v[63]
+    near[63] = v[63]
+}
+
+/// Si las cuatro cajas de `b` juntas, ya recortadas, pueden tocar algo pendiente. Se cuenta un píxel de más por arriba y por la
+/// izquierda, porque un cuadrado cerrado también toca lo que empieza en su borde.
+@inline(always) @overflow(wrap)
+priv fn stirs(near: [u64; 64], b: Box4, f: Frame) -> bool {
+    let x0 = std.simd.f32x4.reduce_min(b.x0 - f.x0).to_i32() - 1
+    let y0 = std.simd.f32x4.reduce_min(b.y0 - f.y0).to_i32() - 1
+    let x1 = std.simd.f32x4.reduce_max(b.x1 - f.x0).to_i32()
+    let y1 = std.simd.f32x4.reduce_max(b.y1 - f.y0).to_i32()
+    let from = if y0 < 0 { 0 } else { y0 }
+    if y1 - from > 7 { return true }
+    let seen = near[from.to_u64() & 63] | near[(if from > 59 { 63 } else { from + 4 }).to_u64() & 63]
+    seen & columns(if x0 < 0 { 0 } else { x0 }, x1) != 0
+}
+
+/// De cuatro celdas, las que pueden tocar algo pendiente: sin saltos, porque la mayoría no toca nada y no hay quien lo adivine.
+@inline(always) @overflow(wrap)
+priv fn awaited(near: [u64; 64], from_x: [i32; 4], from_y: [i32; 4], to_x: [i32; 4], to_y: [i32; 4]) -> u32 {
+    let out: u32 = 0
+    for i in 0..4u64 {
+        let some = near[from_y[i].to_u64() & 63] & columns(from_x[i], to_x[i])
+        // Las de más de cuatro filas se miran siempre.
+        let long = if to_y[i] - from_y[i] > 3 { 1u64 } else { 0u64 }
+        out |= (if some | long != 0 { 1u32 } else { 0u32 }) << i.to_u32()
+    }
+    out
+}
+
+/// Apunta en `vis` las esquinas pendientes que cubren las celdas `i..i + 4`, de la última a la primera; dice cuántas. `key` es
+/// la del primer triángulo de la celda `i`, y `valid`, qué celdas existen.
+@inline(always) @overflow(wrap)
+priv fn cover_corners(t: MeshTile, f: Frame, x: [f32], y: [f32], i: u64, valid: u32, key: u32, mut r: Rims, near: [u64; 64], mut rows: [u64; 64], mut vis: [u32]) -> u64 {
+    let k = cells4(x, y, i)
+    let b = k.clipped(f)
+    let c0 = ceil4(b.x0)
+    let r0 = ceil4(b.y0)
+    let c1 = floor4(b.x1)
+    let r1 = floor4(b.y1)
+    let hits = ((c0 <= c1) & (r0 <= r1)).bitmask() & valid
+    if hits == 0 || !stirs(near, b, f) { return 0 }
+    let from_x: [i32; 4] = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(c0 - f.x0))
+    let from_y: [i32; 4] = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(r0 - f.y0))
+    let to_x: [i32; 4] = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(c1 - f.x0))
+    let to_y: [i32; 4] = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(r1 - f.y0))
+    hits &= awaited(near, from_x, from_y, to_x, to_y)
+    let ready = false
+    let covered: u64 = 0
+    while hits != 0 {
+        let lane = (31 - hits.leading_zeros()).to_u64() & 3
+        hits &= ~(1u32 << lane.to_u32())
+        let mask = columns(from_x[lane], to_x[lane])
+        let lr = from_y[lane].to_u64() & 63
+        let end = to_y[lane].to_u64() & 63
+        // Casi ninguna celda tiene más de cuatro columnas: cada fila se mira de una vez.
+        while lr <= end && rows[lr & 63] & mask == 0 { lr += 1 }
+        if lr > end { continue }
+        if !ready {
+            r.fill(k)
+            ready = true
+        }
+        let e = r.spread(lane)
+        let base = key + lane.to_u32() * 2
+        while lr <= end {
+            let bits = rows[lr & 63] & mask
+            let y4 = std.simd.f32x4.splat((t.y0 + lr).to_f32())
+            while bits != 0 {
+                let lc = bits.trailing_zeros()
+                let four = 15u64 << (lc & 63)
+                let h = e.holds(std.simd.f32x4.splat((t.x0 + lc).to_f32()) + std.simd.f32x4.from_array(NEXT_FOUR), y4)
+                let two = h.two.bitmask().to_u64()
+                let won = ((two | h.one.bitmask().to_u64()) << (lc & 63)) & bits
+                bits &= ~four
+                rows[lr & 63] &= ~won
+                covered += won.popcount()
+                while won != 0 {
+                    let at = won.trailing_zeros()
+                    vis[lr * t.w + at] = base + ((two >> ((at - lc) & 63)) & 1).to_u32()
+                    won &= won - 1
+                }
+            }
+            lr += 1
+        }
+    }
+    covered
+}
+
+/// `rasterize_corners` por cuadros.
+@inline(never) @overflow(wrap)
+pub fn quilt_corners(q: Quilt, d: DevicePoints, t: MeshTile, mut s: QuiltScratch, mut vis: [u32]) {
+    let rows: [u64; 64] = [0; 64]
+    for lr in 0..t.h { rows[lr] = ones(t.w) }
+    let left = t.w * t.h
+    let f = Frame.of(t, t.w - 1, t.h - 1)
+    let edge = tile_edge(t.x0.to_f32(), t.y0.to_f32(), (t.x0 + t.w - 1).to_f32(), (t.y0 + t.h - 1).to_f32())
+    let rims = Rims.new()
+    let near: [u64; 64] = [0; 64]
+    let band = q.tall
+    while band > 0 {
+        band -= 1
+        if !q.tops[band / RUN].meets(edge) {
+            band = band / RUN * RUN
+            continue
+        }
+        if !q.bands[band].meets(edge) || !waits(t, rows, q.bands[band].box(), false) { continue }
+        let first = band * SQUARE
+        let row = std.num.min(q.cells_y - first, SQUARE)
+        let n = q.gather(d, t, edge, rows, band, row + 1, false, mut s)
+        if n > 0 { look_ahead(rows, mut near) }
+        while row > 0 && n > 0 {
+            row -= 1
+            for k in 0..n {
+                let at = k * SQUARE_ROOM + row * SQUARE_STRIDE
+                let x = s.x[at..at + TWO_ROWS]
+                let y = s.y[at..at + TWO_ROWS]
+                let col = s.list[k] * SQUARE
+                let valid = 0xffu32 >> (SQUARE - std.num.min(q.cells_x - col, SQUARE)).to_u32()
+                let key = (((first + row) * q.cells_x + col) * 2 + 1).to_u32()
+                if valid > 15 { left -= cover_corners(t, f, x, y, 4, valid >> 4, key + 8, mut rims, near, mut rows, mut vis) }
+                left -= cover_corners(t, f, x, y, 0, valid & 15, key, mut rims, near, mut rows, mut vis)
+                if left == 0 { return }
+            }
+        }
+    }
+}
+
+/// Las cajas de los dos triángulos de cuatro celdas, por carriles: `[segundo, primero]`.
+struct Sides { x0: [[f32; 4]; 2], y0: [[f32; 4]; 2], x1: [[f32; 4]; 2], y1: [[f32; 4]; 2] }
+
+priv fn Sides.new() -> Sides {
+    let z: [[f32; 4]; 2] = [[0.0f32; 4]; 2]
+    Sides { x0: z, y0: z, x1: z, y1: z }
+}
+
+@inline(always)
+priv fn Sides.fill(mut s: Sides, k: Cells4) {
+    let x0 = near4(k.bx, k.cx)
+    let y0 = near4(k.by, k.cy)
+    let x1 = far4(k.bx, k.cx)
+    let y1 = far4(k.by, k.cy)
+    s.x0 = [std.simd.f32x4.to_array(near4(x0, k.dx)), std.simd.f32x4.to_array(near4(x0, k.ax))]
+    s.y0 = [std.simd.f32x4.to_array(near4(y0, k.dy)), std.simd.f32x4.to_array(near4(y0, k.ay))]
+    s.x1 = [std.simd.f32x4.to_array(far4(x1, k.dx)), std.simd.f32x4.to_array(far4(x1, k.ax))]
+    s.y1 = [std.simd.f32x4.to_array(far4(y1, k.dy)), std.simd.f32x4.to_array(far4(y1, k.ay))]
+}
+
+/// `box_meets_pixel` del triángulo `which` de la celda `i`.
+@inline(always)
+priv fn Sides.meet(s: Sides, which: u64, i: u64, x: f32, y: f32) -> bool {
+    s.x1[which][i & 3] >= x && s.x0[which][i & 3] <= x + 1.0f32 && s.y1[which][i & 3] >= y && s.y0[which][i & 3] <= y + 1.0f32
+}
+
+/// Las muestras de un píxel contra los dos triángulos de la celda `i` de `r`: lo mismo que `cover_samples` con el segundo, si
+/// `with_two`, y después con el primero, si `with_one`. Dice cuántas apunta.
+@inline(always) @overflow(wrap)
+priv fn cover_both(r: Rims, i: u64, with_two: bool, with_one: bool, key: u32, px: f32, py: f32, xs: [f32], ys: [f32], mut vis: [u32]) -> u32 {
+    let n = vis.len()
+    if xs.len() != n || ys.len() != n { return 0 }
+    let none = std.simd.u32x4.splat(0)
+    let unit_lane = std.simd.u32x4.splat(1)
+    let low = std.simd.u32x4.splat(key)
+    let high = std.simd.u32x4.splat(key + 1)
+    let vx = std.simd.f32x4.splat(px)
+    let vy = std.simd.f32x4.splat(py)
+    let e = r.spread(i)
+    let on_two = std.simd.boolx4.splat(with_two)
+    let on_one = std.simd.boolx4.splat(with_one)
+    let counts = none
+    let at: u64 = 0
+    while at + 4 <= n {
+        // Las cuatro ya cubiertas: nada que mirar.
+        let old = std.simd.u32x4.load_slice(vis, at)
+        if (old == none).bitmask() == 0 {
+            at += 4
+            continue
+        }
+        let h = e.holds(vx + std.simd.f32x4.load_slice(xs, at), vy + std.simd.f32x4.load_slice(ys, at))
+        let in_two = h.two & on_two
+        let in_one = h.one & on_one
+        let hit = (in_two | in_one) & (old == none)
+        std.simd.u32x4.store_slice(std.simd.u32x4.select(hit, std.simd.u32x4.select(in_two, high, low), old), mut vis, at)
+        counts = counts + std.simd.u32x4.select(hit, unit_lane, none)
+        at += 4
+    }
+    let found = std.simd.u32x4.reduce_add(counts)
+    while at < n {
+        if vis[at] == 0 {
+            let x = px + xs[at]
+            let y = py + ys[at]
+            let shared = r.sa[i & 3] * x + r.sb[i & 3] * y + r.sc[i & 3]
+            let in_two = with_two && shared * r.two[i & 3] >= 0.0f32 && r.pa[i & 3] * x + r.pb[i & 3] * y + r.pc[i & 3] >= 0.0f32 && r.qa[i & 3] * x + r.qb[i & 3] * y + r.qc[i & 3] >= 0.0f32
+            let in_one = with_one && shared * r.one[i & 3] >= 0.0f32 && r.ua[i & 3] * x + r.ub[i & 3] * y + r.uc[i & 3] >= 0.0f32 && r.va[i & 3] * x + r.vb[i & 3] * y + r.vc[i & 3] >= 0.0f32
+            if in_two || in_one {
+                vis[at] = if in_two { key + 1 } else { key }
+                found += 1
+            }
+        }
+        at += 1
+    }
+    found
+}
+
+/// Las muestras pendientes de los píxeles marcados que cubren las celdas `i..i + 4`, de la última a la primera; dice cuántos
+/// píxeles quedan completos.
+@inline(always) @overflow(wrap)
+priv fn cover_marked(j: RefineJob, f: Frame, x: [f32], y: [f32], i: u64, valid: u32, key: u32, mut r: Rims, mut sides: Sides, near: [u64; 64], mut rows: [u64; 64], first: [u64], mut left: [u32], mut vis: [u32]) -> u64 {
+    let t = j.tile
+    let k = cells4(x, y, i)
+    let b = k.clipped(f)
+    let hits = ((b.x0 <= b.x1) & (b.y0 <= b.y1)).bitmask() & valid
+    if hits == 0 || !stirs(near, b, f) { return 0 }
+    // Los cuadrados son cerrados: una caja que empieza en un entero también toca el píxel de antes (`met_pixels`).
+    let one = std.simd.f32x4.splat(1.0f32)
+    let from_x: [i32; 4] = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(far4(ceil4(b.x0) - one, f.x0) - f.x0))
+    let from_y: [i32; 4] = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(far4(ceil4(b.y0) - one, f.y0) - f.y0))
+    let to_x: [i32; 4] = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(near4(floor4(b.x1), f.x1 - one) - f.x0))
+    let to_y: [i32; 4] = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(near4(floor4(b.y1), f.y1 - one) - f.y0))
+    hits &= awaited(near, from_x, from_y, to_x, to_y)
+    let ready = false
+    let n = j.xs.len()
+    let done: u64 = 0
+    while hits != 0 {
+        let lane = (31 - hits.leading_zeros()).to_u64() & 3
+        hits &= ~(1u32 << lane.to_u32())
+        let mask = columns(from_x[lane], to_x[lane])
+        let lr = from_y[lane].to_u64() & 63
+        let end = to_y[lane].to_u64() & 63
+        while lr <= end {
+            let bits = rows[lr & 63] & mask
+            if bits != 0 {
+                if !ready {
+                    r.fill(k)
+                    sides.fill(k)
+                    ready = true
+                }
+                let py = (t.y0 + lr).to_f32()
+                while bits != 0 {
+                    let lc = bits.trailing_zeros()
+                    let bit = bits & (0 - bits)
+                    bits &= bits - 1
+                    let px = (t.x0 + lc).to_f32()
+                    let with_two = sides.meet(0, lane, px, py)
+                    let with_one = sides.meet(1, lane, px, py)
+                    if !with_two && !with_one { continue }
+                    let local = first[lr & 63] + (j.flags[lr] & (bit - 1)).popcount()
+                    let hit = cover_both(r, lane, with_two, with_one, key + lane.to_u32() * 2, px, py, j.xs, j.ys, mut vis[local * n..local * n + n])
+                    if hit == 0 { continue }
+                    left[local] -= hit
+                    if left[local] == 0 {
+                        rows[lr & 63] &= ~bit
+                        done += 1
+                    }
+                }
+            }
+            lr += 1
+        }
+    }
+    done
+}
+
+/// `refine_samples` por cuadros.
+@inline(never) @overflow(wrap)
+pub fn quilt_samples(q: Quilt, d: DevicePoints, j: RefineJob, mut scratch: RefineScratch, mut s: QuiltScratch, mut vis: [u32]) {
+    let t = j.tile
+    let rows: [u64; 64] = [0; 64]
+    let active: u64 = 0
+    for lr in 0..t.h {
+        rows[lr] = j.flags[lr]
+        scratch.first[lr] = active
+        active += rows[lr].popcount()
+    }
+    if active == 0 || j.xs.len() == 0 { return }
+    scratch.left.truncate(0)
+    for _i in 0..active { scratch.left.push(j.xs.len().to_u32()) }
+    let f = Frame.of(t, t.w, t.h)
+    let edge = tile_edge(t.x0.to_f32(), t.y0.to_f32(), (t.x0 + t.w).to_f32(), (t.y0 + t.h).to_f32())
+    let rims = Rims.new()
+    let near: [u64; 64] = [0; 64]
+    let sides = Sides.new()
+    let band = q.tall
+    while band > 0 {
+        band -= 1
+        if !q.tops[band / RUN].meets(edge) {
+            band = band / RUN * RUN
+            continue
+        }
+        if !q.bands[band].meets(edge) || !waits(t, rows, q.bands[band].box(), true) { continue }
+        let first = band * SQUARE
+        let row = std.num.min(q.cells_y - first, SQUARE)
+        let n = q.gather(d, t, edge, rows, band, row + 1, true, mut s)
+        if n > 0 { look_ahead(rows, mut near) }
+        while row > 0 && n > 0 {
+            row -= 1
+            for k in 0..n {
+                let at = k * SQUARE_ROOM + row * SQUARE_STRIDE
+                let x = s.x[at..at + TWO_ROWS]
+                let y = s.y[at..at + TWO_ROWS]
+                let col = s.list[k] * SQUARE
+                let valid = 0xffu32 >> (SQUARE - std.num.min(q.cells_x - col, SQUARE)).to_u32()
+                let key = (((first + row) * q.cells_x + col) * 2 + 1).to_u32()
+                if valid > 15 {
+                    active -= cover_marked(j, f, x, y, 4, valid >> 4, key + 8, mut rims, mut sides, near, mut rows, scratch.first.view_of(), mut scratch.left[..], mut vis)
+                }
+                active -= cover_marked(j, f, x, y, 0, valid & 15, key, mut rims, mut sides, near, mut rows, scratch.first.view_of(), mut scratch.left[..], mut vis)
+                if active == 0 { return }
+            }
+        }
+    }
+}
+
+/// `MeshBlocks.touches_pixel` por cuadros: si alguna celda tiene su caja sobre el píxel `(col, row)`.
+pub fn Quilt.touches_pixel(q: Quilt, d: DevicePoints, col: u64, row: u64, mut s: QuiltScratch) -> bool {
+    let x0 = col.to_f32()
+    let y0 = row.to_f32()
+    let x1 = (col + 1).to_f32()
+    let y1 = (row + 1).to_f32()
+    let edge = tile_edge(x0, y0, x1, y1)
+    if s.x.len() < SQUARE_ROOM {
+        s.x = std.Vec.filled(SQUARE_ROOM, 0.0f32)
+        s.y = std.Vec.filled(SQUARE_ROOM, 0.0f32)
+    }
+    for band in 0..q.tall {
+        if !q.tops[band / RUN].meets(edge) || !q.bands[band].meets(edge) { continue }
+        for i in 0..q.wide {
+            if !q.runs[band * q.runs_wide + i / RUN].meets(edge) || !q.squares[band * q.wide + i].meets(edge) { continue }
+            let wide = std.num.min(q.cells_x - i * SQUARE, SQUARE)
+            let tall = std.num.min(q.cells_y - band * SQUARE, SQUARE)
+            load_square(d, q.cols, band * SQUARE, i * SQUARE, tall + 1, wide + 1, mut s.x[0..SQUARE_ROOM], mut s.y[0..SQUARE_ROOM])
+            for r in 0..tall {
+                for c in 0..wide {
+                    let at = r * SQUARE_STRIDE + c
+                    let under = at + SQUARE_STRIDE
+                    let b = cell_box([s.x[at], s.y[at]], [s.x[at + 1], s.y[at + 1]], [s.x[under], s.y[under]], [s.x[under + 1], s.y[under + 1]])
+                    if b.meets_pixel(x0, y0, x1, y1) { return true }
+                }
+            }
+        }
+    }
+    false
+}

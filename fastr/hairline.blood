@@ -56,8 +56,11 @@ fn SubWorker.add_hair_quad(mut w: SubWorker, corners: [geom.Point; 4], widths: [
 
 /// Pasos como mucho de `walk_four`.
 priv const TRAIL_STEPS: u64 = 48
+/// Píxeles de ancho y filas de la banda como mucho: la subcelda va en 16 bits por eje, con signo la fila.
+priv const TRAIL_WIDTH: u64 = 16384
+priv const TRAIL_ROWS: u64 = 8191
 /// Lo que vale una fila en sus claves: una columna vale 1.
-priv const ROW_KEY: f64 = 1048576.0
+priv const ROW_KEY: i32 = 65536
 
 /// `walk_inside` con los cuatro lados a la vez, uno en cada carril. Cada carril hace las cuentas de `Side.new` y `walk_side`
 /// en el mismo orden, y la tinta se deposita después lado a lado, que es el orden de las sumas. Un lado que ya acabó sigue
@@ -86,7 +89,7 @@ priv fn SubWorker.walk_four(mut w: SubWorker, corners: [geom.Point; 4], widths: 
         limits[i] = wides[i].to_u64() + talls[i].to_u64() + 4
         most = if limits[i] > most { limits[i] } else { most }
     }
-    if most > TRAIL_STEPS { return false }
+    if most > TRAIL_STEPS || w.band.width > TRAIL_WIDTH || w.band.rows > TRAIL_ROWS { return false }
     let x = std.simd.f64x4.from_array([corners[0].x.floor(), corners[1].x.floor(), corners[2].x.floor(), corners[3].x.floor()])
     let y = std.simd.f64x4.from_array([corners[0].y.floor(), corners[1].y.floor(), corners[2].y.floor(), corners[3].y.floor()])
     let ahead = dx > zero
@@ -97,21 +100,35 @@ priv fn SubWorker.walk_four(mut w: SubWorker, corners: [geom.Point; 4], widths: 
     let ty = std.simd.f64x4.select(steep, never, (y + std.simd.f64x4.select(below, one, zero) - ay) / dy)
     let step_x = std.simd.f64x4.select(level, never, one / wide)
     let step_y = std.simd.f64x4.select(steep, never, one / tall)
-    let row = std.simd.f64x4.splat(ROW_KEY)
-    let key_x = std.simd.f64x4.select(ahead, one, -one)
-    let key_y = std.simd.f64x4.select(below, row, -row)
-    let key = x + y * row
+    let sill = w.band.top * 4
+    let cell = std.simd.f64x4.to_array(x)
+    let line = std.simd.f64x4.to_array(y)
+    // Columna y fila de la banda en una palabra.
+    let key = std.simd.i32x4.from_array([
+        cell[0].to_i32() + (line[0].to_i32() - sill) * ROW_KEY, cell[1].to_i32() + (line[1].to_i32() - sill) * ROW_KEY
+        cell[2].to_i32() + (line[2].to_i32() - sill) * ROW_KEY, cell[3].to_i32() + (line[3].to_i32() - sill) * ROW_KEY
+    ])
+    let row = std.simd.i32x4.splat(ROW_KEY)
+    let column = std.simd.i32x4.splat(1)
+    let still = std.simd.i32x4.splat(0)
+    let key_x = std.simd.i32x4.select(ahead, column, still - column)
+    let key_y = std.simd.i32x4.select(below, row, still - row)
+    let stride = std.simd.i32x4.splat(w.band.width.to_i32() * 16)
     let t = zero
-    if w.trail.len() != TRAIL_STEPS * 8 { w.trail = std.Vec.filled(TRAIL_STEPS * 8, 0.0) }
+    if w.trail.len() != TRAIL_STEPS * 4 {
+        w.trail = std.Vec.filled(TRAIL_STEPS * 4, 0.0f32)
+        w.trail_at = std.Vec.filled(TRAIL_STEPS * 4, 0i32)
+    }
     let n: u64 = 0
     let whole = false
     {
-        let trail = w.trail.slice_mut(0, TRAIL_STEPS * 8)
+        let trail = w.trail.slice_mut(0, TRAIL_STEPS * 4)
+        let trail_at = w.trail_at.slice_mut(0, TRAIL_STEPS * 4)
         while n < most {
             let nearest = std.simd.f64x4.select(ty < tx, ty, tx)
             let until = std.simd.f64x4.select(nearest > one, one, nearest)
-            std.simd.f64x4.store_slice(key, mut trail, n * 8)
-            std.simd.f64x4.store_slice(ink * (until - t), mut trail, n * 8 + 4)
+            std.simd.i32x4.store_slice(place_of(key, stride), mut trail_at, n * 4)
+            std.simd.f32x4.store_slice(ink_of(ink * (until - t)), mut trail, n * 4)
             n += 1
             t = until
             let over = t >= one
@@ -121,69 +138,56 @@ priv fn SubWorker.walk_four(mut w: SubWorker, corners: [geom.Point; 4], widths: 
             }
             let sideways = tx <= ty
             // El lado que acabó se queda en su última subcelda: sus pasos de más depositan cero en un sitio que es suyo.
-            key = key + std.simd.f64x4.select(over, zero, std.simd.f64x4.select(sideways, key_x, key_y))
+            key = key + std.simd.i32x4.select(over, still, std.simd.i32x4.select(sideways, key_x, key_y))
             tx = std.simd.f64x4.select(sideways, tx + step_x, tx)
             ty = std.simd.f64x4.select(sideways, ty, ty + step_y)
         }
     }
     // `limits` cuenta de más, así que un lado que acabó lo hizo antes de llegar a él.
-    if whole { w.lay_whole_trail(n) } else { w.lay_trail(limits, n) }
+    if whole { limits = [n; 4] }
+    w.lay_trail(limits, n, whole)
     true
 }
 
-/// `lay_trail` con los cuatro lados acabados, sin saltos que dependan del dato: los pasos sin tinta suman cero.
+/// El sitio de cada subcelda en la banda: dieciséis por píxel, por filas de píxeles.
+@inline(always) @overflow(wrap)
+priv fn place_of(key: simd<i32, 4>, stride: simd<i32, 4>) -> simd<i32, 4> {
+    let three = std.simd.i32x4.splat(3)
+    let x = key & std.simd.i32x4.splat(65535)
+    let y = key >> std.simd.i32x4.splat(16)
+    (y >> std.simd.i32x4.splat(2)) * stride + ((x >> std.simd.i32x4.splat(2)) << std.simd.i32x4.splat(4)) + ((y & three) << std.simd.i32x4.splat(2)) + (x & three)
+}
+
+/// La tinta que suma cada paso: entre cero y uno, y cero si no es un número.
+@inline(always)
+priv fn ink_of(area: simd<f64, 4>) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let a = std.simd.f64x4.to_array(area)
+    let v = std.simd.f32x4.from_array([a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()])
+    std.simd.f32x4.select(v > one, one, std.simd.f32x4.select(v > zero, v, zero))
+}
+
+/// Deposita lo que dejó `walk_four` en `trail`: `n` pasos de cada lado, y de cada uno `limits` como mucho. Con los cuatro
+/// acabados, los pasos sin tinta suman cero en un píxel que ya es suyo, y así no hay saltos que dependan del dato; si no, se saltan.
 @inline @overflow(wrap)
-priv fn SubWorker.lay_whole_trail(mut w: SubWorker, n: u64) {
-    let top = w.band.top.to_i64()
-    let width = w.band.width
+priv fn SubWorker.lay_trail(mut w: SubWorker, limits: [u64; 4], n: u64, whole: bool) {
     let size = w.batch_cov.len()
     let cov = w.batch_cov.slice_mut(0, size)
     let marked = w.batch_marked.slice_mut(0, size)
-    let trail = w.trail[0..n * 8]
+    let trail = w.trail[0..n * 4]
+    let trail_at = w.trail_at[0..n * 4]
     for i in 0..4u64 {
-        for s in 0..n {
-            let area = trail[s * 8 + 4 + i].to_f32()
-            let key = trail[s * 8 + i].to_i64()
-            let x = key & 1048575
-            let y = key >> 20i64
-            let pixel = ((y >> 2i64) - top).to_u64() * width + (x >> 2i64).to_u64()
+        let end = if limits[i] < n { limits[i] } else { n }
+        for s in 0..end {
+            if !whole && trail[s * 4 + i] == 0.0f32 { continue }
+            let at = trail_at[s * 4 + i].to_u32().to_u64()
+            let pixel = at >> 4
             if !marked[pixel] {
                 marked[pixel] = true
                 w.batch_touched.push(pixel.to_u32())
             }
-            let sub = ((y & 3) * 4 + (x & 3)).to_u64()
-            cov[pixel][sub] += if area > 1.0f32 { 1.0f32 } else if area > 0.0f32 { area } else { 0.0f32 }
-        }
-    }
-}
-
-/// Deposita lo que dejó `walk_four` en `trail`: `n` pasos de cada lado, y de cada uno `limits` como mucho.
-@inline @overflow(wrap)
-priv fn SubWorker.lay_trail(mut w: SubWorker, limits: [u64; 4], n: u64) {
-    let top = w.band.top.to_i64()
-    let width = w.band.width
-    let size = w.batch_cov.len()
-    let cov = w.batch_cov.slice_mut(0, size)
-    let marked = w.batch_marked.slice_mut(0, size)
-    let trail = w.trail[0..n * 8]
-    let last = std.u64.MAX
-    for i in 0..4u64 {
-        let end = if limits[i] < n { limits[i] } else { n }
-        for s in 0..end {
-            let area = trail[s * 8 + 4 + i].to_f32()
-            if area <= 0.0f32 { continue }
-            let key = trail[s * 8 + i].to_i64()
-            let x = key & 1048575
-            let y = key >> 20i64
-            let pixel = ((y >> 2i64) - top).to_u64() * width + (x >> 2i64).to_u64()
-            if pixel != last {
-                if !marked[pixel] {
-                    marked[pixel] = true
-                    w.batch_touched.push(pixel.to_u32())
-                }
-                last = pixel
-            }
-            cov[pixel][((y & 3) * 4 + (x & 3)).to_u64()] += if area > 1.0f32 { 1.0f32 } else { area }
+            cov[pixel][at & 15] += trail[s * 4 + i]
         }
     }
 }

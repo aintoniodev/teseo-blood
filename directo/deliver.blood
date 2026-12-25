@@ -24,16 +24,20 @@ pub struct Tail {
     pub bytes: Vec<u8>
     /// Estado gráfico donde empieza, sin la fuente. Vive en la arena de la página.
     pub state: mem.Held<gstate.GraphicsState>
+    /// Los de los `q` que siguen abiertos.
+    pub saved: mem.Held<gstate.GraphicsState>
     /// Si hay fuente vigente, y el nombre del recurso con que se leyó.
     pub has_font: bool
     pub font: Vec<u8>
 }
 
-/// Cómo acabó, el final que quede por dibujar (ninguno o uno) y cuántos bloques hubo que repetir.
+/// Cómo acabó, el final que quede por dibujar (ninguno, uno, o dos si por medio se quita el recorte: `clip_end`) y cuántos bloques hubo que repetir.
 pub struct Outcome {
     pub end: DirectEnd
     pub tail: Vec<Tail>
     pub redone: u64
+    /// El primer final sigue dentro del recorte con que se empezó, si lo había. El segundo, nunca.
+    pub inside: bool
 }
 
 /// La entrega en marcha.
@@ -50,10 +54,31 @@ struct Delivery {
     redone: u64
     /// Si los bloques acaban dentro de un `q` y se cortan: entonces no se cocinan según se leen.
     cutting: bool
+    /// Bytes por saltar de lo que ya pintó otro.
+    skip: u64
+    /// Si se empezó detrás de un principio: entonces se deja un final aunque se lleve poco, que el otro camino es mucho peor.
+    started: bool
+    /// Lo de `Start.floor`, hasta que un `Q` quita el recorte; y si ya lo quitó.
+    floor: u64
+    floored: bool
+    /// `Exec.base`.
+    base: u64
 }
 
 fn Delivery.new(tail_after: u64) -> Delivery {
-    Delivery { session: Session.new(), carry: [], tail: [], delivered: 0, tail_after, redone: 0, cutting: false }
+    Delivery { session: Session.new(), carry: [], tail: [], delivered: 0, tail_after, redone: 0, cutting: false, skip: 0, started: false, floor: 0, floored: false, base: 0 }
+}
+
+fn Delivery.starting(tail_after: u64, start: Option<Start>) -> Delivery {
+    let d = Delivery.new(tail_after)
+    if start is .Some(s) {
+        d.session.begin(s)
+        d.skip = s.skip
+        d.started = true
+        d.floor = s.floor
+        d.base = s.saved.len()
+    }
+    d
 }
 
 /// Lo que comparten los pasos de una lectura.
@@ -126,6 +151,13 @@ priv fn discard_all(k: Desk, mut guessed: Vec<Exec>) { if guessed.try_pop() is .
 /// ninguno si no se pudo. Si el bloque da algo que dibujar, queda en `made`; y en `d.session.open`, el trazado abierto tras él.
 /// `measured` es lo preparado al interpretarlo, si se hizo: solo vale si se acepta lo supuesto.
 fn Delivery.block(mut d: Delivery, k: Desk, block: [u8], tried: bool, mut guessed: Vec<Exec>, mut measured: Vec<fastr.Measured>, mut made: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
+    if d.skip != 0 {
+        discard_all(k, mut guessed)
+        let n = std.num.min(d.skip, block.len())
+        d.skip -= n
+        if n == block.len() { return .Completed }
+        return d.exact(k, block[n..], false, true, mut made)
+    }
     if d.tail.len() != 0 {
         discard_all(k, mut guessed)
         if d.tail[0].len().saturating_add(block.len()) > MAX_TAIL { return .Unsupported }
@@ -171,7 +203,30 @@ fn Delivery.take_tail(mut d: Delivery, k: Desk) -> Vec<Tail> needs { mem.Mem } {
     if d.tail.try_pop() is .Some(bytes) {
         let state = hold_graphics(d.session.state, d.session.dashes, k.r.c.a)
         let id = d.session.state.font
-        tail.push(Tail { bytes, state, has_font: id != NO_FONT, font: if id == NO_FONT { [] } else { k.r.font_name(id) } })
+        // Solo quedan abiertos los de antes de empezar, que no llevan fuente.
+        let saved: Vec<gstate.GraphicsState> = []
+        for i in 0..d.session.saved.len() {
+            let one = hold_graphics(d.session.saved[i], d.session.dashes, k.r.c.a).get()[0]
+            saved.push(move one)
+        }
+        let all = k.r.c.a.keep(move saved)
+        // Desde el `Q` que quita el recorte, otro final: su estado es el que guardó el `q` de ese nivel.
+        let rest: Vec<Tail> = []
+        if !d.floored && d.floor != 0 {
+            match clip_end(bytes, all.len(), d.floor) {
+                .Inside => {}
+                .Unknown => return []
+                .At(at) => {
+                    rest.push(Tail {
+                        bytes: std.slice.to_vec(bytes[at..]), state: k.r.c.a.hold(k.r.c.a.one(all[d.floor - 1]))
+                        saved: k.r.c.a.hold(all[..d.floor - 1]), has_font: false, font: []
+                    })
+                    bytes.truncate(at)
+                }
+            }
+        }
+        tail.push(Tail { bytes, state, saved: k.r.c.a.hold(all), has_font: id != NO_FONT, font: if id == NO_FONT { [] } else { k.r.font_name(id) } })
+        if rest.try_pop() is .Some(second) { tail.push(move second) }
     }
     tail
 }
@@ -195,6 +250,8 @@ priv fn Delivery.run(d: Delivery, k: Desk, block: [u8], cook: bool, mut safe: Op
 priv fn Delivery.fresh(d: Delivery, k: Desk, block: [u8]) -> Exec {
     let e = Exec.new(k.shelf.take(block.len()), geom.Matrix.identity())
     e.start_from(d.session.state, d.session.saved, d.session.dashes)
+    e.floor = d.floor
+    e.base = d.base
     e
 }
 
@@ -204,7 +261,7 @@ priv fn Delivery.exact(mut d: Delivery, k: Desk, block: [u8], last: bool, cook: 
     d.run(k, block, cook, mut safe, mut out)
     if out.len() != 0 {
         if safe is .Some(cut) {
-            if !last && out[0].saved.len() != 0 && block.len() - cut.offset <= MAX_CARRY {
+            if !last && out[0].saved.len() != out[0].base && block.len() - cut.offset <= MAX_CARRY {
                 d.carry = std.slice.to_vec(block[cut.offset..])
                 if cut.offset == 0 {
                     discard_all(k, mut out)
@@ -226,12 +283,22 @@ priv fn Delivery.exact(mut d: Delivery, k: Desk, block: [u8], last: bool, cook: 
             }
         }
         d.delivered += block.len()
-        return d.accept(k, mut out, true, mut made)
+        let floored = out[0].floored
+        let end = d.accept(k, mut out, true, mut made)
+        // El recorte acaba justo aquí: lo que venga ya es el final.
+        if floored { d.end_clip([]) }
+        return end
     }
     let .Some(cut) = safe else { return .Unsupported }
-    if block.len() - cut.offset > MAX_TAIL || d.delivered + cut.offset < d.tail_after { return .Unsupported }
-    d.tail.push(std.slice.to_vec(block[cut.offset..]))
+    if block.len() - cut.offset > MAX_TAIL || (!d.started && d.delivered + cut.offset < d.tail_after) { return .Unsupported }
+    if cut.floored { d.end_clip(std.slice.to_vec(block[cut.offset..])) } else { d.tail.push(std.slice.to_vec(block[cut.offset..])) }
     d.prefix(k, block[..cut.offset], mut made)
+}
+
+/// Lo que sigue al recorte es el final. El `floor` se queda, que el trozo anterior aún se lee otra vez.
+priv fn Delivery.end_clip(mut d: Delivery, move rest: Vec<u8>) {
+    d.floored = true
+    d.tail.push(rest)
 }
 
 /// Entrega el trozo anterior a un punto de corte.
@@ -251,6 +318,7 @@ priv fn Delivery.accept(mut d: Delivery, k: Desk, mut out: Vec<Exec>, exact: boo
         if settle(k, d.session, mut out[0]) != .Yes { k.shelf.give_dabs(std.mem.replace(mut out[0].cooked, [])) }
     }
     let .Some(e) = out.try_pop() else { return .Unsupported }
+    if exact { d.base = e.base }
     if !accept_into(mut d.session, move e, exact, mut made) { return .Unsupported }
     k.r.hint_ctm(d.session.state.ctm)
     k.r.hint_fill(d.session.state.fill_color)

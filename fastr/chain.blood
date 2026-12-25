@@ -1,0 +1,135 @@
+/// Una cadena de grupos repetidos (`memo`) en cualquier sitio de la página: bajo un recorte, con cualquier estado, dentro de
+/// otras Form y entre lo que sea.
+///
+/// La cadena se dibuja aparte, sola, en una capa del tamaño de la página, y la escena sigue por el camino general con ese
+/// grupo ya dibujado: el recorte, la mezcla, el alfa y la máscara son los de cualquier otro grupo.
+namespace fastr
+
+/// Tope de cadenas en una página: cada una construye sus texturas y guarda su capa.
+priv const MAX_CHAINS: u64 = 8
+/// Tope de grupos compilados como prueba.
+priv const MAX_CHAIN_ATTEMPTS: u64 = 32
+/// Tope de operaciones que se recorren buscándolas.
+priv const MAX_CHAIN_VISITS: u64 = 65536
+/// Tope de memoria de todas las capas.
+priv const MAX_CHAIN_BYTES: u64 = 536870912
+
+/// El grupo `node` ya dibujado: un píxel premultiplicado de 0 a 65535 por cada uno de la página.
+@derive(Copy) pub struct PaintedGroup { pub node: u32, pub pixels: [[u16; 4]] }
+
+pub fn find_painted(all: Option<[PaintedGroup]>, node: scene.NodeId) -> Option<u64> {
+    let .Some(list) = all else { return .None }
+    for i in 0..list.len() { if list[i].node == node.id { return .Some(i) } }
+    .None
+}
+
+/// Pone el grupo ya dibujado en su capa, que está recién abierta.
+pub fn Band.draw_painted(b: Band, mut st: BandState, node: scene.NodeId) {
+    let .Some(list) = b.plan.painted else { return }
+    let .Some(index) = find_painted(b.plan.painted, node) else { return }
+    let pixels = list[index].pixels
+    let top = st.stack.len() - 1
+    let r = st.stack[top].rect
+    if r.is_empty() { return }
+    let columns = r.width().to_u64()
+    let scale = 1.0f32 / 65535.0f32
+    let at: u64 = 0
+    for row in r.y0..r.y1 {
+        let from = row.to_u64() * b.width + r.x0.to_u64()
+        let line = pixels[from..from + columns]
+        for col in 0..columns {
+            let p = line[col]
+            for ch in 0..4u64 { st.stack[top].rgba[at + ch] = p[ch].to_f32() * scale }
+            at += 4
+        }
+    }
+}
+
+@derive(Copy) priv struct ChainFound { node: u32, plan: mem.Held<memo.Pyramid>, view: surface.View }
+
+/// Reescribe los nodos por los que se llega a cada cadena, para que cada uso tenga su grupo ya dibujado.
+priv struct ChainFinder { nodes: Vec<scene.Node>, found: Vec<ChainFound>, visits: u64, attempts: u64, failed: bool }
+
+/// El grupo aislado que dibujan todas las operaciones de otro: lo mínimo de una cadena.
+priv fn starts_chain(s: scene.Scene, id: scene.NodeId) -> bool {
+    if id.index() >= s.nodes.len() { return false }
+    let node = s.nodes[id.index()]
+    if !memo.isolated(node) || node.bbox is .None || node.ops.len() == 0 { return false }
+    let .Child { node: inner, .. } = node.ops[0] else { return false }
+    inner.index() < s.nodes.len() && memo.isolated(s.nodes[inner.index()])
+}
+
+/// El nodo que sustituye a `id`, colocado en la página con `m`, o `.None` si dentro no hay ninguna cadena.
+priv fn ChainFinder.visit(mut f: ChainFinder, r: Request, id: scene.NodeId, m: geom.Matrix, depth: u64) -> Option<scene.NodeId> needs { mem.Mem, libm.Libm } {
+    let ops = r.scene.nodes[id.index()].ops
+    f.visits += ops.len()
+    if f.visits > MAX_CHAIN_VISITS || depth > MAX_DEPTH { f.failed = true }
+    let changed: Vec<scene.Op> = Vec.new()
+    for i in 0..ops.len() {
+        if f.failed { return .None }
+        let .Child { node, to_node, state } = ops[i] else { continue }
+        if node.index() >= r.scene.nodes.len() || to_node.index() >= r.scene.matrices.len() { continue }
+        let place = r.scene.matrices[to_node.index()]
+        if !invertible(place) { continue }
+        let next = f.chain(r, node, to_node, m)
+        if next is .None { next = f.visit(r, node, place.then(m), depth + 1) }
+        let .Some(other) = next else { continue }
+        if changed.len() == 0 { for op in ops { changed.push(op) } }
+        changed[i] = .Child { node: other, to_node, state }
+    }
+    if changed.len() == 0 { return .None }
+    let new = scene.Node { ops: r.a.keep(move changed), ..f.nodes[id.index()] }
+    f.nodes.push(new)
+    .Some(scene.NodeId.of((f.nodes.len() - 1).to_u32()))
+}
+
+/// Un grupo vacío en el sitio de la cadena que empieza en `node`, si lo es.
+priv fn ChainFinder.chain(mut f: ChainFinder, r: Request, node: scene.NodeId, to_node: scene.MatrixId, m: geom.Matrix) -> Option<scene.NodeId> needs { mem.Mem, libm.Libm } {
+    if !starts_chain(r.scene, node) { return .None }
+    f.attempts += 1
+    if f.attempts > MAX_CHAIN_ATTEMPTS {
+        f.failed = true
+        return .None
+    }
+    let view = surface.View { page_to_pixel: m, ..r.view }
+    let .Some(plan) = memo.compile_chain(r.a, r.scene, view, .None, node, to_node, [], []) else { return .None }
+    if plan.leaf_count() < memo.MIN_LEAVES || !plan.cacheable() { return .None }
+    if f.found.len() >= MAX_CHAINS {
+        f.failed = true
+        return .None
+    }
+    let id = f.nodes.len().to_u32()
+    let empty = scene.Node { ops: r.a.keep(Vec.new()), ..f.nodes[node.index()] }
+    f.nodes.push(empty)
+    f.found.push(ChainFound { node: id, plan: r.a.hold(r.a.one(plan)), view })
+    .Some(scene.NodeId.of(id))
+}
+
+/// Dibuja la página si lleva cadenas de grupos repetidos; `.None` si no lleva ninguna.
+pub fn chain_page(r: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let any = false
+    for i in 0..r.scene.nodes.len() {
+        if starts_chain(r.scene, scene.NodeId.of(i.to_u32())) {
+            any = true
+            break
+        }
+    }
+    if !any || r.scene.root.index() >= r.scene.nodes.len() { return .None }
+    let f = ChainFinder { nodes: Vec.with_capacity(r.scene.nodes.len() + 8), found: Vec.new(), visits: 0, attempts: 0, failed: false }
+    for node in r.scene.nodes { f.nodes.push(node.clone()) }
+    let root = f.visit(r, r.scene.root, r.view.page_to_pixel, 0)
+    let bytes = r.view.width.to_u64() * r.view.height.to_u64() * 8 * f.found.len()
+    if f.failed || bytes > MAX_CHAIN_BYTES { return .None }
+    let .Some(start) = root else { return .None }
+    let crew = memo.Crew { pool: r.t.pool, entry: Jobs.memo() }
+    let painted: Vec<PaintedGroup> = Vec.new()
+    for one in f.found {
+        let .Some(pixels) = one.plan.get()[0].render_layer(crew, r.a, r.scene, one.view) else { return .None }
+        painted.push(PaintedGroup { node: one.node, pixels })
+    }
+    let ChainFinder { nodes, .. } = move f
+    let sub = scene.Scene { nodes: r.a.keep(move nodes), root: start, ..r.scene }
+    let tools = Tools { painted: .Some(r.a.keep(move painted)), ..r.t }
+    let plan = Plan { swift: true, ..prepare(tools, r.a, sub, r.view, BAND_HEIGHT)? }
+    .Some(render_bands(r.t.pool, r.a, sub, plan, [])?)
+}

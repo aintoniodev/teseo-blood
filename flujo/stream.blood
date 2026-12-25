@@ -33,6 +33,8 @@ priv const DIRECT_BLOCK: u64 = 524288
     pub cook: bool = true
     /// Que los lectores lean con moldes los registros repetidos. Lo mismo.
     pub mold: bool = true
+    /// Bytes del contenido en los que se busca un principio que el directo no sepa leer (`frame.blood`).
+    pub head: u64 = 65536
 }
 
 pub fn Tuning.of(threads: u64) -> Tuning {
@@ -93,6 +95,8 @@ fn split_threads(threads: u64) -> Splits {
     shelves: Shelves
     /// Las fuentes del PDF que dibuja el directo; sin ellas lee el general.
     fonts: Option<fastr.FontStore>
+    /// El principio que ya se pintó, si lo hay.
+    frame: Option<mem.Held<Frame>>
 }
 
 /// Lo que da un intento.
@@ -102,6 +106,8 @@ priv struct Attempted {
     image: Option<surface.Image>
     /// Lo que el directo dejó sin dibujar: ninguno o uno.
     tail: Vec<directo.Tail>
+    /// El final va dentro del recorte del principio.
+    inside: bool
     redone: u64
     quick: Quick
 }
@@ -128,28 +134,40 @@ priv fn draw_page(
     let glyphs = match loaded { .Ok(t) => t.get()[0], .Err(_) => return }
     let height = fastr.SIMPLE_BAND_HEIGHT
     let layout = fastr.Layout { count: (v.height.to_u64() + height - 1) / height, height, view_width: v.width, view_height: v.height }
-    let x = Attempt { c: builder.Context { a: own, ..c }, page, raws, a: own, target: fastr.Measurer { view: v, glyphs, layout }, tuning, shelves, fonts: .None }
+    let x = Attempt { c: builder.Context { a: own, ..c }, page, raws, a: own, target: fastr.Measurer { view: v, glyphs, layout }, tuning, shelves, fonts: .None, frame: .None }
     // El directo no sabe de capas: con contenido opcional, ni empieza.
     if tuning.direct && !gstate.is_declared(c.d, own) {
         // Suma a las tablas los glifos de las fuentes del PDF.
         let fonts = fastr.FontStore.new(own, glyphs.areas)
-        let first = Attempt { target: fastr.Measurer { glyphs: glyphs.with_fonts(fonts), ..x.target }, fonts: .Some(fonts), ..x }
-        let Attempted { known, image, tail, redone, quick } = render_with(first)
+        let first = Attempt { target: fastr.Measurer { glyphs: glyphs.with_fonts(fonts), ..x.target }, fonts: .Some(fonts), frame: open_frame(x, kit), ..x }
+        let Attempted { known, image, tail, inside, redone, quick } = render_with(first)
         drawn.redone = redone
         drawn.quick = quick
-        if known && (image is .None || tail.len() == 0) {
-            drawn.image = move image
+        let closing = closing_of(first)
+        let held: Vec<surface.Image> = []
+        match move image { .Some(one) => held.push(move one), .None => {} }
+        if known && (held.len() == 0 || tail.len() == 0) {
+            if held.len() != 0 { close_frame(closing, mut held[0]) }
+            drawn.image = held.try_pop()
             drawn.direct = true
             return
         }
-        if image is .Some(base) {
-            if known {
-                if paint_tail(x, tail.view_of(), base, kit.gpu) is .Some(whole) {
-                    drawn.image = .Some(whole)
-                    drawn.direct = true
-                    drawn.tail = true
-                    return
-                }
+        if known {
+            // El final va dentro del recorte del principio o ya fuera de él.
+            if !inside { close_frame(closing, mut held[0]) }
+            let painted: Vec<surface.Image> = []
+            if paint_tail(first, tail[0], held[0], kit.gpu) is .Some(one) { painted.push(move one) }
+            if painted.len() != 0 && inside { close_frame(closing, mut painted[0]) }
+            let last: Vec<surface.Image> = []
+            if painted.len() != 0 && tail.len() == 2 {
+                if paint_tail(first, tail[1], painted[0], kit.gpu) is .Some(one) { last.push(move one) }
+            }
+            let done = if tail.len() == 2 { last.try_pop() } else { painted.try_pop() }
+            if done is .Some(whole) {
+                drawn.image = .Some(whole)
+                drawn.direct = true
+                drawn.tail = true
+                return
             }
         }
     }
@@ -159,17 +177,19 @@ priv fn draw_page(
 
 /// Pinta sobre `base` el final que dejó el directo, por el camino general. `.None` si no se puede. Portado de
 /// `src/render/fast/stream/tail.rs`.
-priv fn paint_tail(x: Attempt, tail: [directo.Tail], base: surface.Image, gpu: bool) -> Option<surface.Image> needs { Render } {
-    let font: Option<[u8]> = if tail[0].has_font { .Some(tail[0].font.view_of()) } else { .None }
+priv fn paint_tail(x: Attempt, tail: directo.Tail, base: surface.Image, gpu: bool) -> Option<surface.Image> needs { Render } {
+    let font: Option<[u8]> = if tail.has_font { .Some(tail.font.view_of()) } else { .None }
     let v = x.target.view
-    let bytes: Vec<Vec<u8>> = [tail[0].bytes.clone()]
+    let bytes: Vec<Vec<u8>> = [tail.bytes.clone()]
     let built = try builder.build_tail_scene(
-        x.c, x.page, bytes.view_of(), tail[0].state.get()[0], font, view.View { width: v.width, height: v.height, page_to_pixel: v.page_to_pixel }
+        x.c, x.page, bytes.view_of(), tail.saved.get(), tail.state.get()[0], font, view.View { width: v.width, height: v.height, page_to_pixel: v.page_to_pixel }
     )
     let s = match built { .Ok(s) => s, .Err(_) => return .None }
     // Aquí no se sabe qué hay pintado debajo: que decida la escena entera.
     for paint in s.get()[0].paints { if paint is .Mark { return .None } }
-    fastr.render_over(fastr.Tools { pool: x.c.pool, fl: x.c.d.flate(), builtin: x.target.glyphs.builtin, gpu }, s.get()[0], v, base)
+    let tools = fastr.Tools { pool: x.c.pool, fl: x.c.d.flate(), builtin: x.target.glyphs.builtin, gpu }
+    if x.frame is .Some(f) { if f.get()[0].opaque { return fastr.render_over_opaque(tools, s.get()[0], v, base) } }
+    fastr.render_over(tools, s.get()[0], v, base)
 }
 
 /// Las tablas de la letra incluida: las de `kit` o, si no las trae, unas para esta página.
@@ -199,6 +219,7 @@ priv struct Reading {
     /// Se leyó y se repartió entero, con bastantes operaciones: el dibujo vale.
     whole: bool
     tail: Vec<directo.Tail>
+    inside: bool
     redone: u64
     quick: Quick
 }
@@ -232,7 +253,7 @@ priv fn read_general(x: Attempt, interpreters: u64, mut course: Course, mut sink
             fits = take_block(x, .General(block), [], a, seen.get()[0], seen.get()[0].ops.len(), .None, mut open, mut course, mut sink)
         }
     }
-    Reading { known: true, whole: r.close() && fits, tail: [], redone: 0, quick: Quick { cooked: 0, molded: 0 } }
+    Reading { known: true, whole: r.close() && fits, tail: [], inside: true, redone: 0, quick: Quick { cooked: 0, molded: 0 } }
 }
 
 /// La lectura de una pasada, `stream_direct` de `src/content/parallel/direct`. Con equipo, los bloques los aceptan sus hilos
@@ -242,6 +263,7 @@ priv fn read_direct(x: Attempt, fonts: fastr.FontStore, mut course: Course, mut 
     let source = directo.DirectSource {
         c: x.c, page: x.page, raws: x.raws, fonts, block: x.tuning.block, tail_after: x.tuning.tail_after, delays: x.tuning.delays, measure: .Some(x.target), kitchen
         molds: x.tuning.mold, board: if sink.crew.len() != 0 { .Some(sink.crew[0].get()[0].board) } else { .None }
+        start: if x.frame is .Some(f) { .Some(f.get()[0].start) } else { .None }
     }
     let r = if sink.crew.len() == 0 { directo.stream_direct_serial(source, x.shelves.sheets) } else { directo.stream_direct(source, 1, x.shelves.sheets) }
     let fits = true
@@ -260,9 +282,9 @@ priv fn read_direct(x: Attempt, fonts: fastr.FontStore, mut course: Course, mut 
             if slot.try_pop() is .Some(k) { fits = place_direct(x, move k, mut open, mut course, mut sink, mut quick) }
         }
     }
-    let directo.Outcome { end, tail, redone } = r.close()
+    let directo.Outcome { end, tail, redone, inside } = r.close()
     // Si lo paró quien dibuja, lo que hubiera detrás ya no importa: la página no va en flujo.
-    Reading { known: !fits || end != .Unsupported, whole: fits && end == .Completed, tail, redone, quick }
+    Reading { known: !fits || end != .Unsupported, whole: fits && end == .Completed, tail, inside, redone, quick }
 }
 
 /// Prepara un bloque aceptado y lo dibuja o lo reparte. `false` si la página no va en flujo.
@@ -335,8 +357,8 @@ priv fn render_with(x: Attempt) -> Attempted needs { Render } { if x.tuning.thre
 /// Todo en el hilo que llama: con un solo hilo, mismo dibujo que en paralelo.
 priv fn render_serial(x: Attempt) -> Attempted needs { Render } {
     let at = x.target.layout
-    let sink = Sink { bands: [fastr.StreamBands.new(x.target.view, 0, at.count, 1, at.height)], crew: [] }
-    let Reading { known, whole, tail, redone, quick } = read_all(x, 0, mut sink)
+    let sink = Sink { bands: [fastr.StreamBands.new(x.target.view, 0, at.count, 1, at.height, under_of(x))], crew: [] }
+    let Reading { known, whole, tail, inside, redone, quick } = read_all(x, 0, mut sink)
     let image: Option<surface.Image> = .None
     if whole {
         if sink.bands.try_pop() is .Some(bands) {
@@ -344,19 +366,19 @@ priv fn render_serial(x: Attempt) -> Attempted needs { Render } {
             image = assemble_bands(x.target.view, at, rows.view_of())
         }
     }
-    Attempted { known, image, tail, redone, quick }
+    Attempted { known, image, tail, inside, redone, quick }
 }
 
 /// Tubería con hilos de intérprete y de bandas.
 priv fn render_parallel(x: Attempt) -> Attempted needs { Render } {
     let splits = split_threads(x.tuning.threads)
     let board = x.c.pool.board()
-    let run = CrewRun.start(board, x.c.pool, x.a, x.target, x.shelves, x.tuning.delays.fault == .Bands)
+    let run = CrewRun.start(board, x.c.pool, x.a, x.target, x.shelves, under_of(x), x.tuning.delays.fault == .Bands)
     let team = board.crew(if x.fonts is .None { splits.band_workers } else { splits.crew })
     let sink = Sink { bands: [], crew: [run.crew] }
-    let Reading { known, whole, tail, redone, quick } = read_all(x, splits.interpreters, mut sink)
+    let Reading { known, whole, tail, inside, redone, quick } = read_all(x, splits.interpreters, mut sink)
     let image = run.finish(whole)
     team.dismiss()
     board.close()
-    Attempted { known, image, tail, redone, quick }
+    Attempted { known, image, tail, inside, redone, quick }
 }

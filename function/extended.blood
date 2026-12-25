@@ -7,8 +7,8 @@ priv const MAX_INPUTS: u64 = 8
 priv const MAX_OUTPUTS: u64 = 32
 /// Niveles de funciones a trozos anidadas.
 priv const MAX_NESTING: u64 = 8
-/// Funciones que puede sumar todo un árbol de tipo 3.
-priv const MAX_PARTS: u64 = 1024
+/// Funciones que puede sumar todo un árbol de tipo 3, con las repetidas contadas cada vez: es lo que recorre quien lo mira.
+priv const MAX_PARTS: u64 = 65536
 /// Bytes de la tabla de una función de muestras como mucho.
 priv const MAX_TABLE_BYTES: u64 = 268435456
 
@@ -28,6 +28,28 @@ priv const MAX_TABLE_BYTES: u64 = 268435456
     pub parts: [Function]
     pub bounds: [f64]
     pub encode: [[f64; 2]]
+    /// `bounds` no baja: el trozo se busca por mitades.
+    pub ordered: bool = false
+}
+
+/// Una función ya leída del árbol y las que gastó.
+@derive(Copy) priv struct Known { object: syntax.ObjRef, function: Function, cost: u64 }
+
+/// Lo leído de un árbol de tipo 3: las que quedan por gastar y las que venían por referencia, para que cien trozos con la
+/// misma tabla la lean y la guarden una vez.
+@derive(Copy) priv struct Tree { left: u64, known: mem.List<Known> }
+
+/// Cuántas de las últimas leídas se miran antes de leer otra vez.
+priv const RECENT: u64 = 64
+
+/// La función del objeto, si es de las últimas.
+priv fn Tree.find(t: Tree, object: syntax.ObjRef) -> Option<Known> from {} needs { mem.Mem } {
+    let n = t.known.len()
+    for back in 1..std.num.min(n, RECENT) + 1 {
+        let one = t.known.get(n - back)
+        if one.object == object { return .Some(one) }
+    }
+    .None
 }
 
 @derive(Copy) pub enum Extended { Sampled(Sampled), Stitched(Stitched) }
@@ -47,8 +69,8 @@ fn parse_extended(
     deref: (syntax.Obj) -> syntax.Obj from {} fails E,
     read: (syntax.Stream, filters.Cap) -> Vec<u8> fails E,
 ) -> Function from {} needs { mem.Mem } fails { error.Error, E } {
-    let budget = MAX_PARTS
-    parse_nested(a, resolved, kind, 0, mut budget, deref, read)?
+    let tree = Tree { left: MAX_PARTS, known: mem.List.new() }
+    parse_nested(a, resolved, kind, 0, mut tree, deref, read)?
 }
 
 priv fn parse_nested(
@@ -56,13 +78,13 @@ priv fn parse_nested(
     resolved: syntax.Obj,
     kind: i64,
     depth: u64,
-    mut budget: u64,
+    mut tree: Tree,
     deref: (syntax.Obj) -> syntax.Obj from {} fails E,
     read: (syntax.Stream, filters.Cap) -> Vec<u8> fails E,
 ) -> Function from {} needs { mem.Mem } fails { error.Error, E } {
     let .Some(dict) = resolved.as_dict() else { fail .Invalid("función sin diccionario") }
     if kind == 0 { return parse_sampled(a, resolved.clone(), dict.clone(), deref, read)? }
-    if kind == 3 { return parse_stitched(a, dict.clone(), depth, mut budget, deref, read)? }
+    if kind == 3 { return parse_stitched(a, dict.clone(), depth, mut tree, deref, read)? }
     fail .Unsupported("FunctionType $kind")
 }
 
@@ -157,7 +179,7 @@ priv fn parse_stitched(
     a: mem.Arena,
     dict: syntax.Dict,
     depth: u64,
-    mut budget: u64,
+    mut tree: Tree,
     deref: (syntax.Obj) -> syntax.Obj from {} fails E,
     read: (syntax.Stream, filters.Cap) -> Vec<u8> fails E,
 ) -> Function from {} needs { mem.Mem } fails { error.Error, E } {
@@ -165,7 +187,7 @@ priv fn parse_stitched(
     if number_pairs(dict.clone(), b"Domain", "Domain", deref)? is .Some(v) { domain = move v } else { missing("Domain")? }
     let functions = required(dict.clone(), b"Functions", "Functions", deref)?
     let parts: mem.List<Function> = mem.List.new()
-    parse_parts(a, functions.clone(), depth, mut budget, mut parts, deref, read)?
+    parse_parts(a, functions.clone(), depth, mut tree, mut parts, deref, read)?
     let bounds_obj = required(dict.clone(), b"Bounds", "Bounds", deref)?
     let bounds = parse_numbers(bounds_obj.clone(), "Bounds", deref)?
     let encode: Vec<[f64; 2]> = []
@@ -184,7 +206,10 @@ priv fn parse_stitched(
         if r.len() != outputs { fail .Invalid("Range de tipo 3 no válido") }
         range = .Some(a.keep(move r))
     }
+    let ordered = true
+    for i in 1..bounds.len() { ordered = ordered && bounds[i - 1] <= bounds[i] }
     let stitched = Stitched {
+        ordered,
         domain: domain[0],
         range,
         parts: parts.drain(a, 0),
@@ -199,17 +224,30 @@ priv fn parse_parts(
     a: mem.Arena,
     functions: syntax.Obj,
     depth: u64,
-    mut budget: u64,
+    mut tree: Tree,
     mut parts: mem.List<Function>,
     deref: (syntax.Obj) -> syntax.Obj from {} fails E,
     read: (syntax.Stream, filters.Cap) -> Vec<u8> fails E,
 ) needs { mem.Mem } fails { error.Error, E } {
     let .Some(items) = functions.as_array() else { fail .Invalid("Functions no es array") }
-    if depth >= MAX_NESTING || items.len() > budget { fail .Invalid("función tipo 3 demasiado anidada") }
-    budget -= items.len()
+    if depth >= MAX_NESTING || items.len() > tree.left { fail .Invalid("función tipo 3 demasiado anidada") }
+    tree.left -= items.len()
     for item in items {
-        let part = parse_part(a, item.clone(), depth + 1, mut budget, deref, read)?
+        if item is .Ref(object) && tree.find(object) is .Some(found) {
+            if found.cost > tree.left { fail .Invalid("función tipo 3 demasiado anidada") }
+            let cost = found.cost
+            // Antes de tocar `tree`: el compilador da `found` por prestado de él.
+            parts.push(a, found.function)
+            tree.left -= cost
+            continue
+        }
+        let before = tree.left
+        let part = parse_part(a, item.clone(), depth + 1, mut tree, deref, read)?
         parts.push(a, part)
+        if item is .Ref(object) {
+            let made = parts.get(parts.len() - 1)
+            tree.known.push(a, Known { object, function: made, cost: before - tree.left })
+        }
     }
 }
 
@@ -217,7 +255,7 @@ priv fn parse_part(
     a: mem.Arena,
     item: syntax.Obj,
     depth: u64,
-    mut budget: u64,
+    mut tree: Tree,
     deref: (syntax.Obj) -> syntax.Obj from {} fails E,
     read: (syntax.Stream, filters.Cap) -> Vec<u8> fails E,
 ) -> Function from {} needs { mem.Mem } fails { error.Error, E } {
@@ -228,7 +266,7 @@ priv fn parse_part(
     let .Some(dict) = resolved.as_dict() else { fail .Invalid("función sin diccionario") }
     let type_obj = required(dict.clone(), b"FunctionType", "FunctionType", deref)?
     let kind = type_obj.as_i64()
-    if kind is .Some(k) && (k == 0 || k == 3) { return parse_nested(a, resolved.clone(), k, depth, mut budget, deref, read)? }
+    if kind is .Some(k) && (k == 0 || k == 3) { return parse_nested(a, resolved.clone(), k, depth, mut tree, deref, read)? }
     Function.parse(a, resolved.clone(), deref, read)?
 }
 
@@ -312,17 +350,26 @@ priv fn Sampled.eval(s: Sampled, input: [f64], mut output: [f64]) {
     }
 }
 
+/// El primer trozo que acaba pasado `x`; el último si no lo hay.
+fn Stitched.piece(s: Stitched, x: f64) -> u64 {
+    if !s.ordered {
+        for i in 0..s.bounds.len() { if x < s.bounds[i] { return i } }
+        return s.bounds.len()
+    }
+    let low: u64 = 0
+    let high = s.bounds.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if x < s.bounds[middle] { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
 priv fn Stitched.eval(s: Stitched, mut stack: [Value], input: f64, mut output: [f64]) needs { libm.Libm }
     fails { error.Error }
 {
     let x = limit(input, s.domain)
-    let index = s.bounds.len()
-    for i in 0..s.bounds.len() {
-        if x < s.bounds[i] {
-            index = i
-            break
-        }
-    }
+    let index = s.piece(x)
     let low = if index == 0 { s.domain[0] } else { s.bounds[index - 1] }
     let high = if index < s.bounds.len() { s.bounds[index] } else { s.domain[1] }
     let mapped = [interpolate(x, [low, high], s.encode[index])]

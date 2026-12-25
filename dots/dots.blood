@@ -18,9 +18,9 @@
 namespace dots
 
 /// Contenido del principio que se lee antes de decidir.
-priv const PREFIX: u64 = 65536
+const PREFIX: u64 = 65536
 /// Figuras sueltas que debe tener ese principio.
-priv const MIN_PREFIX_SEGMENTS: u64 = 200
+const MIN_PREFIX_SEGMENTS: u64 = 200
 /// Bytes inflados en vuelo.
 priv const IN_FLIGHT: u64 = 48 << 20
 /// Texto sin aplicar entre trozos a partir del cual se lee lo que tenga entero, y tope de la frase que quede.
@@ -29,8 +29,12 @@ priv const MAX_CARRY: u64 = 1 << 20
 priv const MAX_CHUNK: u64 = 16 << 20
 /// Cuánto texto por delante del turno entrega el descompresor: acota lo que espera leído.
 pub const MAX_AHEAD: u64 = 128 << 20
+/// Lo que puede quedar de contenido tras un tramo.
+priv const MAX_REST: u64 = 4 << 20
+/// Un trozo de un tramo con menos texto lo guarda siempre: puede ser de lo que sigue.
+priv const SMALL_CHUNK: u64 = 65536
 /// Lado máximo de la imagen.
-priv const MAX_SIDE: u64 = 1 << 14
+const MAX_SIDE: u64 = 1 << 14
 /// Filas que compone cada pieza.
 priv const BAND: u64 = 8
 
@@ -46,7 +50,8 @@ pub shareable extern service Heap {
 pub bundle Render = { par.Par, mem.Sys, libm.Libm, inflate.Sys, source.Sys, Heap }
 
 /// Trozo leído en espera de su turno: la cabeza y la cola son medias frases. El cuerpo va leído; uno con demasiados
-/// operadores ocuparía muchas veces su texto una vez leído: se guarda sin leer y se lee por partes en su turno.
+/// operadores ocuparía muchas veces su texto una vez leído: se guarda sin leer y se lee por partes en su turno. En un tramo
+/// (`Run.skip`), uno donde puede acabar guarda además su texto (`kept`): lo que siga es de otro.
 pub struct Chunk {
     pub at: u64
     pub len: u64
@@ -56,6 +61,9 @@ pub struct Chunk {
     pub parsed: Parsed
     pub text: Vec<u8>
     pub tail: Vec<u8>
+    pub kept: bool = false
+    /// Solo está leído hasta algo que no se sabe leer.
+    pub flawed: bool = false
 }
 
 /// Las rachas de un trozo ya leído, listas para pintar.
@@ -68,6 +76,9 @@ pub struct Ordered {
     /// Final de la frase que sigue en el trozo siguiente.
     pub carry: Vec<u8>
     pub jobs: Vec<Job>
+    /// El tramo ya acabó, y el texto desde su `Q`.
+    pub stopped: bool = false
+    pub rest: Vec<u8> = Vec.new()
 }
 
 /// Lo que ven los hilos que reciben trozos.
@@ -76,6 +87,8 @@ pub struct Ordered {
     pub ordered: [std.sync.Mutex<Vec<Ordered>>]
     /// Desplazamiento, en el contenido entero, del flujo que se infla.
     pub base: u64
+    /// Si se pinta un tramo, los bytes del contenido que lo preceden.
+    pub skip: Option<u64> = .None
 }
 
 priv fn copied(bytes: [u8]) -> Vec<u8> {
@@ -100,16 +113,38 @@ priv fn Ordered.apply(mut o: Ordered, canvas: Canvas, move parsed: Parsed) -> bo
 priv fn Ordered.apply_text(mut o: Ordered, canvas: Canvas, text: [u8]) -> Option<u64> needs { Heap, libm.Libm, std.Unsafe } {
     let at: u64 = 0
     loop {
-        let .Some((parsed, used)) = parse_up_to(text[at..text.len()], MAX_ITEMS) else { return .None }
-        if used == 0 { return .Some(at) }
+        let flaw: Option<u64> = .None
+        let (parsed, used) = parse_some(text[at..text.len()], MAX_ITEMS, mut flaw)
+        if used == 0 && flaw is .None { return .Some(at) }
         let stretches: Vec<Stretch> = Vec.new()
         if !o.state.run(canvas, parsed, mut stretches) { return .None }
         for i in 0..stretches.len() {
             let s = stretches[i]
             if !s.paint(canvas, parsed) { return .None }
         }
+        if o.state.ended is .Some(end) {
+            o.state.ended = .Some(at + end)
+            return .Some(text.len())
+        }
+        if flaw is .Some(_) { return .None }
         at += used
     }
+}
+
+/// Si el tramo acabó en el texto que se acaba de aplicar, guarda lo que sigue. `false` si es demasiado.
+priv fn Ordered.stop(mut o: Ordered, text: [u8]) -> bool {
+    if o.state.ended is .Some(at) {
+        o.state.ended = .None
+        o.stopped = true
+        return o.keep_rest(text[at..text.len()])
+    }
+    true
+}
+
+priv fn Ordered.keep_rest(mut o: Ordered, text: [u8]) -> bool {
+    if o.rest.len() + text.len() > MAX_REST { return false }
+    o.rest.push_bytes(text)
+    true
 }
 
 /// Como `apply_text`, para un texto que no puede dejar nada a medias.
@@ -121,7 +156,7 @@ priv fn Ordered.apply_whole(mut o: Ordered, canvas: Canvas, text: [u8]) -> bool 
 /// Aplica la frase guardada entre dos trozos.
 pub fn Ordered.flush_carry(mut o: Ordered, canvas: Canvas) -> bool needs { Heap, libm.Libm, std.Unsafe } {
     let carry: Vec<u8> = std.mem.replace(mut o.carry, Vec.new())
-    let ok = o.apply_whole(canvas, carry.view_of())
+    let ok = o.apply_whole(canvas, carry.view_of()) && o.stop(carry.view_of())
     carry.truncate(0)
     o.carry = carry
     ok
@@ -135,6 +170,7 @@ priv fn Ordered.trim_carry(mut o: Ordered, canvas: Canvas) -> bool needs { Heap,
     let cut = carry.len()
     while cut > 0 && !is_white(carry[cut - 1]) { cut -= 1 }
     let .Some(used) = o.apply_text(canvas, carry.view_of()[0..cut]) else { return false }
+    if o.state.ended is .Some(_) { return o.stop(carry.view_of()) }
     let keep = carry.len() - used
     for i in 0..keep { carry[i] = carry[used + i] }
     carry.truncate(keep)
@@ -162,13 +198,21 @@ pub fn Ordered.drain(mut o: Ordered, canvas: Canvas) -> bool needs { Heap, libm.
         if found == o.pending.len() { return true }
         o.pending.swap(found, o.pending.len() - 1)
         let .Some(chunk) = o.pending.try_pop() else { return true }
-        let Chunk { len, head, body, parsed, text, tail, .. } = move chunk
+        let Chunk { len, head, body, parsed, text, tail, kept, flawed, .. } = move chunk
         o.next += len
-        append(mut o.carry, head.view_of())
+        if !o.stopped { append(mut o.carry, head.view_of()) } else if !o.keep_rest(head.view_of()) { return false }
         if body != 0 {
-            if !o.flush_carry(canvas) { return false }
-            let ok = if body == 1 { o.apply(canvas, move parsed) } else { o.apply_whole(canvas, text.view_of()) }
-            if !ok { return false }
+            if !o.stopped && !o.flush_carry(canvas) { return false }
+            if !o.stopped {
+                let ok = if body == 1 { o.apply(canvas, move parsed) } else { o.apply_whole(canvas, text.view_of()) }
+                if !ok || !o.stop(text.view_of()) { return false }
+                // Una frase que no se sabe leer solo vale detrás del tramo.
+                if !o.stopped && flawed { return false }
+            } else if !(kept || body == 2) || !o.keep_rest(text.view_of()) { return false }
+            if o.stopped {
+                if !o.keep_rest(tail.view_of()) { return false }
+                continue
+            }
             o.carry = move tail
         }
         if o.carry.len() > MAX_CARRY && !o.trim_carry(canvas) { return false }
@@ -176,22 +220,27 @@ pub fn Ordered.drain(mut o: Ordered, canvas: Canvas) -> bool needs { Heap, libm.
 }
 
 /// Lee lo que se puede de un trozo sin saber lo que hay antes. `.None` si no se sabe leer.
-priv fn read_chunk(at: u64, data: [u8]) -> Option<Chunk> {
+priv fn read_chunk(at: u64, data: [u8], partial: bool) -> Option<Chunk> {
     if data.len() > MAX_CHUNK { return .None }
     let len = data.len()
     let .Some((first, last)) = split_points(data) else {
         return .Some(Chunk { at, len, head: copied(data), body: 0, parsed: Parsed.new(), text: Vec.new(), tail: Vec.new() })
     }
     let inner = data[first..last]
-    let .Some((parsed, used)) = parse_up_to(inner, MAX_ITEMS) else { return .None }
-    let whole = used == inner.len()
+    let flaw: Option<u64> = .None
+    let (parsed, used) = parse_some(inner, MAX_ITEMS, mut flaw)
+    let flawed = !(flaw is .None)
+    if flawed && !partial { return .None }
+    let whole = flawed || used == inner.len()
+    let kept = partial && (flawed || !whole || inner.len() <= SMALL_CHUNK || parsed.closes())
     .Some(Chunk {
         at, len
         head: copied(data[0..first])
         body: if whole { 1u8 } else { 2u8 }
         parsed: if whole { move parsed } else { Parsed.new() }
-        text: if whole { Vec.new() } else { copied(inner) }
+        text: if whole && !kept { Vec.new() } else { copied(inner) }
         tail: copied(data[last..data.len()])
+        kept, flawed
     })
 }
 
@@ -199,10 +248,13 @@ priv fn read_chunk(at: u64, data: [u8]) -> Option<Chunk> {
 /// estado. No espera nunca: el hilo que llama puede tener en la mano el trozo que falta.
 pub fn Run.chunk(run: Run, at: u64, data: [u8]) needs { Heap, libm.Libm, std.Unsafe } {
     if run.canvas.failed() { return }
-    let .Some(chunk) = read_chunk(at, data) else {
+    // Lo de antes de un tramo no se lee aquí, pero su sitio cuenta.
+    let skipped = std.num.min(std.u64.saturating_sub(run.skip ?? 0, at), data.len())
+    let .Some(chunk) = read_chunk(at, data[skipped..data.len()], run.skip is .Some(_)) else {
         run.canvas.fail()
         return
     }
+    chunk.len = data.len()
     let mine: Vec<Chunk> = Vec.new()
     mine.push(move chunk)
     keep_locked(run.ordered[0], mut mine)
@@ -273,7 +325,7 @@ priv fn state_fits(canvas: Canvas, page_to_pixel: geom.Matrix, parsed: Parsed) -
     fits
 }
 
-priv fn read_prefix(raw: [u8], mut prefix: Vec<u8>, mut buf: Vec<u8>) -> bool {
+fn read_prefix(raw: [u8], mut prefix: Vec<u8>, mut buf: Vec<u8>) -> bool {
     try {
         let decoder = flate.Decoder.new(raw)?
         while prefix.len() < PREFIX {
@@ -290,7 +342,7 @@ pub fn read_all(run: Run, fl: inflate.Flate, raws: [[u8]], ahead: u64) -> bool n
     let base: u64 = 0
     for raw in raws {
         let hint = std.u64.saturating_mul(raw.len(), 6)
-        let this = Run { canvas: run.canvas, ordered: run.ordered, base }
+        let this = Run { canvas: run.canvas, ordered: run.ordered, base, skip: run.skip }
         let total: u64 = 0
         try {
             total = fl.chunks_windowed(raw, .Some(hint), IN_FLIGHT, ahead, Heap.chunk(), this)?
@@ -305,9 +357,10 @@ pub fn read_all(run: Run, fl: inflate.Flate, raws: [[u8]], ahead: u64) -> bool n
 }
 
 /// Lo que ven los hilos que componen.
-@derive(Copy) pub struct ComposeJob { pub canvas: Canvas, pub layers: [Layer], pub out: std.ffi.MutPtr<u64> }
+@derive(Copy) pub struct ComposeJob { pub canvas: Canvas, pub layers: [Layer], pub out: std.ffi.MutPtr<u64>, pub alpha: Option<std.ffi.MutPtr<u8>> = .None }
 
-/// Compone las filas de la pieza `index` sobre blanco: cada muestra es del último color que la cubre.
+/// Compone las filas de la pieza `index` sobre blanco: cada muestra es del último color que la cubre. Con `alpha`, en vez de
+/// blanco queda la media de los colores que hay y, aparte, qué parte del píxel cubren.
 @overflow(wrap)
 pub fn compose_band(job: ComposeJob, index: u64) needs { std.Unsafe } {
     let width = job.canvas.width
@@ -331,10 +384,17 @@ pub fn compose_band(job: ComposeJob, index: u64) needs { std.Unsafe } {
                 }
             }
             if taken != 0 {
-                let white = (64 - taken.popcount()).to_u32().to_f32()
+                let count = taken.popcount().to_u32()
+                let white = (64u32 - count).to_f32()
+                let whole = 64.0f32
+                if job.alpha is .Some(plane) {
+                    plane.write_at(y * width + x, ((count * 255 + 32) / 64).to_u8())
+                    white = 0.0f32
+                    whole = count.to_f32()
+                }
                 let at = ((y - top) * width + x) * 3
                 for ch in 0..3u64 {
-                    let v = ((sum[ch] + white) / 64.0f32 * 255.0f32 + 0.5f32).to_u32()
+                    let v = ((sum[ch] + white) / whole * 255.0f32 + 0.5f32).to_u32()
                     band[at + ch] = (if v > 255 { 255u32 } else { v }).to_u8()
                 }
             }
@@ -370,10 +430,12 @@ priv fn charge_clips(o: Ordered, canvas: Canvas) -> bool needs { std.Unsafe } {
 }
 
 /// El estado que comparten los hilos, al principio del contenido. Se suelta con `close_ordered`.
-pub fn open_ordered(canvas: Canvas, page_to_pixel: geom.Matrix) -> Vec<std.sync.Mutex<Vec<Ordered>>> {
+pub fn open_ordered(canvas: Canvas, page_to_pixel: geom.Matrix) -> Vec<std.sync.Mutex<Vec<Ordered>>> { open_with(State.new(canvas, page_to_pixel)) }
+
+fn open_with(move state: State) -> Vec<std.sync.Mutex<Vec<Ordered>>> {
     let cell: Vec<std.sync.Mutex<Vec<Ordered>>> = Vec.new_linear()
     let one: Vec<Ordered> = Vec.new()
-    one.push(Ordered { state: State.new(canvas, page_to_pixel), next: 0, pending: Vec.new(), carry: Vec.new(), jobs: Vec.new() })
+    one.push(Ordered { state, next: 0, pending: Vec.new(), carry: Vec.new(), jobs: Vec.new() })
     cell.push_linear(std.sync.Mutex.new(move one))
     cell
 }
@@ -388,7 +450,10 @@ pub fn close_ordered(move cell: Vec<std.sync.Mutex<Vec<Ordered>>>, canvas: Canva
 }
 
 /// Aplica lo que quede, pinta y compone; `.None` si hubo que renunciar. `a` guarda lo que la composición escribe.
-pub fn Run.finish(run: Run, pool: par.Pool, a: mem.Arena) -> Option<Vec<u8>> needs { Render, std.Unsafe } {
+pub fn Run.finish(run: Run, pool: par.Pool, a: mem.Arena) -> Option<Vec<u8>> needs { Render, std.Unsafe } { run.composed(pool, a, .None) }
+
+/// Como `finish`; con `alpha`, un byte por píxel, deja ahí la opacidad.
+fn Run.composed(run: Run, pool: par.Pool, a: mem.Arena, alpha: Option<[u8]>) -> Option<Vec<u8>> needs { Render, std.Unsafe } {
     let canvas = run.canvas
     let settled = run.ordered[0].with { mut o => settle(mut o[0], canvas) }
     if !settled { return .None }
@@ -400,7 +465,8 @@ pub fn Run.finish(run: Run, pool: par.Pool, a: mem.Arena) -> Option<Vec<u8>> nee
     layers_locked(run.ordered[0], mut layers)
     let rgb: Vec<u8> = std.Vec.filled(canvas.width * canvas.height * 3, 0u8)
     let out = std.ffi.MutPtr.from_raw<u64>(mem.address(a, rgb.view_of()))
-    pool.each(par.parts(canvas.height, BAND), Heap.compose(), ComposeJob { canvas, layers: layers.view_of(), out })
+    let plane: Option<std.ffi.MutPtr<u8>> = if alpha is .Some(bytes) { .Some(std.ffi.MutPtr.from_raw<u8>(mem.address(a, bytes))) } else { .None }
+    pool.each(par.parts(canvas.height, BAND), Heap.compose(), ComposeJob { canvas, layers: layers.view_of(), out, alpha: plane })
     .Some(move rgb)
 }
 

@@ -1,16 +1,14 @@
 # Teseo en Blood
 
-[Teseo](https://github.com/aintoniodev/teseo), un lector de PDF escrito en Rust para [pdf-arena](https://github.com/devruso-php-caca/pdf-arena), portado a [Blood](https://blood-lang.org/) 0.0.19.
-
-**En obras.** La regla es dar los mismos bytes que Rust, errores incluidos. El port coincide con el Teseo del 23 de diciembre de 2026 (`f649d0fc`); ahora se están portando los cambios hasta `3e96b466`, así que muchas páginas aún no salen igual que en el Rust de hoy.
+Lector de PDF para [pdf-arena](https://github.com/devruso-php-caca/pdf-arena), escrito en [Blood](https://blood-lang.org/) 0.0.19, sin dependencias. Nació como port del [Teseo en Rust](https://github.com/aintoniodev/teseo) y ha seguido por su cuenta: es más rápido y su dibujo ya no es idéntico al de Rust.
 
 ```sh
 sh teseo/build.sh SALIDA            # crea SALIDA/teseo
 SALIDA/teseo fichero.pdf 1000 PREFIJO 1
 ```
 
-- `PORTAR.md`: reglas del port y lo que queda pendiente.
-- `NUEVO.md`: lo que falta para alcanzar a Rust.
+- `NUEVO.md`: diferencias con el Rust y notas de trabajo.
+- `PORTAR.md`: reglas con las que se hizo el port.
 - `comparar/`: programas que comparan cada módulo con el de Rust. Esperan encontrar Rust y los PDF bajo `/tmp/teseo-blood`.
 - `herramientas/`: notas y guiones de trabajo.
 

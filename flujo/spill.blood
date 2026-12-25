@@ -1,0 +1,146 @@
+/// Un trazado enorme de rectángulos que cruza muchos bloques, leído como rejilla según llega (`PathSpill` de
+/// `src/render/fast/stream.rs`). En Rust lo lee quien acepta los bloques; aquí, con un equipo, quien acepta solo aparta los
+/// puntos, los lee cualquier hilo de las bandas y quien acepta une después las rejillas, en orden. Leerlos cuesta más que todo lo
+/// demás de aceptar, y como los bloques se aceptan de uno en uno, paraba a todos.
+namespace flujo
+
+/// Trozos apartados que puede haber sin unir. Cada uno son los puntos de un bloque, cerca de 1 MB.
+priv const SLIPS: u64 = 4
+
+priv const EMPTY: u64 = 0
+priv const WAITING: u64 = 1
+priv const TAKEN: u64 = 2
+priv const DONE: u64 = 3
+
+/// Un trozo de trazado y su rejilla, que vale si `ok`.
+struct Slip { path: scene.PathBuilder, grid: fastr.GridSpill, ok: bool }
+
+/// Los trozos apartados, como los ven los hilos. El trozo `k` va en el hueco `k % SLIPS`.
+@derive(Copy) struct Rack {
+    a: mem.Arena
+    slips: [std.sync.Mutex<Vec<Slip>>]
+    state: [std.sync.Atomic<u64>]
+    /// Hay otro leído, o se abortó.
+    ready: par.Signal
+    board: par.Board
+    /// El estado del equipo.
+    crew: [std.sync.Atomic<u64>]
+}
+
+fn empty_slips() -> Vec<std.sync.Mutex<Vec<Slip>>> {
+    let slips: Vec<std.sync.Mutex<Vec<Slip>>> = Vec.new_linear()
+    for _ in 0..SLIPS {
+        let none: Vec<Slip> = []
+        slips.push_linear(std.sync.Mutex.new(move none))
+    }
+    slips
+}
+
+fn Rack.new(a: mem.Arena, pool: par.Pool, board: par.Board, slips: [std.sync.Mutex<Vec<Slip>>], crew: [std.sync.Atomic<u64>]) -> Rack from {} needs { par.Threads, mem.Mem } {
+    Rack { a, slips: lasting(a, slips), state: a.zeroed(SLIPS), ready: pool.signal(), board, crew: lasting(a, crew) }
+}
+
+/// Lee un trozo de los que esperan. `false` si no hay.
+fn Rack.read_one(r: Rack) -> bool needs { par.Threads, mem.Mem } {
+    for at in 0..SLIPS {
+        if r.state[at].load(.SeqCst) != WAITING { continue }
+        let (_, mine) = r.state[at].compare_exchange(WAITING, TAKEN, .SeqCst, .SeqCst)
+        if !mine { continue }
+        let held: Vec<Slip> = []
+        r.slips[at].with { mut s => if s.try_pop() is .Some(one) { held.push(one) } }
+        held[0].ok = held[0].grid.feed_all(held[0].path.verbs.view_of(), held[0].path.points.view_of())
+        r.slips[at].with { mut s => if held.try_pop() is .Some(one) { s.push(one) } }
+        r.state[at].store(DONE, .SeqCst)
+        r.ready.notify()
+        return true
+    }
+    false
+}
+
+/// Lo leído del trazado abierto. Los trozos `from..to` están apartados.
+struct Spill {
+    grid: fastr.GridSpill
+    /// Uno si hay equipo.
+    rack: Vec<mem.Held<Rack>>
+    from: u64
+    to: u64
+    /// Los búferes del último trozo unido, para apartar el siguiente sin pedir memoria.
+    spare: scene.PathBuilder
+}
+
+fn Spill.new(m: geom.Matrix, rack: Option<mem.Held<Rack>>) -> Spill { Spill { grid: fastr.GridSpill.new(m), rack: if rack is .Some(r) { [r] } else { [] }, from: 0, to: 0, spare: scene.PathBuilder.new() } }
+
+/// Lee, o aparta, los `verbs` primeros verbos de `path`, que son subtrazados enteros con `points` puntos, y los quita de él.
+/// `false` si se sabe ya que no son una rejilla.
+fn Spill.absorb(mut s: Spill, mut path: scene.PathBuilder, verbs: u64, points: u64) -> bool needs { par.Threads, mem.Mem } {
+    if s.rack.len() != 0 {
+        if s.grid.follower() is .Some(grid) { return s.set_aside(mut path, verbs, points, move grid) }
+    }
+    if !s.grid.feed(path.verbs.view_of()[0..verbs], path.points.view_of()[0..points]) { return false }
+    // En su sitio: lo que queda es un subtrazado a medias, y con la misma memoria el bloque siguiente no la pide otra vez.
+    drop_front(mut path.verbs, verbs)
+    drop_front(mut path.points, points)
+    true
+}
+
+priv fn Spill.set_aside(mut s: Spill, mut path: scene.PathBuilder, verbs: u64, points: u64, move grid: fastr.GridSpill) -> bool needs { par.Threads, mem.Mem } {
+    let r = s.rack[0].get()[0]
+    while s.from < s.to && r.state[s.from % SLIPS].load(.SeqCst) == DONE { if !s.join_next(r) { return false } }
+    if s.to - s.from == SLIPS && !s.settle_to(s.from + 1) { return false }
+    let rest = std.mem.replace(mut s.spare, scene.PathBuilder.new())
+    rest.clear()
+    scene.append_path(mut rest.verbs, mut rest.points, path.verbs.view_of()[verbs..], path.points.view_of()[points..])
+    std.mem.swap(mut path, mut rest)
+    rest.verbs.truncate(verbs)
+    rest.points.truncate(points)
+    let slip: Vec<Slip> = [Slip { path: move rest, grid: move grid, ok: false }]
+    let at = s.to % SLIPS
+    r.slips[at].with { mut v => if slip.try_pop() is .Some(one) { v.push(one) } }
+    r.state[at].store(WAITING, .SeqCst)
+    s.to += 1
+    r.board.tell()
+    true
+}
+
+/// Une el primer trozo apartado, que ya está leído.
+priv fn Spill.join_next(mut s: Spill, r: Rack) -> bool {
+    let at = s.from % SLIPS
+    let held: Vec<Slip> = []
+    r.slips[at].with { mut v => if v.try_pop() is .Some(one) { held.push(one) } }
+    r.state[at].store(EMPTY, .SeqCst)
+    s.from += 1
+    let .Some(one) = held.try_pop() else { return false }
+    let Slip { path, grid, ok } = one
+    s.spare = move path
+    ok && s.grid.join(move grid)
+}
+
+/// Une los trozos anteriores a `end`, leyendo mientras tanto los que falten. `false` si no son una rejilla o se abortó.
+priv fn Spill.settle_to(mut s: Spill, end: u64) -> bool needs { par.Threads, mem.Mem } {
+    while s.from < end {
+        let r = s.rack[0].get()[0]
+        let seen = r.ready.epoch()
+        if r.crew[0].load(.SeqCst) == ABORTED { return false }
+        if r.state[s.from % SLIPS].load(.SeqCst) == DONE {
+            if !s.join_next(r) { return false }
+        } else if !r.read_one() { r.ready.wait(seen, 0) }
+    }
+    true
+}
+
+/// Une todo lo apartado y devuelve la memoria de los trozos, que ya no hará falta.
+fn Spill.settle(mut s: Spill) -> bool needs { par.Threads, mem.Mem } {
+    while s.from < s.to {
+        let next = s.from + 1
+        if !s.settle_to(next) { return false }
+        s.rack[0].get()[0].a.vacate(s.spare.points.view_of())
+    }
+    true
+}
+
+/// Quita los `n` primeros sin soltar la memoria.
+priv fn drop_front<T: std.Copy>(mut v: Vec<T>, n: u64) {
+    let left = v.len() - n
+    for i in 0..left { v[i] = v[n + i].clone() }
+    v.truncate(left)
+}

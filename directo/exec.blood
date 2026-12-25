@@ -111,11 +111,19 @@ struct Exec {
     decoded: Vec<u8>
     /// Los moldes de los últimos registros, desde que se aprende alguno.
     molds: Vec<Molds>
-    /// Las motas del bloque, si se cocinó: ninguna o una. Valen si el color y el trazado que supusieron son los reales.
+    /// La cocina, si se cocina según se lee: ninguna o una.
+    live: Vec<Live>
+    /// Si ya se probó.
+    live_done: bool
+    /// Las motas del bloque, si se cocinó: ninguna o una, y las operaciones que no están en las tablas. Valen tras `settle`.
     cooked: Vec<fastr.Dabs>
+    cooked_ops: u64
+    /// El color heredado que supusieron, si alguna lo usa y si alguna usa otro.
     cooked_fill: [f32; 3]
-    /// Si alguna de las motas usa ese color.
     cooked_guess: bool
+    cooked_own: bool
+    /// Las motas de la figura que venía del bloque anterior.
+    head: Vec<fastr.Dab>
 }
 
 priv fn Cursor.new() -> Cursor {
@@ -136,7 +144,8 @@ fn Exec.new(move sheet: Sheet, ctm: geom.Matrix) -> Exec {
         sheet: move s, state: start, saved: [], exact: false, guess: start, used: 0, used_ctm: false, written: 0, ctm_written: false
         path: Cursor.new(), holes: Holes { fill: NO_ID, stroke: NO_ID, style: NO_ID, matrix: NO_ID }, last_matrix: NO_ID, last_fill: NO_ID
         last_stroke: NO_ID, last_style: NO_ID, operands: Vec.with_capacity(16), items: [], font_name: [], font: NO_FONT, space_name: []
-        space: .None, ink: [], glyph_refused: false, decoded: [], molds: [], cooked: [], cooked_fill: [0.0f32; 3], cooked_guess: false
+        space: .None, ink: [], glyph_refused: false, decoded: [], molds: [], live: [], live_done: false, cooked: [], cooked_ops: 0
+        cooked_fill: [0.0f32; 3], cooked_guess: false, cooked_own: false, head: []
     }
 }
 
@@ -232,7 +241,7 @@ fn Exec.word(mut e: Exec, r: Res, data: [u8], w: Cut, code: u32, pos: u64, inher
     }
     if e.exact && (code == W_SAVE || code == W_BEGIN_TEXT) && e.saved.len() == 0 {
         // Un `q` de nivel cero sin corte posible invalida el anterior: el estado guardado ya no sería el suyo.
-        safe = if e.can_cut(inherited) { .Some(Safe { offset: w.from, ops: e.sheet.ops.len() }) } else { .None }
+        safe = e.cut_here(w.from, inherited)
     }
     e.operator(r, data, code)?
     e.operands.clear()
@@ -242,7 +251,7 @@ fn Exec.word(mut e: Exec, r: Res, data: [u8], w: Cut, code: u32, pos: u64, inher
 }
 
 @inline(always)
-priv fn Exec.open_empty(e: Exec) -> bool { e.sheet.path.verbs.len() == e.path.verbs }
+fn Exec.open_empty(e: Exec) -> bool { e.sheet.path.verbs.len() == e.path.verbs }
 
 /// Tira el trazado en construcción.
 @inline(always)
@@ -254,6 +263,12 @@ priv fn Exec.drop_open(mut e: Exec) {
 /// Sin trazado, propio o heredado: lo que siga se puede interpretar aparte con solo el estado gráfico.
 priv fn Exec.can_cut(e: Exec, inherited: bool) -> bool {
     e.operands.len() == 0 && e.open_empty() && !e.path.has_path && !e.path.leading_close && !(e.path.prefix && inherited)
+}
+
+/// El sitio `offset`, si se puede cortar en él.
+@inline
+fn Exec.cut_here(e: Exec, offset: u64, inherited: bool) -> Option<Safe> {
+    if e.can_cut(inherited) { .Some(Safe { offset, ops: e.sheet.ops.len() }) } else { .None }
 }
 
 /// Deja el bloque en lo anterior a `cut`, un `q` de nivel cero que quedó sin cerrar: su estado es el que ese `q` guardó. Lo
@@ -328,8 +343,8 @@ priv fn Exec.operator(mut e: Exec, r: Res, data: [u8], code: u32) needs { builde
         0x68 => e.close_path()                                        // h
         0x63 | 0x76 | 0x79 => e.curve(code)?                          // c v y
         0x7265 => e.rect()?                                           // re
-        0x66 | 0x46 => e.paint(.NonZero)                              // f F
-        0x662a => e.paint(.EvenOdd)                                   // f*
+        0x66 | 0x46 => e.paint(.NonZero)?                             // f F
+        0x662a => e.paint(.EvenOdd)?                                  // f*
         0x53 => e.paint_stroke(false, .NonZero)?                      // S
         0x73 => {                                                     // s
             e.close_path()
@@ -463,7 +478,11 @@ fn Exec.store_color(mut e: Exec, fill: bool, space: gstate.DeviceSpace, rgb: [f3
 
 priv fn Exec.set_space(mut e: Exec, r: Res, data: [u8], fill: bool) needs { document.Io } fails { Fail } {
     let at = e.name(0)?
-    let raw = data[at.from..at.to]
+    e.set_space_named(r, data[at.from..at.to], fill)?
+}
+
+/// `cs` o `CS` con el nombre `raw`, sin decodificar.
+fn Exec.set_space_named(mut e: Exec, r: Res, raw: [u8], fill: bool) needs { document.Io } fails { Fail } {
     let known = e.space is .Some(_) && e.space_name.view_of() == raw
     if !known {
         let space = decoded_space(r, raw, mut e.decoded)?
@@ -729,7 +748,16 @@ priv fn Exec.target(mut e: Exec) -> Target {
 }
 
 /// `f`, `f*`.
-fn Exec.paint(mut e: Exec, rule: scene.FillRule) {
+fn Exec.paint(mut e: Exec, rule: scene.FillRule) needs { mem.Mem } fails { Fail } {
+    if e.is_live() {
+        if !e.path.prefix {
+            if !e.open_empty() { e.fill_live(rule)? }
+            e.end_path()
+            return
+        }
+        // La figura que venía de antes se pinta la primera.
+        if e.live[0].count != 0 { e.refuse()? }
+    }
     let t = e.target()
     if t.path != NO_ID { e.emit_fill(t, rule) }
     e.end_path()
@@ -743,6 +771,7 @@ priv fn Exec.emit_fill(mut e: Exec, t: Target, rule: scene.FillRule) {
 
 /// Trazo y, con `fill`, antes el relleno.
 priv fn Exec.paint_stroke(mut e: Exec, fill: bool, rule: scene.FillRule) fails { Fail } {
+    if e.is_live() { e.refuse()? }
     let t = e.target()
     if t.path != NO_ID {
         if fill { e.emit_fill(t, rule) }

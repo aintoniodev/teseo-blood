@@ -61,9 +61,11 @@ fn Piece.size(p: Piece) -> u64 { p.head.len() + p.tail.len() - p.skip }
     pub resumes: u64
     /// Trozos de prueba aceptados por la cadena al volver a especular.
     pub resumed_spec_chunks: u64
+    /// Trozos que fueron en fichas.
+    pub listed: u64
 }
 pub fn Stats.zero() -> Stats {
-    Stats { spec_chunks: 0, exact_chunks: 0, redone: 0, capped: 0, skipped: 0, max_in_flight_bytes: 0, resumes: 0, resumed_spec_chunks: 0 }
+    Stats { spec_chunks: 0, exact_chunks: 0, redone: 0, capped: 0, skipped: 0, max_in_flight_bytes: 0, resumes: 0, resumed_spec_chunks: 0, listed: 0 }
 }
 
 /// Lo que puede hacer ahora un hilo.
@@ -71,6 +73,8 @@ enum Work {
     Decode(u64, Plan, Option<History>)
     Redo(RedoRequest)
     Deliver(Delivery)
+    /// Hacer las copias del trozo que espera la cadena.
+    Lay(Laying)
     /// Nada todavía: esperar un aviso.
     Wait
     /// Nada más.
@@ -88,8 +92,11 @@ struct State {
     /// Historia que heredará cada continuación al decodificarse.
     histories: Vec<Option<History>>
     cursor: Option<u64>
+    /// La cadena espera a que un hilo rehaga un trozo o haga sus copias.
     redoing: bool
     pending_redo: Option<RedoRequest>
+    /// El trozo en fichas al que ha llegado la cadena, que no sigue hasta que se hagan sus copias.
+    pending_lay: Option<Laying>
     prev_end_bit: u64
     /// Ventana tras el último trozo encadenado.
     window: Vec<u8>
@@ -165,7 +172,7 @@ fn State.new(fl: Flate, payload_len: u64, cfg: Config, ahead: u64, room: Option<
         queue.push(n - 1 - i)
     }
     State {
-        fl, plans, results, histories, cursor: .Some(0), redoing: false, pending_redo: .None, prev_end_bit: 0,
+        fl, plans, results, histories, cursor: .Some(0), redoing: false, pending_redo: .None, pending_lay: .None, prev_end_bit: 0,
         window: [], marker_window: [], lut: [], total_len: 0, expected_adler: .None, stream_finished: false,
         decode_queue: queue, deliveries: [], next_order: 0, order_lens: [], delivery_adlers: [], deliveries_pending: 0,
         ahead_limit: ahead, done_order: 0, done_bytes: 0, active_decodes: 0, in_flight_bytes: 0,
@@ -180,7 +187,8 @@ fn found_memory(f: Found) -> u64 { if f is .Chunk(c) { c.body.memory() } else { 
 /// Devuelve los búferes de un cuerpo descartado a los grupos para que no queden retenidos en el hilo que lo decodificó.
 /// Los prefijos en `u16` de un trozo que pasó a bytes se sueltan: son cortos y no servirían para decodificar.
 fn Flate.recycle(fl: Flate, move body: Body) needs { std.Unsafe } {
-    let Body { wide, tail, .. } = move body
+    let Body { wide, tail, tokens, .. } = move body
+    if move tokens is .Some(t) { fl.recycle_tokens(move t) }
     if wide.cap() >= WIDE_BYTES { fl.give_wide(move wide) }
     fl.give_bytes(move tail)
 }
@@ -342,6 +350,12 @@ fn State.advance(mut s: State, payload: [u8]) needs { std.Unsafe } {
                 } else {
                     s.stats.exact_chunks += 1
                 }
+                if c.body.tokens is .Some(_) {
+                    s.stats.listed += 1
+                    s.redoing = true
+                    s.pending_lay = .Some(Laying { plan_id, chunk: move c, window: s.window.clone() })
+                    return
+                }
                 if s.process_chunk(plan_id, plan, move c, how == .Redone) is .Some(r) {
                     s.pending_redo = .Some(move r)
                     return
@@ -470,6 +484,9 @@ fn State.delivered(mut s: State, order: u64, adler: u32) {
 /// cola empieza entonces justo en el principio sin entregar, así que cabe en el tope y alguien la toma.
 fn State.select_work(mut s: State, preferred: Option<u64>) -> Work {
     if s.finished() { return .Done }
+    // Lo primero: hasta que se haga, la cadena no sigue.
+    let laying = std.mem.replace(mut s.pending_lay, .None)
+    if move laying is .Some(l) { return .Lay(move l) }
     if s.take_delivery(preferred) is .Some(d) { return .Deliver(move d) }
     if s.failing { return .Wait }
     let projected = s.in_flight_bytes + s.active_decodes * s.decode_reserve
@@ -508,6 +525,7 @@ fn State.select_work(mut s: State, preferred: Option<u64>) -> Work {
 /// dormido con trabajo a la vista.
 fn State.has_work(mut s: State) -> bool {
     if s.finished() { return false }
+    if s.pending_lay is .Some(_) { return true }
     if s.deliveries.len() != 0 { if s.deliveries[0].offset <= std.u64.saturating_add(s.done_bytes, s.ahead_limit) { return true } }
     if s.failing { return false }
     let fits = s.in_flight_bytes + (s.active_decodes + 1) * s.decode_reserve <= s.in_flight_limit
@@ -549,6 +567,24 @@ fn State.store_decoded(mut s: State, payload: [u8], plan_id: u64, plan: Plan, mo
     }
     s.add_in_flight(found_memory(kept))
     s.results[plan_id] = .Some(Outcome { how, found: move kept })
+    s.advance(payload)
+}
+
+/// Sigue la cadena con el trozo `c`, que estaba en fichas y ya está en bytes; o para, si una copia venía de antes del flujo.
+fn State.store_laid(mut s: State, payload: [u8], plan_id: u64, move c: Chunk, move failed: Option<error.Error>) needs { std.Unsafe } {
+    s.redoing = false
+    if move failed is .Some(e) {
+        let order = s.next_order
+        s.fail_at(order, move e)
+        return
+    }
+    s.add_in_flight(c.body.memory())
+    if s.abort || s.failing {
+        s.fl.recycle_found(.Chunk(move c))
+        return
+    }
+    let plan = s.plans[plan_id]
+    let _ = s.process_chunk(plan_id, plan, move c, false)
     s.advance(payload)
 }
 

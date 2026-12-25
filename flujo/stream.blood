@@ -71,17 +71,19 @@ priv const MAX_INTERPRETERS: u64 = 8
 /// Cada hilo que pinta guarda un lote y su caché de glifos.
 priv const MAX_BAND_WORKERS: u64 = 32
 
-/// Reparte los hilos. `crew` son los del tablón con el lector directo: uno por procesador, que hacen lo que toque. El lector
-/// general pone los suyos (`interpreters`) y en el tablón solo se pinta (`band_workers`); ahí hay más hilos que procesadores a
-/// propósito, porque cada etapa espera a las otras buena parte del tiempo.
+/// Reparte los hilos. `crew` son los del tablón con el lector directo: con quien llama, que trabaja como los demás, uno por
+/// procesador, y hacen lo que toque. El lector general pone los suyos (`interpreters`) y en el tablón solo se pinta
+/// (`band_workers`); ahí hay más hilos que procesadores a propósito, porque cada etapa espera a las otras buena parte del
+/// tiempo.
 fn split_threads(threads: u64) -> Splits {
-    if threads <= 3 { return Splits { interpreters: 1, band_workers: 1, crew: threads } }
+    let crew = std.num.max(threads, 2) - 1
+    if threads <= 3 { return Splits { interpreters: 1, band_workers: 1, crew } }
     let work = threads - 2
-    Splits { interpreters: std.num.min(std.num.max(work * 3 / 4, 1), MAX_INTERPRETERS), band_workers: std.num.min(work, MAX_BAND_WORKERS), crew: threads }
+    Splits { interpreters: std.num.min(std.num.max(work * 3 / 4, 1), MAX_INTERPRETERS), band_workers: std.num.min(work, MAX_BAND_WORKERS), crew }
 }
 
 /// Lo que comparte un intento de dibujo en flujo con uno de los lectores. `a` dura lo que él.
-@derive(Copy) priv struct Attempt {
+@derive(Copy) struct Attempt {
     c: builder.Context
     page: pages.PageInfo
     raws: [[u8]]
@@ -188,7 +190,7 @@ fn Progress.add(mut p: Progress, ops: u64, early_min_ops: u64) -> bool {
 }
 
 /// Adónde van los bloques preparados: a las bandas de este hilo o al equipo.
-priv struct Sink { bands: Vec<fastr.StreamBands>, crew: Vec<mem.Held<Crew>> }
+struct Sink { bands: Vec<fastr.StreamBands>, crew: Vec<mem.Held<Crew>> }
 
 /// Qué fue de una lectura.
 priv struct Reading {
@@ -203,13 +205,15 @@ priv struct Reading {
 
 /// El dibujo en marcha: la cuenta de lo que lleva y la parte ya leída del trazado abierto (ninguna o una), cuando es una
 /// rejilla enorme de rectángulos que cruza muchos bloques.
-priv struct Course { progress: Progress, spill: Vec<fastr.GridSpill> }
+struct Course { progress: Progress, spill: Vec<Spill> }
+fn Course.new() -> Course { Course { progress: Progress { ops: 0, blocks: 0 }, spill: [] } }
 
 /// Lee el contenido entero con el lector que toque y reparte sus bloques.
 priv fn read_all(x: Attempt, interpreters: u64, mut sink: Sink) -> Reading needs { Render } {
-    let course = Course { progress: Progress { ops: 0, blocks: 0 }, spill: [] }
-    let read = if x.fonts is .Some(fonts) { read_direct(x, fonts, interpreters, mut course, mut sink) } else { read_general(x, interpreters, mut course, mut sink) }
-    read.whole = read.whole && course.progress.ops >= x.tuning.min_ops
+    let course = Course.new()
+    let read = if x.fonts is .Some(fonts) { read_direct(x, fonts, mut course, mut sink) } else { read_general(x, interpreters, mut course, mut sink) }
+    // Un trazado que nadie llegó a pintar también tiene que ser una rejilla.
+    read.whole = read.whole && course.progress.ops >= x.tuning.min_ops && (course.spill.len() == 0 || course.spill[0].settle())
     read
 }
 
@@ -231,33 +235,49 @@ priv fn read_general(x: Attempt, interpreters: u64, mut course: Course, mut sink
     Reading { known: true, whole: r.close() && fits, tail: [], redone: 0, quick: Quick { cooked: 0, molded: 0 } }
 }
 
-/// La lectura de una pasada, `stream_direct` de `src/content/parallel/direct`.
-priv fn read_direct(x: Attempt, fonts: fastr.FontStore, interpreters: u64, mut course: Course, mut sink: Sink) -> Reading needs { Render } {
-    let source = directo.DirectSource { c: x.c, page: x.page, raws: x.raws, fonts, block: x.tuning.block, tail_after: x.tuning.tail_after, delays: x.tuning.delays, measure: .Some(x.target), kitchen: if x.tuning.cook { .Some(x.a.hold(x.a.one(fastr.Kitchen { glyphs: x.target.glyphs, view: x.target.view, layout: x.target.layout }))) } else { .None }, molds: x.tuning.mold, board: if sink.crew.len() != 0 { .Some(sink.crew[0].get()[0].board) } else { .None } }
-    let r = if interpreters == 0 { directo.stream_direct_serial(source, x.shelves.sheets) } else { directo.stream_direct(source, interpreters, x.shelves.sheets) }
-    let open = builder.OpenPath.new()
-    let going = true
+/// La lectura de una pasada, `stream_direct` de `src/content/parallel/direct`. Con equipo, los bloques los aceptan sus hilos
+/// (`intake.blood`), y quien llama es uno más.
+priv fn read_direct(x: Attempt, fonts: fastr.FontStore, mut course: Course, mut sink: Sink) -> Reading needs { Render } {
+    let kitchen: Option<mem.Held<fastr.Kitchen>> = if x.tuning.cook { .Some(x.a.hold(x.a.one(fastr.Kitchen { glyphs: x.target.glyphs, view: x.target.view, layout: x.target.layout }))) } else { .None }
+    let source = directo.DirectSource {
+        c: x.c, page: x.page, raws: x.raws, fonts, block: x.tuning.block, tail_after: x.tuning.tail_after, delays: x.tuning.delays, measure: .Some(x.target), kitchen
+        molds: x.tuning.mold, board: if sink.crew.len() != 0 { .Some(sink.crew[0].get()[0].board) } else { .None }
+    }
+    let r = if sink.crew.len() == 0 { directo.stream_direct_serial(source, x.shelves.sheets) } else { directo.stream_direct(source, 1, x.shelves.sheets) }
     let fits = true
     let quick = Quick { cooked: 0, molded: 0 }
-    while going && fits {
+    if sink.crew.len() != 0 {
+        let f = accept_together(x, r.intake(), Front.new(r.hand_out(), sink.crew[0]))
+        fits = f.fits
+        quick = f.quick
+        let Front { turn, course: run, .. } = move f
+        course = run
+        r.take_back(move turn)
+    } else {
+        let open = builder.OpenPath.new()
         let slot: Vec<directo.Chunk> = []
-        going = r.next(mut slot, mut open)
-        if slot.try_pop() is .Some(k) {
-            let measured: Vec<fastr.Measured> = []
-            std.mem.swap(mut measured, mut k.measured)
-            let a = mem.Arena.open_shards(1)
-            let ops = k.ops().len()
-            let dabs = k.dabs(a)
-            if !(dabs is .None) { k.drop_tables(x.shelves.sheets) }
-            let seen = direct_view(k, a)
-            quick.molded += k.molded
-            if dabs is .Some(_) { quick.cooked += 1 }
-            fits = take_block(x, .Direct(k, a), measured, a, seen.get()[0], ops, dabs, mut open, mut course, mut sink)
+        while fits && r.next(mut slot, mut open) {
+            if slot.try_pop() is .Some(k) { fits = place_direct(x, move k, mut open, mut course, mut sink, mut quick) }
         }
     }
     let directo.Outcome { end, tail, redone } = r.close()
     // Si lo paró quien dibuja, lo que hubiera detrás ya no importa: la página no va en flujo.
     Reading { known: !fits || end != .Unsupported, whole: fits && end == .Completed, tail, redone, quick }
+}
+
+/// Prepara un bloque aceptado y lo dibuja o lo reparte. `false` si la página no va en flujo.
+fn place_direct(x: Attempt, move block: directo.Chunk, mut open: builder.OpenPath, mut course: Course, mut sink: Sink, mut quick: Quick) -> bool needs { Taking } {
+    let k = move block
+    let measured: Vec<fastr.Measured> = []
+    std.mem.swap(mut measured, mut k.measured)
+    let a = mem.Arena.open_shards(1)
+    let ops = k.op_count()
+    let dabs = k.dabs(a)
+    if !(dabs is .None) { k.drop_tables(x.shelves.sheets) }
+    let seen = direct_view(k, a)
+    quick.molded += k.molded
+    if dabs is .Some(_) { quick.cooked += 1 }
+    take_block(x, .Direct(k, a), measured, a, seen.get()[0], ops, dabs, mut open, mut course, mut sink)
 }
 
 /// Un bloque del directo como lo da el general; vale hasta que se suelte.
@@ -277,7 +297,7 @@ priv fn take_block(
     x: Attempt, move piece: Piece, move measured: Vec<fastr.Measured>, a: mem.Arena, shared: builder.Shared, ops: u64, dabs: Option<mem.Held<fastr.DabView>>, mut open: builder.OpenPath, mut course: Course,
     mut sink: Sink,
 ) -> bool
-    needs { Render }
+    needs { Taking }
 {
     let slot: Vec<Piece> = [move piece]
     let ok = place_block(x, mut slot, measured, a, shared, ops, dabs, mut open, mut course, mut sink)
@@ -290,12 +310,13 @@ priv fn place_block(
     x: Attempt, mut slot: Vec<Piece>, move measured: Vec<fastr.Measured>, a: mem.Arena, shared: builder.Shared, ops: u64, dabs: Option<mem.Held<fastr.DabView>>, mut open: builder.OpenPath, mut course: Course,
     mut sink: Sink,
 ) -> bool
-    needs { Render }
+    needs { Taking }
 {
     let prefix: Vec<fastr.GridSpill> = []
     if course.spill.len() != 0 {
         if open.reset {
-            std.mem.swap(mut course.spill, mut prefix)
+            if !course.spill[0].settle() { return false }
+            if course.spill.try_pop() is .Some(whole) { prefix.push(whole.grid) }
         } else if shared.joined is .Some(_) {
             // Sigue abierto y el bloque lo usa sin cerrarlo: faltarían los rectángulos ya leídos.
             return false
@@ -303,7 +324,8 @@ priv fn place_block(
     }
     let ready = if dabs is .Some(d) { cooked_chunk(a, x.target, shared, d) } else { prepare_chunk(a, x.target, shared, move prefix, move measured) }
     let .Some(chunk) = ready else { return false }
-    if !course.progress.add(ops, x.tuning.early_min_ops) || !absorb(mut course.spill, mut open, x.target.view) { return false }
+    let rack: Option<mem.Held<Rack>> = if sink.crew.len() != 0 { .Some(sink.crew[0].get()[0].rack) } else { .None }
+    if !course.progress.add(ops, x.tuning.early_min_ops) || !absorb(mut course.spill, mut open, x.target.view, rack) { return false }
     if sink.crew.len() != 0 { return sink.crew[0].get()[0].push(mut slot, chunk) }
     draw_prepared(mut sink.bands[0], chunk)
 }

@@ -1,0 +1,420 @@
+/// Bloques traducidos a una lista de literales y copias, sin escribir la salida.
+///
+/// Traducir los códigos no necesita los 32 KiB anteriores; hacer las copias, sí. Partido en dos, lo primero se puede hacer
+/// sin saber nada de lo de antes, y lo segundo (`lay_tokens`) va en bytes y de una vez cuando se sabe.
+///
+/// Cada bloque se lee con cuatro cursores repartidos por él, como en `lanes.blood`: los tres que empiezan en un bit
+/// cualquiera se sincronizan solos al cabo de unas decenas de símbolos, y lo de cada uno solo vale si el anterior, que ya
+/// vale, llega justo al bit en el que él arrancó. Si no llega, se tira. Así cuatro lecturas avanzan a la vez en vez de esperar
+/// cada símbolo al anterior.
+///
+/// **Los literales van aparte**, uno detrás de otro, y de cada copia queda una ficha de 32 bits: la distancia en los 16 bajos,
+/// la longitud desde el 16 y, desde el 25, cuántos literales van justo antes. Con una sola lista habría que preguntar en cada
+/// elemento si es literal o copia, y ese salto falla tanto que cuesta más que todo lo demás.
+namespace flate
+
+// Entrada de la tabla, que ocupa el sitio de la combinada:
+// - bits 0..5: bits que gasta, con los extras de la distancia;
+// - bits 6..10: bits hasta esos extras; 11..23, su máscara;
+// - bit 24: no se resuelve aquí; con el bit 25 trae la longitud y falta la distancia;
+// - bits 32..47: la base de la distancia, o el literal; 48..56, la longitud;
+// - bit 63: literal.
+priv const T_RARE: u64 = 0x0100_0000
+priv const T_LENGTH: u64 = 0x0200_0000
+priv const T_LITERAL: u64 = 0x8000_0000_0000_0000
+
+/// Símbolos que caben en el sitio de cada cursor.
+priv const T_MOST: u64 = 8192
+/// Bits que lee un cursor antes de su arranque: algo más de cien símbolos. Con la mitad, uno de cada diez no se sincroniza.
+priv const T_WARM: u64 = 1536
+/// Tramo de un cursor, en bits. Por encima, lo de un tramo corriente no cabe en su sitio.
+priv const T_LEAST: u64 = 6144
+priv const T_SEGMENT: u64 = 81920
+/// Lo que se espera de un bloque del que no se sabe nada.
+priv const T_FIRST: u64 = 196608
+
+priv const GOING: u8 = 0
+priv const ENDED: u8 = 1
+priv const WRONG: u8 = 2
+
+/// Un trozo traducido. Los literales que sobran tras la última copia van al final.
+pub struct Tokens {
+    pub copies: Vec<u8>
+    pub bytes: Vec<u8>
+    /// Literales que ya cuentan en alguna ficha.
+    priv counted: u64
+}
+pub fn Tokens.over(move copies: Vec<u8>, move bytes: Vec<u8>) -> Tokens { Tokens { copies, bytes, counted: 0 } }
+pub fn Tokens.into_lists(move t: Tokens) -> (Vec<u8>, Vec<u8>) {
+    let Tokens { copies, bytes, .. } = move t
+    (move copies, move bytes)
+}
+pub fn Tokens.memory(t: Tokens) -> u64 { t.copies.len() + t.bytes.len() }
+
+/// Literales que caben en una ficha; si hay más, van delante fichas que no copian nada.
+pub const TOKEN_RUN: u64 = 127
+
+/// Memoria de los cuatro cursores. Aquí una copia ocupa 64 bits: desde el 32, los literales que su cursor llevaba.
+pub struct TokenRoom {
+    priv copies: [u8; 262144]
+    priv bytes: [u8; 32768]
+    /// Copias y literales de cada uno, y bit por el que va.
+    priv copied: [u64; 4]
+    priv plain: [u64; 4]
+    priv at: [u64; 4]
+    /// Si paró en el fin del bloque o en un código que no vale.
+    priv state: [u8; 4]
+}
+pub fn TokenRoom.new() -> TokenRoom { TokenRoom { copies: [0u8; 262144], bytes: [0u8; 32768], copied: [0; 4], plain: [0; 4], at: [0; 4], state: [0; 4] } }
+
+/// Tabla de 12 bits con la ficha de cada literal y de cada copia que cabe.
+@overflow(wrap)
+fn build_tokens(mut table: [u64; 4096], litlens: [u8], dist_lens: [u8]) {
+    std.slice.fill(mut table, T_RARE)
+    let ll_rev = [0u32; 288]
+    let dl_rev = [0u32; 32]
+    canonical_reversed(litlens, mut ll_rev)
+    canonical_reversed(dist_lens, mut dl_rev)
+    let (items, ends) = short_dists(dist_lens, dl_rev)
+    for sym in 0..std.num.min<u64>(litlens.len(), 286) {
+        let clen = litlens[sym].to_u64()
+        if clen == 0 || clen > COMBINED_BITS || sym == 256 { continue }
+        let rev = ll_rev[sym].to_u64()
+        if sym < 256 {
+            every_index(mut table, rev, clen, T_LITERAL | clen | (sym << 32))
+            continue
+        }
+        let extra_l = LEN_EXTRA[sym - 257].to_u64()
+        let total_l = clen + extra_l
+        if total_l > COMBINED_BITS { continue }
+        let fitting = ends[COMBINED_BITS - total_l]
+        for v in 0..1u64 << extra_l {
+            let length = LEN_BASE[sym - 257].to_u64() + v
+            let bits = rev | (v << clen)
+            // Primero la longitud sola; las distancias que caben la pisan.
+            every_index(mut table, bits, total_l, T_RARE | T_LENGTH | total_l | (length << 48))
+            for k in 0..fitting {
+                let d = items[k]
+                let extra_d = DIST_EXTRA[d.sym.to_u64()].to_u64()
+                let prefix = total_l + d.len.to_u64()
+                let entry = (prefix + extra_d) | (prefix << 6) | (((1u64 << extra_d) - 1) << 11) | (((length << 16) | DIST_BASE[d.sym.to_u64()].to_u64()) << 32)
+                every_index(mut table, bits | (d.rev.to_u64() << total_l), prefix, entry)
+            }
+        }
+    }
+}
+/// `entry` en todos los índices que acaban en los `bits` bits de `from`.
+@inline(always) @overflow(wrap)
+priv fn every_index(mut table: [u64; 4096], from: u64, bits: u64, entry: u64) {
+    let i = from
+    while i < 4096 {
+        table[i] = entry
+        i += 1u64 << bits
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn bits_at(input: [u8], bit: u64) -> u64 { std.bytes.load_u64_le(input, bit >> 3) >> (bit & 7) }
+/// Lo mismo cerca del final: lo que falta vale cero.
+@overflow(wrap)
+priv fn bits_near_end(input: [u8], bit: u64) -> u64 {
+    let from = bit >> 3
+    if from + 8 <= input.len() { return bits_at(input, bit) }
+    let v: u64 = 0
+    for i in from..input.len() { v |= input[i].to_u64() << ((i - from) * 8) }
+    v >> (bit & 7)
+}
+
+/// Apunta un símbolo: un literal si `plain`, o la copia `x`. Se escribe siempre en las dos listas y solo avanza la que toca.
+@inline(always) @overflow(wrap)
+priv fn put(mut r: TokenRoom, lane: u64, mut copied: u64, mut lits: u64, x: u64, plain: u64) {
+    r.bytes[(lane * T_MOST + (lits & 8191)) & 32767] = x.to_u8()
+    std.bytes.store_u64_le_slice(mut r.copies[..], lane * T_MOST * 8 + (copied & 8191) * 8, x | (lits << 32))
+    lits += plain
+    copied += 1 - plain
+}
+
+/// Un símbolo del cursor `lane`. `e` es su entrada, consultada con lo que sobró del símbolo anterior: así no espera a que se lea
+/// la palabra. Falso, sin gastar nada, si la tabla no la resuelve.
+@inline(always) @overflow(wrap)
+priv fn quick_token(t: DecodeTables, input: [u8], mut r: TokenRoom, lane: u64, mut at: u64, mut e: u64, mut copied: u64, mut lits: u64) -> bool {
+    let w = bits_at(input, at)
+    if e & T_RARE != 0 {
+        if e & T_LENGTH == 0 { return false }
+        let used = e & 63
+        let rest = w >> used
+        let d = t.dist[rest & 255]
+        if d & (SUBTABLE | INVALID) != 0 { return false }
+        let total = (d & 255).to_u64()
+        let extra = ((d >> 23) & 15).to_u64()
+        let dist = ((d >> 8) & 0x7FFF).to_u64() + ((rest >> ((total - extra) & 63)) & ((1u64 << extra) - 1))
+        put(mut r, lane, mut copied, mut lits, (e >> 32) + dist, 0)
+        at += used + total
+        e = t.combined[(rest >> (total & 63)) & 4095]
+        return true
+    }
+    put(mut r, lane, mut copied, mut lits, ((e >> 32) & 0x7FFF_FFFF) + ((w >> ((e >> 6) & 31)) & ((e >> 11) & 0x1FFF)), e >> 63)
+    at += e & 63
+    e = t.combined[(w >> (e & 63)) & 4095]
+    true
+}
+
+/// Bits que gasta un símbolo, como mucho.
+priv const T_LONGEST: u64 = 48
+
+/// Lleva los cuatro cursores a la vez hasta que a uno le queda menos de un símbolo largo para su tope, o se queda sin sitio, y
+/// da 4; o hasta que a uno le toca un símbolo que la tabla no resuelve, y da cuál. Los topes dejan leer ocho bytes.
+@inline(never) @overflow(wrap)
+priv fn four(t: DecodeTables, input: [u8], mut r: TokenRoom, stop: [u64; 4]) -> u64 {
+    if input.len() < 8 { return 4 }
+    for k in 0..4u64 { if (r.at[k] >> 3) + 8 > input.len() { return 4 } }
+    let p0 = r.at[0]
+    let p1 = r.at[1]
+    let p2 = r.at[2]
+    let p3 = r.at[3]
+    let c0 = r.copied[0]
+    let c1 = r.copied[1]
+    let c2 = r.copied[2]
+    let c3 = r.copied[3]
+    let l0 = r.plain[0]
+    let l1 = r.plain[1]
+    let l2 = r.plain[2]
+    let l3 = r.plain[3]
+    let e0 = t.combined[bits_at(input, p0) & 4095]
+    let e1 = t.combined[bits_at(input, p1) & 4095]
+    let e2 = t.combined[bits_at(input, p2) & 4095]
+    let e3 = t.combined[bits_at(input, p3) & 4095]
+    let halted: u64 = 4
+    while halted == 4 {
+        // Las vueltas que se pueden dar sin mirar topes ni sitio.
+        let bits = std.num.min(std.num.min(stop[0].saturating_sub(p0), stop[1].saturating_sub(p1)), std.num.min(stop[2].saturating_sub(p2), stop[3].saturating_sub(p3)))
+        let most = std.num.max(std.num.max(c0 + l0, c1 + l1), std.num.max(c2 + l2, c3 + l3))
+        let left = std.num.min(bits / T_LONGEST, T_MOST.saturating_sub(most))
+        if left == 0 { break }
+        while left != 0 {
+            if !quick_token(t, input, mut r, 0, mut p0, mut e0, mut c0, mut l0) { halted = 0; break }
+            if !quick_token(t, input, mut r, 1, mut p1, mut e1, mut c1, mut l1) { halted = 1; break }
+            if !quick_token(t, input, mut r, 2, mut p2, mut e2, mut c2, mut l2) { halted = 2; break }
+            if !quick_token(t, input, mut r, 3, mut p3, mut e3, mut c3, mut l3) { halted = 3; break }
+            left -= 1
+        }
+    }
+    r.at = [p0, p1, p2, p3]
+    r.copied = [c0, c1, c2, c3]
+    r.plain = [l0, l1, l2, l3]
+    halted
+}
+
+/// Un símbolo cualquiera del cursor `k`, también junto al final de la entrada. Deja en `state` si era el fin del bloque, que
+/// se gasta, o si no vale, y entonces no se mueve.
+@inline(never) @overflow(wrap)
+priv fn slow_token(t: DecodeTables, input: [u8], mut r: TokenRoom, k: u64) {
+    let at = r.at[k]
+    let w = bits_near_end(input, at)
+    let e = t.litlen[w & 2047]
+    if e & SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((w >> 11) & 15)) & 8191] }
+    let used = (e & 255).to_u64()
+    let x: u64 = 0
+    let plain: u64 = 0
+    let ended = false
+    if e & INVALID != 0 { r.state[k] = WRONG; return }
+    if e & EOB != 0 {
+        ended = true
+    } else if e & LENGTH == 0 {
+        x = ((e >> 8) & 255).to_u64()
+        plain = 1
+    } else {
+        let extra = ((e >> 17) & 15).to_u64()
+        let length = ((e >> 8) & 0x1FF).to_u64() + ((w >> ((used - extra) & 63)) & ((1u64 << extra) - 1))
+        // La longitud gasta 20 bits como mucho y la distancia, 28: quedan 57 al leer.
+        let rest = w >> (used & 63)
+        let d = t.dist[rest & 255]
+        if d & SUBTABLE != 0 { d = t.dist_sub[((d >> 8).to_u64() + ((rest >> 8) & 127)) & 4095] }
+        if d & INVALID != 0 { r.state[k] = WRONG; return }
+        let total = (d & 255).to_u64()
+        let more = ((d >> 23) & 15).to_u64()
+        x = (length << 16) | (((d >> 8) & 0x7FFF).to_u64() + ((rest >> ((total - more) & 63)) & ((1u64 << more) - 1)))
+        used += total
+    }
+    if at + used > input.len() * 8 { r.state[k] = WRONG; return }
+    r.at[k] = at + used
+    if ended { r.state[k] = ENDED; return }
+    let copied = r.copied[k]
+    let lits = r.plain[k]
+    put(mut r, k, mut copied, mut lits, x, plain)
+    r.copied[k] = copied
+    r.plain[k] = lits
+}
+
+/// Lleva un cursor solo hasta `stop`, o hasta que para o se queda sin sitio.
+@overflow(wrap)
+priv fn alone(t: DecodeTables, input: [u8], mut r: TokenRoom, k: u64, stop: u64) {
+    loop {
+        let at = r.at[k]
+        let copied = r.copied[k]
+        let lits = r.plain[k]
+        if (at >> 3) + 8 <= input.len() {
+            let e = t.combined[bits_at(input, at) & 4095]
+            while at < stop && copied + lits < T_MOST && (at >> 3) + 8 <= input.len() { if !quick_token(t, input, mut r, k, mut at, mut e, mut copied, mut lits) { break } }
+            r.at[k] = at
+            r.copied[k] = copied
+            r.plain[k] = lits
+        }
+        if at >= stop || copied + lits >= T_MOST || r.state[k] != GOING { return }
+        slow_token(t, input, mut r, k)
+        if r.state[k] != GOING { return }
+    }
+}
+
+/// Lleva cada cursor a su tope. Los que aún no han arrancado (`cold`) saltan un bit donde nada vale.
+@overflow(wrap)
+priv fn run_all(t: DecodeTables, input: [u8], mut r: TokenRoom, goal: [u64; 4], cold: bool) {
+    let edge = (input.len() - 8) * 8 - 256
+    let stop = goal
+    for k in 0..4u64 { stop[k] = if r.state[k] != GOING { 0 } else { std.num.min(goal[k], edge) } }
+    loop {
+        let k = four(t, input, mut r, stop)
+        if k >= 4 { break }
+        slow_token(t, input, mut r, k)
+        if r.state[k] == GOING { continue }
+        if cold && k != 0 { skip_bit(mut r, k) } else { break }
+    }
+    for k in 0..4u64 {
+        if r.state[k] == GOING { alone(t, input, mut r, k, goal[k]) }
+        while cold && k != 0 && r.state[k] != GOING {
+            skip_bit(mut r, k)
+            alone(t, input, mut r, k, goal[k])
+        }
+    }
+}
+priv fn skip_bit(mut r: TokenRoom, k: u64) {
+    r.at[k] += 1
+    r.state[k] = GOING
+}
+
+/// Una ronda desde el bit `from`: cuántos cursores valen, con lo suyo en `r`.
+@overflow(wrap)
+priv fn token_round(t: DecodeTables, input: [u8], from: u64, mut r: TokenRoom) -> u64 {
+    let end = input.len() * 8
+    r.copied = [0; 4]
+    r.plain = [0; 4]
+    r.state = [GOING; 4]
+    let rest = if t.previous > t.seen + 8192 { t.previous - t.seen + 1536 } else if t.seen == 0 { T_FIRST } else { std.num.max(t.seen / 8, 4 * T_LEAST) }
+    let segment = std.num.min(std.num.min(rest, end.saturating_sub(from + 4096)) / 4, T_SEGMENT)
+    if segment < T_LEAST {
+        r.at[0] = from
+        // Uno más: en el final exacto aún falta el fin del bloque, y tiene que dar error.
+        alone(t, input, mut r, 0, end + 1)
+        return 1
+    }
+    r.at = [from, from + segment, from + 2 * segment, from + 3 * segment]
+    let goal = r.at
+    for k in 0..4u64 { goal[k] = r.at[k] + T_WARM }
+    run_all(t, input, mut r, goal, true)
+    for k in 1..4u64 {
+        goal[k - 1] = r.at[k]
+        r.copied[k] = 0
+        r.plain[k] = 0
+    }
+    goal[3] = from + 4 * segment
+    run_all(t, input, mut r, goal, false)
+    let good: u64 = 1
+    // El siguiente vale si este ha llegado justo a su arranque.
+    while good < 4 && r.state[good - 1] == GOING && r.at[good - 1] == goal[good - 1] { good += 1 }
+    good
+}
+
+/// Añade a `out` lo que queda del bloque de `t`, preparado con `tokens`, y gasta su final. Da los bytes que hará.
+@overflow(wrap)
+pub fn decode_tokens(mut t: DecodeTables, mut bits: BitReader, mut r: TokenRoom, mut out: Tokens) -> u64 fails { error.Error } {
+    let total: u64 = 0
+    loop {
+        let good = token_round(t, bits.input, bits.bit_position(), mut r)
+        for k in 0..good {
+            let from = k * T_MOST
+            let before = out.bytes.len()
+            out.bytes.push_bytes(r.bytes[from..from + r.plain[k]])
+            total += r.plain[k] + out.append(mut r.copies[from * 8..(from + r.copied[k]) * 8], before)
+        }
+        if r.state[good - 1] == WRONG { invalid("flate: código no válido")? }
+        lanes_done(mut t, mut bits, r.at[good - 1])
+        if r.state[good - 1] == ENDED { return total }
+    }
+}
+
+/// Añade las copias de un cursor, cuyos literales empiezan en `before`. Da la suma de sus longitudes. Las estrecha en su sitio.
+@overflow(wrap)
+priv fn Tokens.append(mut out: Tokens, mut part: [u8], before: u64) -> u64 {
+    let sum: u64 = 0
+    let last = out.counted
+    let to: u64 = 0
+    for i in 0..part.len() / 8 {
+        let x = std.bytes.load_u64_le(part, i * 8)
+        let run = before + (x >> 32) - last
+        last += run
+        if run > TOKEN_RUN {
+            out.copies.push_bytes(part[0..to])
+            to = 0
+            while run > TOKEN_RUN {
+                out.copies.push_bytes([0, 0, 0, 254])
+                run -= TOKEN_RUN
+            }
+        }
+        sum += (x >> 16) & 0x1FF
+        std.bytes.store_u32_le_slice(mut part, to, ((x & 0x1FF_FFFF) | (run << 25)).to_u32())
+        to += 4
+    }
+    out.copies.push_bytes(part[0..to])
+    out.counted = last
+    sum
+}
+
+/// Bytes que tiene que haber detrás de los literales.
+pub const LITERAL_SLACK: u64 = 16
+
+/// Hace en `buf`, desde `from`, lo que dicen las fichas, cuyos literales llevan `LITERAL_SLACK` detrás. Lo de antes se
+/// conoce desde `floor`: una copia que venga de más atrás es un error. Tras lo que se escribe tiene que haber `HUFFMAN_SLACK`
+/// bytes. Da dónde acaba.
+@inline(never) @overflow(wrap)
+pub fn lay_tokens(t: Tokens, mut buf: [u8], from: u64, floor: u64) -> u64 fails { error.Error } {
+    let copies = t.copies[..]
+    let bytes = t.bytes[..]
+    let at = from
+    let used: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= copies.len() {
+        let x = std.bytes.load_u32_le(copies, i).to_u64()
+        i += 4
+        // Los literales de antes: casi siempre pocos.
+        let run = x >> 25
+        std.simd.u8x16.store(std.simd.u8x16.load(bytes, used), mut buf, at)
+        if run > 16 { let _ = std.slice.copy_from(mut buf[at..at + run], bytes[used..used + run]) }
+        at += run
+        used += run
+        let dist = x & 0xFFFF
+        let length = (x >> 16) & 0x1FF
+        if dist > at - floor { too_far()? }
+        if dist < 16 || length > 64 {
+            copy_match(mut buf, at, dist, length)
+        } else {
+            copy_steps(mut buf[at - dist..at + 64], dist, length)
+        }
+        at += length
+    }
+    let rest = bytes.len() - LITERAL_SLACK - used
+    let _ = std.slice.copy_from(mut buf[at..at + rest], bytes[used..used + rest])
+    at + rest
+}
+/// Hasta 64 bytes, de 16 en 16, con `dist >= 16`; `span` mide `dist + 64`.
+@inline(always) @overflow(wrap)
+priv fn copy_steps(mut span: [u8], dist: u64, length: u64) {
+    if span.len() < dist + 64 { return }
+    std.simd.u8x16.store(std.simd.u8x16.load(span, 0), mut span, dist)
+    if length > 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(span, 16), mut span, dist + 16)
+        if length > 32 {
+            std.simd.u8x16.store(std.simd.u8x16.load(span, 32), mut span, dist + 32)
+            std.simd.u8x16.store(std.simd.u8x16.load(span, 48), mut span, dist + 48)
+        }
+    }
+}

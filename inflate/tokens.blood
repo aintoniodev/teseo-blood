@@ -1,0 +1,145 @@
+/// Trozos traducidos a fichas (`flate/tokens.blood`), para los flujos en los que las marcas no mueren.
+///
+/// Un trozo empieza sin conocer los 32 KiB anteriores. Si lo que sigue copia de ahí sin parar, `marker` lo lleva entero en
+/// `u16` y hay que resolverlo después: se escribe tres veces. Aquí el trozo solo se traduce, que no necesita la ventana, y
+/// las copias se hacen cuando la cadena llega a él y ya la tiene, en bytes y de una vez. Eso va por orden, un trozo detrás de
+/// otro, fuera del cerrojo; la traducción, que es lo más largo, va en paralelo.
+///
+/// Una continuación no hereda nada: también espera a la cadena.
+///
+/// Solo compensa donde las marcas no mueren: donde mueren, casi todo el trozo sale ya en bytes sin esperar a nadie. Se decide
+/// por lo que les va pasando a los trozos del propio flujo (`note_marks`), y no cambia la salida ni los errores.
+namespace inflate
+
+/// Valores en `u16` desde los que un trozo que no soltó las marcas dice algo.
+priv const STUCK_LEAST: u64 = 65536
+/// Trozos con marcas que hacen falta para empezar, y los que pesan tanto como uno que las soltó.
+priv const STUCK_FIRST: u64 = 4
+priv const STUCK_RATIO: u64 = 4
+/// Uno de cada tantos planes sigue como siempre, por si el flujo cambia.
+priv const PROBE_EVERY: u64 = 32
+
+/// Apunta si un trozo acabó con marcas o las soltó. Los que empiezan con la ventana conocida no dicen nada.
+fn note_marks(flags: [std.sync.Atomic<u64>], f: Found) {
+    let .Chunk(c) = f else { return }
+    if c.body.tokens is .Some(_) || c.body.len <= c.body.start { return }
+    if c.body.tail.len() != 0 {
+        let _ = flags[LOOSE].fetch_add(1, .Relaxed)
+    } else if c.body.len - c.body.start >= STUCK_LEAST {
+        let _ = flags[STUCK].fetch_add(1, .Relaxed)
+    }
+}
+/// Si el plan `id` va en fichas.
+fn wants_tokens(flags: [std.sync.Atomic<u64>], id: u64) -> bool {
+    id % PROBE_EVERY != 0 && flags[STUCK].load(.Relaxed) >= STUCK_FIRST + STUCK_RATIO * flags[LOOSE].load(.Relaxed)
+}
+
+/// Un trozo entero en fichas. Si aparece un bloque que no va así, deja en `wide` lo hecho y dice por dónde seguir.
+fn decode_listed(mut k: Kit, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config, estimate: u64, mut wide: Wide) -> Tried needs { std.Unsafe } fails { error.Error } {
+    let tokens = flate.Tokens.over(k.fl.take_list(), k.fl.take_list())
+    if k.room.len() == 0 {
+        k.room = Vec.with_capacity(1)
+        k.room.push(flate.TokenRoom.new())
+    }
+    let rooms = std.mem.replace(mut k.room, [])
+    k.tables[0].tokens = true
+    let done = try list_blocks(mut k.tables[0], mut rooms[0], mut tokens, payload, start_bit, limit, cfg)
+    k.tables[0].tokens = false
+    k.room = move rooms
+    match move done {
+        .Ok(.Whole(c)) => {
+            c.body.tokens = .Some(move tokens)
+            .Whole(move c)
+        }
+        .Ok(.Rest(h)) => {
+            wide.prepare(estimate, .None)
+            widen_tokens(tokens, mut wide)
+            k.fl.recycle_tokens(move tokens)
+            .Rest(h)
+        }
+        .Err(e) => {
+            k.fl.recycle_tokens(move tokens)
+            fail e
+        }
+    }
+}
+
+priv fn list_blocks(mut t: flate.DecodeTables, mut r: flate.TokenRoom, mut tokens: flate.Tokens, payload: [u8], start_bit: u64, limit: Option<u64>, cfg: Config) -> Tried fails { error.Error } {
+    let bits = reader_at(payload, start_bit)?
+    let base = start_bit >> 3
+    let made: u64 = 0
+    loop {
+        let head = Halfway { at: base * 8 + bits.bit_position(), inside: false, last: false }
+        let last = bits.read_bits(1)? != 0
+        if bits.read_bits(2)? != 2 { return .Rest(head) }
+        t.build_dynamic_mixed(mut bits)?
+        if t.literal { return .Rest(head) }
+        made += flate.decode_tokens(mut t, mut bits, mut r, mut tokens)?
+        let end_bit = base * 8 + bits.bit_position()
+        let expected: Option<u32> = .None
+        if last { expected = .Some(read_adler(payload, base, mut bits, true)?) }
+        if last || reached(limit, end_bit) || made > cfg.max_output {
+            return .Whole(Chunk {
+                start_bit, end_bit, finished: last, expected_adler: expected
+                body: Body { made, ..Body.empty() }, inherits: false, history: .None
+            })
+        }
+    }
+}
+
+/// Las fichas en `u16`, con marcas para lo que viene de la ventana.
+@overflow(wrap)
+priv fn widen_tokens(t: flate.Tokens, mut out: Wide) {
+    let used: u64 = 0
+    for i in 0..t.copies.len() / 4 {
+        let x = std.bytes.load_u32_le(t.copies, i * 4).to_u64()
+        out.push_plain(t.bytes[used..used + (x >> 25)])
+        used += x >> 25
+        let length = (x >> 16) & 0x1FF
+        out.ensure(SLACK)
+        let size = out.v.len()
+        if length != 0 { write_match(mut out.v.slice_mut(0, size), out.len, x & 0xFFFF, length) }
+        out.len += length
+    }
+    out.push_plain(t.bytes[used..t.bytes.len()])
+}
+priv fn Wide.push_plain(mut out: Wide, bytes: [u8]) {
+    out.ensure(bytes.len() + SLACK)
+    let size = out.v.len()
+    widen(mut out.v.slice_mut(0, size), out.len, bytes)
+    out.len += bytes.len()
+}
+
+/// Devuelve sus listas al grupo.
+fn Flate.recycle_tokens(fl: Flate, move t: flate.Tokens) needs { std.Unsafe } {
+    let (copies, bytes) = t.into_lists()
+    fl.give_list(move copies)
+    fl.give_list(move bytes)
+}
+
+/// Un trozo en fichas al que ha llegado la cadena, y la ventana de antes.
+struct Laying { plan_id: u64, chunk: Chunk, window: Vec<u8> }
+
+/// Hace las copias de `c`, que queda en bytes tras su historia, como los de `decode_exact`. Las fichas vuelven al grupo.
+fn lay_chunk(mut k: Kit, mut c: Chunk, window: [u8]) needs { std.Unsafe } fails { error.Error } {
+    let .Some(t) = std.mem.replace(mut c.body.tokens, .None) else { return }
+    for _ in 0..flate.LITERAL_SLACK { t.bytes.push(0) }
+    let made = std.mem.replace(mut c.body.made, 0)
+    let buf = k.fl.take_bytes()
+    prepare_tail(mut buf, HISTORY + made + flate.HUFFMAN_SLACK)
+    let floor = HISTORY - window.len()
+    let _ = std.slice.copy_from(mut buf.slice_mut(floor, HISTORY), window)
+    let size = buf.len()
+    let laid = try flate.lay_tokens(t, mut buf.slice_mut(0, size), HISTORY, floor)
+    k.fl.recycle_tokens(move t)
+    match move laid {
+        .Ok(end) => {
+            buf.truncate(end)
+            c.body = Body { tail: move buf, skip: HISTORY, ..Body.empty() }
+        }
+        .Err(e) => {
+            k.fl.give_bytes(move buf)
+            fail e
+        }
+    }
+}

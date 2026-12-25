@@ -16,14 +16,20 @@ priv const RING: u64 = 5
 /// Con estos, o menos, se avisa a quien reparte: a la mitad, no con cada bloque, para que trabaje de una tirada.
 priv const LOW_WATER: u64 = 3
 
+/// Bloques seguidos de motas tras los que se sueltan los útiles, que ocupan 1 MB por hilo y las motas no usan. Más que huecos
+/// tiene el anillo: ninguno de los que quedan por pintar los necesita.
+priv const CALM: u64 = 16
+
 priv const RUNNING: u64 = 0
 priv const CLOSED: u64 = 1
 priv const ABORTED: u64 = 2
 
-/// La etapa de pintar.
+/// Las etapas de pintar y de aceptar.
 pub shareable extern service Jobs {
     @c_symbol("flujo_bands") fn bands() -> std.ffi.CFn<fn(u64) -> u64>;
     @c_symbol("flujo_bands_step") fn step() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("flujo_intake") fn accept() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("flujo_intake_step") fn accept_step() -> std.ffi.CFn<fn(u64) -> u64>;
 }
 
 /// Un bloque leído, del lector que sea.
@@ -51,6 +57,7 @@ struct Loaded { piece: Piece, chunk: mem.Held<fastr.StreamChunk> }
 
 /// Lo que ven los hilos y quien reparte.
 @derive(Copy) struct Crew {
+    a: mem.Arena
     view: surface.View
     layout: fastr.Layout
     strips: fastr.Strips
@@ -65,6 +72,8 @@ struct Loaded { piece: Piece, chunk: mem.Held<fastr.StreamChunk> }
     next: [std.sync.Atomic<u64>]
     /// Útiles de pintar que no usa nadie: como mucho, uno por hilo.
     tools: [std.sync.Mutex<Vec<fastr.SubWorker>>]
+    /// Bloques seguidos de motas que se han repartido.
+    calm: [std.sync.Atomic<u64>]
     published: [std.sync.Atomic<u64>]
     /// Bloques ya pintados del todo.
     painted: [std.sync.Atomic<u64>]
@@ -77,6 +86,8 @@ struct Loaded { piece: Piece, chunk: mem.Held<fastr.StreamChunk> }
     out: [std.sync.Mutex<Vec<fastr.BandRows>>]
     finished: [std.sync.Atomic<u64>]
     shelves: Shelves
+    /// Trozos del trazado abierto por leer.
+    rack: mem.Held<Rack>
     /// Solo para las pruebas: pintar acaba en un trap.
     fault: bool
 }
@@ -87,6 +98,7 @@ linear struct CrewRun {
     cells: Vec<std.sync.Mutex<Vec<fastr.SubBand>>>
     tools: Vec<std.sync.Mutex<Vec<fastr.SubWorker>>>
     out: Vec<std.sync.Mutex<Vec<fastr.BandRows>>>
+    slips: Vec<std.sync.Mutex<Vec<Slip>>>
     crew: mem.Held<Crew>
 }
 
@@ -112,23 +124,30 @@ fn CrewRun.start(board: par.Board, pool: par.Pool, a: mem.Arena, t: fastr.Measur
     let out: Vec<std.sync.Mutex<Vec<fastr.BandRows>>> = Vec.new_linear()
     let none: Vec<fastr.BandRows> = []
     out.push_linear(std.sync.Mutex.new(move none))
+    let slips = empty_slips()
+    let state: [std.sync.Atomic<u64>] = a.zeroed(1)
     let crew = a.hold(a.one(Crew {
+        a
         view: t.view, layout: t.layout, strips: fastr.Strips { width: t.view.width.to_u64(), height: t.view.height.to_u64(), band_height: t.layout.height }, board
-        slots: lasting(a, slots.view_of()), left: a.zeroed(RING), cells: lasting(a, cells.view_of()), next: a.zeroed(count), tools: lasting(a, tools.view_of())
-        published: a.zeroed(1), painted: a.zeroed(1), state: a.zeroed(1), turn: a.zeroed(1), space: pool.signal(), out: lasting(a, out.view_of()), finished: a.zeroed(1)
-        shelves: Shelves { scenes: shelves.scenes.kept_in(a), sheets: shelves.sheets.kept_in(a) }, fault
+        slots: lasting(a, slots.view_of()), left: a.zeroed(RING), cells: lasting(a, cells.view_of()), next: a.zeroed(count), tools: lasting(a, tools.view_of()), calm: a.zeroed(1)
+        published: a.zeroed(1), painted: a.zeroed(1), state, turn: a.zeroed(1), space: pool.signal(), out: lasting(a, out.view_of()), finished: a.zeroed(1)
+        shelves: Shelves { scenes: shelves.scenes.kept_in(a), sheets: shelves.sheets.kept_in(a) }, rack: a.hold(a.one(Rack.new(a, pool, board, slips.view_of(), state))), fault
     }))
     board.offer(par.PAINT, Jobs.bands(), crew)
-    CrewRun { slots: move slots, cells: move cells, tools: move tools, out: move out, crew }
+    CrewRun { slots: move slots, cells: move cells, tools: move tools, out: move out, slips: move slips, crew }
 }
 
 /// Avisa a todos de que el equipo acaba: con `CLOSED`, tras pintar lo repartido; con `ABORTED`, ya. Lo abortado no se cierra: a
 /// una banda que quedó a medias no la espera nadie.
-fn Crew.stop(x: Crew, how: u64) needs { par.Threads, std.Unsafe } {
+fn Crew.stop(x: Crew, how: u64) needs { par.Threads, mem.Mem } {
     if how == ABORTED { x.state[0].store(ABORTED, .SeqCst) } else { let _ = x.state[0].compare_exchange(RUNNING, how, .SeqCst, .SeqCst) }
     x.board.tell_all()
     x.space.notify()
+    x.rack.get()[0].ready.notify()
 }
+
+/// Si `push` no tendría que esperar.
+fn Crew.has_room(x: Crew) -> bool { x.state[0].load(.SeqCst) == ABORTED || x.left[x.published[0].load(.SeqCst) % RING].load(.SeqCst) == 0 }
 
 /// Reparte un bloque, que sale de `slot`. `false`, sin tocarlo, si algo no se pudo pintar.
 fn Crew.push(x: Crew, mut slot: Vec<Piece>, chunk: mem.Held<fastr.StreamChunk>) -> bool needs { par.Par, mem.Mem } {
@@ -143,6 +162,7 @@ fn Crew.push(x: Crew, mut slot: Vec<Piece>, chunk: mem.Held<fastr.StreamChunk>) 
     }
     x.left[at].store(x.layout.count + 1, .SeqCst)
     let light = !(chunk.get()[0].dabs is .None)
+    x.calm[0].store(if light { x.calm[0].load(.Relaxed) + 1 } else { 0 }, .Relaxed)
     let loaded: Vec<Loaded> = []
     if slot.try_pop() is .Some(piece) { loaded.push(Loaded { piece, chunk }) }
     x.slots[at].with { mut s => if loaded.try_pop() is .Some(one) { s.push(one) } }
@@ -158,16 +178,12 @@ fn draw_prepared(mut bands: fastr.StreamBands, chunk: mem.Held<fastr.StreamChunk
     true
 }
 
-priv fn draw_band(p: fastr.Strips, mut tools: fastr.SubWorker, mut band: fastr.SubBand, chunk: mem.Held<fastr.StreamChunk>, at: u64) -> bool needs { fastr.Draw } {
-    try { p.draw(mut tools, mut band, chunk.get()[0], at)? } catch { _ => return false }
-    true
-}
-
 /// Una vuelta a las bandas: pone al día las que estén libres y, con todo repartido, las acaba. `false` si no había nada.
 priv fn paint_round(x: Crew) -> bool needs { par.Threads, fastr.Draw } {
     // El estado antes que la cuenta: si ya estaba cerrado, la cuenta es la última.
     let state = x.state[0].load(.SeqCst)
     if state == ABORTED { return false }
+    if x.rack.get()[0].read_one() { return true }
     if state == RUNNING && x.painted[0].load(.SeqCst) == x.published[0].load(.SeqCst) { return false }
     if state == CLOSED && x.finished[0].load(.SeqCst) == x.layout.count { return false }
     let tools: Vec<fastr.SubWorker> = []
@@ -176,7 +192,27 @@ priv fn paint_round(x: Crew) -> bool needs { par.Threads, fastr.Draw } {
     let any = false
     for i in 0..count { if paint_band(x, (from + i) % count, mut tools) { any = true } }
     if tools.len() != 0 { x.tools[0].with { mut v => if tools.try_pop() is .Some(t) { v.push(t) } } }
+    if x.calm[0].load(.Relaxed) >= CALM { x.drop_tools() }
     any
+}
+
+/// Suelta los útiles que no usa nadie.
+priv fn Crew.drop_tools(x: Crew) needs { mem.Mem } {
+    let idle: Vec<fastr.SubWorker> = []
+    x.tools[0].with { mut v => std.mem.swap(mut v, mut idle) }
+    for i in 0..idle.len() { idle[i].vacate(x.a) }
+}
+
+/// Un bloque en una banda. Los útiles se toman, o se crean, con el primero que no es de motas.
+priv fn Crew.draw(x: Crew, mut tools: Vec<fastr.SubWorker>, mut band: fastr.SubBand, chunk: mem.Held<fastr.StreamChunk>, at: u64) -> bool needs { fastr.Draw } {
+    if chunk.get()[0].dabs is .Some(d) {
+        x.strips.draw_dabs(mut band, d, at)
+        return true
+    }
+    if tools.len() == 0 { x.tools[0].with { mut v => if v.try_pop() is .Some(t) { tools.push(t) } } }
+    if tools.len() == 0 { tools.push(fastr.SubWorker.new()) }
+    try { x.strips.draw(mut tools[0], mut band, chunk.get()[0], at)? } catch { _ => return false }
+    true
 }
 
 /// Lo que le falta a una banda. `false` si está al día o la tiene otro.
@@ -194,15 +230,12 @@ priv fn paint_band(x: Crew, band: u64, mut tools: Vec<fastr.SubWorker>) -> bool 
         any = true
         // Pudo avanzar otro hilo entre mirarla y tomarla; con ella en la mano ya no la mueve nadie.
         k = x.next[band].load(.SeqCst)
-        // Sin reservar nada todavía: lo reserva pintar, si no son motas.
-        if tools.len() == 0 && k != published { x.tools[0].with { mut v => if v.try_pop() is .Some(t) { tools.push(t) } } }
-        if tools.len() == 0 && k != published { tools.push(fastr.SubWorker.new()) }
         while k < published {
             assert !x.fault
             let at = k % RING
             let chunk = x.slots[at].with { mut s => s[0].chunk }
             if x.state[0].load(.SeqCst) == ABORTED { return any }
-            if !draw_band(x.strips, mut tools[0], mut held[0], chunk, band) {
+            if !x.draw(mut tools, mut held[0], chunk, band) {
                 x.stop(ABORTED)
                 return any
             }
@@ -233,8 +266,11 @@ priv fn Crew.let_go(x: Crew, at: u64) needs { par.Threads, mem.Mem } {
 }
 
 /// Entrega una banda acabada.
-priv fn Crew.hand_in(x: Crew, move b: fastr.SubBand, band: u64) needs { par.Threads, std.Unsafe } {
-    let rows: Vec<fastr.BandRows> = [x.strips.finish(move b, band)]
+priv fn Crew.hand_in(x: Crew, move done: fastr.SubBand, band: u64) needs { par.Threads, mem.Mem } {
+    let b = move done
+    let rows: Vec<fastr.BandRows> = [x.strips.finish(mut b, band)]
+    // Las bandas son lo que más ocupa de la página, y lo que viene ahora (el final, la imagen) pide memoria nueva.
+    b.vacate(x.a)
     x.out[0].with { mut v => if rows.try_pop() is .Some(one) { v.push(one) } }
     if x.finished[0].fetch_add(1, .SeqCst) + 1 == x.layout.count { x.space.notify() }
 }
@@ -261,7 +297,7 @@ priv fn Crew.hand_in(x: Crew, move b: fastr.SubBand, band: u64) needs { par.Thre
 /// Espera a que acaben las bandas y las junta. Con `completed` pintan lo repartido; sin él, o si algo no se pudo, `.None`.
 fn CrewRun.finish(move r: CrewRun, completed: bool) -> Option<surface.Image> needs { par.Par, mem.Mem } {
     // Todos por su nombre: lo que cayera en `..` se liberaría aquí, con los hilos aún mirándolo.
-    let CrewRun { slots, cells, tools, out, crew } = move r
+    let CrewRun { slots, cells, tools, out, slips, crew } = move r
     let x = crew.get()[0]
     x.stop(if completed { CLOSED } else { ABORTED })
     loop {
@@ -272,6 +308,7 @@ fn CrewRun.finish(move r: CrewRun, completed: bool) -> Option<surface.Image> nee
     x.board.retire(par.PAINT)
     let ok = x.state[0].load(.SeqCst) == CLOSED
     x.space.close()
+    x.rack.get()[0].ready.close()
     for m in move slots {
         let kept = std.sync.Mutex.into_inner(move m)
         if kept.try_pop() is .Some(one) {
@@ -280,6 +317,7 @@ fn CrewRun.finish(move r: CrewRun, completed: bool) -> Option<surface.Image> nee
         }
     }
     for m in move cells { let _ = std.sync.Mutex.into_inner(move m) }
+    for m in move slips { let _ = std.sync.Mutex.into_inner(move m) }
     for m in move tools { let _ = std.sync.Mutex.into_inner(move m) }
     let rows: Vec<fastr.BandRows> = []
     for m in move out {

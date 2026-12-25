@@ -1,0 +1,138 @@
+/// Un JPEG de un solo barrido leído entre hilos, a RGB y sin pasar por filas sueltas: cada hilo decodifica unas filas de
+/// MCU (`jpeg.Fast`), las convierte y las deja en su sitio. Si algo no cuadra no hay error: se lee como siempre.
+namespace image
+
+/// Píxeles por debajo de los que no compensa repartir.
+priv const ALONE: u64 = 131072
+/// Bytes que mira cada hilo como poco al buscar dónde empiezan las filas, y los que sigue mirando en el trozo del
+/// siguiente para coincidir con él: con 2 KB coinciden 97 de cada 100 JPEG de internet.
+priv const LEAST_PIECE: u64 = 8192
+priv const OVERLAP: u64 = 2048
+
+/// Lo que comparten los hilos.
+@derive(Copy) struct JpegJob {
+    c: Ctx
+    dict: syntax.Dict
+    f: jpeg.Fast
+    room: Room
+    width: u64
+    /// Las muestras son ya el RGB.
+    plain: bool
+    /// En la primera vuelta, desde qué bit mira cada uno; vacío en la segunda.
+    from: [u64]
+    /// Bytes que sigue mirando cada uno en lo del siguiente.
+    overlap: u64
+    seen: mem.Cache<jpeg.Skimmed>
+    /// Filas de MCU de cada trabajo, y el estado al empezar cada uno, si hace falta.
+    step: u64
+    marks: [jpeg.Mark]
+    failed: [Atomic<u64>]
+}
+
+/// La dirección de esta función la da `document.Heap.jpeg_job`.
+@c_fn("image_jpeg_part") pub fn jpeg_job(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+            let t = par.Task.of(arg)
+            jpeg_work(t.context<JpegJob>(), t)
+        }
+    }
+    1
+}
+
+priv fn jpeg_work(j: JpegJob, t: par.Task) needs { Io } {
+    let a = j.c.a.on(t.worker)
+    while t.next() is .Some(i) {
+        if j.from.len() != 0 { look(j, a, i) } else if !draw_rows(j, a, i) { j.failed[0].store(1, .Release) }
+    }
+}
+
+priv fn look(j: JpegJob, a: mem.Arena, i: u64) needs { Io } {
+    let to = if i + 1 < j.from.len() { j.from[i + 1] + j.overlap * 8 } else { j.f.bits() }
+    let marks = j.f.skim(j.from[i], to)
+    let _ = j.seen.put(a, i, jpeg.Skimmed { marks: a.keep(move marks) })
+}
+
+/// Las filas del trabajo `i`. `false` si no salen.
+priv fn draw_rows(j: JpegJob, a: mem.Arena, i: u64) -> bool needs { Io } {
+    let rows = j.f.shape.rows()
+    let from = i * j.step
+    let to = std.num.min(from + j.step, rows)
+    let start: Option<jpeg.Mark> = if i < j.marks.len() { .Some(j.marks[i]) } else { .None }
+    let next: Option<jpeg.Mark> = if i + 1 < j.marks.len() { .Some(j.marks[i + 1]) } else { .None }
+    let room = j.room
+    let line = j.width * 3
+    if j.plain { return j.f.draw(from, to, start, next, { y, row => room.place(y * line, row) }) }
+    let .Ok(converter) = try converter_for(Ctx { a, ..j.c }, j.dict) else { return false }
+    let samples: Vec<u16> = Vec.filled(j.width * converter.count, 0u16)
+    let out: Vec<u8> = Vec.filled(line, 0u8)
+    let good = true
+    let drawn = j.f.draw(from, to, start, next, { y, row =>
+        unpack(row, 8, mut samples.slice_mut(0, samples.len()))
+        if converter.fill(samples.view_of(), mut out.slice_mut(0, line)) { room.place(y * line, out.view_of()) } else { good = false }
+    })
+    drawn && good
+}
+
+/// Deja en `room` la imagen, de `size` píxeles. `false` si tiene que leerse como siempre: lo que haya en `room` no vale.
+fn read_jpeg(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), room: Room) -> bool needs { Io } fails { error.Error } {
+    if !is_dct(c, dict)? { return false }
+    let coded = coded_data(c, dict, input)?
+    let decoder = jpeg.Decoder.new(coded.data())?
+    let width = size.0.to_u64()
+    let height = size.1.to_u64()
+    if decoder.width() != width || decoder.height() != height { return false }
+    let converter = converter_for(c, dict)?
+    if decoder.components() != converter.count { return false }
+    let .Some(loose) = decoder.loosen(coded.transform) else { return false }
+    let jpeg.Loose { clean, starts, flat, shape } = move loose
+    let f = jpeg.Fast { clean: clean.view_of(), starts: c.a.keep(move starts), flat: c.a.keep(move flat), shape }
+    let none: Vec<jpeg.Mark> = []
+    let start: Vec<u64> = []
+    let rows = shape.rows()
+    let job = JpegJob {
+        c, dict, f, room, width, plain: converter.is_plain_rgb(), from: c.a.keep(move start), overlap: OVERLAP, seen: c.a.cache(1)
+        step: rows, marks: c.a.keep(move none), failed: c.a.zeroed<Atomic<u64>>(1)
+    }
+    let threads = c.pool.threads()
+    if threads > 1 && width * height >= ALONE {
+        let step = std.num.max(rows / (threads * 4), 1)
+        if shape.needs_marks() {
+            if row_marks(job, threads, step) is .Some(marks) { job = JpegJob { step, marks: c.a.keep(move marks), ..job } }
+        } else {
+            let together = shape.together()
+            job = JpegJob { step: std.num.min((step + together - 1) / together * together, rows), ..job }
+        }
+    }
+    let jobs = par.parts(rows, job.step)
+    if jobs == 1 { return draw_rows(job, c.a, 0) }
+    c.pool.each(jobs, document.Heap.jpeg_job(), job)
+    job.failed[0].load(.Acquire) == 0
+}
+
+/// El estado al empezar cada `step` filas de MCU, mirando los datos entre todos.
+priv fn row_marks(job: JpegJob, threads: u64, step: u64) -> Option<Vec<jpeg.Mark>> needs { Io } {
+    let a = job.c.a
+    let bytes = job.f.bits() / 8
+    let pieces = std.num.min(threads * 2, bytes / LEAST_PIECE)
+    if pieces < 2 { return .None }
+    let from: Vec<u64> = []
+    for i in 0..pieces { from.push(bytes * i / pieces * 8) }
+    let look = JpegJob { from: a.keep(move from), ..job }
+    let found = marks_of(look, step)
+    // Casi siempre basta con poco. Si no, cada uno mira también todo lo del siguiente.
+    if found is .None { found = marks_of(JpegJob { overlap: bytes / pieces, ..look }, step) }
+    found
+}
+
+priv fn marks_of(job: JpegJob, step: u64) -> Option<Vec<jpeg.Mark>> needs { Io } {
+    let pieces = job.from.len()
+    let look = JpegJob { seen: job.c.a.cache(pieces), ..job }
+    job.c.pool.each(pieces, document.Heap.jpeg_job(), look)
+    let seen: Vec<jpeg.Skimmed> = []
+    for i in 0..pieces {
+        let .Some(one) = look.seen.get(i) else { return .None }
+        seen.push(one)
+    }
+    job.f.stitch(seen.view_of(), look.from, step)
+}

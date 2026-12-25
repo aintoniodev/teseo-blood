@@ -1,0 +1,1036 @@
+/// Instrucciones TrueType, para las fuentes que sin ellas salen rotas.
+///
+/// Unas cuantas familias chinas y japonesas antiguas guardan los trazos descolocados y es su programa quien los pone en su
+/// sitio: sin ejecutarlo faltan trazos enteros. Al resto de fuentes las instrucciones solo les ajustan el contorno a la
+/// rejilla de una pantalla, y aquí no se ejecutan.
+///
+/// Se ejecutan a un tamaño en el que la unidad de la fuente es un píxel (o varios): el redondeo a la rejilla no se nota, el
+/// contorno no depende del zoom y se calcula una vez. Las distancias van en 1/64 de píxel y los vectores en 2.14, como en
+/// la norma (TrueType Reference Manual, «Instruction set»; OpenType, «TrueType instruction set»).
+///
+/// Si un programa falla, el glifo se queda con el contorno de la tabla.
+namespace font
+
+/// Familias que necesitan sus instrucciones.
+priv const NEEDY: [str; 21] = [
+    "cpop", "DFGirl-W6-WIN-BF", "DFGothic-EB", "DFGyoSho-Lt", "DFHei", "DFHSGothic-W5", "DFHSMincho-W3", "DFHSMincho-W7"
+    "DFKaiSho-SB", "DFKaiShu", "DFKai-SB", "DFMing", "DLC", "HuaTianKaiTi", "HuaTianSongTi", "Ming(for ISO10646)", "MingLiU"
+    "MingMedium", "MingLi43", "NEC fadpop7.ttf", "HanWangMing"
+]
+
+/// Si la familia `name` (`/BaseFont` o `/FontName`, con o sin la marca de subconjunto) solo se dibuja bien con ellas.
+pub fn needs_instructions(name: [u8]) -> bool {
+    for one in NEEDY {
+        let part: [u8] = one
+        if std.bytes.find(name, 0, name.len(), part) < name.len() { return true }
+    }
+    false
+}
+
+/// Instrucciones ejecutadas como mucho en una pasada.
+priv const HINT_STEPS: u64 = 1_000_000
+/// Llamadas anidadas.
+priv const HINT_CALLS: u64 = 48
+/// Píxeles por em como poco.
+priv const HINT_PPEM: u64 = 1000
+/// Puntos fantasma detrás de los del glifo.
+priv const PHANTOM: u64 = 4
+
+@derive(Copy) priv struct Spot { x: i32, y: i32 }
+
+priv const ORIGIN: Spot = Spot { x: 0, y: 0 }
+priv const AXIS_X: Spot = Spot { x: 0x4000, y: 0 }
+priv const AXIS_Y: Spot = Spot { x: 0, y: 0x4000 }
+
+@derive(Copy) priv enum Rounding { Grid, Half, Double, Down, Up, Off, Super, Super45 }
+
+@derive(Copy) priv struct Graphics {
+    rp: [u64; 3]
+    zp: [u64; 3]
+    loops: i32
+    along: Spot
+    free: Spot
+    dual: Spot
+    rounding: Rounding
+    period: i32
+    phase: i32
+    threshold: i32
+    min_distance: i32
+    cut_in: i32
+    single_cut_in: i32
+    single: i32
+    auto_flip: bool
+    delta_base: i32
+    delta_shift: i32
+    control: i32
+}
+
+priv fn Graphics.new() -> Graphics {
+    Graphics {
+        rp: [0; 3], zp: [1; 3], loops: 1, along: AXIS_X, free: AXIS_X, dual: AXIS_X, rounding: .Grid, period: 64, phase: 0, threshold: 0
+        min_distance: 64, cut_in: 68, single_cut_in: 0, single: 0, auto_flip: true, delta_base: 9, delta_shift: 3, control: 0
+    }
+}
+
+/// Lo que se repone al empezar cada programa.
+priv fn Graphics.restart(g: Graphics) -> Graphics {
+    Graphics { rp: [0; 3], zp: [1; 3], loops: 1, along: AXIS_X, free: AXIS_X, dual: AXIS_X, rounding: .Grid, ..g }
+}
+
+/// Dónde está el cuerpo de una función: en `fpgm` (0) o en `prep` (1).
+@derive(Copy) priv struct Routine { set: bool, prep: bool, at: u64 }
+
+/// Lo que dejan `fpgm` y `prep`, común a todos los glifos.
+@derive(Copy) pub struct Instructions {
+    priv fpgm: [u8]
+    priv prep: [u8]
+    priv storage: [i32]
+    priv cvt: [i32]
+    priv routines: [Routine]
+    priv twilight_org: [Spot]
+    priv twilight_cur: [Spot]
+    priv state: Graphics
+    priv stack: u64
+    /// Píxeles por unidad de la fuente y por em.
+    priv grain: i32
+    priv ppem: i32
+}
+
+/// Puntos de una zona: los de partida, los movidos y qué ejes se han tocado (1, x; 2, y).
+priv struct Zone { org: Vec<Spot>, cur: Vec<Spot>, touched: Vec<u8> }
+
+priv fn Zone.new() -> Zone { Zone { org: Vec.new(), cur: Vec.new(), touched: Vec.new() } }
+
+/// Los tres programas que pueden estar en marcha.
+@derive(Copy) priv struct Programs { fpgm: [u8], prep: [u8] }
+
+struct HintVm {
+    priv stack: Vec<i32>
+    priv limit: u64
+    priv storage: Vec<i32>
+    priv cvt: Vec<i32>
+    priv routines: Vec<Routine>
+    /// La crepuscular y la del glifo.
+    priv zones: Vec<Zone>
+    priv on: Vec<bool>
+    priv ends: Vec<u64>
+    priv g: Graphics
+    priv steps: u64
+    priv grain: i32
+    priv ppem: i32
+    /// Si se pueden definir funciones: en `fpgm` y `prep`, no en un glifo.
+    priv definitions: bool
+}
+
+priv fn broken() -> error.Error { .Invalid("instrucciones TrueType no válidas") }
+
+/// `a·b/c` redondeado al más cercano, con los empates hacia fuera.
+@overflow(wrap)
+priv fn scaled_by(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0 { return 0 }
+    let n = a.to_i64() * b.to_i64()
+    let d = c.to_i64()
+    if d < 0 {
+        n = -n
+        d = -d
+    }
+    clamp32(if n >= 0 { (n + d / 2) / d } else { -((d / 2 - n) / d) })
+}
+
+priv fn clamp32(v: i64) -> i32 {
+    if v > 2147483647 { 2147483647 } else if v < -2147483647 { -2147483647 } else { v.to_i32() }
+}
+
+@overflow(wrap)
+priv fn dot14(p: Spot, v: Spot) -> i32 {
+    let n = p.x.to_i64() * v.x.to_i64() + p.y.to_i64() * v.y.to_i64()
+    clamp32(if n >= 0 { (n + 0x2000) >> 14 } else { -((0x2000 - n) >> 14) })
+}
+
+@overflow(wrap)
+priv fn along14(d: i32, v: i32) -> i32 { dot14(Spot { x: d, y: 0 }, Spot { x: v, y: 0 }) }
+
+@overflow(wrap) priv fn minus(a: Spot, b: Spot) -> Spot { Spot { x: a.x - b.x, y: a.y - b.y } }
+
+@overflow(wrap) priv fn magnitude(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+@inline priv fn axis_of(s: Spot, x: bool) -> i32 { if x { s.x } else { s.y } }
+
+/// Vector unidad en 2.14; sin dirección, el eje x.
+priv fn unit14(x: i64, y: i64) -> Spot {
+    if x == 0 && y == 0 { return AXIS_X }
+    let fx = x.to_f64()
+    let fy = y.to_f64()
+    let len = (fx * fx + fy * fy).sqrt()
+    Spot { x: (fx / len * 16384.0).round().to_i32(), y: (fy / len * 16384.0).round().to_i32() }
+}
+
+priv fn index_of(v: i32) -> u64 { if v < 0 { std.u64.MAX } else { v.to_u64() } }
+
+@overflow(wrap)
+priv fn Graphics.round(g: Graphics, d: i32) -> i32 {
+    if g.rounding is .Off { return d }
+    let up = d >= 0
+    let v = if up { d } else { -d }
+    let r = match g.rounding {
+        .Grid => (v + 32) & -64
+        .Half => (v & -64) + 32
+        .Double => (v + 16) & -32
+        .Down => v & -64
+        .Up => (v + 63) & -64
+        .Off => v
+        .Super => ((v - g.phase + g.threshold) & -g.period) + g.phase
+        .Super45 => (v - g.phase + g.threshold) / (if g.period == 0 { 1 } else { g.period }) * g.period + g.phase
+    }
+    if r < 0 { r = if g.rounding is .Super || g.rounding is .Super45 { g.phase } else { 0 } }
+    if up { r } else { -r }
+}
+
+/// `SROUND` y `S45ROUND`.
+@overflow(wrap)
+priv fn Graphics.super_round(mut g: Graphics, grid: i32, selector: i32, diagonal: bool) {
+    let period = match selector & 0xc0 {
+        0 => grid / 2
+        0x40 => grid
+        0x80 => grid * 2
+        _ => grid
+    }
+    let phase = period / 4 * ((selector & 0x30) >> 4)
+    let threshold = if selector & 15 == 0 { period - 1 } else { ((selector & 15) - 4) * period / 8 }
+    g.rounding = if diagonal { .Super45 } else { .Super }
+    g.period = period >> 8
+    g.phase = phase >> 8
+    g.threshold = threshold >> 8
+}
+
+/// Lo que ocupa la instrucción en `ip` con sus datos.
+priv fn instruction_len(code: [u8], ip: u64) -> u64 {
+    let op = code[ip].to_u64()
+    if op == 0x40 || op == 0x41 {
+        let n: u64 = if ip + 1 < code.len() { code[ip + 1].to_u64() } else { 0 }
+        return 2 + (if op == 0x41 { 2 * n } else { n })
+    }
+    if op >= 0xb0 && op <= 0xb7 { return op - 0xb0 + 2 }
+    if op >= 0xb8 && op <= 0xbf { return 2 * (op - 0xb8 + 1) + 1 }
+    1
+}
+
+@inline
+priv fn HintVm.push(mut m: HintVm, v: i32) fails { error.Error } {
+    if m.stack.len() >= m.limit { fail broken() }
+    m.stack.push(v)
+}
+
+@inline
+priv fn HintVm.pop(mut m: HintVm) -> i32 fails { error.Error } {
+    let n = m.stack.len()
+    if n == 0 { fail broken() }
+    let v = m.stack[n - 1]
+    m.stack.truncate(n - 1)
+    v
+}
+
+@inline priv fn HintVm.has(m: HintVm, zone: u64, p: u64) -> bool { p < m.zones[zone].cur.len() }
+
+/// Proyección de lo medido sobre los puntos movidos y sobre los de partida.
+@inline priv fn HintVm.project(m: HintVm, v: Spot) -> i32 { dot14(v, m.g.along) }
+@inline priv fn HintVm.dual(m: HintVm, v: Spot) -> i32 { dot14(v, m.g.dual) }
+
+/// Lo que avanza la proyección por unidad del vector de libertad.
+priv fn HintVm.leverage(m: HintVm) -> i32 {
+    let f = dot14(m.g.along, m.g.free)
+    if magnitude(f) < 0x400 { 0x4000 } else { f }
+}
+
+/// Mueve un punto por el vector de libertad hasta que su proyección cambie en `d`.
+@overflow(wrap)
+priv fn HintVm.slide(mut m: HintVm, zone: u64, p: u64, d: i32) {
+    if !m.has(zone, p) { return }
+    let f = m.leverage()
+    m.shift(zone, p, Spot { x: scaled_by(d, m.g.free.x, f), y: scaled_by(d, m.g.free.y, f) }, true)
+}
+
+/// Suma `by` a un punto en los ejes por los que se puede mover.
+@overflow(wrap)
+priv fn HintVm.shift(mut m: HintVm, zone: u64, p: u64, by: Spot, touch: bool) {
+    if !m.has(zone, p) { return }
+    let free = m.g.free
+    let at = m.zones[zone].cur[p]
+    let mark: u8 = 0
+    if free.x != 0 {
+        at.x += by.x
+        mark |= 1
+    }
+    if free.y != 0 {
+        at.y += by.y
+        mark |= 2
+    }
+    m.zones[zone].cur[p] = at
+    if touch { m.zones[zone].touched[p] = m.zones[zone].touched[p] | mark }
+}
+
+/// Puntos sobre los que actúa la instrucción: `loop`, que vuelve a 1.
+priv fn HintVm.take_loop(mut m: HintVm) -> u64 fails { error.Error } {
+    let n = m.g.loops
+    m.g.loops = 1
+    if n < 0 { fail broken() }
+    if n.to_u64() > m.stack.len() { fail broken() }
+    n.to_u64()
+}
+
+/// Ejecuta `code` desde `ip` hasta que acaba o hasta el `ENDF` de la función.
+@overflow(wrap)
+priv fn HintVm.run(mut m: HintVm, programs: Programs, code: [u8], from: u64, prep: bool, depth: u64) fails { error.Error } {
+    if depth > HINT_CALLS { fail broken() }
+    let ip = from
+    while ip < code.len() {
+        m.steps += 1
+        if m.steps > HINT_STEPS { fail broken() }
+        let op = code[ip]
+        let next = ip + instruction_len(code, ip)
+        if next > code.len() { fail broken() }
+        if op >= 0xb0 && op <= 0xb7 || op == 0x40 {
+            let at = if op == 0x40 { ip + 2 } else { ip + 1 }
+            for i in at..next { m.push(code[i].to_i32())? }
+            ip = next
+            continue
+        }
+        if op >= 0xb8 && op <= 0xbf || op == 0x41 {
+            let at = if op == 0x41 { ip + 2 } else { ip + 1 }
+            while at < next {
+                m.push(std.bytes.load_u16_be(code, at).to_i16().to_i32())?
+                at += 2
+            }
+            ip = next
+            continue
+        }
+        match op {
+            // IF, ELSE y EIF
+            0x58 => { if m.pop()? == 0 { next = skip_branch(code, next, true)? } }
+            0x1b => next = skip_branch(code, next, false)?
+            0x59 => {}
+            // JMPR, JROT y JROF
+            0x1c | 0x78 | 0x79 => {
+                let take = true
+                if op != 0x1c {
+                    let flag = m.pop()? != 0
+                    take = flag == (op == 0x78)
+                }
+                let by = m.pop()?
+                if take {
+                    let to = ip.to_i64() + by.to_i64()
+                    if by == 0 || to < 0 || to > code.len().to_i64() { fail broken() }
+                    next = to.to_u64()
+                }
+            }
+            // FDEF
+            0x2c => {
+                let id = index_of(m.pop()?)
+                if !m.definitions || id >= m.routines.len() { fail broken() }
+                m.routines[id] = Routine { set: true, prep, at: next }
+                while true {
+                    if next >= code.len() { fail broken() }
+                    let one = code[next]
+                    if one == 0x2c || one == 0x89 { fail broken() }
+                    next += instruction_len(code, next)
+                    if one == 0x2d { break }
+                }
+            }
+            0x2d => return
+            // CALL y LOOPCALL
+            0x2b | 0x2a => {
+                let id = index_of(m.pop()?)
+                let times: i32 = if op == 0x2a { m.pop()? } else { 1 }
+                if id >= m.routines.len() || !m.routines[id].set { fail broken() }
+                let r = m.routines[id]
+                for _k in 0..(if times > 0 { times } else { 0 }) {
+                    m.steps += 1
+                    if r.prep { m.run(programs, programs.prep, r.at, true, depth + 1)? } else { m.run(programs, programs.fpgm, r.at, false, depth + 1)? }
+                }
+            }
+            _ => {
+                if op >= 0xc0 { m.relative(op)? }
+                else if op >= 0x50 && op <= 0x6f && op != 0x5d && op != 0x5e && op != 0x5f || op >= 0x20 && op <= 0x26 || op >= 0x8a && op <= 0x8c { m.arithmetic(op)? }
+                else if op <= 0x1f || op >= 0x3d && op <= 0x3d || op >= 0x42 && op <= 0x4f || op >= 0x5e && op != 0x71 && op != 0x72 && op != 0x80 && op != 0x81 && op != 0x82 { m.setting(op)? }
+                else { m.points(op)? }
+            }
+        }
+        ip = next
+    }
+}
+
+/// Dónde sigue el programa tras un `IF` falso (`stop_at_else`) o al llegar a un `ELSE`.
+priv fn skip_branch(code: [u8], from: u64, stop_at_else: bool) -> u64 fails { error.Error } {
+    let ip = from
+    let depth: u64 = 0
+    while ip < code.len() {
+        let op = code[ip]
+        ip += instruction_len(code, ip)
+        if op == 0x58 { depth += 1 }
+        else if op == 0x59 {
+            if depth == 0 { return ip }
+            depth -= 1
+        } else if op == 0x1b && depth == 0 && stop_at_else { return ip }
+    }
+    fail broken()
+}
+
+/// La pila y las cuentas.
+@overflow(wrap)
+priv fn HintVm.arithmetic(mut m: HintVm, op: u8) fails { error.Error } {
+    if op == 0x22 {
+        m.stack.truncate(0)
+        return
+    }
+    if op == 0x24 {
+        let n = m.stack.len()
+        m.push(n.to_i32())?
+        return
+    }
+    let b = m.pop()?
+    let n = m.stack.len()
+    match op {
+        0x20 => {
+            m.push(b)?
+            m.push(b)?
+            return
+        }
+        0x21 => return
+        // CINDEX y MINDEX
+        0x25 | 0x26 => {
+            let k = index_of(b)
+            if k == 0 || k > n { fail broken() }
+            let v = m.stack[n - k]
+            if op == 0x26 {
+                for i in n - k..n - 1 { m.stack[i] = m.stack[i + 1] }
+                m.stack.truncate(n - 1)
+            }
+            m.push(v)?
+            return
+        }
+        _ => {}
+    }
+    let one: Option<i32> = match op {
+        0x56 => .Some(if m.g.round(b) & 127 == 64 { 1 } else { 0 })
+        0x57 => .Some(if m.g.round(b) & 127 == 0 { 1 } else { 0 })
+        0x5c => .Some(if b == 0 { 1 } else { 0 })
+        0x64 => .Some(magnitude(b))
+        0x65 => .Some(-b)
+        0x66 => .Some(b & -64)
+        0x67 => .Some((b + 63) & -64)
+        0x68 | 0x69 | 0x6a | 0x6b => .Some(m.g.round(b))
+        0x6c | 0x6d | 0x6e | 0x6f => .Some(b)
+        _ => .None
+    }
+    if one is .Some(v) {
+        m.push(v)?
+        return
+    }
+    let a = m.pop()?
+    if op == 0x23 {
+        m.push(b)?
+        m.push(a)?
+        return
+    }
+    if op == 0x8a {
+        // ROLL: el tercero sube arriba.
+        let c = m.pop()?
+        m.push(a)?
+        m.push(b)?
+        m.push(c)?
+        return
+    }
+    let yes: Option<bool> = match op {
+        0x50 => .Some(a < b)
+        0x51 => .Some(a <= b)
+        0x52 => .Some(a > b)
+        0x53 => .Some(a >= b)
+        0x54 => .Some(a == b)
+        0x55 => .Some(a != b)
+        0x5a => .Some(a != 0 && b != 0)
+        0x5b => .Some(a != 0 || b != 0)
+        _ => .None
+    }
+    if yes is .Some(v) {
+        m.push(if v { 1 } else { 0 })?
+        return
+    }
+    m.push(match op {
+        0x60 => a + b
+        0x61 => a - b
+        0x62 => {
+            if b == 0 { fail broken() }
+            clamp32(a.to_i64() * 64 / b.to_i64())
+        }
+        0x63 => scaled_by(a, b, 64)
+        0x8b => if a > b { a } else { b }
+        0x8c => if a < b { a } else { b }
+        _ => fail broken()
+    })?
+}
+
+/// El vector de dos puntos, para los que se ponen con una recta.
+@overflow(wrap)
+priv fn HintVm.line(m: HintVm, from: u64, to: u64, start: bool, turn: bool) -> Spot {
+    let za = m.g.zp[2]
+    let zb = m.g.zp[1]
+    if !m.has(za, from) || !m.has(zb, to) { return AXIS_X }
+    let d = if start { minus(m.zones[zb].org[to], m.zones[za].org[from]) } else { minus(m.zones[zb].cur[to], m.zones[za].cur[from]) }
+    if d.x == 0 && d.y == 0 { return AXIS_X }
+    if turn { unit14(-d.y.to_i64(), d.x.to_i64()) } else { unit14(d.x.to_i64(), d.y.to_i64()) }
+}
+
+/// El estado gráfico, la memoria y la tabla de control.
+@overflow(wrap)
+priv fn HintVm.setting(mut m: HintVm, op: u8) fails { error.Error } {
+    match op {
+        0x00 | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 => {
+            let axis = if op & 1 != 0 { AXIS_X } else { AXIS_Y }
+            if op < 4 {
+                m.g.along = axis
+                m.g.dual = axis
+            }
+            if op < 2 || op >= 4 { m.g.free = axis }
+        }
+        0x06 | 0x07 | 0x08 | 0x09 => {
+            let p = index_of(m.pop()?)
+            let q = index_of(m.pop()?)
+            let v = m.line(p, q, false, op & 1 != 0)
+            if op < 8 {
+                m.g.along = v
+                m.g.dual = v
+            } else { m.g.free = v }
+        }
+        0x86 | 0x87 => {
+            let p = index_of(m.pop()?)
+            let q = index_of(m.pop()?)
+            m.g.dual = m.line(p, q, true, op & 1 != 0)
+            m.g.along = m.line(p, q, false, op & 1 != 0)
+        }
+        0x0a | 0x0b => {
+            let y = m.pop()?.to_i16().to_i64()
+            let x = m.pop()?.to_i16().to_i64()
+            let v = unit14(x, y)
+            if op == 0x0a {
+                m.g.along = v
+                m.g.dual = v
+            } else { m.g.free = v }
+        }
+        0x0c | 0x0d => {
+            let v = if op == 0x0c { m.g.along } else { m.g.free }
+            m.push(v.x)?
+            m.push(v.y)?
+        }
+        0x0e => m.g.free = m.g.along
+        0x0f => m.intersect()?
+        0x10 | 0x11 | 0x12 => m.g.rp[(op - 0x10).to_u64()] = index_of(m.pop()?)
+        0x13 | 0x14 | 0x15 | 0x16 => {
+            let z = index_of(m.pop()?)
+            if z > 1 { fail broken() }
+            if op == 0x16 { m.g.zp = [z; 3] } else { m.g.zp[(op - 0x13).to_u64()] = z }
+        }
+        0x17 => {
+            let n = m.pop()?
+            if n < 0 { fail broken() }
+            m.g.loops = n
+        }
+        0x18 => m.g.rounding = .Grid
+        0x19 => m.g.rounding = .Half
+        0x3d => m.g.rounding = .Double
+        0x7a => m.g.rounding = .Off
+        0x7c => m.g.rounding = .Up
+        0x7d => m.g.rounding = .Down
+        0x76 => m.g.super_round(0x4000, m.pop()?, false)
+        0x77 => m.g.super_round(0x2d41, m.pop()?, true)
+        0x1a => m.g.min_distance = m.pop()?
+        0x1d => m.g.cut_in = m.pop()?
+        0x1e => m.g.single_cut_in = m.pop()?
+        0x1f => m.g.single = m.pop()? * 64 * m.grain
+        0x4d => m.g.auto_flip = true
+        0x4e => m.g.auto_flip = false
+        0x5e => m.g.delta_base = m.pop()?
+        0x5f => {
+            let n = m.pop()?
+            if n < 0 || n > 6 { fail broken() }
+            m.g.delta_shift = n
+        }
+        // WS y RS
+        0x42 => {
+            let v = m.pop()?
+            let i = index_of(m.pop()?)
+            if i < m.storage.len() { m.storage[i] = v }
+        }
+        0x43 => {
+            let i = index_of(m.pop()?)
+            m.push(if i < m.storage.len() { m.storage[i] } else { 0 })?
+        }
+        // WCVTP, WCVTF y RCVT
+        0x44 | 0x70 => {
+            let v = m.pop()?
+            let i = index_of(m.pop()?)
+            if i < m.cvt.len() { m.cvt[i] = if op == 0x70 { v * 64 * m.grain } else { v } }
+        }
+        0x45 => {
+            let i = index_of(m.pop()?)
+            m.push(m.control(i))?
+        }
+        0x46 | 0x47 => {
+            let p = index_of(m.pop()?)
+            let z = m.g.zp[2]
+            let v: i32 = 0
+            if m.has(z, p) { v = if op == 0x47 { m.dual(m.zones[z].org[p]) } else { m.project(m.zones[z].cur[p]) } }
+            m.push(v)?
+        }
+        0x48 => {
+            let v = m.pop()?
+            let p = index_of(m.pop()?)
+            let z = m.g.zp[2]
+            if m.has(z, p) {
+                m.slide(z, p, v - m.project(m.zones[z].cur[p]))
+                if z == 0 { m.zones[0].org[p] = m.zones[0].cur[p] }
+            }
+        }
+        0x49 | 0x4a => {
+            let k = index_of(m.pop()?)
+            let l = index_of(m.pop()?)
+            let za = m.g.zp[0]
+            let zb = m.g.zp[1]
+            let v: i32 = 0
+            if m.has(za, l) && m.has(zb, k) {
+                v = if op == 0x49 { m.project(minus(m.zones[za].cur[l], m.zones[zb].cur[k])) } else { m.dual(minus(m.zones[za].org[l], m.zones[zb].org[k])) }
+            }
+            m.push(v)?
+        }
+        0x4b | 0x4c => m.push(m.ppem)?
+        0x4f | 0x7e | 0x7f | 0x85 | 0x8d => { let _ = m.pop()? }
+        // GETINFO: el intérprete 35, con grises.
+        0x88 => {
+            let what = m.pop()?
+            m.push((if what & 1 != 0 { 35 } else { 0 }) | (if what & 32 != 0 { 4096 } else { 0 }))?
+        }
+        // INSTCTRL
+        0x8e => {
+            let which = m.pop()?
+            let v = m.pop()?
+            if m.definitions && (which == 1 || which == 2) { m.g.control = if v != 0 { m.g.control | which } else { m.g.control & ~which } }
+        }
+        0x73 | 0x74 | 0x75 => {
+            let n = m.pop()?
+            for _k in 0..(if n > 0 { n } else { 0 }) {
+                let i = index_of(m.pop()?)
+                let by = m.delta(m.pop()?, (op - 0x73).to_i32() * 16)
+                if i < m.cvt.len() { m.cvt[i] = m.cvt[i] + by }
+            }
+        }
+        _ => fail broken()
+    }
+}
+
+priv fn HintVm.control(m: HintVm, i: u64) -> i32 { if i < m.cvt.len() { m.cvt[i] } else { 0 } }
+
+/// Lo que mueve una excepción `DELTA` a este tamaño.
+@overflow(wrap)
+priv fn HintVm.delta(m: HintVm, arg: i32, base: i32) -> i32 {
+    if ((arg & 0xf0) >> 4) + base + m.g.delta_base != m.ppem { return 0 }
+    let b = (arg & 15) - 8
+    if b >= 0 { b += 1 }
+    b * (64 >> m.g.delta_shift)
+}
+
+/// ISECT: el corte de dos rectas.
+@overflow(wrap)
+priv fn HintVm.intersect(mut m: HintVm) fails { error.Error } {
+    let b1 = index_of(m.pop()?)
+    let b0 = index_of(m.pop()?)
+    let a1 = index_of(m.pop()?)
+    let a0 = index_of(m.pop()?)
+    let p = index_of(m.pop()?)
+    let za = m.g.zp[1]
+    let zb = m.g.zp[0]
+    let z = m.g.zp[2]
+    if !m.has(za, a0) || !m.has(za, a1) || !m.has(zb, b0) || !m.has(zb, b1) || !m.has(z, p) { return }
+    let pa = m.zones[za].cur[a0]
+    let qa = m.zones[za].cur[a1]
+    let pb = m.zones[zb].cur[b0]
+    let qb = m.zones[zb].cur[b1]
+    let ax = (qa.x - pa.x).to_f64()
+    let ay = (qa.y - pa.y).to_f64()
+    let bx = (qb.x - pb.x).to_f64()
+    let by = (qb.y - pb.y).to_f64()
+    let cross = ay * bx - ax * by
+    let inline = ax * bx + ay * by
+    let at = Spot { x: ((pa.x.to_i64() + qa.x.to_i64() + pb.x.to_i64() + qb.x.to_i64()) / 4).to_i32(), y: ((pa.y.to_i64() + qa.y.to_i64() + pb.y.to_i64() + qb.y.to_i64()) / 4).to_i32() }
+    // Casi paralelas (menos de 3 grados): el centro de los cuatro.
+    if 19.0 * cross.abs() > inline.abs() {
+        let dx = (pb.x - pa.x).to_f64()
+        let dy = (pb.y - pa.y).to_f64()
+        let t = (dy * bx - dx * by) / cross
+        at = Spot { x: clamp32((pa.x.to_f64() + t * ax).round().to_i64()), y: clamp32((pa.y.to_f64() + t * ay).round().to_i64()) }
+    }
+    m.zones[z].cur[p] = at
+    m.zones[z].touched[p] = 3
+}
+
+/// MDRP y MIRP.
+@overflow(wrap)
+priv fn HintVm.relative(mut m: HintVm, op: u8) fails { error.Error } {
+    let from_table = op >= 0xe0
+    let entry: i32 = if from_table { m.pop()? } else { 0 }
+    let p = index_of(m.pop()?)
+    let rp = m.g.rp[0]
+    let za = m.g.zp[0]
+    let zb = m.g.zp[1]
+    if m.has(zb, p) && m.has(za, rp) {
+        let wanted: i32 = if from_table { m.control(index_of(entry)) } else { 0 }
+        if from_table {
+            if magnitude(wanted - m.g.single) < m.g.single_cut_in { wanted = if wanted >= 0 { m.g.single } else { -m.g.single } }
+            if zb == 0 {
+                let o = m.zones[za].org[rp]
+                let at = Spot { x: o.x + along14(wanted, m.g.free.x), y: o.y + along14(wanted, m.g.free.y) }
+                m.zones[0].org[p] = at
+                m.zones[0].cur[p] = at
+            }
+        }
+        let org = m.dual(minus(m.zones[zb].org[p], m.zones[za].org[rp]))
+        let cur = m.project(minus(m.zones[zb].cur[p], m.zones[za].cur[rp]))
+        let d = org
+        if from_table {
+            if m.g.auto_flip && (org ^ wanted) < 0 { wanted = -wanted }
+            if op & 4 != 0 && za == zb && magnitude(wanted - org) > m.g.cut_in { wanted = org }
+            d = wanted
+        } else if magnitude(org - m.g.single) < m.g.single_cut_in { d = if org >= 0 { m.g.single } else { -m.g.single } }
+        if op & 4 != 0 { d = m.g.round(d) }
+        if op & 8 != 0 {
+            if org >= 0 {
+                if d < m.g.min_distance { d = m.g.min_distance }
+            } else if d > -m.g.min_distance { d = -m.g.min_distance }
+        }
+        m.slide(zb, p, d - cur)
+    }
+    m.g.rp[1] = rp
+    m.g.rp[2] = p
+    if op & 16 != 0 { m.g.rp[0] = p }
+}
+
+/// Las que mueven puntos sueltos.
+@overflow(wrap)
+priv fn HintVm.points(mut m: HintVm, op: u8) fails { error.Error } {
+    match op {
+        0x27 => {
+            let q = index_of(m.pop()?)
+            let p = index_of(m.pop()?)
+            if m.has(m.g.zp[1], p) && m.has(m.g.zp[0], q) {
+                let d = m.project(minus(m.zones[m.g.zp[0]].cur[q], m.zones[m.g.zp[1]].cur[p])) / 2
+                m.slide(m.g.zp[1], p, d)
+                m.slide(m.g.zp[0], q, -d)
+            }
+        }
+        0x29 => {
+            let p = index_of(m.pop()?)
+            let z = m.g.zp[0]
+            if m.has(z, p) {
+                let keep: u8 = (if m.g.free.x != 0 { 0 } else { 1 }) | (if m.g.free.y != 0 { 0 } else { 2 })
+                m.zones[z].touched[p] = m.zones[z].touched[p] & keep
+            }
+        }
+        // MDAP
+        0x2e | 0x2f => {
+            let p = index_of(m.pop()?)
+            let z = m.g.zp[0]
+            if m.has(z, p) {
+                let at = m.project(m.zones[z].cur[p])
+                m.slide(z, p, if op & 1 != 0 { m.g.round(at) - at } else { 0 })
+            }
+            m.g.rp[0] = p
+            m.g.rp[1] = p
+        }
+        0x30 | 0x31 => m.smooth(op & 1 != 0)
+        0x32 | 0x33 | 0x34 | 0x35 | 0x36 | 0x37 => m.follow(op)?
+        0x38 => {
+            let d = m.pop()?
+            let by = Spot { x: along14(d, m.g.free.x), y: along14(d, m.g.free.y) }
+            for _k in 0..m.take_loop()? { m.shift(m.g.zp[2], index_of(m.pop()?), by, true) }
+        }
+        0x39 => m.interpolate()?
+        // MSIRP
+        0x3a | 0x3b => {
+            let d = m.pop()?
+            let p = index_of(m.pop()?)
+            let za = m.g.zp[0]
+            let zb = m.g.zp[1]
+            let rp = m.g.rp[0]
+            if m.has(zb, p) && m.has(za, rp) {
+                if zb == 0 {
+                    let f = m.leverage()
+                    let o = m.zones[za].org[rp]
+                    m.zones[0].org[p] = Spot { x: o.x + scaled_by(d, m.g.free.x, f), y: o.y + scaled_by(d, m.g.free.y, f) }
+                    m.zones[0].cur[p] = m.zones[0].org[p]
+                }
+                m.slide(zb, p, d - m.project(minus(m.zones[zb].cur[p], m.zones[za].cur[rp])))
+            }
+            m.g.rp[1] = rp
+            m.g.rp[2] = p
+            if op & 1 != 0 { m.g.rp[0] = p }
+        }
+        0x3c => {
+            let za = m.g.zp[0]
+            let zb = m.g.zp[1]
+            let rp = m.g.rp[0]
+            for _k in 0..m.take_loop()? {
+                let p = index_of(m.pop()?)
+                if m.has(zb, p) && m.has(za, rp) { m.slide(zb, p, -m.project(minus(m.zones[zb].cur[p], m.zones[za].cur[rp]))) }
+            }
+        }
+        // MIAP
+        0x3e | 0x3f => {
+            let d = m.control(index_of(m.pop()?))
+            let p = index_of(m.pop()?)
+            let z = m.g.zp[0]
+            if m.has(z, p) {
+                if z == 0 {
+                    m.zones[0].org[p] = Spot { x: along14(d, m.g.free.x), y: along14(d, m.g.free.y) }
+                    m.zones[0].cur[p] = m.zones[0].org[p]
+                }
+                let at = m.project(m.zones[z].cur[p])
+                if op & 1 != 0 {
+                    if magnitude(d - at) > m.g.cut_in { d = at }
+                    d = m.g.round(d)
+                }
+                m.slide(z, p, d - at)
+            }
+            m.g.rp[0] = p
+            m.g.rp[1] = p
+        }
+        0x5d | 0x71 | 0x72 => {
+            let n = m.pop()?
+            let base: i32 = if op == 0x5d { 0 } else if op == 0x71 { 16 } else { 32 }
+            for _k in 0..(if n > 0 { n } else { 0 }) {
+                let p = index_of(m.pop()?)
+                let by = m.delta(m.pop()?, base)
+                if by != 0 { m.slide(m.g.zp[0], p, by) }
+            }
+        }
+        0x80 => {
+            for _k in 0..m.take_loop()? {
+                let p = index_of(m.pop()?)
+                if p < m.on.len() { m.on[p] = !m.on[p] }
+            }
+        }
+        0x81 | 0x82 => {
+            let high = index_of(m.pop()?)
+            let low = index_of(m.pop()?)
+            if high < m.on.len() && low <= high {
+                for p in low..high + 1 { m.on[p] = op == 0x81 }
+            }
+        }
+        _ => fail broken()
+    }
+}
+
+/// SHP, SHC y SHZ: lo que se ha movido un punto de referencia, para otros.
+@overflow(wrap)
+priv fn HintVm.follow(mut m: HintVm, op: u8) fails { error.Error } {
+    let which: u64 = if op & 1 != 0 { 1 } else { 2 }
+    let rz = if op & 1 != 0 { m.g.zp[0] } else { m.g.zp[1] }
+    let rp = m.g.rp[which]
+    let by = ORIGIN
+    let known = m.has(rz, rp)
+    if known {
+        let d = m.project(minus(m.zones[rz].cur[rp], m.zones[rz].org[rp]))
+        let f = m.leverage()
+        by = Spot { x: scaled_by(d, m.g.free.x, f), y: scaled_by(d, m.g.free.y, f) }
+    }
+    let z = m.g.zp[2]
+    if op < 0x34 {
+        for _k in 0..m.take_loop()? {
+            let p = index_of(m.pop()?)
+            if known { m.shift(z, p, by, true) }
+        }
+        return
+    }
+    let arg = index_of(m.pop()?)
+    if !known { return }
+    let from: u64 = 0
+    let to: u64 = if z == 0 { m.zones[0].cur.len() } else { m.on.len() }
+    if op < 0x36 {
+        if z == 1 {
+            if arg >= m.ends.len() { return }
+            if arg > 0 { from = m.ends[arg - 1] }
+            to = m.ends[arg]
+        }
+    }
+    m.steps += to - from
+    for p in from..to { if !(rz == z && p == rp) { m.shift(z, p, by, op < 0x36) } }
+}
+
+/// IP: cada punto conserva su sitio relativo entre los dos de referencia.
+@overflow(wrap)
+priv fn HintVm.interpolate(mut m: HintVm) fails { error.Error } {
+    let za = m.g.zp[0]
+    let zb = m.g.zp[1]
+    let z = m.g.zp[2]
+    let a = m.g.rp[1]
+    let b = m.g.rp[2]
+    let known = m.has(za, a)
+    let old_range: i32 = 0
+    let range: i32 = 0
+    if known && m.has(zb, b) {
+        old_range = m.dual(minus(m.zones[zb].org[b], m.zones[za].org[a]))
+        range = m.project(minus(m.zones[zb].cur[b], m.zones[za].cur[a]))
+    }
+    for _k in 0..m.take_loop()? {
+        let p = index_of(m.pop()?)
+        if !known || !m.has(z, p) { continue }
+        let d = m.dual(minus(m.zones[z].org[p], m.zones[za].org[a]))
+        let cur = m.project(minus(m.zones[z].cur[p], m.zones[za].cur[a]))
+        let wanted = if d == 0 { 0 } else if old_range != 0 { scaled_by(d, range, old_range) } else { d }
+        m.slide(z, p, wanted - cur)
+    }
+}
+
+/// IUP: los puntos sin tocar siguen a los tocados vecinos de su contorno.
+@overflow(wrap)
+priv fn HintVm.smooth(mut m: HintVm, x: bool) {
+    let mark: u8 = if x { 1 } else { 2 }
+    let from: u64 = 0
+    m.steps += m.on.len()
+    let ends = m.ends.view_of().to_vec()
+    for end in ends {
+        let first: Option<u64> = .None
+        let last: u64 = 0
+        for p in from..end {
+            if m.zones[1].touched[p] & mark == 0 { continue }
+            if first is .None { first = .Some(p) } else { m.smooth_run(x, last, p, last + 1, p) }
+            last = p
+        }
+        if first is .Some(f) {
+            // El trozo que da la vuelta; con un solo punto tocado, todo el contorno se mueve con él.
+            m.smooth_run(x, last, f, last + 1, end)
+            m.smooth_run(x, last, f, from, f)
+        }
+        from = end
+    }
+}
+
+@overflow(wrap)
+priv fn HintVm.smooth_run(mut m: HintVm, x: bool, r1: u64, r2: u64, from: u64, to: u64) {
+    if from >= to { return }
+    let zone = m.zones.slice_mut(1, 2)
+    let low = axis_of(zone[0].org[r1], x)
+    let high = axis_of(zone[0].org[r2], x)
+    let low_at = axis_of(zone[0].cur[r1], x)
+    let high_at = axis_of(zone[0].cur[r2], x)
+    if low > high {
+        let (s, t) = (low, low_at)
+        low = high
+        low_at = high_at
+        high = s
+        high_at = t
+    }
+    for p in from..to {
+        let u = axis_of(zone[0].org[p], x)
+        let v = if u <= low { u + (low_at - low) } else if u >= high { u + (high_at - high) } else { low_at + scaled_by(u - low, high_at - low_at, high - low) }
+        let at = zone[0].cur[p]
+        zone[0].cur[p] = if x { Spot { x: v, y: at.y } } else { Spot { x: at.x, y: v } }
+    }
+}
+
+/// Ejecuta `fpgm` y `prep`. `.None` si la fuente no los trae, si fallan o si piden que no se ejecuten los de los glifos.
+pub fn Instructions.prepare(a: mem.Arena, sfnt: Sfnt) -> Option<Instructions> from {} needs { mem.Mem } {
+    let made: Option<Instructions> = try { prepare_instructions(a, sfnt)? } catch { _ => .None }
+    made
+}
+
+priv fn prepare_instructions(a: mem.Arena, sfnt: Sfnt) -> Option<Instructions> from {} needs { mem.Mem } fails { error.Error } {
+    let .Some(head) = sfnt.table(b"head") else { return .None }
+    let .Some(maxp) = sfnt.table(b"maxp") else { return .None }
+    let .Some(fpgm_table) = sfnt.table(b"fpgm") else { return .None }
+    let upem = u16_at(head, 18)?.to_u64()
+    if upem == 0 || maxp.len() < 26 { return .None }
+    let grain = ((HINT_PPEM + upem - 1) / upem).to_i32()
+    let prep_table: [u8] = if sfnt.table(b"prep") is .Some(t) { t } else { b"" }
+    let cvt_table: [u8] = if sfnt.table(b"cvt ") is .Some(t) { t } else { b"" }
+    let cvt: Vec<i32> = Vec.new()
+    for i in 0..cvt_table.len() / 2 { cvt.push(i16_at(cvt_table, 2 * i)?.to_i32() * 64 * grain) }
+    let twilight = u16_at(maxp, 16)?.to_u64() + PHANTOM
+    let m = HintVm {
+        stack: Vec.new()
+        // Hay fuentes que declaran de menos.
+        limit: u16_at(maxp, 24)?.to_u64() + 64
+        storage: std.Vec.filled(u16_at(maxp, 18)?.to_u64() + 1, 0i32)
+        cvt: move cvt
+        routines: std.Vec.filled(u16_at(maxp, 20)?.to_u64() + 1, Routine { set: false, prep: false, at: 0 })
+        zones: Vec.new()
+        on: Vec.new()
+        ends: Vec.new()
+        g: Graphics.new()
+        steps: 0
+        grain
+        ppem: grain * upem.to_i32()
+        definitions: true
+    }
+    m.zones.push(Zone { org: std.Vec.filled(twilight, ORIGIN), cur: std.Vec.filled(twilight, ORIGIN), touched: std.Vec.filled(twilight, 0u8) })
+    m.zones.push(Zone.new())
+    let programs = Programs { fpgm: fpgm_table, prep: prep_table }
+    m.run(programs, fpgm_table, 0, false, 0)?
+    m.stack.truncate(0)
+    m.steps = 0
+    m.g = Graphics.new()
+    m.run(programs, prep_table, 0, true, 0)?
+    if m.g.control & 1 != 0 { return .None }
+    let state = if m.g.control & 2 != 0 { Graphics.new() } else { m.g.restart() }
+    .Some(Instructions {
+        fpgm: a.hold(fpgm_table).get()
+        prep: a.hold(prep_table).get()
+        storage: a.keep(m.storage.view_of().to_vec())
+        cvt: a.keep(m.cvt.view_of().to_vec())
+        routines: a.keep(m.routines.view_of().to_vec())
+        twilight_org: a.keep(m.zones[0].org.view_of().to_vec())
+        twilight_cur: a.keep(m.zones[0].cur.view_of().to_vec())
+        state
+        stack: m.limit
+        grain
+        ppem: m.ppem
+    })
+}
+
+/// Una máquina para los glifos de un contorno.
+fn HintVm.of(i: Instructions) -> HintVm {
+    let n = i.twilight_org.len()
+    let zones: Vec<Zone> = Vec.new()
+    zones.push(Zone { org: i.twilight_org.to_vec(), cur: i.twilight_cur.to_vec(), touched: std.Vec.filled(n, 0u8) })
+    zones.push(Zone.new())
+    HintVm {
+        stack: Vec.new(), limit: i.stack, storage: i.storage.to_vec(), cvt: i.cvt.to_vec(), routines: i.routines.to_vec(), zones: move zones, on: Vec.new()
+        ends: Vec.new(), g: i.state, steps: 0, grain: i.grain, ppem: i.ppem, definitions: false
+    }
+}
+
+/// Ejecuta `code` sobre los puntos `points` de un glifo, cuyos contornos acaban en `ends` (contando desde `base`). `sides`
+/// son los puntos fantasma de los lados, en unidades de la fuente. Deja en `points` dónde quedan, en esas unidades.
+fn HintVm.glyph(mut m: HintVm, i: Instructions, code: [u8], mut points: [GlyphPoint], ends: [u64], base: u64, sides: (f64, f64)) fails { error.Error } {
+    let n = points.len()
+    if n == 0 || code.len() == 0 { return }
+    let unit = 64.0 * m.grain.to_f64()
+    m.zones[1] = Zone.new()
+    m.on.truncate(0)
+    m.ends.truncate(0)
+    m.stack.truncate(0)
+    m.g = i.state
+    for p in points {
+        if !(p.x.abs() < 100000.0 && p.y.abs() < 100000.0) { fail broken() }
+        m.zones[1].org.push(Spot { x: (p.x * unit).round().to_i32(), y: (p.y * unit).round().to_i32() })
+        m.on.push(p.on)
+    }
+    let (left, right) = sides
+    for k in 0..PHANTOM { m.zones[1].org.push(Spot { x: if k == 0 { (left * unit).round().to_i32() } else if k == 1 { (right * unit).round().to_i32() } else { 0 }, y: 0 }) }
+    m.zones[1].cur = m.zones[1].org.view_of().to_vec()
+    m.zones[1].touched = std.Vec.filled(n + PHANTOM, 0u8)
+    for e in ends { m.ends.push(e - base) }
+    m.run(Programs { fpgm: i.fpgm, prep: i.prep }, code, 0, false, 0)?
+    let slid = m.zones[1].cur[n].x.to_f64() - m.zones[1].org[n].x.to_f64()
+    for k in 0..n {
+        let at = m.zones[1].cur[k]
+        points[k] = GlyphPoint { x: (at.x.to_f64() - slid) / unit, y: at.y.to_f64() / unit, on: m.on[k] }
+    }
+}

@@ -14,11 +14,11 @@ priv fn rule_inside(even_odd: bool, winding: i32) -> bool {
 
 /// Presupuesto de pares arista-franja para cortar por todos los extremos.
 priv const MODERATE_INCIDENCES: u64 = 8192
-priv const CUT_MAX_ACTIVE: u64 = 4096
-priv const CUT_MAX_BREAKS: u64 = 1024
+priv const CUT_MOST: u64 = 32768
 priv const CUT_BUDGET: u64 = 600_000
+priv const CUT_PER_EDGE: u64 = 256
 priv const FALLBACK_STRIPS: u64 = 16
-priv const FINE_FALLBACK_STRIPS: u64 = 128
+priv const FINE_FALLBACK_STRIPS: u64 = 256
 priv const TINY_FALLBACK_STRIPS: u64 = 128
 priv const TINY_EDGE_SPAN: f64 = 0.03125
 priv const TINY_ACTIVE_MIN: u64 = 64
@@ -74,11 +74,20 @@ pub const STATS: u64 = 29
 /// Arista activa de una fila, guardada en coordenadas de la fila.
 @derive(Copy) priv struct ActiveEdge { x_row: f64, slope: f64, ya: f64, yb_rem: f64, dir: i32, id: u32, line: u32 }
 
-/// Segmento ya ordenado por su posición media, con las x en los extremos de la franja. La clave de orden ocupa los
+/// Segmento ya ordenado por su posición media, con las x en los extremos de la franja. `edge` es su arista donde el orden
+/// pasa de una franja a otra (`strip_order.blood`). La clave de orden ocupa los
 /// 27 bits bajos y el bit alto guarda la dirección.
-@derive(Copy) priv struct DenseLine { x0: f32, x1: f32, key_dir: u32 }
+@derive(Copy) priv struct DenseLine { x0: f32, x1: f32, key_dir: u32, edge: u32 = 0 }
 
 @derive(Copy) priv struct DenseInput { x: f32, slope: f32, ya: f32, yb: f32, dir: i32 }
+
+/// Filas de `from` a `to`, sin contar la última.
+@derive(Copy) pub struct RowSpan { pub from: u32, pub to: u32 }
+
+pub fn RowSpan.all() -> RowSpan { RowSpan { from: 0, to: std.u32.MAX } }
+
+@inline(always)
+fn RowSpan.has(r: RowSpan, row: u32) -> bool { row >= r.from && row < r.to }
 
 /// Un vértice.
 @derive(Copy) priv struct Vertex { x: f64, y: f64 }
@@ -123,12 +132,12 @@ priv struct Dense {
     diff_b: Vec<f64>
     cells: Vec<f64>
     lines: Vec<DenseLine>
-    edges: Vec<u32>
     inputs: Vec<DenseInput>
-    bits: Vec<u64>
-    breaks: Vec<f64>
     bucket_ends: Vec<u64>
     buckets: Vec<DenseLine>
+    entering: Entering
+    cutter: Cutter
+    split: RowGroups
 }
 
 /// Memoria de la ordenación por dígitos y de la de pocos elementos.
@@ -183,6 +192,8 @@ struct Work {
     stats: [u64; 29]
     /// El contorno es de un trazo: sus filas densas van por sublíneas.
     stroke: bool
+    /// Filas que se piden, relativas a la región; las demás se quedan sin cobertura. Cada una sale igual que con todas.
+    rows: RowSpan
     sublines: Sublines
     /// Alturas donde cambia el giro de una fila densa.
     events: Vec<OpenEvent>
@@ -222,8 +233,9 @@ pub fn Rasterizer.new() -> Rasterizer {
             active: Vec.new()
             dense_active: Vec.new()
             dense: Dense {
-                diff_a: Vec.new(), diff_b: Vec.new(), cells: Vec.new(), lines: Vec.new(), edges: Vec.new()
-                inputs: Vec.new(), bits: Vec.new(), breaks: Vec.new(), bucket_ends: Vec.new(), buckets: Vec.new()
+                diff_a: Vec.new(), diff_b: Vec.new(), cells: Vec.new(), lines: Vec.new()
+                inputs: Vec.new(), bucket_ends: Vec.new(), buckets: Vec.new()
+                entering: Entering { edges: Vec.new(), next: 0 }, cutter: Cutter.new(), split: RowGroups.new()
             }
             sorter: Sorter { tmp: Vec.new(), order: Vec.new(), counts: Vec.filled(RADIX_BUCKETS, 0u32), again: Vec.new(), words: Vec.new() }
             thin: Thin {
@@ -233,6 +245,7 @@ pub fn Rasterizer.new() -> Rasterizer {
             }
             stats: [0; 29]
             stroke: false
+            rows: RowSpan.all()
             sublines: Sublines.new()
             events: Vec.new()
         }
@@ -261,10 +274,12 @@ pub fn Rasterizer.fill(mut r: Rasterizer, lines: [Line], even_odd: bool, clip: R
 }
 
 /// Como `fill` con la regla de giro no nulo, para el contorno del trazo de `path`. Si el trazado es corto y pequeño,
-/// sus filas densas van por sublíneas (`sublines_apply`).
-pub fn Rasterizer.fill_stroke(mut r: Rasterizer, path: scene.PathRef, to_device: geom.Matrix, lines: [Line], clip: Region, mut out: Coverage) {
+/// sus filas densas van por sublíneas (`sublines_apply`). Solo hace falta que `out` tenga las filas `rows`.
+pub fn Rasterizer.fill_stroke(mut r: Rasterizer, path: scene.PathRef, to_device: geom.Matrix, lines: [Line], clip: Region, rows: RowSpan, mut out: Coverage) {
     r.work.stroke = sublines_apply(path, to_device)
+    r.work.rows = rows
     r.fill(lines, false, clip, mut out)
+    r.work.rows = RowSpan.all()
     r.work.stroke = false
 }
 
@@ -390,6 +405,7 @@ priv fn Work.rasterize(mut w: Work, lines: [Line], even_odd: bool, width: u64, h
         let edges = w.edges.view_of()
         for row in min_row.to_u64()..max_row.to_u64() + 1 {
             let row32 = row.to_u32()
+            if !w.rows.has(row32) { continue }
             let row_f = row.to_f64()
             w.row_edges.truncate(0)
             for edge in edges {
@@ -502,7 +518,7 @@ priv fn Work.rasterize_active(mut w: Work, lines: [Line], even_odd: bool, width:
             })
         }
         let live = w.active.len()
-        if live != 0 {
+        if live != 0 && w.rows.has(row) {
             if live <= SMALL_EDGES || w.stroke {
                 w.row_edges.truncate(0)
                 let active = w.active.view_of()
@@ -590,6 +606,7 @@ priv fn Work.rasterize_entries(mut w: Work, lines: [Line], even_odd: bool, width
         let end = w.bins.row_offsets[r + 1].to_u64()
         if start == end { continue }
         let row = min_row + r.to_u32()
+        if !w.rows.has(row) { continue }
         let row_f = row.to_f64()
         w.row_edges.truncate(0)
         let entries = w.bins.row_entries.view_of()

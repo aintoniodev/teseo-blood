@@ -29,6 +29,7 @@ fi
 if [ "$(uname)" = Darwin ]; then
     clang -O2 -fobjc-arc "$src/visor/host.m" "$out/libvisor.a" -framework Cocoa -o "$out/teseo-visor"
 else
-    clang -O2 "$src/visor/host.c" "$out/libvisor.a" -lm -lpthread -ldl -o "$out/teseo-visor"
+    # Como en `teseo/build.sh`: con `--lto full` la biblioteca es bitcode de LLVM y solo la enlaza `lld`.
+    clang -O2 "$src/visor/host.c" "$out/libvisor.a" -flto -fuse-ld=lld -lm -lpthread -ldl -o "$out/teseo-visor"
 fi
 rm -rf "$src"

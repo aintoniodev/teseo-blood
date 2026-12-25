@@ -1,0 +1,342 @@
+/// El nodo base de una cadena por líneas: en cada una se sabe exactamente dónde entra y sale cada forma, y cada texel recibe
+/// el color de sus tramos por lo que miden.
+///
+/// Cada tramo se compone entero, con las hojas en orden y sus modos de fusión, así que es lo mismo que evaluar todos los
+/// puntos de la línea. Muestrear el texel punto a punto cuesta más y deja un error, que se repite en todas las copias.
+namespace memo
+
+/// Líneas por fila de texeles, como poco.
+priv const SWEEP_LINES: u64 = 8
+/// Operaciones que caben en el conjunto de las que pintan en un tramo.
+priv const MOST_OPS: u64 = 64
+/// Tope de cortes de una arista con una línea, por el tiempo: por encima sale más a cuenta mirar puntos.
+priv const MOST_CROSSINGS: u64 = 16777216
+/// Partes de un texel en que se redondea un corte.
+priv const NOTCHES: f64 = 65536.0
+
+/// Un lado de una forma, en texeles, con `y0 < y1`. `x` es la de `y0`.
+@derive(Copy) priv struct SweepSide { x: f64, slope: f64, y0: f64, y1: f64, shape: u32, up: bool }
+
+/// Una forma: la regla con que se rellena y la operación que limita.
+@derive(Copy) priv struct Outline { rule: scene.FillRule, op: u32 }
+
+/// Una operación de una hoja colocada. Pinta donde está dentro de sus `needs` formas.
+@derive(Copy) priv struct SweepOp {
+    ink: InkOp
+    /// Del nodo base a la hoja.
+    inv: geom.Matrix
+    needs: u32
+    /// Dónde empiezan sus colores en la fila, si es un sombreado con función.
+    tint: u64
+}
+
+/// Todo lo que hace falta para barrer. Los lados que tocan la fila `r` de texeles son `touch[starts[r]..starts[r + 1]]`.
+@derive(Copy) pub struct Sweep { sides: [SweepSide], starts: [u32], touch: [u32], shapes: [Outline], ops: [SweepOp], lines: u64, grid: u64, tinted: u64 }
+
+/// Lo que se va juntando.
+priv struct SweepBuilder { sides: Vec<SweepSide>, shapes: Vec<Outline>, ops: Vec<SweepOp>, height: f64, crossings: f64, lines: f64 }
+
+priv fn SweepBuilder.side(mut b: SweepBuilder, p: geom.Point, q: geom.Point) {
+    if p.y == q.y { return }
+    let up = p.y < q.y
+    let low = if up { p } else { q }
+    let high = if up { q } else { p }
+    if !(high.y > 0.0 && low.y < b.height) { return }
+    let slope = (high.x - low.x) / (high.y - low.y)
+    let y0 = geom.max(low.y, 0.0)
+    let y1 = geom.min(high.y, b.height)
+    b.crossings += (y1 - y0) * b.lines + 1.0
+    b.sides.push(SweepSide { x: low.x + (y0 - low.y) * slope, slope, y0, y1, shape: b.shapes.len().to_u32() - 1, up })
+}
+
+/// Empieza una forma de la operación que se está añadiendo.
+priv fn SweepBuilder.begin(mut b: SweepBuilder, rule: scene.FillRule) { b.shapes.push(Outline { rule, op: b.ops.len().to_u32() }) }
+
+priv fn SweepBuilder.rect(mut b: SweepBuilder, r: geom.Rect, m: geom.Matrix) {
+    b.begin(.NonZero)
+    let p: [geom.Point; 4] = [
+        m.apply(geom.Point.new(r.x0(), r.y0())), m.apply(geom.Point.new(r.x1(), r.y0())), m.apply(geom.Point.new(r.x1(), r.y1()))
+        m.apply(geom.Point.new(r.x0(), r.y1()))
+    ]
+    for i in 0..4u64 { b.side(p[i], p[(i + 1) % 4]) }
+}
+
+/// El relleno `shape`, cuya inversa desde la hoja es `inv`; `leaf` va de la hoja a la rejilla.
+priv fn SweepBuilder.fill(mut b: SweepBuilder, shape: FastRef, inv: geom.Matrix, rule: scene.FillRule, leaf: geom.Matrix) -> bool {
+    let .Some(m) = inv.invert() else { return false }
+    let to = m.then(leaf)
+    b.begin(rule)
+    for i in 0..shape.edges.len() { b.side(to.apply(shape.edges[i].a), to.apply(shape.edges[i].b)) }
+    true
+}
+
+priv fn SweepBuilder.stroke(mut b: SweepBuilder, shape: exact.StrokeRef, inv: geom.Matrix, leaf: geom.Matrix) -> bool needs { libm.Libm } {
+    let .Some(m) = inv.invert() else { return false }
+    let to = m.then(leaf)
+    let scale = norm(to)
+    if !(scale > 0.0) { return false }
+    let points: Vec<geom.Point> = Vec.new()
+    let ends: Vec<u64> = Vec.new()
+    if !shape.polygons(0.005 / scale, mut points, mut ends) { return false }
+    b.begin(.NonZero)
+    let start: u64 = 0
+    for end in ends {
+        for k in start..end { b.side(to.apply(points[k]), to.apply(points[if k + 1 == end { start } else { k + 1 }])) }
+        start = end
+    }
+    true
+}
+
+priv fn holds(outer: geom.Rect, inner: geom.Rect) -> bool {
+    inner.x0() >= outer.x0() && inner.y0() >= outer.y0() && inner.x1() <= outer.x1() && inner.y1() <= outer.y1()
+}
+
+/// Las formas de una operación; `false` si alguna no se puede barrer.
+priv fn SweepBuilder.op(mut b: SweepBuilder, ink: InkOp, content: geom.Rect, inv: geom.Matrix, leaf: geom.Matrix, tint: u64) -> bool needs { libm.Libm } {
+    let first = b.shapes.len()
+    for clip in ink.state.clips {
+        if clip.fast.len() == 0 || !b.fill(clip.fast[0], clip.inv, clip.rule, leaf) { return false }
+    }
+    match ink.kind {
+        .Fill { fast, inv, rule, .. } => { if !b.fill(fast[0], inv, rule, leaf) { return false } }
+        .Stroke { shape, inv, .. } => { if !b.stroke(shape[0], inv, leaf) { return false } }
+        .Shade(eval) => {
+            if eval.bbox is .Some(r) {
+                let .Some(m) = eval.to_shade.invert() else { return false }
+                b.rect(r, m.then(leaf))
+            }
+        }
+        .Glyphs { .. } => return false
+    }
+    // La caja de la hoja solo corta lo que se sale de ella.
+    let inside = false
+    if ink.bounds is .Some(r) { inside = holds(content, r) }
+    if !inside { b.rect(content, leaf) }
+    b.ops.push(SweepOp { ink, inv, needs: (b.shapes.len() - first).to_u32(), tint })
+    true
+}
+
+/// Prepara el barrido del nodo base de `plan` en `width × height` texeles, con `grid × grid` colores por texel en los
+/// sombreados; `.None` si tiene algo que no se puede barrer (un trazo discontinuo) o demasiados cortes.
+fn Sweep.of(a: mem.Arena, plan: Pyramid, width: u64, height: u64, grid: u64) -> Option<Sweep> from {} needs { mem.Mem, libm.Libm } {
+    let bbox = plan.base_bbox
+    let sx = width.to_f64() / bbox.width()
+    let sy = height.to_f64() / bbox.height()
+    let to_grid = geom.Matrix.new(sx, 0.0, 0.0, sy, -bbox.x0() * sx, -bbox.y0() * sy)
+    let lines = std.num.max(SWEEP_LINES, grid)
+    let b = SweepBuilder { sides: Vec.new(), shapes: Vec.new(), ops: Vec.new(), height: height.to_f64(), crossings: 0.0, lines: lines.to_f64() }
+    let tinted: u64 = 0
+    for op in plan.bottom {
+        let .Some(placed) = op.inv.invert() else { return .None }
+        let leaf = plan.leaves[op.leaf]
+        for ink in leaf.ops {
+            if ink.state.alpha <= 0.0f32 { continue }
+            if b.ops.len() == MOST_OPS { return .None }
+            if !b.op(ink, leaf.content_bounds, op.inv, placed.then(to_grid), tinted) { return .None }
+            if !(b.crossings <= MOST_CROSSINGS.to_f64()) { return .None }
+            if ink.kind is .Shade(_) { tinted += 1 }
+        }
+    }
+    let SweepBuilder { sides, shapes, ops, .. } = move b
+    let starts: Vec<u32> = std.Vec.filled(height + 1, 0u32)
+    for s in sides { for r in s.y0.to_u64()..last_row(s, height) { starts[r + 1] += 1 } }
+    for r in 0..height { starts[r + 1] += starts[r] }
+    let touch: Vec<u32> = std.Vec.filled(starts[height].to_u64(), 0u32)
+    let next: Vec<u32> = Vec.with_capacity(height)
+    for r in 0..height { next.push(starts[r]) }
+    for i in 0..sides.len() {
+        for r in sides[i].y0.to_u64()..last_row(sides[i], height) {
+            touch[next[r].to_u64()] = i.to_u32()
+            next[r] += 1
+        }
+    }
+    .Some(Sweep {
+        sides: a.keep(move sides), starts: a.keep(move starts), touch: a.keep(move touch), shapes: a.keep(move shapes), ops: a.keep(move ops), lines, grid
+        tinted
+    })
+}
+
+/// La fila que sigue a la última que toca un lado.
+@inline(always) priv fn last_row(s: SweepSide, height: u64) -> u64 { std.num.min(s.y1.ceil().to_u64(), height) }
+
+/// El barrido en marcha: cada pieza es un bloque de filas.
+@derive(Copy) pub struct SweepJob { points: PointJob, sweep: Sweep, width: u64, height: u64, block: u64, out: std.ffi.MutPtr<[f32; 4]> }
+
+/// Memoria de trabajo de un hilo.
+struct SweepRow {
+    /// Color de cada casilla de la fila, `across × grid` por sombreado.
+    tints: Vec<Option<[f32; 3]>>
+    points: Vec<geom.Point>
+    cells: Vec<u64>
+    colors: Vec<Option<[f32; 3]>>
+    /// Cortes de la línea: la posición, la forma y el sentido, en ese orden de peso.
+    cuts: Vec<u64>
+    winding: Vec<i32>
+    met: Vec<u32>
+    stack: Vec<function.Value>
+}
+
+/// Los colores de los sombreados en el centro de cada casilla de la fila `row`.
+fn SweepJob.tint_row(j: SweepJob, row: u64, mut w: SweepRow) needs { mem.Mem, libm.Libm } {
+    let plan = j.points.plan[0]
+    let bbox = plan.base_bbox
+    let grid = j.sweep.grid
+    let across = j.width * grid
+    let dx = bbox.width() / across.to_f64()
+    let dy = bbox.height() / (j.height * grid).to_f64()
+    for k in 0..w.tints.len() { w.tints[k] = .None }
+    for op in j.sweep.ops {
+        let .Shade(eval) = op.ink.kind else { continue }
+        let .Some(function) = j.points.batches[eval.shading] else { continue }
+        w.points.truncate(0)
+        w.cells.truncate(0)
+        w.colors.truncate(0)
+        // Una casilla más por cada lado: un borde puede pasar entre el centro y él.
+        let reach = bbox
+        if op.ink.bounds is .Some(r) { if op.inv.invert() is .Some(m) { reach = r.transform_bbox(m) } }
+        let to_domain = op.inv.then(eval.to_domain)
+        for iy in 0..grid {
+            let y = bbox.y0() + ((row * grid + iy).to_f64() + 0.5) * dy
+            if y < reach.y0() - dy || y > reach.y1() + dy { continue }
+            for ix in 0..across {
+                let x = bbox.x0() + (ix.to_f64() + 0.5) * dx
+                if x < reach.x0() - dx || x > reach.x1() + dx { continue }
+                w.points.push(to_domain.apply(geom.Point.new(x, y)))
+                w.cells.push(op.tint * across * grid + iy * across + ix)
+                w.colors.push(.None)
+            }
+        }
+        let n = w.points.len()
+        if n == 0 { continue }
+        j.points.s.shadings[eval.shading].colors_at(function, w.points.view_of(), mut w.colors.slice_mut(0, n))
+        for k in 0..n { w.tints[w.cells[k]] = w.colors[k] }
+    }
+}
+
+/// El color de un sombreado en `x` texeles de la fila de casillas `from`: entre los dos centros vecinos, en línea recta.
+@inline(always)
+priv fn SweepJob.tint(j: SweepJob, w: SweepRow, from: u64, x: f64) -> Option<[f32; 3]> {
+    let across = j.width * j.sweep.grid
+    let at = x * j.sweep.grid.to_f64() - 0.5
+    let left = if at <= 0.0 { 0 } else { std.num.min(at.to_u64(), across - 1) }
+    let right = std.num.min(left + 1, across - 1)
+    let .Some(p) = w.tints[from + left] else { return w.tints[from + right] }
+    let .Some(q) = w.tints[from + right] else { return .Some(p) }
+    let t = unit_real(at - left.to_f64()).to_f32()
+    .Some([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t])
+}
+
+/// Lo que pintan las operaciones `active` en el punto `(x, y)` de la rejilla, premultiplicado.
+priv fn SweepJob.paint(j: SweepJob, mut w: SweepRow, active: u64, x: f64, y: f64, line: u64) -> [f32; 4] needs { libm.Libm } {
+    let plan = j.points.plan[0]
+    let bbox = plan.base_bbox
+    let grid = j.sweep.grid
+    let out = EMPTY
+    let left = active
+    while left != 0 {
+        let op = j.sweep.ops[left.trailing_zeros()]
+        left &= left - 1
+        let state = op.ink.state
+        let here = geom.Point.new(0.0, 0.0)
+        let alpha = state.alpha
+        if state.mask is .Some(_) {
+            here = op.inv.apply(geom.Point.new(bbox.x0() + x * bbox.width() / j.width.to_f64(), bbox.y0() + y * bbox.height() / j.height.to_f64()))
+            alpha = state_alpha(state, Ray { origin: here, dir: geom.Point.new(1.0, 0.0), t: 0.0 }, plan.masks)
+        }
+        match op.ink.kind {
+            .Fill { color, .. } => out = composite(out, color, alpha, state.blend)
+            .Stroke { color, .. } => out = composite(out, color, alpha, state.blend)
+            .Shade(eval) => {
+                let from = (op.tint * grid + line * grid / j.sweep.lines) * j.width * grid
+                let color = j.tint(w, from, x)
+                if color is .None {
+                    here = op.inv.apply(geom.Point.new(bbox.x0() + x * bbox.width() / j.width.to_f64(), bbox.y0() + y * bbox.height() / j.height.to_f64()))
+                    let n = w.stack.len()
+                    color = j.points.s.shadings[eval.shading].color_on(mut w.stack.slice_mut(0, n), eval.to_domain.apply(here))
+                }
+                if color is .Some(c) { out = composite(out, c, alpha, state.blend) }
+            }
+            .Glyphs { .. } => {}
+        }
+    }
+    premultiplied(out)
+}
+
+/// Los cortes de la línea a altura `y` con los lados de la fila, en orden.
+priv fn SweepJob.cut(j: SweepJob, row: u64, y: f64, mut w: SweepRow) {
+    w.cuts.truncate(0)
+    let width = j.width.to_f64()
+    for i in j.sweep.touch[j.sweep.starts[row].to_u64()..j.sweep.starts[row + 1].to_u64()] {
+        let s = j.sweep.sides[i.to_u64()]
+        if y < s.y0 || y >= s.y1 { continue }
+        let x = s.x + (y - s.y0) * s.slope
+        if !(x < width) { continue }
+        let at = (geom.max(x, 0.0) * NOTCHES).to_u64()
+        w.cuts.push((at << 32) | (s.shape.to_u64() << 1) | (if s.up { 1 } else { 0 }))
+    }
+    let n = w.cuts.len()
+    std.slice.sort_by_key(mut w.cuts.slice_mut(0, n), { c => c })
+}
+
+/// Suma en `sums` los tramos de la línea `line` de la fila `row`.
+fn SweepJob.line(j: SweepJob, row: u64, line: u64, y: f64, mut w: SweepRow, mut sums: [[f32; 4]]) needs { libm.Libm } {
+    j.cut(row, y, mut w)
+    for k in 0..w.winding.len() { w.winding[k] = 0 }
+    for k in 0..w.met.len() { w.met[k] = 0 }
+    let active: u64 = 0
+    // Una operación sin formas pinta en todas partes.
+    for k in 0..j.sweep.ops.len() { if j.sweep.ops[k].needs == 0 { active |= 1u64 << k } }
+    let from = 0.0
+    let end = j.width.to_f64()
+    for i in 0..w.cuts.len() + 1 {
+        let to = if i < w.cuts.len() { (w.cuts[i] >> 32).to_f64() / NOTCHES } else { end }
+        if active != 0 {
+            while from < to {
+                let col = from.to_u64()
+                let stop = geom.min((col + 1).to_f64(), to)
+                let color = j.paint(mut w, active, 0.5 * (from + stop), y, line)
+                sums[col] = kernels.F4.new(sums[col]).mul_add(kernels.F4.new(color), kernels.F4.splat((stop - from).to_f32())).to_array()
+                from = stop
+            }
+        }
+        from = to
+        if i == w.cuts.len() { break }
+        let shape = (w.cuts[i] & 0xFFFFFFFF) >> 1
+        let outline = j.sweep.shapes[shape]
+        let before = wound(w.winding[shape], outline.rule)
+        w.winding[shape] += if w.cuts[i] & 1 != 0 { 1 } else { -1 }
+        let after = wound(w.winding[shape], outline.rule)
+        if before == after { continue }
+        let op = outline.op.to_u64()
+        if after { w.met[op] += 1 } else { w.met[op] -= 1 }
+        if w.met[op] == j.sweep.ops[op].needs { active |= 1u64 << op } else { active &= ~(1u64 << op) }
+    }
+}
+
+fn SweepJob.scratch(j: SweepJob) -> SweepRow {
+    SweepRow {
+        tints: std.Vec.filled(j.sweep.tinted * j.width * j.sweep.grid * j.sweep.grid, .None), points: Vec.new(), cells: Vec.new(), colors: Vec.new()
+        cuts: Vec.new(), winding: std.Vec.filled(j.sweep.shapes.len(), 0i32), met: std.Vec.filled(j.sweep.ops.len(), 0u32)
+        stack: std.Vec.filled(256, function.Value.Int(0))
+    }
+}
+
+pub fn SweepJob.work(j: SweepJob, t: par.Task) needs { std.Unsafe, mem.Mem, libm.Libm } {
+    let lines = j.sweep.lines
+    let w = j.scratch()
+    let line: Vec<[f32; 4]> = std.Vec.filled(j.width, EMPTY)
+    while t.next() is .Some(block) {
+        for row in block * j.block..std.num.min((block + 1) * j.block, j.height) {
+            for k in 0..j.width { line[k] = EMPTY }
+            j.tint_row(row, mut w)
+            let state = jitter_seed(row)
+            for k in 0..lines {
+                let y = row.to_f64() + (k.to_f64() + jitter(mut state)) / lines.to_f64()
+                let n = j.width
+                j.line(row, k, y, mut w, mut line.slice_mut(0, n))
+            }
+            for k in 0..j.width { line[k] = scaled(line[k], 1.0f32 / lines.to_f32()) }
+            put_row(j.out, row, line.view_of())
+        }
+    }
+}

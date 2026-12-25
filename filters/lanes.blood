@@ -1,0 +1,191 @@
+/// Los filtros PNG de hasta 16 filas a la vez, una en cada carril de un vector.
+///
+/// Cada fila va retrasada un píxel (`n` bytes) respecto a la de encima: en el paso `t`, el carril `r` lleva el byte
+/// `t - n*r` de su fila. Así, lo que mira cada byte ya está hecho y sale de los `n` y `2n` pasos anteriores: su izquierda
+/// es el resultado del paso `t - n` en el mismo carril; el de arriba, el del mismo paso un carril antes; y la esquina, el
+/// de arriba del paso `t - n`. El carril 0 toma lo de arriba de la fila anterior al grupo.
+///
+/// Los cinco filtros son uno solo con máscaras por carril. `Sub` es `Paeth` con arriba y esquina a cero, `Up` es `Paeth`
+/// con izquierda y esquina a cero, y sin filtro, con los tres a cero; `Average` se calcula aparte y se elige al final.
+///
+/// Los bytes se trasponen de 16 en 16 para entrar y para salir. Fuera de una fila hay ceros por la izquierda, que es lo
+/// que el filtro supone allí y da ceros, y por la derecha lo que sea, que se tira.
+namespace filters
+
+/// Filas de un grupo.
+const LANES: u64 = 16
+
+@derive(Copy) struct Kinds { left: simd<u8, 16>, up: simd<u8, 16>, corner: simd<u8, 16>, mean: simd<bool, 16> }
+
+/// Las máscaras de los filtros de `tags`, todos menores que 5.
+fn Kinds.of(tags: [u8; 16]) -> Kinds {
+    let left = [0u8; 16]
+    let up = [0u8; 16]
+    let corner = [0u8; 16]
+    let mean = [0u8; 16]
+    for r in 0..16u64 {
+        let t = tags[r]
+        if t == 1 || t == 3 || t == 4 { left[r] = 255 }
+        if t >= 2 { up[r] = 255 }
+        if t == 4 { corner[r] = 255 }
+        if t == 3 { mean[r] = 255 }
+    }
+    Kinds {
+        left: std.simd.u8x16.from_array(left), up: std.simd.u8x16.from_array(up), corner: std.simd.u8x16.from_array(corner),
+        mean: std.simd.u8x16.from_array(mean) > std.simd.u8x16.splat(0),
+    }
+}
+
+/// Los bytes de `x` y de `y` alternados: las mitades bajas y las altas. Con `swizzle` y `select` de índices fijos, que el
+/// compilador junta en una instrucción (`zip1`, `punpckl`); pasando por arreglos rehacía cada vector byte a byte.
+@inline(always)
+priv fn zip_low(x: simd<u8, 16>, y: simd<u8, 16>) -> simd<u8, 16> { zipped(x, y, [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]) }
+@inline(always)
+priv fn zip_high(x: simd<u8, 16>, y: simd<u8, 16>) -> simd<u8, 16> { zipped(x, y, [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15]) }
+@inline(always)
+priv fn zipped(x: simd<u8, 16>, y: simd<u8, 16>, from: [u8; 16]) -> simd<u8, 16> {
+    let index = std.simd.u8x16.from_array(from)
+    let first = std.simd.u8x16.from_array([255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0]) > std.simd.u8x16.splat(0)
+    std.simd.u8x16.select(first, std.simd.u8x16.swizzle(x, index), std.simd.u8x16.swizzle(y, index))
+}
+
+/// Una de las cuatro vueltas de la trasposición: entrelaza cada vector con el que va 8 más allá.
+@inline(always)
+priv fn zip_round(m: [simd<u8, 16>; 16]) -> [simd<u8, 16>; 16] {
+    [
+        zip_low(m[0], m[8]), zip_high(m[0], m[8]), zip_low(m[1], m[9]), zip_high(m[1], m[9]),
+        zip_low(m[2], m[10]), zip_high(m[2], m[10]), zip_low(m[3], m[11]), zip_high(m[3], m[11]),
+        zip_low(m[4], m[12]), zip_high(m[4], m[12]), zip_low(m[5], m[13]), zip_high(m[5], m[13]),
+        zip_low(m[6], m[14]), zip_high(m[6], m[14]), zip_low(m[7], m[15]), zip_high(m[7], m[15]),
+    ]
+}
+@inline(always)
+priv fn transpose(m: [simd<u8, 16>; 16]) -> [simd<u8, 16>; 16] { zip_round(zip_round(zip_round(zip_round(m)))) }
+
+/// Lo que predice el filtro de cada carril.
+///
+/// `Paeth` con `lo` y `hi` el menor y el mayor de izquierda y arriba: a `lo` le separan del estimado `x = hi - c` y a `hi`,
+/// `y = c - lo`, y a la esquina `|x - y|`. Gana `lo` si `2x <= y`, `hi` si `2y <= x` y, si no, la esquina. Con la esquina
+/// fuera del intervalo una de las dos restas satura a cero y sale el extremo contrario, que es el que toca; con las dos a
+/// cero los tres son iguales. `x + y <= 255`, así que un doble que satura nunca pasa por menor que el otro.
+@inline(always) @overflow(wrap)
+fn predict(k: Kinds, left: simd<u8, 16>, up: simd<u8, 16>, corner: simd<u8, 16>) -> simd<u8, 16> {
+    let a = left & k.left
+    let b = up & k.up
+    let c = corner & k.corner
+    let lo = std.simd.u8x16.min(a, b)
+    let hi = std.simd.u8x16.max(a, b)
+    let x = std.simd.u8x16.sat_sub(hi, c)
+    let y = std.simd.u8x16.sat_sub(c, lo)
+    let near_lo = std.simd.u8x16.sat_add(x, x) <= y
+    let near_hi = std.simd.u8x16.sat_add(y, y) <= x
+    let paeth = std.simd.u8x16.select(near_lo, lo, std.simd.u8x16.select(near_hi, hi, c))
+    let mean = (a & b) + ((a ^ b) >> std.simd.u8x16.splat(1))
+    std.simd.u8x16.select(k.mean, mean, paeth)
+}
+
+/// Los resultados y los de arriba de los últimos `n` pasos, por orden, en los `n` primeros sitios.
+@derive(Copy) priv struct Trail { out: [simd<u8, 16>; 4], up: [simd<u8, 16>; 4] }
+
+/// Un paso: `m[i]` trae sus bytes codificados y sale con los deshechos. Los índices son fijos al compilar, y así los
+/// últimos pasos viven en registros.
+@inline(always) @overflow(wrap)
+priv fn step(n: u64, k: Kinds, mut s: Trail, mut m: [simd<u8, 16>; 16], i: u64, above: [u8]) {
+    let up = std.simd.u8x16.alignr(std.simd.u8x16.splat(above[i]), s.out[0], 15)
+    let done = m[i] + predict(k, s.out[0], up, s.up[0])
+    s.out[0] = s.out[1]; s.out[1] = s.out[2]; s.out[2] = s.out[3]
+    s.up[0] = s.up[1]; s.up[1] = s.up[2]; s.up[2] = s.up[3]
+    s.out[n - 1] = done
+    s.up[n - 1] = up
+    m[i] = done
+}
+
+/// 16 pasos. `above`, los 16 bytes de la fila anterior al grupo.
+@inline(always)
+priv fn sixteen(n: u64, k: Kinds, mut s: Trail, m: [simd<u8, 16>; 16], above: [u8]) -> [simd<u8, 16>; 16] {
+    let raw = m
+    step(n, k, mut s, mut raw, 0, above); step(n, k, mut s, mut raw, 1, above); step(n, k, mut s, mut raw, 2, above); step(n, k, mut s, mut raw, 3, above)
+    step(n, k, mut s, mut raw, 4, above); step(n, k, mut s, mut raw, 5, above); step(n, k, mut s, mut raw, 6, above); step(n, k, mut s, mut raw, 7, above)
+    step(n, k, mut s, mut raw, 8, above); step(n, k, mut s, mut raw, 9, above); step(n, k, mut s, mut raw, 10, above); step(n, k, mut s, mut raw, 11, above)
+    step(n, k, mut s, mut raw, 12, above); step(n, k, mut s, mut raw, 13, above); step(n, k, mut s, mut raw, 14, above); step(n, k, mut s, mut raw, 15, above)
+    raw
+}
+
+/// 16 pasos enteros dentro de las `count` filas: el carril `r` lee y escribe 16 bytes en `at + r * back`.
+@inline(always) @overflow(wrap)
+priv fn inner(n: u64, k: Kinds, mut s: Trail, mut block: [u8], count: u64, at: u64, back: u64, above: [u8]) {
+    let m = [std.simd.u8x16.splat(0); 16]
+    for r in 0..count { m[r] = std.simd.u8x16.load(block, at + r * back) }
+    let o = transpose(sixteen(n, k, mut s, transpose(m), above))
+    for r in 0..count { std.simd.u8x16.store(o[r], mut block, at + r * back) }
+}
+
+/// 16 pasos que se salen de alguna fila: por una copia con ceros alrededor.
+@inline(never) @overflow(wrap)
+priv fn border(n: u64, k: Kinds, mut s: Trail, mut block: [u8], g: Group, step: u64, above: [u8]) {
+    let m = [std.simd.u8x16.splat(0); 16]
+    for r in 0..g.count {
+        let lane = [0u8; 16]
+        let len = g.len(r)
+        for i in 0..16u64 {
+            // Con `step + i < n * r` da la vuelta y queda fuera.
+            let x = step + i - n * r
+            if x < len { lane[i] = block[g.first + r * g.stride + x] }
+        }
+        m[r] = std.simd.u8x16.from_array(lane)
+    }
+    let o = transpose(sixteen(n, k, mut s, transpose(m), above))
+    for r in 0..g.count {
+        let lane = std.simd.u8x16.to_array(o[r])
+        let len = g.len(r)
+        for i in 0..16u64 {
+            let x = step + i - n * r
+            if x < len { block[g.first + r * g.stride + x] = lane[i] }
+        }
+    }
+}
+
+/// Dónde está un grupo de filas en el bloque: `first` es el primer byte de la primera, sin su filtro. La última puede
+/// venir cortada.
+@derive(Copy) struct Group { first: u64, stride: u64, row: u64, count: u64, last: u64 }
+@inline(always)
+priv fn Group.len(g: Group, r: u64) -> u64 { if r + 1 == g.count { g.last } else { g.row } }
+
+@inline(always) @overflow(wrap)
+priv fn run_group(n: u64, k: Kinds, mut block: [u8], g: Group, above: [u8]) {
+    let s = Trail { out: [std.simd.u8x16.splat(0); 4], up: [std.simd.u8x16.splat(0); 4] }
+    let steps = g.row + n * (g.count - 1)
+    let whole = g.last == g.row
+    let t: u64 = 0
+    // Hasta que el último carril ha entrado en su fila.
+    while t < steps && (!whole || t < n * (g.count - 1)) {
+        border(n, k, mut s, mut block, g, t, above[t..t + 16])
+        t += 16
+    }
+    while t + 16 <= g.row {
+        if g.count == 16 { inner(n, k, mut s, mut block, 16, g.first + t, g.stride - n, above[t..t + 16]) }
+        else { inner(n, k, mut s, mut block, g.count, g.first + t, g.stride - n, above[t..t + 16]) }
+        t += 16
+    }
+    while t < steps {
+        border(n, k, mut s, mut block, g, t, above[t..t + 16])
+        t += 16
+    }
+}
+
+/// Lo que tiene que medir la fila de arriba que se le da a `unfilter_group`: la fila y ceros detrás.
+fn padded_row(row: u64) -> u64 { row + 160 }
+
+/// Si hay camino por carriles para un píxel de `pixel` bytes.
+fn lanes_fit(pixel: u64) -> bool { pixel == 1 || pixel == 3 || pixel == 4 }
+
+/// Deshace en su sitio las filas de `g`, de 1 a 16, con los filtros de `tags` (los que sobren, a cero). `above` es la fila
+/// de encima, con `padded_row(g.row)` bytes; donde no hay fila, ceros, que dan lo mismo.
+@inline(never)
+fn unfilter_group(pixel: u64, tags: [u8; 16], mut block: [u8], g: Group, above: [u8]) {
+    assert g.count >= 1 && g.count <= LANES && above.len() >= padded_row(g.row)
+    let k = Kinds.of(tags)
+    if pixel == 3 { run_group(3, k, mut block, g, above) }
+    else if pixel == 1 { run_group(1, k, mut block, g, above) }
+    else { run_group(4, k, mut block, g, above) }
+}

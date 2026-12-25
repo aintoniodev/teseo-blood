@@ -1,0 +1,102 @@
+/// Entrega de la salida en su sitio definitivo, para quien la junta en bloques.
+///
+/// `chunks` da trozos en un búfer propio y quien los recibe los copia al suyo: dos viajes por memoria. Aquí se pregunta
+/// antes dónde va cada tramo. Cada 16 KiB se resuelven y se suman en la caché de primer nivel y se copian una sola vez.
+namespace inflate
+
+/// Un tramo de salida que ya está en su sitio, o que va a estarlo: `inflate.Spot.of(arg)`.
+@derive(Copy) pub struct Spot {
+    /// Dónde empieza en la salida.
+    pub pos: u64
+    pub len: u64
+    /// El hilo del pool que llama.
+    pub worker: u64
+    priv ctx: u64
+}
+pub fn Spot.of(arg: u64) -> Spot from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<Spot>(arg).read() }
+/// Lo que se pasó con las funciones. `C` tiene que ser el mismo tipo: nadie lo comprueba.
+pub fn Spot.context<C: std.Copy>(s: Spot) -> C from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<C>(s.ctx).read() }
+
+/// Lo que devuelve `place` si el tramo no hace falta: se suma y se tira.
+pub const NOWHERE: u64 = 1
+
+/// Quien recibe la salida en bloques de `unit` bytes, contados desde el principio de la salida. `place` dice en qué
+/// dirección va la posición `pos`, con sitio hasta el final de su bloque, o `NOWHERE`; `done` avisa de que un tramo que no
+/// cruza de bloque ya está escrito.
+@derive(Copy) struct Placed { place: u64, done: u64, ctx: u64, unit: u64 }
+
+/// Por dónde va una entrega: `from`, el comienzo de lo escrito en el bloque actual, que cae en la dirección `to`.
+priv struct Cursor { pos: u64, from: u64, to: u64, adler: u32 }
+
+priv fn call_spot(sheet: u64, entry: u64, s: Spot) -> u64 needs { par.Indirect, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Spot>(sheet).write(s.clone())
+    let got = par.Indirect.call(entry, sheet)
+    assert got != 0
+    got
+}
+
+/// Escribe `part`, que no cruza de bloque, y lo suma.
+priv fn Placed.put(p: Placed, mut c: Cursor, part: [u8]) needs { Sys } {
+    c.adler = flate.adler32_update(c.adler, part)
+    if c.to != NOWHERE { let _ = Sys.copy(c.to + (c.pos - c.from), part) }
+    c.pos += part.len()
+}
+/// Cuánto se puede escribir de una vez; pide sitio al empezar un bloque.
+priv fn Placed.room(p: Placed, mut c: Cursor, left: u64, sheet: u64, worker: u64) -> u64 needs { par.Indirect, std.Unsafe } {
+    if c.pos == c.from { c.to = call_spot(sheet, p.place, Spot { pos: c.pos, len: 0, worker, ctx: p.ctx }) }
+    std.num.min<u64>(std.num.min<u64>(left, PLACED_SPAN), p.unit - c.pos % p.unit)
+}
+/// Avisa de lo escrito si acaba un bloque o si no va a haber más.
+priv fn Placed.settle(p: Placed, mut c: Cursor, last: bool, sheet: u64, worker: u64) needs { par.Indirect, std.Unsafe } {
+    if !last && c.pos % p.unit != 0 { return }
+    if c.pos > c.from && c.to != NOWHERE { let _ = call_spot(sheet, p.done, Spot { pos: c.from, len: c.pos - c.from, worker, ctx: p.ctx }) }
+    c.from = c.pos
+}
+/// Lo que se resuelve, suma y copia junto.
+priv const PLACED_SPAN: u64 = 16384
+
+fn deliver_placed(mut h: Hand, body: Body, window: [u8], offset: u64, p: Placed) -> u32 needs { Sys, par.Indirect, std.Unsafe } fails { error.Error } {
+    assert std.mem.size_of<Spot>() <= std.mem.size_of<Slice>()
+    let c = Cursor { pos: offset, from: offset, to: NOWHERE, adler: 1 }
+    let sheet = h.sheet
+    let worker = h.worker
+    if body.needs_window() {
+        let full = build_lut(mut h.kit.lut, window)
+        let values = body.values()
+        let n = values.len() / 2
+        let part = [0u8; 16384]
+        let i: u64 = 0
+        while i < n {
+            let k = p.room(mut c, n - i, sheet, worker)
+            resolve_into(values[i * 2..(i + k) * 2], h.kit.lut, full, window, mut part[0..k])?
+            p.put(mut c, part[0..k])
+            p.settle(mut c, false, sheet, worker)
+            i += k
+        }
+    }
+    let bytes = body.bytes()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let k = p.room(mut c, bytes.len() - i, sheet, worker)
+        p.put(mut c, bytes[i..i + k])
+        p.settle(mut c, false, sheet, worker)
+        i += k
+    }
+    p.settle(mut c, true, sheet, worker)
+    c.adler
+}
+
+/// Como `chunks_windowed`, escribiendo cada tramo donde diga `place`. `.None` si este flujo no se reparte: entonces no se
+/// ha llamado a nadie.
+pub fn Flate.chunks_placed<C: std.Copy>(fl: Flate, input: [u8], in_flight_limit: u64, ahead: u64, unit: u64, place: std.ffi.CFn<fn(u64) -> u64>, done: std.ffi.CFn<fn(u64) -> u64>, ctx: C) -> Option<u64> needs { Io } fails { error.Error } {
+    let payload = flate.parse_zlib_header(input)?
+    if payload.len() < SERIAL_THRESHOLD || fl.threads() < 2 || unit == 0 { return .None }
+    let at = context_at(ctx)
+    let cfg = windowed_config(payload.len(), fl.threads(), .None, in_flight_limit)
+    let total = try fl.run_placed(payload, cfg, ahead, Placed { place: place.raw(), done: done.raw(), ctx: at, unit })
+    Sys.free(at)
+    match move total {
+        .Ok(n) => .Some(n)
+        .Err(e) => { fail e }
+    }
+}

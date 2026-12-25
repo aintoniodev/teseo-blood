@@ -329,6 +329,12 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
 - `par`: `Signal.wait` gira antes de dormir y es para entregas; donde Rust usaba una condición corriente, `Signal.park`.
 - `view`: `View.new(page, lado)`, `page_to_pixel` y `page_size_pt`.
 
+## Donde Blood no copia a Rust
+
+A propósito, por acercarse más al PDF. `comparar` da diferencias en estos casos, y no son un fallo:
+
+- `hatch`, tramas de franjas de un píxel o más (`center.blood`, `weave.blood`): cada píxel mezcla las franjas que lo tocan por su área. Rust toma la que contiene su centro.
+
 ## Pendiente
 
 - `image`: un plano decodificado vive hasta cerrar el `Store` aunque ya no se use; falta probar el `Store` desde varios hilos.

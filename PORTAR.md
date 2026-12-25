@@ -334,6 +334,7 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
 A propósito, por acercarse más al PDF. `comparar` da diferencias en estos casos, y no son un fallo:
 
 - `hatch`, tramas de franjas de un píxel o más (`center.blood`, `weave.blood`): cada píxel mezcla las franjas que lo tocan por su área. Rust toma la que contiene su centro.
+- `memo`, cadenas con texturas leídas en un punto por píxel (`full_stack` en `lod_fit.blood`): también va en textura el nivel más alto, y la página lee dos puntos por píxel.
 
 ## Pendiente
 

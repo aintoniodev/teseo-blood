@@ -1,0 +1,74 @@
+/// Un JPEG grande entre los hilos del pool, escrito donde se quedará. Ver `jpeg/split.blood`.
+namespace image
+
+/// Desde aquí compensa despertar a los hilos: en serie son un par de milisegundos.
+priv const SPLIT_PIXELS: u64 = 262144
+/// Píxeles de cada pieza, más o menos.
+priv const PIECE_PIXELS: u64 = 65536
+
+/// Lo que ve cada hilo: cada uno lee la cabecera por su cuenta, que son microsegundos.
+@derive(Copy) priv struct JpegWork {
+    data: [u8]
+    transform: Option<bool>
+    room: Room
+    /// Con intervalos de reinicio, dónde empieza cada uno; si no, vacío y los coeficientes ya están leídos.
+    starts: [u64]
+    words: [u32]
+    rows: [u64]
+    /// Filas de MCU de cada pieza.
+    each: u64
+    done: mem.Cache<bool>
+    a: mem.Arena
+}
+
+@c_fn("image_jpeg_part") pub fn jpeg_part(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, inflate.Sys } {
+            let t = par.Task.of(arg)
+            jpeg_pieces(t.context<JpegWork>(), t)
+        }
+    }
+    1
+}
+
+priv fn jpeg_pieces(w: JpegWork, t: par.Task) needs { mem.Mem, inflate.Sys, std.Unsafe } {
+    let read = try jpeg.Decoder.new(w.data)
+    let .Ok(d) = move read else { return }
+    while t.next() is .Some(i) {
+        let painted = try jpeg_piece(w, d, i)
+        if painted is .Ok(_) { let _ = w.done.put(w.a.on(t.worker), i, true) }
+    }
+}
+
+priv fn jpeg_piece(w: JpegWork, d: jpeg.Decoder, i: u64) needs { inflate.Sys, std.Unsafe } fails { error.Error } {
+    let first = i * w.each
+    let count = std.num.min(w.each, d.mcu_rows() - first)
+    let room = w.room
+    if w.starts.len() == 0 {
+        d.paint(w.transform, w.words, w.rows[first], first, count, { y, line => room.place(y * line.len(), line) })?
+        return
+    }
+    let own = jpeg.Coefs.new()
+    d.coefs(.Some(w.starts[i]), count, mut own)?
+    d.paint(w.transform, own.words.view_of(), 0, first, count, { y, line => room.place(y * line.len(), line) })?
+}
+
+/// Si la imagen entera ha quedado en `room`. Si no, lo escrito no vale y hay que leerla en serie.
+fn split_jpeg(c: Ctx, data: [u8], d: jpeg.Decoder, transform: Option<bool>, room: Room) -> bool needs { Io } {
+    if c.pool.threads() <= 1 || !d.splits() { return false }
+    let starts = d.intervals()
+    let read = jpeg.Coefs.new()
+    let each = d.interval_rows()
+    if starts.len() == 0 {
+        if (try d.coefs(.None, d.mcu_rows(), mut read)) is .Err(_) { return false }
+        let pieces = std.num.max(d.width() * d.height() / PIECE_PIXELS, 1)
+        each = std.num.max(d.mcu_rows() / pieces, 1)
+    }
+    let count = (d.mcu_rows() + each - 1) / each
+    let done: mem.Cache<bool> = c.a.cache(count)
+    c.pool.each(count, document.Heap.jpeg_job(), JpegWork {
+        data, transform, room, starts: starts.view_of(), words: read.words.view_of(), rows: read.rows.view_of(), each, done, a: c.a
+    })
+    for i in 0..count { if done.get(i) is .None { return false } }
+    true
+}

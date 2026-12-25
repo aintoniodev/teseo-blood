@@ -232,3 +232,14 @@ Ficheros compartidos que habrá que unir a tres bandas:
 
 `trazos` es la mayor; si hace falta, se parte en puntos y densidad (`dots`, `density`, unas 1050) y trazos finos y
 cobertura (`subpixel`, `coverage`, `stroke`, el resto).
+
+---
+
+# PDF de internet mal dibujados: perfiles ICC y costuras de mosaico (25-12-2026)
+
+Aquí Blood se aparta de Rust a propósito; ningún arreglo mira el fichero.
+
+| Causa | Cambio | Ficheros |
+|---|---|---|
+| Un `ICCBased` RGB o gris se tomaba siempre por sRGB | Se aplica el perfil si es de curvas y matriz y se aparta de sRGB (más de 2,5 niveles en RGB, 10 en gris). Los de tablas y los CMYK, como antes | `color/icc.blood`, `color/color`, `function/space`, `image/profile.blood`, `image/pixels` |
+| Celdas de mosaico que se tocan, con los bordes a medio píxel: quedaba una rejilla del color de debajo | Si el contenido llena la celda, cada una se ajusta a píxeles enteros. Las que tienen aire alrededor no cambian | `fastr/tiling_snap.blood`, `fastr/tiling` |

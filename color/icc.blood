@@ -1,0 +1,155 @@
+/// Perfiles ICC de curvas y matriz (ICC.1:2010, 8.3 y 10.5-10.18): los de monitor y los grises. Cada componente pasa por
+/// su curva a luz lineal, la matriz la lleva a XYZ (relativo a D50) y de ahí a sRGB como en `CalRGB`.
+///
+/// Los de tablas (`A2B0`), los de CMYK y los que no se entienden no se aplican. Uno que no se distinga de sRGB tampoco:
+/// vale el espacio de dispositivo, que no cuesta nada.
+namespace color
+
+/// Un perfil de curvas ocupa unos pocos KB; uno mayor trae tablas.
+priv const MAX_PROFILE: u64 = 1048576
+priv const D50: [f64; 3] = [0.9642, 1.0, 0.8249]
+priv const NEUTRAL: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+/// Lo que puede apartarse de sRGB sin que cuente, en niveles de 255: en gris, la gamma 2,2 de tantos escaneos solo
+/// cambia los negros y no compensa convertirla.
+priv const NEAR_RGB: f64 = 2.5
+priv const NEAR_GRAY: f64 = 10.0
+
+@inline
+priv fn be32(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64() }
+
+@inline
+priv fn be16(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 8) | b[at + 1].to_u64() }
+
+/// `s15Fixed16Number`.
+priv fn fixed(b: [u8], at: u64) -> f64 {
+    let v = be32(b, at)
+    (if v >= 2147483648 { v.to_f64() - 4294967296.0 } else { v.to_f64() }) / 65536.0
+}
+
+/// La curva de sRGB. Con el `pow` de `std`: aquí no hay bits que igualar, y leer un espacio de color no pide `Libm`.
+priv fn encoded(x: f64) -> f64 {
+    let v = clamp(x, 0.0, 1.0)
+    if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+}
+
+/// Los datos de una etiqueta, con al menos `least` bytes.
+priv fn tag(b: [u8], name: [u8], least: u64) -> Option<[u8]> from { b } {
+    let count = std.num.min(be32(b, 128), 256)
+    for i in 0..count {
+        let at = 132 + i * 12
+        if at + 12 > b.len() { return .None }
+        if b[at..at + 4] != name { continue }
+        let from = be32(b, at + 4)
+        let size = be32(b, at + 8)
+        if from > b.len() || size > b.len() - from || size < least { return .None }
+        return .Some(b[from..from + size])
+    }
+    .None
+}
+
+/// La curva `t` (`curv` o `para`) en `x`, de `[0, 1]`. `.None` si no se entiende.
+priv fn eval_curve(t: [u8], x: f64) -> Option<f64> {
+    if t.len() < 12 { return .None }
+    if t[0..4] == b"curv" {
+        let n = be32(t, 8)
+        if n == 0 { return .Some(x) }
+        if n > (t.len() - 12) / 2 { return .None }
+        if n == 1 { return .Some(std.f64.pow(x, be16(t, 12).to_f64() / 256.0)) }
+        let at = x * (n - 1).to_f64()
+        let low = std.num.min(at.to_u64(), n - 2)
+        let below = be16(t, 12 + low * 2).to_f64()
+        let above = be16(t, 14 + low * 2).to_f64()
+        return .Some((below + (above - below) * (at - low.to_f64())) / 65535.0)
+    }
+    if t[0..4] != b"para" { return .None }
+    let kind = be16(t, 8)
+    if kind > 4 { return .None }
+    let sizes: [u64; 5] = [1, 3, 4, 5, 7]
+    if t.len() < 12 + sizes[kind] * 4 { return .None }
+    let p: [f64; 7] = [0.0; 7]
+    for i in 0..sizes[kind] { p[i] = fixed(t, 12 + i * 4) }
+    let g = p[0]
+    let base = p[1] * x + p[2]
+    let power = if base > 0.0 { std.f64.pow(base, g) } else { 0.0 }
+    let y = if kind == 0 {
+        std.f64.pow(x, g)
+    } else if kind == 1 {
+        power
+    } else if kind == 2 {
+        power + p[3]
+    } else if kind == 3 {
+        if x >= p[4] { power } else { p[3] * x }
+    } else {
+        if x >= p[4] { power + p[5] } else { p[3] * x + p[6] }
+    }
+    .Some(y)
+}
+
+/// Si la curva da, en unos cuantos puntos, lo mismo que la de sRGB con `near` niveles de margen. `.None` si no vale.
+priv fn like_srgb(t: [u8], near: f64) -> Option<bool> {
+    let same = true
+    for i in 0..17u64 {
+        let x = i.to_f64() / 16.0
+        let .Some(y) = eval_curve(t, x) else { return .None }
+        if !y.is_finite() { return .None }
+        if (encoded(y) - x).abs() * 255.0 > near { same = false }
+    }
+    .Some(same)
+}
+
+/// Deja en `curves` los puntos de la curva `t`, desde el canal `channel`.
+priv fn sample_curve(t: [u8], channel: u64, mut curves: [f32]) {
+    for i in 0..CURVE_SAMPLES {
+        let y = eval_curve(t, i.to_f64() / (CURVE_SAMPLES - 1).to_f64()) ?? 0.0
+        curves[channel * CURVE_SAMPLES + i] = (if y.is_finite() { clamp(y, 0.0, 1.0) } else { 0.0 }).to_f32()
+    }
+}
+
+/// El espacio de un perfil de `count` componentes; `.None` si no es de curvas y matriz.
+fn read_profile(a: mem.Arena, b: [u8], count: u64) -> Option<Space> from {} needs { mem.Mem } {
+    if b.len() < 132 || b[36..40] != b"acsp" { return .None }
+    // Con tablas mandan ellas (8.10.2).
+    if !(tag(b, b"A2B0", 0) is .None) { return .None }
+    if count == 1 {
+        if b[16..20] != b"GRAY" { return .None }
+        let .Some(t) = tag(b, b"kTRC", 12) else { return .None }
+        let .Some(same) = like_srgb(t, NEAR_GRAY) else { return .None }
+        if same { return .Some(.Gray) }
+        let curves: Vec<f32> = Vec.filled(CURVE_SAMPLES, 0.0f32)
+        sample_curve(t, 0, mut curves.slice_mut(0, CURVE_SAMPLES))
+        return .Some(.Calibrated(a.one(Calibrated.Profile { count: 1, curves: a.keep(move curves), matrix: NEUTRAL })))
+    }
+    if count != 3 || b[16..20] != b"RGB " || b[20..24] != b"XYZ " { return .None }
+    let .Some(tr) = tag(b, b"rTRC", 12) else { return .None }
+    let .Some(tg) = tag(b, b"gTRC", 12) else { return .None }
+    let .Some(tb) = tag(b, b"bTRC", 12) else { return .None }
+    let .Some(cr) = tag(b, b"rXYZ", 20) else { return .None }
+    let .Some(cg) = tag(b, b"gXYZ", 20) else { return .None }
+    let .Some(cb) = tag(b, b"bXYZ", 20) else { return .None }
+    let matrix: [[f64; 3]; 3] = [
+        xyz_to_srgb_linear(D50, fixed(cr, 8), fixed(cr, 12), fixed(cr, 16))
+        xyz_to_srgb_linear(D50, fixed(cg, 8), fixed(cg, 12), fixed(cg, 16))
+        xyz_to_srgb_linear(D50, fixed(cb, 8), fixed(cb, 12), fixed(cb, 16))
+    ]
+    let same = true
+    for i in 0..3u64 { for k in 0..3u64 { if (matrix[i][k] - NEUTRAL[i][k]).abs() > 0.01 { same = false } } }
+    let .Some(r) = like_srgb(tr, NEAR_RGB) else { return .None }
+    let .Some(g) = like_srgb(tg, NEAR_RGB) else { return .None }
+    let .Some(b3) = like_srgb(tb, NEAR_RGB) else { return .None }
+    if same && r && g && b3 { return .Some(.Rgb) }
+    let curves: Vec<f32> = Vec.filled(CURVE_SAMPLES * 3, 0.0f32)
+    sample_curve(tr, 0, mut curves.slice_mut(0, CURVE_SAMPLES * 3))
+    sample_curve(tg, 1, mut curves.slice_mut(0, CURVE_SAMPLES * 3))
+    sample_curve(tb, 2, mut curves.slice_mut(0, CURVE_SAMPLES * 3))
+    .Some(.Calibrated(a.one(Calibrated.Profile { count: 3, curves: a.keep(move curves), matrix })))
+}
+
+/// El espacio del perfil incrustado en el flujo `raw`; `.None` si no se aplica.
+fn profile_space(d: document.Document, a: mem.Arena, raw: syntax.Obj, count: u64) -> Option<Space> from {} needs { document.Io } fails { error.Error } {
+    let .Stream(s) = d.deref(a, raw)? else { return .None }
+    let data = d.stream_data_capped(a, s[0], filters.Cap.truncated(MAX_PROFILE))?
+    // En la arena: lo que sale no puede quedar atado al búfer.
+    let bytes: [u8] = a.keep(move data)
+    read_profile(a, bytes, count)
+}

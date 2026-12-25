@@ -123,8 +123,10 @@ fn write_match(mut buf: [u8], start: u64, dist: u64, length: u64) {
     if start < dist { copy_markers(mut buf, start, dist, length) } else { copy_values(mut buf, start * 2, dist * 2, length * 2) }
 }
 
-/// Escribe un literal (`dist == 0`) o copia 16 valores sin solape, siempre todos: lo que pasa de la longitud cae en la
-/// holgura y lo pisa el símbolo siguiente. `span` va del origen a 32 bytes tras el destino y `dist` está en bytes.
+/// Escribe un literal (`dist == 0`) o copia 32 valores sin solape, siempre todos: lo que pasa de la longitud cae en la
+/// holgura y lo pisa el símbolo siguiente. `span` va del origen a 64 bytes tras el destino y `dist` está en bytes.
+///
+/// Se lee todo antes de escribir, así que basta con que `dist` llegue a la longitud.
 @inline(always) @overflow(wrap)
 fn copy_short_or_literal(mut span: [u8], dist: u64, literals: u64) {
     if span.len() < dist + 32 { return }
@@ -192,7 +194,8 @@ fn marker_batch(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: fl
             bitbuf >>= total
             bitcount -= total
             entry = t.combined[bitbuf & 4095]
-            // Literales y copias cortas sin solape son casi todo y van juntos.
+            // Literales y copias de hasta 32 sin solape son casi todo y van juntos: la tabla ya dice cuáles
+            // (`COMBINED_LIT_SHIFT`). Con un tope menor, una de cada seis copias fallaba el salto.
             if dist > len {
                 copy_markers(mut buf, len, dist, length)
             } else if dist - 1 >= literals && length <= 16 {
@@ -630,47 +633,44 @@ fn narrow(mut dest: [u8], values: [u8]) {
     }
 }
 
-/// Bytes bajos y altos de los ocho `u16` de un vector, en su mitad de abajo o en la de arriba; 255 da cero.
-priv const LOW_FIRST: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255]
-priv const LOW_LAST: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14]
-priv const HIGH_FIRST: [u8; 16] = [1, 3, 5, 7, 9, 11, 13, 15, 255, 255, 255, 255, 255, 255, 255, 255]
-priv const HIGH_LAST: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 1, 3, 5, 7, 9, 11, 13, 15]
+/// Los ocho valores de dos palabras, cada uno por la tabla, en una.
+@inline(always) @overflow(wrap)
+fn lookup8(table: [u8], lo: u64, hi: u64) -> u64 {
+    table[lo & 0xFFFF].to_u64()
+        | (table[(lo >> 16) & 0xFFFF].to_u64() << 8)
+        | (table[(lo >> 32) & 0xFFFF].to_u64() << 16)
+        | (table[lo >> 48].to_u64() << 24)
+        | (table[hi & 0xFFFF].to_u64() << 32)
+        | (table[(hi >> 16) & 0xFFFF].to_u64() << 40)
+        | (table[(hi >> 32) & 0xFFFF].to_u64() << 48)
+        | (table[hi >> 48].to_u64() << 56)
+}
 
-/// Sustituye las marcas de `values` usando la ventana completa. De 16 en 16: los bytes bajos, que ya son la salida de los
-/// literales, se escriben juntos, y después se corrige cada marca. En texto con muchas copias hay pocas marcas, pero
-/// repartidas por casi todos los grupos.
+/// Sustituye las marcas de `values` usando la ventana completa. De 32 en 32: sin marcas se estrechan juntos y con alguna
+/// pasan todos por la tabla, que deja igual los literales. Buscar cuáles son marcas hace menos instrucciones, pero su
+/// número cambia de un grupo a otro y cada salto fallado cuesta más que las consultas que ahorra.
 @inline(never) @overflow(wrap)
 fn resolve(lut: [u8], values: [u8], mut dest: [u8]) {
     let n = dest.len()
     if lut.len() != LUT_BYTES || values.len() != n * 2 { return }
     let table = lut[0..LUT_BYTES]
-    let low0 = std.simd.u8x16.from_array(LOW_FIRST)
-    let low1 = std.simd.u8x16.from_array(LOW_LAST)
-    let high0 = std.simd.u8x16.from_array(HIGH_FIRST)
-    let high1 = std.simd.u8x16.from_array(HIGH_LAST)
     let i: u64 = 0
-    while i + 16 <= n {
-        let v = values[i * 2..i * 2 + 32]
-        let a = std.simd.u8x16.load(v, 0)
-        let b = std.simd.u8x16.load(v, 16)
-        std.simd.u8x16.store(std.simd.u8x16.swizzle(a, low0) | std.simd.u8x16.swizzle(b, low1), mut dest, i)
-        let high = std.simd.u8x16.swizzle(a, high0) | std.simd.u8x16.swizzle(b, high1)
-        let marks = (high != std.simd.u8x16.splat(0)).bitmask()
-        if marks != 0 {
-            // Las dos primeras, sin preguntar si hay segunda: pasar un literal por la tabla lo deja igual.
-            let k = marks.trailing_zeros().to_u64() & 15
-            dest[i + k] = table[value(v, k)]
-            marks &= marks - 1
-            let k2 = marks.trailing_zeros().to_u64() & 15
-            dest[i + k2] = table[value(v, k2)]
-            marks &= marks.wrapping_sub(1)
-            while marks != 0 {
-                let k3 = marks.trailing_zeros().to_u64() & 15
-                dest[i + k3] = table[value(v, k3)]
-                marks &= marks - 1
+    while i + 32 <= n {
+        let v = values[i * 2..i * 2 + 64]
+        let any: u64 = 0
+        for k in 0..8u64 { any |= std.bytes.load_u64_le(v, k * 8) }
+        if any & 0xFF00_FF00_FF00_FF00 == 0 {
+            for k in 0..4u64 {
+                let lo = narrow4(std.bytes.load_u64_le(v, k * 16))
+                std.bytes.store_u64_le_slice(mut dest, i + k * 8, lo | (narrow4(std.bytes.load_u64_le(v, k * 16 + 8)) << 32))
+            }
+        } else {
+            for k in 0..4u64 {
+                let x = lookup8(table, std.bytes.load_u64_le(v, k * 16), std.bytes.load_u64_le(v, k * 16 + 8))
+                std.bytes.store_u64_le_slice(mut dest, i + k * 8, x)
             }
         }
-        i += 16
+        i += 32
     }
     while i < n {
         dest[i] = table[value(values, i)]

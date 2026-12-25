@@ -1,0 +1,667 @@
+/// Motas: las marcas diminutas de un bloque, calculadas por el hilo que lo lee.
+///
+/// En una página con millones de marcas de menos de un píxel, medir cajas, repartir operaciones y volver a leer cada trazado
+/// desde las bandas cuesta más que pintar. Aquí el hilo lector hace con cada operación la misma cuenta que haría la banda, y a
+/// la banda solo le deja, por píxel, los dieciséis alfas en punto fijo y el color: lo único que lee `blend_pixel`.
+///
+/// El dibujo es el mismo bit a bit porque:
+///
+/// - la cobertura sale de las mismas funciones, con los mismos argumentos y, donde la región de la banda entra en la cuenta
+///   (las ventanas de los rótulos), una vez por banda con la suya;
+/// - los lotes se llevan por banda y se cierran en los mismos sitios: al cambiar de color, antes de una rejilla pequeña y al
+///   final del bloque;
+/// - un píxel con los dieciséis alfas a cero se puede callar: `(c * 16384 + umbral) >> 14` es `c`, porque el umbral es menor
+///   que 16384.
+///
+/// O se cocina el bloque entero o nada: con una sola operación de otra clase, el bloque va por el camino de siempre.
+namespace fastr
+
+/// Lo que se le hace a un píxel de la página: alfa de cada subcelda, de 0 a 16384, y el color en tres campos de 10 bits.
+@derive(Copy) pub struct Dab { pub pixel: u32, pub color: u32, pub alpha: [u16; 16] }
+
+/// Las motas de un bloque, en orden de pintado, y las de cada banda: `order[offsets[b]..offsets[b + 1]]`.
+pub struct Dabs { pub items: Vec<Dab>, pub offsets: Vec<u32>, pub order: Vec<u32>, priv bands: Vec<u16> }
+
+pub fn Dabs.new() -> Dabs { Dabs { items: [], offsets: [], order: [], bands: [] } }
+
+pub fn Dabs.clear(mut d: Dabs) {
+    d.items.clear()
+    d.offsets.clear()
+    d.order.clear()
+    d.bands.clear()
+}
+
+/// Las mismas, prestadas a las bandas.
+///
+/// `head` son las de la figura que empezó en bloques anteriores, si la hay: van antes que las demás.
+@derive(Copy) pub struct DabView { pub head: [Dab], pub items: [Dab], pub offsets: [u32], pub order: [u32] }
+
+/// Lo que no cambia de un bloque a otro.
+@derive(Copy) pub struct Kitchen { pub glyphs: GlyphTables, pub view: surface.View, pub layout: Layout }
+
+/// Las tablas de un bloque.
+@derive(Copy) pub struct Raw {
+    pub ops: [scene.Op]
+    pub paths: scene.PathStore
+    pub matrices: [geom.Matrix]
+    pub paints: [scene.Paint]
+    pub runs: [scene.GlyphRun]
+    pub glyphs: [scene.RunGlyph]
+}
+
+/// Cobertura del lote abierto en un píxel, y el siguiente del mismo lote (0, ninguno; si no, su sitio más uno).
+@derive(Copy) priv struct Smear { cover: [f32; 16], pixel: u32, next: u32 }
+
+/// El lote de una banda.
+@derive(Copy) priv struct Lot { open: bool, color: [f32; 3], first: u32 }
+
+/// Píxeles de página como mucho: el mapa de píxel a mancha es denso, de dos bytes.
+priv const MAX_PIXELS: u64 = 4194304
+/// Manchas vivas como mucho: caben en el mapa y son 4,7 MB. Con más, el bloque va por el camino de siempre.
+priv const MAX_SPOTS: u64 = 65535
+/// Motas como mucho de un bloque: 20 MB. Con más, el bloque va por el camino de siempre.
+priv const MAX_DABS: u64 = 524288
+
+/// Los útiles de un hilo. Entre bloques queda limpia: el mapa a cero y sin manchas.
+pub struct Pan {
+    priv map: Vec<u16>
+    priv spots: Vec<Smear>
+    priv lots: Vec<Lot>
+    /// Lotes abiertos.
+    priv open: u64
+    priv window: Accumulator
+    /// Trozos del rótulo en curso.
+    priv pieces: Vec<LabelPiece>
+    /// Lo que se mira de los últimos glifos, por los ocho bits bajos de su número, y de quién es cada sitio. Se vacía con cada
+    /// bloque: las tablas pueden ser otras.
+    priv faces: Vec<Face>
+    priv owners: Vec<u32>
+}
+
+pub fn Pan.new() -> Pan { Pan { map: [], spots: [], lots: [], open: 0, window: Accumulator.new(), pieces: [], faces: [], owners: [] } }
+
+/// Lo que `run_box` y `label_pieces` miran de un glifo: su caja, si la tiene, y la de su área con ella; cero si no pinta.
+@derive(Copy) priv struct Face { boxed: bool, box: [f64; 4], ink: [f64; 4], area: f64 }
+
+priv fn Face.of(t: GlyphTables, g: scene.GlyphId) -> Face {
+    let f = Face { boxed: false, box: [0.0; 4], ink: [0.0; 4], area: 0.0 }
+    if t.bbox(g) is .Some(r) {
+        f.boxed = true
+        f.box = [r.x0(), r.y0(), r.x1(), r.y1()]
+    }
+    if t.area(g) is .Some(at) {
+        let r = t.areas[at].bbox
+        f.ink = [r.x0(), r.y0(), r.x1(), r.y1()]
+        f.area = t.areas[at].area_em.to_f64()
+    }
+    f
+}
+
+/// Apunta un glifo en su sitio de `faces`.
+@inline(never)
+priv fn Pan.learn_face(mut p: Pan, t: GlyphTables, g: scene.GlyphId, at: u64) {
+    p.faces[at] = Face.of(t, g)
+    p.owners[at] = g.id + 1
+}
+
+/// `run_box`, y de paso `label_pieces`, que quedan en `out`: los dos miran los mismos glifos en el mismo orden.
+@overflow(wrap)
+priv fn Pan.measure_label(mut p: Pan, t: GlyphTables, items: [scene.RunGlyph], px_per_em: f64, mut out: Vec<LabelPiece>) -> Option<geom.Rect> {
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    let any = false
+    let gap = LABEL_GAP_PX / px_per_em
+    let piece = LabelPiece.new()
+    for item in items {
+        let at = (item.glyph.id & 255).to_u64()
+        if p.owners[at] != item.glyph.id + 1 { p.learn_face(t, item.glyph, at) }
+        let x = item.x.to_f64()
+        let f = p.faces.view_of()[at..at + 1]
+        if f[0].boxed {
+            any = true
+            min_x = geom.min(min_x, x + f[0].box[0])
+            max_x = geom.max(max_x, x + f[0].box[2])
+            min_y = geom.min(min_y, f[0].box[1])
+            max_y = geom.max(max_y, f[0].box[3])
+        }
+        let area = f[0].area
+        if area <= 0.0 { continue }
+        let x0 = x + f[0].ink[0]
+        let x1 = x + f[0].ink[2]
+        if x0 - piece.max_x > gap || piece.min_x - x1 > gap {
+            if !piece.is_empty() { out.push(piece) }
+            if piece.area_em > 0.0 { piece = LabelPiece.new() }
+        }
+        piece.area_em += area
+        piece.min_x = geom.min(piece.min_x, x0)
+        piece.max_x = geom.max(piece.max_x, x1)
+        piece.min_y = geom.min(piece.min_y, f[0].ink[1])
+        piece.max_y = geom.max(piece.max_y, f[0].ink[3])
+    }
+    if !piece.is_empty() { out.push(piece) }
+    if any { .Some(geom.Rect.new(min_x, min_y, max_x, max_y)) } else { .None }
+}
+
+/// La matriz de la última operación, ya compuesta, con lo que sale de ella.
+@derive(Copy) priv struct Framed { id: u32, sound: bool, m: geom.Matrix, m4: geom.Matrix }
+
+/// Cocina un bloque en `out`, que llega vacío. `false` si algo no es una mota: entonces `out` no vale.
+pub fn Pan.cook(mut p: Pan, k: Kitchen, s: Raw, mut out: Dabs) -> bool needs { libm.Libm } {
+    let pixels = k.view.width.to_u64() * k.view.height.to_u64()
+    if pixels > MAX_PIXELS || k.layout.count > 65535 { return false }
+    if p.map.len() < pixels { p.map = std.Vec.filled(pixels, 0u16) }
+    if p.faces.len() == 0 { p.faces = std.Vec.filled(256, Face { boxed: false, box: [0.0; 4], ink: [0.0; 4], area: 0.0 }) }
+    p.owners.clear()
+    for _ in 0..256u64 { p.owners.push(0) }
+    p.lots.clear()
+    for _ in 0..k.layout.count { p.lots.push(Lot { open: false, color: [0.0f32; 3], first: 0 }) }
+    p.open = 0
+    let ok = p.cook_all(k, s, mut out)
+    if !ok {
+        p.wipe()
+        return false
+    }
+    for band in 0..k.layout.count { p.close_lot(band, mut out) }
+    p.spots.clear()
+    sort_dabs(mut out, k.layout.count)
+    true
+}
+
+/// Cocina sola la figura que un bloque continúa, ya entera, y añade sus motas a `out`. Es la primera del bloque, así que no
+/// hay ningún lote abierto; `false` si no va por la rejilla pequeña, que tampoco lo deja: entonces nada del bloque vale.
+pub fn Kitchen.cook_head(k: Kitchen, path: scene.PathRef, rule: scene.FillRule, user: geom.Matrix, paint: scene.Paint, mut out: Vec<Dab>) -> bool {
+    if rule != .NonZero || !invertible(user) || k.layout.count > 65535 { return false }
+    let .Some(grid) = line_grid(path, user.then(k.view.page_to_pixel).then(geom.Matrix.scale(4.0, 4.0))) else { return false }
+    let dabs = Dabs.new()
+    put_grid(k, grid, cooked_color(paint), mut dabs)
+    for d in dabs.items.view_of() { out.push(d) }
+    true
+}
+
+/// Deja el mapa a cero tras un bloque a medias.
+priv fn Pan.wipe(mut p: Pan) {
+    for s in p.spots.view_of() { p.map[s.pixel.to_u64()] = 0 }
+    p.spots.clear()
+}
+
+priv fn Pan.cook_all(mut p: Pan, k: Kitchen, s: Raw, mut out: Dabs) -> bool needs { libm.Libm } {
+    let frame = Framed { id: 0xffffffff, sound: false, m: geom.Matrix.identity(), m4: geom.Matrix.identity() }
+    for op in s.ops {
+        if out.items.len() > MAX_DABS || p.spots.len() > MAX_SPOTS { return false }
+        // Sin lotes abiertos nadie mira las manchas viejas.
+        if p.open == 0 { p.spots.clear() }
+        match op {
+            .Fill { path, to_node, rule, paint, .. } => {
+                if rule != .NonZero || paint.index() >= s.paints.len() || to_node.index() >= s.matrices.len() { return false }
+                if frame.id != to_node.id {
+                    let user = s.matrices[to_node.index()]
+                    let m = user.then(k.view.page_to_pixel)
+                    frame = Framed { id: to_node.id, sound: invertible(user), m, m4: m.then(geom.Matrix.scale(4.0, 4.0)) }
+                }
+                let .Some(data) = s.paths.get(path) else { return false }
+                if !frame.sound || !p.cook_fill(k, data, frame, cooked_color(s.paints[paint.index()]), mut out) { return false }
+            }
+            .Glyphs { run, .. } => {
+                if run.index() >= s.runs.len() { return false }
+                let line = s.runs[run.index()]
+                if line.paint.index() >= s.paints.len() || line.end.to_u64() > s.glyphs.len() || line.first >= line.end || !invertible(line.to_node) { return false }
+                if !p.cook_label(k, line, s.glyphs[line.first.to_u64()..line.end.to_u64()], cooked_color(s.paints[line.paint.index()]), mut out) { return false }
+            }
+            _ => return false
+        }
+    }
+    p.spots.len() <= MAX_SPOTS
+}
+
+/// `sub_paint_color` de una pintura suelta.
+priv fn cooked_color(paint: scene.Paint) -> [f32; 3] {
+    match paint {
+        .Rgb(c) => [unit32(c[0]), unit32(c[1]), unit32(c[2])]
+        .Tiling(_) => [0.0f32; 3]
+        .Mark => [0.75f32, 0.75, 0.75]
+    }
+}
+
+/// `fixed_color` en tres campos de 10 bits: cada uno llega como mucho a 1023.
+@inline
+priv fn packed_color(c: [f32; 3]) -> u32 {
+    let f = fixed_color(c)
+    f[0] | (f[1] << 10) | (f[2] << 20)
+}
+
+/// Apunta la mota de un píxel, si deja algo. El alfa es el de `blend_pixel`.
+@inline @overflow(wrap)
+priv fn put_dab(mut out: Dabs, band: u64, pixel: u64, color: u32, cover: [f32; 16]) {
+    let alpha: [u16; 16] = [0u16; 16]
+    let any: u32 = 0
+    for i in 0..16u64 {
+        let a = (unit32(cover[i]) * 16384.0f32).to_u32()
+        any = any | a
+        alpha[i] = a.to_u16()
+    }
+    if any == 0 { return }
+    out.items.push(Dab { pixel: pixel.to_u32(), color, alpha })
+    out.bands.push(band.to_u16())
+}
+
+/// Compone el lote de una banda, si está abierto (`flush_batch`).
+priv fn Pan.close_lot(mut p: Pan, band: u64, mut out: Dabs) {
+    if !p.lots[band].open { return }
+    p.lots[band].open = false
+    p.open -= 1
+    let color = packed_color(p.lots[band].color)
+    let at = p.lots[band].first
+    p.lots[band].first = 0
+    while at != 0 {
+        let s = p.spots[at.to_u64() - 1]
+        p.map[s.pixel.to_u64()] = 0
+        put_dab(mut out, band, s.pixel.to_u64(), color, s.cover)
+        at = s.next
+    }
+}
+
+/// `ensure_batch_color` de una banda.
+@inline
+priv fn Pan.open_lot(mut p: Pan, band: u64, color: [f32; 3], mut out: Dabs) {
+    let lot = p.lots[band]
+    if lot.open && lot.color[0] == color[0] && lot.color[1] == color[1] && lot.color[2] == color[2] { return }
+    p.close_lot(band, mut out)
+    p.lots[band] = Lot { open: true, color, first: 0 }
+    p.open += 1
+}
+
+/// El sitio en `spots` de la mancha de un píxel de la página, que es de la banda `band` y tiene el lote abierto. Con el mapa
+/// lleno las manchas de más no se apuntan, y `cook_all` abandona el bloque.
+@inline
+priv fn Pan.spot(mut p: Pan, band: u64, pixel: u64) -> u64 {
+    let known = p.map[pixel]
+    if known != 0 { return known.to_u64() - 1 }
+    let at = p.spots.len()
+    p.spots.push(Smear { cover: [0.0f32; 16], pixel: pixel.to_u32(), next: p.lots[band].first })
+    p.lots[band].first = (at + 1).to_u32()
+    if at < MAX_SPOTS { p.map[pixel] = (at + 1).to_u16() }
+    at
+}
+
+/// Las bandas que toca una caja (`rows_of` de `flujo`).
+@derive(Copy) priv struct Stretch { first: u64, end: u64 }
+
+priv fn stretch_of(b: raster.Region, at: Layout) -> Stretch {
+    let none = Stretch { first: 0, end: 0 }
+    if b.is_empty() { return none }
+    let first = std.num.max(b.y0, 0).to_u64() / at.height
+    let last = std.num.min((std.num.max(b.y1, 1).to_u64() - 1) / at.height, at.count - 1)
+    if first > last { none } else { Stretch { first, end: last + 1 } }
+}
+
+/// La región de una banda, como `SubWorker.band_region`.
+priv fn cooked_region(k: Kitchen, band: u64) -> raster.Region {
+    let top = band * k.layout.height
+    raster.Region { x0: 0, y0: top.to_i32(), x1: k.view.width.to_i32(), y1: std.num.min(top + k.layout.height, k.view.height.to_u64()).to_i32() }
+}
+
+/// `draw_fill` de lo que cabe en una rejilla.
+priv fn Pan.cook_fill(mut p: Pan, k: Kitchen, data: scene.PathRef, f: Framed, color: [f32; 3], mut out: Dabs) -> bool {
+    if line_grid(data, f.m4) is .Some(grid) {
+        // La banda compone su lote antes de la rejilla si la caja la toca, aunque la rejilla no le deje nada.
+        if p.open != 0 {
+            let rows = stretch_of(loose_box(data.bbox(), f.m, k.view), k.layout)
+            for band in rows.first..rows.end { p.close_lot(band, mut out) }
+        }
+        put_grid(k, grid, color, mut out)
+        return true
+    }
+    let hint = loose_box(data.bbox(), f.m, k.view)
+    let rows = stretch_of(hint, k.layout)
+    for band in rows.first..rows.end {
+        let area = intersect(cooked_region(k, band), hint)
+        if area.width() > 4 || area.height() > 4 { return false }
+    }
+    let .Some(grid) = polygon_subgrid(data, f.m4, .NonZero) else { return false }
+    for band in rows.first..rows.end {
+        if intersect(cooked_region(k, band), hint).is_empty() { continue }
+        p.open_lot(band, color, mut out)
+        p.spread_subgrid(k, band, grid)
+    }
+    true
+}
+
+/// `polygon_small_grid` para lo corriente, un `m`, unos cuantos `l` y quizá un `h`: sin recorrer el trazado pieza a pieza.
+priv fn line_grid(path: scene.PathRef, m: geom.Matrix) -> Option<SmallGrid> {
+    let n = path.points.len()
+    let verbs = path.verbs
+    let closed = verbs.len() == n + 1 && verbs[n] == scene.VERB_CLOSE
+    if n < 3 || n > 16 || !(closed || verbs.len() == n) || verbs[0] != scene.VERB_MOVE { return polygon_small_grid(path, m, .NonZero) }
+    for i in 1..n { if verbs[i] != scene.VERB_LINE { return polygon_small_grid(path, m, .NonZero) } }
+    let xs: [f64; 16] = [0.0; 16]
+    let ys: [f64; 16] = [0.0; 16]
+    for i in 0..n {
+        let q = m.apply(path.points[i])
+        xs[i] = q.x
+        ys[i] = q.y
+    }
+    let min_x = xs[0]
+    let max_x = xs[0]
+    let min_y = ys[0]
+    let max_y = ys[0]
+    // Cero, o NaN si alguno no es finito.
+    let sound = 0.0
+    for i in 0..n {
+        min_x = if xs[i] < min_x { xs[i] } else { min_x }
+        max_x = if xs[i] > max_x { xs[i] } else { max_x }
+        min_y = if ys[i] < min_y { ys[i] } else { min_y }
+        max_y = if ys[i] > max_y { ys[i] } else { max_y }
+        sound += (xs[i] - xs[i]) + (ys[i] - ys[i])
+    }
+    if !(sound == 0.0) { return .None }
+    let .Some(b) = grid_box(min_x, min_y, max_x, max_y, 4) else { return .None }
+    let bx = b.ox.to_f64()
+    let by = b.oy.to_f64()
+    let ax: [f32; 17] = [0.0f32; 17]
+    let ay: [f32; 17] = [0.0f32; 17]
+    for i in 0..n {
+        ax[i + 1] = (xs[i] - bx).to_f32()
+        ay[i + 1] = (ys[i] - by).to_f32()
+    }
+    ax[0] = ax[n]
+    ay[0] = ay[n]
+    let cells = edge_cells(ax, ay, n, b.height.to_u64())
+    if !finish_small(mut cells) { return .None }
+    .Some(SmallGrid { ox: b.ox, oy: b.oy, width: b.width.to_u64(), height: b.height.to_u64(), cells })
+}
+
+/// `add_small_edge` de los `n` lados de una línea cerrada, uno tras otro, con sus cuatro filas a la vez. Los puntos son finitos
+/// y están en la rejilla, que tiene `height` filas: más abajo no hay nada que sumar. Las filas que el lado no toca suman ceros, que no cambian nada: las sumas empiezan en +0 y no pueden
+/// llegar a -0.
+@inline @overflow(wrap)
+fn edge_cells(xs: [f32; 17], ys: [f32; 17], n: u64, height: u64) -> [f32; 16] {
+    let tops = std.simd.f32x4.from_array([0.0f32, 1.0, 2.0, 3.0])
+    let one = std.simd.f32x4.splat(1.0f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let half_one = std.simd.f32x4.splat(0.5f32)
+    let rows: [simd<f32, 4>; 4] = [zero; 4]
+    let deep = if height < 4 { height } else { 4 }
+    for i in 0..n {
+        let x0 = xs[i]
+        let y0 = ys[i]
+        let x1 = xs[i + 1]
+        let y1 = ys[i + 1]
+        if y0 == y1 { continue }
+        let down = y1 < y0
+        let ymin = std.simd.f32x4.splat(if down { y1 } else { y0 })
+        let ymax = std.simd.f32x4.splat(if down { y0 } else { y1 })
+        let slope = std.simd.f32x4.splat((x1 - x0) / (y1 - y0))
+        let ya = std.simd.f32x4.max(ymin, tops)
+        let yb = std.simd.f32x4.min(ymax, tops + one)
+        let touched = yb > ya
+        let from_x = std.simd.f32x4.splat(x0)
+        let from_y = std.simd.f32x4.splat(y0)
+        let xa = std.simd.f32x4.select(touched, from_x + (ya - from_y) * slope, zero)
+        let xb = std.simd.f32x4.select(touched, from_x + (yb - from_y) * slope, zero)
+        let lo = std.simd.f32x4.min(xa, xb)
+        let span = std.simd.f32x4.max(xa, xb) - lo
+        let half = std.simd.f32x4.select(span > zero, half_one / span, zero)
+        let tall = yb - ya
+        let dy = std.simd.f32x4.select(touched, if down { tall } else { -tall }, zero)
+        let los = std.simd.f32x4.to_array(lo)
+        let spans = std.simd.f32x4.to_array(span)
+        let halves = std.simd.f32x4.to_array(half)
+        let dys = std.simd.f32x4.to_array(dy)
+        for row in 0..deep {
+            let s = std.simd.f32x4.splat(spans[row])
+            let x = (tops + one) - std.simd.f32x4.splat(los[row])
+            let d = std.simd.f32x4.min(std.simd.f32x4.max(x, zero), s)
+            let right = std.simd.f32x4.to_array(std.simd.f32x4.splat(dys[row]) * (d * d * std.simd.f32x4.splat(halves[row]) + std.simd.f32x4.max(x - s, zero)))
+            let left = std.simd.f32x4.from_array([0.0f32, right[0], right[1], right[2]])
+            rows[row] = rows[row] + (std.simd.f32x4.from_array(right) - left)
+        }
+    }
+    let out: [f32; 16] = [0.0f32; 16]
+    for row in 0..4u64 {
+        let four = std.simd.f32x4.to_array(rows[row])
+        for c in 0..4u64 { out[row * 4 + c] = four[c] }
+    }
+    out
+}
+
+/// `draw_small_grid`: la caja de la operación contiene la figura salvo el redondeo, así que en las bandas que la caja no toca
+/// lo que haya son alfas a cero.
+@overflow(wrap)
+priv fn put_grid(k: Kitchen, grid: SmallGrid, color: [f32; 3], mut out: Dabs) {
+    let fixed = packed_color(color)
+    let sx = (grid.ox & 3i32).to_u64()
+    let sy = (grid.oy & 3i32).to_u64()
+    let px0 = grid.ox >> 2i32
+    let py0 = grid.oy >> 2i32
+    let placed: [f32; 64] = [0.0f32; 64]
+    for row in 0..4u64 {
+        for col in 0..4u64 { placed[(sy + row) * 8 + sx + col] = grid.cells[row * 4 + col] }
+    }
+    let width = k.view.width.to_i32()
+    let height = k.view.height.to_i32()
+    let down: u64 = if sy + grid.height > 4 { 2 } else { 1 }
+    let right: u64 = if sx + grid.width > 4 { 2 } else { 1 }
+    for dy in 0..down {
+        let py = py0 + dy.to_i32()
+        if py < 0 || py >= height { continue }
+        for dx in 0..right {
+            let px = px0 + dx.to_i32()
+            if px < 0 || px >= width { continue }
+            let cells: [f32; 16] = [0.0f32; 16]
+            for i in 0..16u64 { cells[i] = placed[(dy * 4 + (i >> 2)) * 8 + dx * 4 + (i & 3)] }
+            put_dab(mut out, py.to_u64() / k.layout.height, py.to_u64() * width.to_u64() + px.to_u64(), fixed, cells)
+        }
+    }
+}
+
+/// `add_batch_ready` en una banda.
+@inline
+priv fn Pan.add_one(mut p: Pan, k: Kitchen, band: u64, px: i32, py: i32, sub: u64, alpha: f32) {
+    if alpha <= 0.0f32 { return }
+    let at = p.spot(band, py.to_u64() * k.view.width.to_u64() + px.to_u64())
+    p.spots[at].cover[sub] += unit32(alpha)
+}
+
+/// `draw_subgrid`.
+priv fn Pan.spread_subgrid(mut p: Pan, k: Kitchen, band: u64, grid: SubGrid) {
+    let zone = cooked_region(k, band)
+    for row in 0..grid.height {
+        let sy = grid.oy + row.to_i32()
+        let py = sy >> 2i32
+        if py < zone.y0 || py >= zone.y1 { continue }
+        for col in 0..grid.width {
+            let cov = grid.cells[row * 8 + col]
+            if cov <= 0.0f32 { continue }
+            let sx = grid.ox + col.to_i32()
+            let px = sx >> 2i32
+            if px < 0 || px >= zone.x1 { continue }
+            p.add_one(k, band, px, py, ((sy & 3i32) * 4 + (sx & 3i32)).to_u64(), cov)
+        }
+    }
+}
+
+/// `draw_glyphs` de un rótulo muy diminuto, alineado o girado.
+priv fn Pan.cook_label(mut p: Pan, k: Kitchen, line: scene.GlyphRun, items: [scene.RunGlyph], color: [f32; 3], mut out: Dabs) -> bool needs { libm.Libm } {
+    if !k.glyphs.has_areas { return false }
+    let r = line.to_node.then(k.view.page_to_pixel)
+    let straight = r.b == 0.0 && r.c == 0.0
+    let along = if straight { r.a.abs() } else { em_scale(r) }
+    let em = geom.max(along, if straight { r.d.abs() } else { libm.Libm.hypot(r.c, r.d) })
+    if !(em > 0.0 && em < SUB_LABEL_MAX) { return false }
+    let pieces = std.mem.replace(mut p.pieces, [])
+    pieces.clear()
+    let hint = loose_box(p.measure_label(k.glyphs, items, along, mut pieces), r, k.view)
+    let rows = stretch_of(hint, k.layout)
+    let m4 = to_subpixels(r)
+    for band in rows.first..rows.end {
+        let area = intersect(cooked_region(k, band), hint)
+        if area.is_empty() { continue }
+        p.open_lot(band, color, mut out)
+        for piece in pieces.view_of() { if straight { p.add_straight(k, band, piece, r, area) } else { p.add_tilted(k, band, m4, piece) } }
+    }
+    p.pieces = move pieces
+    true
+}
+
+/// `draw_label_piece`.
+priv fn Pan.add_straight(mut p: Pan, k: Kitchen, band: u64, piece: LabelPiece, r: geom.Matrix, area: raster.Region) {
+    let bx0 = r.a * piece.min_x + r.e
+    let bx1 = r.a * piece.max_x + r.e
+    let dxl = if bx0 <= bx1 { bx0 } else { bx1 }
+    let dxr = if bx0 <= bx1 { bx1 } else { bx0 }
+    let by0 = r.d * piece.min_y + r.f
+    let by1 = r.d * piece.max_y + r.f
+    let dyt = if by0 <= by1 { by0 } else { by1 }
+    let dyb = if by0 <= by1 { by1 } else { by0 }
+    let px0 = std.num.max(dxl.floor().to_i64(), area.x0.to_i64()).to_i32()
+    let px1 = std.num.min(dxr.ceil().to_i64().wrapping_sub(1), area.x1.to_i64() - 1).to_i32()
+    let py0 = std.num.max(dyt.floor().to_i64(), area.y0.to_i64()).to_i32()
+    let py1 = std.num.min(dyb.ceil().to_i64().wrapping_sub(1), area.y1.to_i64() - 1).to_i32()
+    let density = piece.area_em / ((piece.max_x - piece.min_x) * (piece.max_y - piece.min_y))
+    for py in py0..py1 + 1 {
+        for px in px0..px1 + 1 { p.add_box(k, band, px, py, dxl, dxr, dyt, dyb, density) }
+    }
+}
+
+/// `composite_rect`, con el lote ya abierto.
+priv fn Pan.add_box(mut p: Pan, k: Kitchen, band: u64, px: i32, py: i32, x0: f64, x1: f64, y0: f64, y1: f64, density: f64) {
+    let pxf = px.to_f64()
+    let pyf = py.to_f64()
+    if x1 <= pxf || x0 >= pxf + 1.0 || y1 <= pyf || y0 >= pyf + 1.0 || density <= 0.0 { return }
+    let ox: [f64; 4] = [0.0; 4]
+    let oy: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        let ax = pxf + i.to_f64() * 0.25
+        ox[i] = geom.max(geom.min(x1, ax + 0.25) - geom.max(x0, ax), 0.0)
+        let ay = pyf + i.to_f64() * 0.25
+        oy[i] = geom.max(geom.min(y1, ay + 0.25) - geom.max(y0, ay), 0.0)
+    }
+    let at = p.spot(band, py.to_u64() * k.view.width.to_u64() + px.to_u64())
+    let cover = p.spots[at].cover
+    for j in 0..4u64 {
+        if oy[j] <= 0.0 { continue }
+        for i in 0..4u64 { if ox[i] > 0.0 { cover[j * 4 + i] += unit64(ox[i] * oy[j] * density * 16.0).to_f32() } }
+    }
+    p.spots[at].cover = cover
+}
+
+/// `draw_tilted_piece`.
+priv fn Pan.add_tilted(mut p: Pan, k: Kitchen, band: u64, m4: geom.Matrix, piece: LabelPiece) {
+    let quad = framed_quad(m4, piece.min_x, piece.min_y, piece.max_x, piece.max_y)
+    let density = (piece.area_em / ((piece.max_x - piece.min_x) * (piece.max_y - piece.min_y))).to_f32()
+    let zone = cooked_region(k, band)
+    if p.add_mote(k, band, zone, quad, density) { return }
+    let w = std.mem.replace(mut p.window, Accumulator.new())
+    if w.open(quad[0..4], zone) {
+        w.add(quad[0..4], 1.0)
+        p.take_window(k, band, w, density)
+    }
+    p.window = w
+}
+
+/// `add_speck`.
+@inline
+priv fn Pan.add_mote(mut p: Pan, k: Kitchen, band: u64, zone: raster.Region, q: [geom.Point; 4], density: f32) -> bool {
+    let origin = q[0]
+    let x = 0.0
+    let y = 0.0
+    for i in 0..4u64 {
+        if !((q[i].x - origin.x).abs() <= SPECK_SIZE && (q[i].y - origin.y).abs() <= SPECK_SIZE) { return false }
+        x += q[i].x
+        y += q[i].y
+    }
+    x = x / 4.0
+    y = y / 4.0
+    let area = signed_area(q[0..4]).abs() * 0.5 * density.to_f64()
+    if x.is_finite() && y.is_finite() && area.is_finite() {
+        let sx = x.floor().to_i32()
+        let sy = y.floor().to_i32()
+        let px = sx >> 2i32
+        let py = sy >> 2i32
+        if px >= zone.x0 && px < zone.x1 && py >= zone.y0 && py < zone.y1 { p.add_one(k, band, px, py, ((sy & 3i32) * 4 + (sx & 3i32)).to_u64(), area.to_f32()) }
+    }
+    true
+}
+
+/// `emit_window`.
+@overflow(wrap)
+priv fn Pan.take_window(mut p: Pan, k: Kitchen, band: u64, acc: Accumulator, density: f32) {
+    let stride = acc.width + 1
+    let px0 = (acc.ox / 4).to_u64()
+    let py0 = (acc.oy / 4).to_u64()
+    let delta = acc.delta.view_of()
+    for row in 0..acc.height / 4 {
+        let lines = delta[row * stride * 4..(row + 1) * stride * 4]
+        let running: [f32; 4] = [0.0f32; 4]
+        for column in 0..acc.width / 4 {
+            if quiet_pixel(lines, stride, column * 4, running) { continue }
+            let cells = unpack_pixel(lines, stride, column * 4, mut running, density)
+            let inked = false
+            for i in 0..16u64 { inked = inked || cells[i] > 0.0f32 }
+            if !inked { continue }
+            // `add_batch_cells`.
+            let at = p.spot(band, (py0 + row) * k.view.width.to_u64() + px0 + column)
+            let cover = p.spots[at].cover
+            for i in 0..16u64 {
+                let a = cells[i]
+                cover[i] += if a > 0.0f32 { if a > 1.0f32 { 1.0f32 } else { a } } else { 0.0f32 }
+            }
+            p.spots[at].cover = cover
+        }
+    }
+}
+
+/// Reparte las motas por bandas, en su orden.
+@overflow(wrap)
+priv fn sort_dabs(mut d: Dabs, count: u64) {
+    let ends: Vec<u32> = std.Vec.filled(count + 1, 0u32)
+    for b in d.bands.view_of() { ends[b.to_u64() + 1] += 1 }
+    for b in 0..count { ends[b + 1] += ends[b] }
+    d.offsets.clear()
+    d.offsets.append_copy(ends)
+    let n = d.items.len()
+    d.order.clear()
+    while d.order.len() < n { d.order.push(0) }
+    for i in 0..n {
+        let b = d.bands[i].to_u64()
+        d.order[ends[b].to_u64()] = i.to_u32()
+        ends[b] += 1
+    }
+}
+
+/// `blend_pixel` con los alfas ya hechos.
+@inline @overflow(wrap)
+priv fn blend_dab(cells: [u32; 16], d: Dab) -> [u32; 16] {
+    let out: [u32; 16] = [0u32; 16]
+    let red = d.color & 1023
+    let green = (d.color >> 10) & 1023
+    let blue = d.color >> 20
+    for i in 0..16u64 {
+        let a = d.alpha[i].to_u32()
+        let inv = SUB_ONE - a
+        let cell = cells[i]
+        let t = DITHER_FIXED[i]
+        let r = ((cell & 1023) * inv + a * red + t[0]) >> 14
+        let g = (((cell >> 10) & 1023) * inv + a * green + t[1]) >> 14
+        let b = (((cell >> 20) & 1023) * inv + a * blue + t[2]) >> 14
+        out[i] = r | (g << 10) | (b << 20)
+    }
+    out
+}
+
+/// Pinta las motas de una banda; `base` es el primer píxel de la página que es suyo.
+pub fn SubBand.paint_dabs(mut s: SubBand, head: [Dab], items: [Dab], order: [u32], base: u64) {
+    let n = s.pix.len()
+    let pix = s.pix.slice_mut(0, n)
+    for d in head {
+        let at = d.pixel.to_u64()
+        if at >= base && at - base < n { pix[at - base] = blend_dab(pix[at - base], d) }
+    }
+    for raw in order {
+        let d = items[raw.to_u64()]
+        let at = d.pixel.to_u64() - base
+        pix[at] = blend_dab(pix[at], d)
+    }
+}

@@ -29,6 +29,10 @@ priv const DIRECT_BLOCK: u64 = 524288
     /// Solo para las pruebas, como los retrasos: bytes de cada bloque del lector general, o 0 para los de siempre.
     pub general_block: u64
     pub delays: builder.Delays
+    /// Que los lectores calculen ya las marcas diminutas. El dibujo es el mismo; las pruebas lo quitan para compararlo.
+    pub cook: bool = true
+    /// Que los lectores lean con moldes los registros repetidos. Lo mismo.
+    pub mold: bool = true
 }
 
 pub fn Tuning.of(threads: u64) -> Tuning {
@@ -47,7 +51,12 @@ pub struct Drawn {
     pub tail: bool
     /// Bloques que repitió el directo, valiera o no lo que leyó.
     pub redone: u64
+    /// Bloques cocinados y registros leídos con molde.
+    pub quick: Quick = Quick { cooked: 0, molded: 0 }
 }
+
+/// Lo que fue por los caminos rápidos del directo.
+@derive(Copy) pub struct Quick { pub cooked: u64, pub molded: u64 }
 
 /// La página y la vista admiten el dibujo en flujo por bandas.
 priv fn fits_streaming(page: pages.PageInfo, v: surface.View) -> bool {
@@ -92,6 +101,7 @@ priv struct Attempted {
     /// Lo que el directo dejó sin dibujar: ninguno o uno.
     tail: Vec<directo.Tail>
     redone: u64
+    quick: Quick
 }
 
 /// `render_streaming` de Rust con ajustes dados. `kit` es lo que ya tenga preparado quien llama.
@@ -122,8 +132,9 @@ priv fn draw_page(
         // Suma a las tablas los glifos de las fuentes del PDF.
         let fonts = fastr.FontStore.new(own, glyphs.areas)
         let first = Attempt { target: fastr.Measurer { glyphs: glyphs.with_fonts(fonts), ..x.target }, fonts: .Some(fonts), ..x }
-        let Attempted { known, image, tail, redone } = render_with(first)
+        let Attempted { known, image, tail, redone, quick } = render_with(first)
         drawn.redone = redone
+        drawn.quick = quick
         if known && (image is .None || tail.len() == 0) {
             drawn.image = move image
             drawn.direct = true
@@ -187,6 +198,7 @@ priv struct Reading {
     whole: bool
     tail: Vec<directo.Tail>
     redone: u64
+    quick: Quick
 }
 
 /// El dibujo en marcha: la cuenta de lo que lleva y la parte ya leída del trazado abierto (ninguna o una), cuando es una
@@ -213,33 +225,37 @@ priv fn read_general(x: Attempt, interpreters: u64, mut course: Course, mut sink
         if slot.try_pop() is .Some(block) {
             let a = block.arena()
             let seen = block.shared()
-            fits = take_block(x, .General(block), [], a, seen.get()[0], mut open, mut course, mut sink)
+            fits = take_block(x, .General(block), [], a, seen.get()[0], .None, mut open, mut course, mut sink)
         }
     }
-    Reading { known: true, whole: r.close() && fits, tail: [], redone: 0 }
+    Reading { known: true, whole: r.close() && fits, tail: [], redone: 0, quick: Quick { cooked: 0, molded: 0 } }
 }
 
 /// La lectura de una pasada, `stream_direct` de `src/content/parallel/direct`.
 priv fn read_direct(x: Attempt, fonts: fastr.FontStore, interpreters: u64, mut course: Course, mut sink: Sink) -> Reading needs { Render } {
-    let source = directo.DirectSource { c: x.c, page: x.page, raws: x.raws, fonts, block: x.tuning.block, tail_after: x.tuning.tail_after, delays: x.tuning.delays, measure: .Some(x.target) }
+    let source = directo.DirectSource { c: x.c, page: x.page, raws: x.raws, fonts, block: x.tuning.block, tail_after: x.tuning.tail_after, delays: x.tuning.delays, measure: .Some(x.target), kitchen: if x.tuning.cook { .Some(x.a.hold(x.a.one(fastr.Kitchen { glyphs: x.target.glyphs, view: x.target.view, layout: x.target.layout }))) } else { .None }, molds: x.tuning.mold, extra: if x.tuning.cook && interpreters != 0 { split_threads(x.tuning.threads).band_workers } else { 0 } }
     let r = if interpreters == 0 { directo.stream_direct_serial(source, x.shelves.sheets) } else { directo.stream_direct(source, interpreters, x.shelves.sheets) }
     let open = builder.OpenPath.new()
     let going = true
     let fits = true
+    let quick = Quick { cooked: 0, molded: 0 }
     while going && fits {
         let slot: Vec<directo.Chunk> = []
         going = r.next(mut slot, mut open)
         if slot.try_pop() is .Some(k) {
-            let a = mem.Arena.open_shards(1)
-            let seen = direct_view(k, a)
             let measured: Vec<fastr.Measured> = []
             std.mem.swap(mut measured, mut k.measured)
-            fits = take_block(x, .Direct(k, a), measured, a, seen.get()[0], mut open, mut course, mut sink)
+            let a = mem.Arena.open_shards(1)
+            let seen = direct_view(k, a)
+            let dabs = k.dabs(a)
+            quick.molded += k.molded
+            if dabs is .Some(_) { quick.cooked += 1 }
+            fits = take_block(x, .Direct(k, a), measured, a, seen.get()[0], dabs, mut open, mut course, mut sink)
         }
     }
     let directo.Outcome { end, tail, redone } = r.close()
     // Si lo paró quien dibuja, lo que hubiera detrás ya no importa: la página no va en flujo.
-    Reading { known: !fits || end != .Unsupported, whole: fits && end == .Completed, tail, redone }
+    Reading { known: !fits || end != .Unsupported, whole: fits && end == .Completed, tail, redone, quick }
 }
 
 /// Un bloque del directo como lo da el general; vale hasta que se suelte.
@@ -256,20 +272,20 @@ priv fn direct_view(k: directo.Chunk, a: mem.Arena) -> mem.Held<builder.Shared> 
 
 /// Prepara un bloque y lo dibuja o lo pasa al equipo. `false` si la página no va en flujo; el bloque queda suelto igual.
 priv fn take_block(
-    x: Attempt, move piece: Piece, move measured: Vec<fastr.Measured>, a: mem.Arena, shared: builder.Shared, mut open: builder.OpenPath, mut course: Course,
+    x: Attempt, move piece: Piece, move measured: Vec<fastr.Measured>, a: mem.Arena, shared: builder.Shared, dabs: Option<mem.Held<fastr.DabView>>, mut open: builder.OpenPath, mut course: Course,
     mut sink: Sink,
 ) -> bool
     needs { Render }
 {
     let slot: Vec<Piece> = [move piece]
-    let ok = place_block(x, mut slot, measured, a, shared, mut open, mut course, mut sink)
+    let ok = place_block(x, mut slot, measured, a, shared, dabs, mut open, mut course, mut sink)
     // El que no pasó al equipo se acaba aquí.
     if slot.try_pop() is .Some(done) { done.release(x.shelves) }
     ok
 }
 
 priv fn place_block(
-    x: Attempt, mut slot: Vec<Piece>, move measured: Vec<fastr.Measured>, a: mem.Arena, shared: builder.Shared, mut open: builder.OpenPath, mut course: Course,
+    x: Attempt, mut slot: Vec<Piece>, move measured: Vec<fastr.Measured>, a: mem.Arena, shared: builder.Shared, dabs: Option<mem.Held<fastr.DabView>>, mut open: builder.OpenPath, mut course: Course,
     mut sink: Sink,
 ) -> bool
     needs { Render }
@@ -283,7 +299,8 @@ priv fn place_block(
             return false
         }
     }
-    let .Some(chunk) = prepare_chunk(a, x.target, shared, move prefix, move measured) else { return false }
+    let ready = if dabs is .Some(d) { cooked_chunk(a, x.target, shared, d) } else { prepare_chunk(a, x.target, shared, move prefix, move measured) }
+    let .Some(chunk) = ready else { return false }
     if !course.progress.add(shared.ops.len(), x.tuning.early_min_ops) || !absorb(mut course.spill, mut open, x.target.view) { return false }
     if sink.crew.len() != 0 { return sink.crew[0].get()[0].push(mut slot, chunk) }
     draw_prepared(mut sink.bands[0], chunk)
@@ -295,7 +312,7 @@ priv fn render_with(x: Attempt) -> Attempted needs { Render } { if x.tuning.thre
 priv fn render_serial(x: Attempt) -> Attempted needs { Render } {
     let at = x.target.layout
     let sink = Sink { bands: [fastr.StreamBands.new(x.target.view, 0, at.count, 1, at.height)], crew: [] }
-    let Reading { known, whole, tail, redone } = read_all(x, 0, mut sink)
+    let Reading { known, whole, tail, redone, quick } = read_all(x, 0, mut sink)
     let image: Option<surface.Image> = .None
     if whole {
         if sink.bands.try_pop() is .Some(bands) {
@@ -303,7 +320,7 @@ priv fn render_serial(x: Attempt) -> Attempted needs { Render } {
             image = assemble_bands(x.target.view, at, rows.view_of())
         }
     }
-    Attempted { known, image, tail, redone }
+    Attempted { known, image, tail, redone, quick }
 }
 
 /// Tubería con hilos de intérprete y de bandas.
@@ -312,6 +329,6 @@ priv fn render_parallel(x: Attempt) -> Attempted needs { Render } {
     let workers = std.num.max(std.num.min(splits.band_workers, x.target.layout.count), 1)
     let run = CrewRun.start(x.c.pool, x.a, x.target, workers, x.shelves, x.tuning.delays.fault == .Bands)
     let sink = Sink { bands: [], crew: [run.crew] }
-    let Reading { known, whole, tail, redone } = read_all(x, splits.interpreters, mut sink)
-    Attempted { known, image: run.finish(whole), tail, redone }
+    let Reading { known, whole, tail, redone, quick } = read_all(x, splits.interpreters, mut sink)
+    Attempted { known, image: run.finish(whole), tail, redone, quick }
 }

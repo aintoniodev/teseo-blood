@@ -119,27 +119,63 @@ priv fn slim<T: std.Copy>(mut v: Vec<T>, most: u64) { if v.len() > most { v = Ve
 
 /// Depósito de tablas vacías que comparten los intérpretes, que las toman, y quien acaba de usar un bloque, que las
 /// devuelve (`Chunk.release`). Vive más que la lectura.
-pub linear struct Depot { priv cells: Vec<std.sync.Mutex<Vec<Sheet>>> }
+pub linear struct Depot { priv cells: Vec<std.sync.Mutex<Vec<Sheet>>>, priv racks: Vec<std.sync.Mutex<Rack>> }
+
+/// Los útiles de cocinar que no usa nadie, y las motas ya pintadas.
+priv struct Rack { pans: Vec<fastr.Pan>, dabs: Vec<fastr.Dabs> }
+/// Motas vacías que se guardan, y las de un bloque a partir de las que se suelta su memoria.
+priv const KEPT_DABS: u64 = 8
+priv const KEPT_ITEMS: u64 = 65536
 
 pub fn Depot.new() -> Depot {
     let none: Vec<Sheet> = []
     let cells: Vec<std.sync.Mutex<Vec<Sheet>>> = Vec.new_linear()
     cells.push_linear(std.sync.Mutex.new(move none))
-    Depot { cells }
+    let racks: Vec<std.sync.Mutex<Rack>> = Vec.new_linear()
+    racks.push_linear(std.sync.Mutex.new(Rack { pans: [], dabs: [] }))
+    Depot { cells, racks }
 }
 
 pub fn Depot.close(move d: Depot) {
-    let Depot { cells } = move d
+    let Depot { cells, racks } = move d
     for m in move cells { let _ = std.sync.Mutex.into_inner(move m) }
+    for m in move racks { let _ = std.sync.Mutex.into_inner(move m) }
 }
 
 /// El depósito como lo ven los hilos.
-@derive(Copy) pub struct Shelf { priv cell: [std.sync.Mutex<Vec<Sheet>>] }
+@derive(Copy) pub struct Shelf { priv cell: [std.sync.Mutex<Vec<Sheet>>], priv rack: [std.sync.Mutex<Rack>] }
 
-pub fn Depot.shelf(d: Depot) -> Shelf from { d } { Shelf { cell: d.cells.view_of() } }
+pub fn Depot.shelf(d: Depot) -> Shelf from { d } { Shelf { cell: d.cells.view_of(), rack: d.racks.view_of() } }
 
 /// El mismo para guardarlo donde lo vean otros hilos: quien llama responde de que dure.
-pub fn Shelf.kept_in(s: Shelf, a: mem.Arena) -> Shelf from {} needs { mem.Mem } { Shelf { cell: lasting(a, s.cell) } }
+pub fn Shelf.kept_in(s: Shelf, a: mem.Arena) -> Shelf from {} needs { mem.Mem } { Shelf { cell: lasting(a, s.cell), rack: lasting(a, s.rack) } }
+
+fn Shelf.take_pan(s: Shelf) -> fastr.Pan {
+    let slot: Vec<fastr.Pan> = []
+    s.rack[0].with { mut v => if v.pans.try_pop() is .Some(t) { slot.push(t) } }
+    slot.try_pop() ?? fastr.Pan.new()
+}
+
+/// Hay como mucho una por hilo que cocina.
+fn Shelf.give_pan(s: Shelf, move p: fastr.Pan) {
+    let slot: Vec<fastr.Pan> = [move p]
+    s.rack[0].with { mut v => if slot.try_pop() is .Some(one) { v.pans.push(one) } }
+}
+
+fn Shelf.take_dabs(s: Shelf) -> fastr.Dabs {
+    let slot: Vec<fastr.Dabs> = []
+    s.rack[0].with { mut v => if v.dabs.try_pop() is .Some(t) { slot.push(t) } }
+    slot.try_pop() ?? fastr.Dabs.new()
+}
+
+fn Shelf.give_dabs(s: Shelf, move used: Vec<fastr.Dabs>) {
+    let held = move used
+    let .Some(d) = held.try_pop() else { return }
+    if d.items.len() > KEPT_ITEMS { return }
+    d.clear()
+    let slot: Vec<fastr.Dabs> = [move d]
+    s.rack[0].with { mut v => if v.dabs.len() < KEPT_DABS { if slot.try_pop() is .Some(one) { v.dabs.push(one) } } }
+}
 
 fn Shelf.take(s: Shelf) -> Sheet {
     let slot: Vec<Sheet> = []
@@ -166,7 +202,7 @@ fn Shelf.give(s: Shelf, move used: Sheet) {
 
 /// Un bloque ya aceptado, con sus tablas. Lo recibe quien dibuja, que al acabar llama a `release`.
 pub struct Chunk {
-    priv sheet: Sheet
+    sheet: Sheet
     /// El trazado del bloque que seguía el abierto antes, entero: ninguno o uno, y su número.
     pub joined: Vec<scene.PathData>
     pub joined_id: scene.PathId
@@ -175,6 +211,18 @@ pub struct Chunk {
     /// Estado tras el bloque, sus guardados por `q` y sus guiones, para los comparadores.
     priv after: Gs
     priv depth: u64
+    /// Sus motas, si se cocinó y lo que se supuso era verdad: ninguna o una.
+    cooked: Vec<fastr.Dabs>
+    /// Las de la figura que venía del bloque anterior.
+    head: Vec<fastr.Dab>
+    /// Registros que se leyeron con molde.
+    pub molded: u64
+}
+
+/// Las motas del bloque: si las hay, son todo su dibujo. Valen hasta `release`.
+pub fn Chunk.dabs(k: Chunk, a: mem.Arena) -> Option<mem.Held<fastr.DabView>> from {} needs { mem.Mem } {
+    if k.cooked.len() == 0 { return .None }
+    .Some(a.hold(a.one(fastr.DabView { head: a.hold(k.head.view_of()).get(), items: a.hold(k.cooked[0].items.view_of()).get(), offsets: a.hold(k.cooked[0].offsets.view_of()).get(), order: a.hold(k.cooked[0].order.view_of()).get() })))
 }
 
 pub fn Chunk.ops(k: Chunk) -> [scene.Op] from { k } { k.sheet.ops.view_of() }
@@ -210,10 +258,11 @@ pub fn Chunk.saved_after(k: Chunk) -> u64 { k.depth }
 pub fn Chunk.font_after(k: Chunk) -> Option<u32> { if k.after.font == NO_FONT { .None } else { .Some(k.after.font) } }
 
 pub fn Chunk.release(move k: Chunk, shelf: Shelf) {
-    let Chunk { sheet, .. } = move k
+    let Chunk { sheet, cooked, .. } = move k
     shelf.give(move sheet)
+    shelf.give_dabs(move cooked)
 }
 
-fn Chunk.of(move sheet: Sheet, move joined: Vec<scene.PathData>, joined_id: scene.PathId, after: Gs, depth: u64) -> Chunk {
-    Chunk { sheet, joined, joined_id, measured: [], after, depth }
+fn Chunk.of(move sheet: Sheet, move joined: Vec<scene.PathData>, joined_id: scene.PathId, after: Gs, depth: u64, move cooked: Vec<fastr.Dabs>, molded: u64) -> Chunk {
+    Chunk { sheet, joined, joined_id, measured: [], after, depth, cooked, head: [], molded }
 }

@@ -1,0 +1,420 @@
+/// Moldes: un registro escrito como el anterior se lee sin léxico.
+///
+/// Los contenidos enormes repiten el mismo registro miles de veces con otras cifras. Tras leer uno por el camino normal se
+/// guarda su molde: qué bytes son cifras de un número, cuáles son fijos y qué operadores forma. El siguiente se compara entero
+/// con vectores; si solo cambian las cifras, sus piezas léxicas son por fuerza las mismas, en los mismos sitios, así que basta
+/// convertir los números y ejecutar los mismos operadores. Si algo más cambia, se lee por el camino normal y se aprende otra vez.
+///
+/// Por qué es lo mismo que el léxico: las piezas las deciden los blancos, los delimitadores, el primer byte de cada una y si un
+/// número tiene signo, punto y cuántas cifras; cambiar una cifra por otra no toca nada de eso. Donde una cifra no es de un
+/// número ni de una cadena (nombres, operadores) se exige el mismo byte. Los números tienen quince cifras como mucho, y valen
+/// lo mismo que en `scan_number`: la mantisa entera entre una potencia de diez exacta.
+///
+/// No sabe nada de quién escribió el PDF: aprende de lo que lee, y lo que no se repite no pasa de un intento de cada tantos.
+namespace directo
+
+/// Bytes, números, operadores y operandos de un molde como mucho: lo que no quepa se lee por el camino normal.
+priv const MOLD_BYTES: u64 = 1024
+priv const MOLD_LANES: u64 = 32
+priv const MOLD_NUMBERS: u64 = 64
+priv const MOLD_STEPS: u64 = 64
+/// Registros que se dejan pasar como mucho sin aprender cuando los moldes no sirven.
+priv const MOLD_REST: u64 = 255
+
+/// Los pasos que no pasan por la pila de operandos.
+@derive(Copy, Eq) priv enum Stamp { Move, Line, Curve, CurveV, CurveY, Rgb, Fill, Text, Other }
+
+/// Un operador: su palabra y sus operandos en `parts`; `first` es su primer número.
+@derive(Copy) priv struct MoldStep { stamp: Stamp, code: u32, from: u64, to: u64, first: u64, parts_from: u64, parts_to: u64 }
+
+/// Un operando, con los tramos contados desde el principio del registro y los números por su posición.
+@derive(Copy) priv enum Part {
+    Num(u64)
+    Name(Cut)
+    Str(Cut, content.StringKind)
+    /// Un tramo de `pieces`.
+    Array(Cut)
+}
+
+/// Lo que sale de un registro.
+struct Mold {
+    len: u64
+    lanes: u64
+    /// Los bytes del registro, y con las cifras cambiadas por ceros.
+    raw: Vec<[u8; 32]>
+    norm: Vec<[u8; 32]>
+    /// 255 donde el byte es del registro, y donde además tiene que ser idéntico.
+    care: Vec<[u8; 32]>
+    exact: Vec<[u8; 32]>
+    numbers: u64
+    /// Dónde acaba cada número, de dónde sale cada una de sus dieciséis cifras y entre qué se divide, con su signo.
+    ends: Vec<u64>
+    picks: Vec<[u8; 16]>
+    scales: Vec<f64>
+    values: Vec<f64>
+    steps: Vec<MoldStep>
+    parts: Vec<Part>
+    pieces: Vec<Part>
+}
+
+fn Mold.new() -> Mold {
+    Mold { len: 0, lanes: 0, raw: [], norm: [], care: [], exact: [], numbers: 0, ends: [], picks: [], scales: [], values: [], steps: [], parts: [], pieces: [] }
+}
+
+priv fn Mold.clear(mut m: Mold) {
+    m.len = 0
+    m.lanes = 0
+    m.numbers = 0
+    m.raw.clear()
+    m.norm.clear()
+    m.care.clear()
+    m.exact.clear()
+    m.ends.clear()
+    m.picks.clear()
+    m.scales.clear()
+    m.values.clear()
+    m.steps.clear()
+    m.parts.clear()
+    m.pieces.clear()
+}
+
+/// Los moldes de un bloque: el que se usa y el anterior, por si vuelve.
+struct Molds {
+    now: Mold
+    before: Mold
+    /// Registros que quedan por dejar pasar, y cuántos se dejarán la próxima vez.
+    rest: u64
+    patience: u64
+    /// Registros leídos con molde.
+    pub hits: u64
+}
+
+fn Molds.new() -> Molds { Molds { now: Mold.new(), before: Mold.new(), rest: 0, patience: 0, hits: 0 } }
+
+/// Si tras este operador puede acabar un registro: pinta, cierra un texto o acaba un subtrazado.
+@inline(always)
+fn ends_record(code: u32) -> bool {
+    code == 0x66 || code == 0x4554 || code == 0x68 || code == 0x7265 || code == 0x53 || code == 0x42 || code == 0x662a || code == 0x46 || code == 0x62 || code == 0x73
+}
+
+/// Si lo que sigue a un subtrazado cerrado es otro, y no quien lo pinta.
+@overflow(wrap)
+fn number_follows(data: [u8], from: u64) -> bool {
+    let pos = from
+    while pos < data.len() && class_of(data[pos]) == WHITE { pos += 1 }
+    pos < data.len() && (is_digit(data[pos]) || data[pos] == '-' || data[pos] == '.')
+}
+
+/// Si el registro de `pos` solo se diferencia del aprendido en cifras de números y cadenas.
+@inline @overflow(wrap)
+fn Mold.fits(m: Mold, data: [u8], pos: u64) -> bool {
+    let n = m.lanes
+    if n == 0 || pos < 16 || pos + n * MOLD_LANES > data.len() { return false }
+    // Su último operador tiene que acabar donde el aprendido: `f` no es `f*`.
+    let end = pos + m.len
+    if end >= data.len() || (class_of(data[end]) == 0 && class_of(data[end - 1]) == 0) { return false }
+    let zero = std.simd.u8x32.splat('0')
+    let nine = std.simd.u8x32.splat(9)
+    let bad = std.simd.u8x32.splat(0)
+    let bytes = data[pos..pos + n * MOLD_LANES]
+    let raw = m.raw[0..n]
+    let norm = m.norm[0..n]
+    let care = m.care[0..n]
+    let exact = m.exact[0..n]
+    for i in 0..n {
+        let b = std.simd.u8x32.load_slice(bytes, i * MOLD_LANES)
+        let plain = std.simd.u8x32.select((b - zero) <= nine, zero, b)
+        bad = bad | ((plain ^ std.simd.u8x32.from_array(norm[i])) & std.simd.u8x32.from_array(care[i])) | ((b ^ std.simd.u8x32.from_array(raw[i])) & std.simd.u8x32.from_array(exact[i]))
+    }
+    (bad == std.simd.u8x32.splat(0)).all()
+}
+
+/// Los números del registro de `pos`, que cabe en el molde.
+@inline @overflow(wrap)
+fn Mold.read(mut m: Mold, data: [u8], pos: u64) {
+    let n = m.numbers
+    let zero = std.simd.u8x16.splat('0')
+    let none = std.simd.u32x4.splat(0)
+    // Decenas y unidades de cada grupo de cuatro cifras.
+    let high = std.simd.u8x16.from_array([10, 1, 0, 0, 10, 1, 0, 0, 10, 1, 0, 0, 10, 1, 0, 0])
+    let low = std.simd.u8x16.from_array([0, 0, 10, 1, 0, 0, 10, 1, 0, 0, 10, 1, 0, 0, 10, 1])
+    let hundred = std.simd.u32x4.splat(100)
+    let ends = m.ends[0..n]
+    let picks = m.picks[0..n]
+    let scales = m.scales[0..n]
+    let values = m.values.slice_mut(0, n)
+    for i in 0..n {
+        let d = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(data, pos + ends[i] - 16) - zero, std.simd.u8x16.from_array(picks[i]))
+        let g = std.simd.u32x4.to_array(std.simd.u8x16.udot(none, d, high) * hundred + std.simd.u8x16.udot(none, d, low))
+        let mantissa = (g[0].to_u64() * 10000 + g[1].to_u64()) * 100000000 + g[2].to_u64() * 10000 + g[3].to_u64()
+        // Cabe en 63 bits: quince cifras.
+        values[i] = mantissa.to_i64().to_f64() / scales[i]
+    }
+}
+
+/// Un registro a medio aprender.
+priv struct Learner { base: u64, at: u64, parts_from: u64, piece_from: u64, inside: bool, first: u64, fixed: [bool; 1024] }
+
+/// Aprende el registro `data[from..to]`. `false`, y el molde queda vacío, si tiene algo que no sabe repetir.
+fn Mold.learn(mut m: Mold, data: [u8], from: u64, to: u64) -> bool {
+    m.clear()
+    if to <= from || to - from > MOLD_BYTES { return false }
+    let l = Learner { base: from, at: from, parts_from: 0, piece_from: 0, inside: false, first: 0, fixed: [false; 1024] }
+    if !m.learn_tokens(data[0..to], mut l) || m.steps.len() == 0 {
+        m.clear()
+        return false
+    }
+    m.len = to - from
+    m.lanes = (m.len + MOLD_LANES - 1) / MOLD_LANES
+    for i in 0..m.lanes {
+        let raw: [u8; 32] = [0; 32]
+        let norm: [u8; 32] = [0; 32]
+        let care: [u8; 32] = [0; 32]
+        let exact: [u8; 32] = [0; 32]
+        for j in 0..MOLD_LANES {
+            let at = i * MOLD_LANES + j
+            if at >= m.len { break }
+            let b = data[from + at]
+            raw[j] = b
+            norm[j] = if is_digit(b) { '0' } else { b }
+            care[j] = 255
+            exact[j] = if l.fixed[at] { 255 } else { 0 }
+        }
+        m.raw.push(raw)
+        m.norm.push(norm)
+        m.care.push(care)
+        m.exact.push(exact)
+    }
+    m.values = std.Vec.filled(m.numbers, 0.0)
+    true
+}
+
+/// Recorre las piezas con el léxico normal y las apunta.
+priv fn Mold.learn_tokens(mut m: Mold, data: [u8], mut l: Learner) -> bool {
+    loop {
+        let step = next_token(data, l.at)
+        let start = step.pos
+        match step.tok {
+            .End => return !step.open_comment && !l.inside && l.parts_from == m.parts.len() && only_white(data, l.at)
+            .Num(_) => {
+                start = number_start(data, l.at, step.pos)
+                if !m.add_number(data, l, start, step.pos) { return false }
+                m.put(l.inside, .Num(m.numbers - 1))
+            }
+            .Name(n) => {
+                if l.inside { return false }
+                start = n.from - 1
+                fix(mut l, n)
+                m.parts.push(.Name(Cut { from: n.from - l.base, to: n.to - l.base }))
+            }
+            .Str(s, kind) => {
+                start = s.from - 1
+                m.put(l.inside, .Str(Cut { from: s.from - l.base, to: s.to - l.base }, kind))
+            }
+            .ArrayStart => {
+                if l.inside { return false }
+                start = step.pos - 1
+                l.inside = true
+                l.piece_from = m.pieces.len()
+            }
+            .ArrayEnd => {
+                if !l.inside { return false }
+                start = step.pos - 1
+                l.inside = false
+                m.parts.push(.Array(Cut { from: l.piece_from, to: m.pieces.len() }))
+            }
+            .Word(w) => {
+                let code = word_code(data, w)
+                if l.inside || code == 0 || m.steps.len() >= MOLD_STEPS { return false }
+                start = w.from
+                fix(mut l, w)
+                if !m.add_step(l, w, code) { return false }
+                l.parts_from = m.parts.len()
+                l.first = m.numbers
+            }
+            .Unreadable => return false
+        }
+        // Un comentario entre dos piezas: su final depende de lo que diga.
+        if !only_white(data[0..start], l.at) { return false }
+        l.at = step.pos
+    }
+    false
+}
+
+priv fn only_white(data: [u8], from: u64) -> bool {
+    for b in data[from..] { if class_of(b) != WHITE { return false } }
+    true
+}
+
+/// Dónde empieza el número que acaba en `end` y va detrás de `at`.
+@overflow(wrap)
+priv fn number_start(data: [u8], at: u64, end: u64) -> u64 {
+    let start = end
+    while start > at && class_of(data[start - 1]) == 0 { start -= 1 }
+    start
+}
+
+/// Los bytes de una palabra o un nombre no pueden cambiar, tampoco sus cifras.
+priv fn fix(mut l: Learner, c: Cut) { for i in c.from..c.to { l.fixed[i - l.base] = true } }
+
+priv fn Mold.put(mut m: Mold, inside: bool, p: Part) { if inside { m.pieces.push(p) } else { m.parts.push(p) } }
+
+/// Apunta el número `data[start..end]`; `false` si no se puede convertir de un golpe.
+priv fn Mold.add_number(mut m: Mold, data: [u8], l: Learner, start: u64, end: u64) -> bool {
+    if m.numbers >= MOLD_NUMBERS { return false }
+    let first = if data[start] == '-' || data[start] == '+' { start + 1 } else { start }
+    let picks: [u8; 16] = [255; 16]
+    let digits: u64 = 0
+    let after: u64 = 0
+    let point = false
+    let i = end
+    // De atrás adelante: la última cifra va al último sitio.
+    while i > first {
+        i -= 1
+        if data[i] == '.' {
+            if point { return false }
+            point = true
+            after = digits
+        } else {
+            if !is_digit(data[i]) || digits >= 15 || end - i > 16 { return false }
+            picks[15 - digits] = (16 - (end - i)).to_u8()
+            digits += 1
+        }
+    }
+    if digits == 0 { return false }
+    let scale = POW10[after]
+    m.ends.push(end - l.base)
+    m.picks.push(picks)
+    m.scales.push(if data[start] == '-' { -scale } else { scale })
+    m.numbers += 1
+    true
+}
+
+/// Apunta el operador `w` con los operandos desde `l.parts_from`. `false` si es de trazado y le sobran o le faltan.
+priv fn Mold.add_step(mut m: Mold, l: Learner, w: Cut, code: u32) -> bool {
+    let count = m.parts.len() - l.parts_from
+    let plain = count == m.numbers - l.first
+    let stamp: Stamp = .Other
+    if plain {
+        if code == W_MOVE && count == 2 { stamp = .Move }
+        else if code == W_LINE && count == 2 { stamp = .Line }
+        else if code == W_CURVE && count == 6 { stamp = .Curve }
+        else if code == W_CURVE_V && count == 4 { stamp = .CurveV }
+        else if code == W_CURVE_Y && count == 4 { stamp = .CurveY }
+        else if code == 0x7267 && count == 3 { stamp = .Rgb }
+        else if code == 0x66 && count == 0 { stamp = .Fill }
+    }
+    // BT ET Td TD Tm Tj TJ Tf
+    if code == 0x4254 || code == 0x4554 || code == 0x5464 || code == 0x5444 || code == 0x546d || code == 0x546a || code == 0x544a || code == 0x5466 { stamp = .Text }
+    let path = code == W_MOVE || code == W_LINE || code == W_CURVE || code == W_CURVE_V || code == W_CURVE_Y
+    if path && stamp == .Other { return false }
+    m.steps.push(MoldStep { stamp, code, from: w.from - l.base, to: w.to - l.base, first: l.first, parts_from: l.parts_from, parts_to: m.parts.len() })
+    true
+}
+
+/// Tras el registro `data[mark..pos]`, leído por el camino normal: lee con molde los que siguen mientras se parezcan. Devuelve
+/// dónde sigue la lectura.
+fn Exec.follow(mut e: Exec, r: Res, data: [u8], mark: u64, pos: u64, inherited: bool, mut safe: Option<Safe>) -> u64 needs { builder.Io } fails { Fail } {
+    if e.molds.len() == 0 { e.molds.push(Molds.new()) }
+    if e.molds[0].rest != 0 {
+        e.molds[0].rest -= 1
+        return pos
+    }
+    // Fuera del intérprete mientras se usan: ejecutar un paso lo cambia todo.
+    let held = std.mem.replace(mut e.molds, [])
+    let next = e.follow_with(r, data, mark, pos, inherited, mut safe, mut held[0])?
+    e.molds = move held
+    next
+}
+
+priv fn Exec.follow_with(
+    mut e: Exec, r: Res, data: [u8], mark: u64, from: u64, inherited: bool, mut safe: Option<Safe>, mut set: Molds,
+) -> u64 needs { builder.Io } fails { Fail } {
+    let pos = from
+    let read: u64 = 0
+    std.mem.swap(mut set.now, mut set.before)
+    if !set.now.fits(data, pos) { let _ = set.now.learn(data, mark, from) }
+    loop {
+        if !set.now.fits(data, pos) {
+            if !set.before.fits(data, pos) { break }
+            std.mem.swap(mut set.now, mut set.before)
+        }
+        set.now.read(data, pos)
+        e.replay(r, data, pos, set.now, inherited, mut safe)?
+        pos += set.now.len
+        read += 1
+    }
+    set.hits += read
+    if read >= 2 { set.patience = 0 } else {
+        set.patience = std.num.min(set.patience * 2 + 1, MOLD_REST)
+        set.rest = set.patience / 4
+    }
+    pos
+}
+
+@inline(always)
+priv fn point_at(v: [f64], i: u64) -> geom.Point { geom.Point { x: v[i], y: v[i + 1] } }
+
+/// Ejecuta los operadores del registro de `pos` con sus números ya leídos.
+@overflow(wrap)
+priv fn Exec.replay(mut e: Exec, r: Res, data: [u8], pos: u64, m: Mold, inherited: bool, mut safe: Option<Safe>) needs { builder.Io } fails { Fail } {
+    let v = m.values.view_of()
+    for s in m.steps.view_of() {
+        let i = s.first
+        match s.stamp {
+            .Line => e.line_at(point_at(v, i))?
+            .Move => e.move_at(point_at(v, i))
+            .Curve => e.curve_at(W_CURVE, point_at(v, i), point_at(v, i + 2), point_at(v, i + 4))?
+            .CurveV => e.curve_at(W_CURVE_V, point_at(v, i), point_at(v, i), point_at(v, i + 2))?
+            .CurveY => e.curve_at(W_CURVE_Y, point_at(v, i), point_at(v, i + 2), point_at(v, i + 2))?
+            .Rgb => {
+                let comps = [gstate.clamp_unit(v[i]), gstate.clamp_unit(v[i + 1]), gstate.clamp_unit(v[i + 2])]
+                let space: gstate.DeviceSpace = .Rgb
+                e.store_color(true, space, space.to_rgb(comps[0..3]))
+            }
+            .Fill => e.paint(.NonZero)
+            .Text => {
+                e.lay_operands(pos, m, s)?
+                // En un nivel cero con el estado real, un `BT` es un sitio donde cortar: lo apunta `word`.
+                if e.exact && e.saved.len() == 0 {
+                    let _ = e.word(r, data, moved(Cut { from: s.from, to: s.to }, pos), s.code, pos, inherited, mut safe)?
+                } else {
+                    e.text_operator(r, data, s.code)?
+                    e.operands.clear()
+                    e.items.clear()
+                }
+            }
+            .Other => {
+                e.lay_operands(pos, m, s)?
+                // Los de trazado, tras los que `word` seguiría leyendo tramos, nunca llegan aquí.
+                let _ = e.word(r, data, moved(Cut { from: s.from, to: s.to }, pos), s.code, pos, inherited, mut safe)?
+            }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn moved(c: Cut, by: u64) -> Cut { Cut { from: c.from + by, to: c.to + by } }
+
+/// Deja en la pila los operandos de un paso.
+@inline
+priv fn Exec.lay_operands(mut e: Exec, pos: u64, m: Mold, s: MoldStep) fails { Fail } {
+    for p in m.parts.view_of()[s.parts_from..s.parts_to] {
+        match p {
+            .Num(i) => e.operands.push(.Num(m.values[i]))
+            .Name(c) => e.operands.push(.Name(moved(c, pos)))
+            .Str(c, kind) => e.operands.push(.Str(moved(c, pos), kind))
+            .Array(c) => {
+                let from = e.items.len()
+                for q in m.pieces.view_of()[c.from..c.to] {
+                    match q {
+                        .Num(i) => e.items.push(.Num(m.values[i]))
+                        .Str(at, kind) => e.items.push(.Str(moved(at, pos), kind))
+                        _ => fail .Unsupported
+                    }
+                }
+                e.operands.push(.Array(Cut { from, to: e.items.len() }))
+            }
+        }
+    }
+}

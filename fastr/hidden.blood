@@ -1,0 +1,105 @@
+/// Lo que queda tapado del todo bajo el mismo recorte no se pinta.
+///
+/// Dos piezas opacas bajo el mismo recorte dejan ver exactamente los mismos trozos de cada píxel. Si la segunda cubre la
+/// página entera, de la primera no se ve nada, tampoco en el borde. Compuestas una detrás de otra con su cobertura `c`, la
+/// primera asomaría ahí con peso `c·(1 - c)`, como si los dos bordes no fueran el mismo.
+namespace fastr
+
+/// Lo que se mete hacia dentro de la página el punto más cercano al borde que se puede pedir a un sombreado, en píxeles.
+priv const EDGE_SAMPLE: f64 = 0.04
+
+/// `Form` anidados que se miran por dentro.
+priv const HIDING_FORMS: u64 = 4
+
+/// Si `op` pinta algo opaco en toda la página, menos lo que quite su recorte.
+priv fn covers_page(s: scene.Scene, op: scene.Op, view: surface.View, depth: u64) -> bool needs { libm.Libm } {
+    if op is .Fill { .. } { return veil_paper(s, op, view) is .Some(_) || page_fill(s, op, view) is .Some(_) }
+    if op is .Child { node, to_node, state } {
+        if depth == HIDING_FORMS || state.index() >= s.states.len() || node.index() >= s.nodes.len() || to_node.index() >= s.matrices.len() { return false }
+        let st = s.states[state.index()]
+        if st.blend != .Normal || st.soft_mask is .Some(_) || st.fill_alpha != 1.0f32 { return false }
+        let form = s.nodes[node.index()]
+        if form.group is .Some(g) { if g.knockout { return false } }
+        let to_pixel = s.matrices[to_node.index()].then(view.page_to_pixel)
+        if form.bbox is .Some(box) { if !view.is_inside(box, to_pixel) { return false } }
+        // Una pieza de dentro que cubra la página sin recorte propio. Lo que se pinte después sobre ella no destapa nada si
+        // solo hay mezcla normal.
+        let inner = surface.View { page_to_pixel: to_pixel, ..view }
+        let found = false
+        for one in form.ops {
+            let own = op_state(one)
+            if own.index() >= s.states.len() || s.states[own.index()].blend != .Normal { return false }
+            found = found || (s.states[own.index()].clip is .None && covers_page(s, one, inner, depth + 1))
+        }
+        return found
+    }
+    let .Shade { shading, to_node, state } = op else { return false }
+    if state.index() >= s.states.len() || shading.index() >= s.shadings.len() || to_node.index() >= s.matrices.len() { return false }
+    let st = s.states[state.index()]
+    if st.blend != .Normal || st.soft_mask is .Some(_) || st.fill_alpha != 1.0f32 { return false }
+    let shade = s.shadings[shading.index()]
+    if shade.bbox is .Some(_) { return false }
+    let .FunctionBased { domain, matrix, .. } = shade.kind else { return false }
+    let .Some(device) = s.matrices[to_node.index()].then(view.page_to_pixel).invert() else { return false }
+    let .Some(inner) = matrix.invert() else { return false }
+    let m = device.then(inner)
+    let w = view.width.to_f64()
+    let h = view.height.to_f64()
+    let far = 1.0 - EDGE_SAMPLE
+    let spots: [geom.Point; 5] = [
+        geom.Point { x: EDGE_SAMPLE, y: EDGE_SAMPLE }, geom.Point { x: w - EDGE_SAMPLE, y: EDGE_SAMPLE }
+        geom.Point { x: EDGE_SAMPLE, y: h - EDGE_SAMPLE }, geom.Point { x: w - EDGE_SAMPLE, y: h - EDGE_SAMPLE }
+        geom.Point { x: (w * far).floor() * 0.5 + 0.5, y: (h * far).floor() * 0.5 + 0.5 }
+    ]
+    for i in 0..5u64 {
+        let p = m.apply(spots[i])
+        if !(p.x >= domain[0] && p.x <= domain[1] && p.y >= domain[2] && p.y <= domain[3]) { return false }
+        // Una función que falla no pinta, y se vería lo de debajo: se prueba en el centro, porque puede ser muy cara.
+        if i == 4 { return shade.color_at(p) is .Some(_) }
+    }
+    false
+}
+
+/// La página sin lo que tapa del todo una pieza posterior bajo su mismo recorte.
+fn without_hidden(r: Request) -> Request from { r } needs { mem.Mem, libm.Libm } {
+    let s = r.scene
+    if s.root.index() >= s.nodes.len() { return r }
+    let root = s.nodes[s.root.index()]
+    if root.group is .Some(g) { if g.knockout { return r } }
+    let ops = root.ops
+    let hidden: Vec<bool> = std.Vec.filled(ops.len(), false)
+    let any = false
+    // Desde dónde van seguidas las piezas de un mismo recorte que aún no tapa nadie.
+    let first: u64 = 0
+    let run: Option<scene.ClipId> = .None
+    for at in 0..ops.len() {
+        let own = clip_of(s, ops[at])
+        let same = false
+        if own is .Some(clip) { if run is .Some(before) { same = before.id == clip.id } }
+        if !same {
+            run = own
+            first = at
+            continue
+        }
+        if !covers_page(s, ops[at], r.view, 0) { continue }
+        for k in first..at { hidden[k] = true }
+        first = at
+        any = true
+    }
+    if !any { return r }
+    let left: Vec<scene.Op> = Vec.with_capacity(ops.len())
+    for i in 0..ops.len() { if !hidden[i] { left.push(ops[i]) } }
+    let nodes: Vec<scene.Node> = Vec.with_capacity(s.nodes.len())
+    let kept = r.a.keep(move left)
+    for i in 0..s.nodes.len() {
+        let node = s.nodes[i]
+        nodes.push(if i == s.root.index() { scene.Node { ops: kept, ..node } } else { node })
+    }
+    Request { scene: scene.Scene { nodes: r.a.keep(move nodes), ..s }, ..r }
+}
+
+priv fn clip_of(s: scene.Scene, op: scene.Op) -> Option<scene.ClipId> {
+    let state = op_state(op)
+    if state.index() >= s.states.len() { return .None }
+    s.states[state.index()].clip
+}

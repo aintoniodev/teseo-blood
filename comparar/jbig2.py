@@ -1554,7 +1554,7 @@ def corre(binario, modo, ruta, limite=900):
 def medida(binario, ruta):
     """Instrucciones, segundos y pico de memoria según `/usr/bin/time -l`."""
     t = time.time()
-    p = subprocess.run(["/usr/bin/time", "-l", binario, "jbig2", ruta], capture_output=True, timeout=120)
+    p = subprocess.run(["/usr/bin/time" if sys.platform == "darwin" else "/tmp/teseo-blood/bin/mide", "-l", binario, "jbig2", ruta], capture_output=True, timeout=120)
     e = p.stderr.decode()
     mem = int(re.search(r"(\d+)\s+maximum resident set size", e).group(1))
     return time.time() - t, mem >> 20, p.stdout, p.returncode

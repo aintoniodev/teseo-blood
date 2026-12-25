@@ -2,6 +2,7 @@
 use std::io::{Read, Write};
 use teseo::error::Error;
 use teseo::flate::{Decoder, WindowDecoder, inflate, inflate_limited, inflate_reusing};
+#[cfg(target_arch = "aarch64")]
 use teseo::sys::adler32;
 
 fn digest(data: &[u8]) -> u64 {
@@ -338,4 +339,15 @@ pub fn run(o: &mut Vec<u8>, file: &[u8]) {
         at += 8 + len;
         i += 1;
     }
+}
+
+/// `sys::adler32` solo existe con NEON. Es una función exacta: aquí, por su definición.
+#[cfg(not(target_arch = "aarch64"))]
+fn adler32(adler: u32, data: &[u8]) -> u32 {
+    let (mut a, mut b) = ((adler & 0xffff) % 65521, (adler >> 16) % 65521);
+    for &x in data {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
 }

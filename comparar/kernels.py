@@ -5,7 +5,7 @@ uso: python3 -I comparar/kernels.py BLOOD RUST [--seed 1] [--scale 1.0]
 Cada caso es «clase semilla cuenta» y los dos generan las mismas entradas. La clase `gpu` compara además, dentro de cada
 lado, la suma de la GPU con la de las rondas de la CPU, y se repite con TESEO_GPU=0.
 """
-import argparse, os, subprocess, sys, tempfile, time
+import argparse, os, platform, subprocess, sys, tempfile, time
 
 p = argparse.ArgumentParser()
 p.add_argument("blood"); p.add_argument("rust")
@@ -27,6 +27,10 @@ PLAN = {
     "general": (20, 300),
     "libm": (10, 25_000),
 }
+# Fuera de NEON, Rust usa rondas escalares que solo coinciden dentro del contrato (con otro módulo dividen por cero):
+# los primeros casos de cada cuenta nunca se salen de él.
+if platform.machine() not in ("arm64", "aarch64"):
+    PLAN.update({"modular": (4000, 1), "mask": (2000, 3), "general": (4000, 1)})
 # Rondas de cada caso de GPU: pocas, salvo dos que pasan de un despacho (5000).
 GPU_ROUNDS = [1, 2, 7, 8, 9, 101, 5001, 10_003]
 

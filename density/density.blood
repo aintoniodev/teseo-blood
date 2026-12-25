@@ -3,11 +3,12 @@
 /// El trazado se descompone antes en los lazos que de verdad pintan: un tramo seguido de su inverso exacto (un puente de
 /// ida y vuelta) no cambia el número de vueltas de ningún punto y se cancela, y una Bézier con los controles en sus
 /// extremos es un segmento (ISO 32000, 8.5.3.2). Si todos los lazos son convexos y del mismo sentido, la regla no nula
-/// pinta la unión de sus interiores (8.5.3.3.2), y lo repetido no pinta dos veces.
+/// pinta la unión de sus interiores (8.5.3.3.2), y lo repetido no pinta dos veces. Los demás lazos (con curvas, no convexos, de muchos
+/// lados o del otro sentido) son figuras, y `figures` comprueba cuándo se pueden juntar igual.
 ///
 /// Las agujas se juntan con líneas de muestreo (`union`) y los demás lazos, con una muestra de 8×8 por píxel en sus
-/// baldosas (`zones`). No se guarda ninguna lista de cortes, solo los mapas de bits de cada banda. Lo que no encaja (otro
-/// sentido, par-impar, lazos no convexos) sigue por el camino anterior.
+/// baldosas (`zones`) o, si hay figuras, con ellas. No se guarda ninguna lista de cortes, solo los mapas de bits de cada banda. Lo que no encaja (otro
+/// par-impar, figuras que restan vueltas a las agujas) sigue por el camino anterior.
 ///
 /// La raíz da lo que pide `density.Render`:
 ///
@@ -38,6 +39,8 @@ priv const MAX_HIDDEN: f64 = 1.0
 priv const HIDDEN_UNIT: f64 = 1048576.0
 /// Verbos por tanda de trabajo, redondeados al subtrazado siguiente.
 priv const JOB: u64 = 8192
+/// Vértice borrado de la tabla de `untangle`.
+priv const GONE: u32 = 0xFFFF_FFFF
 /// Hilos que acumulan lazos a la vez como mucho.
 priv const SLOTS: u64 = 6
 /// Filas por banda al pintar.
@@ -51,16 +54,26 @@ pub bundle Render = { par.Par, mem.Sys, libm.Libm, Jobs }
 
 /// Lo que junta un hilo.
 pub struct Worker {
-    pub sign: i8
-    pub needles: u64
     /// Área de lo que no se dibuja por diminuto, en `HIDDEN_UNIT`.
     pub hidden: u64
-    pub loops: Loops
+    /// Los lazos convexos de cada sentido: con el producto vectorial positivo y negativo.
+    pub left: Loops
+    pub right: Loops
+    /// Las aristas de los demás.
+    pub edges: Vec<[f32; 4]>
     /// Camino abierto de la descomposición, reutilizado entre subtrazados.
     pub stack: Vec<geom.Point>
 }
 
-pub fn Worker.new() -> Worker { Worker { sign: 0, needles: 0, hidden: 0, loops: Loops.new(), stack: Vec.new() } }
+pub fn Worker.new() -> Worker { Worker { hidden: 0, left: Loops.new(), right: Loops.new(), edges: Vec.new(), stack: Vec.new() } }
+
+/// El trazado descompuesto: los lazos convexos del sentido de las agujas, por hilos, y las figuras.
+pub struct Pieces {
+    pub loops: Vec<Loops>
+    pub edges: Vec<[f32; 4]>
+    /// 1 si las agujas giran con el producto vectorial positivo y -1 si no.
+    pub sign: i32
+}
 
 /// Escena reconocida, con la cobertura de las agujas ya calculada.
 pub struct Density {
@@ -69,6 +82,8 @@ pub struct Density {
     /// Cobertura de las agujas empinadas y de las tumbadas en cada píxel, de 0 a `full`.
     pub covered: Covered
     pub full: u32
+    /// Cobertura de las figuras, como la de las agujas; vacía si no hay.
+    pub figures: Vec<std.sync.Atomic<u64>>
     pub exact: Exact
     pub color: [f32; 3]
 }
@@ -90,14 +105,22 @@ pub fn recognize_ops(pool: par.Pool, s: scene.Scene, ops: [scene.Op], clip: Opti
     if fill.path.points.len() < 3 * MIN_NEEDLES { return .None }
     if view.width.to_u64() * view.height.to_u64() > MAX_PIXELS { return .None }
     let grid = Grid { width: view.width.to_u64(), height: view.height.to_u64() }
-    let .Some(loops) = accumulate(pool, fill.path, fill.matrix) else { return .None }
+    let .Some(found) = accumulate(pool, fill.path, fill.matrix) else { return .None }
+    let Pieces { loops, edges, sign } = move found
     let parts: Vec<LoopsView> = Vec.new()
     for i in 0..loops.len() { parts.push(loops[i].view()) }
-    let .Some(exact) = resolve(pool, parts.view_of(), grid) else { return .None }
     let fits = grid.width <= MAX_SIDE && grid.height <= MAX_SIDE
-    let .Some(covered) = (if fits { cover_single(pool, parts.view_of(), grid) } else { cover_wide(pool, parts.view_of(), grid) }) else { return .None }
+    let figures: Vec<std.sync.Atomic<u64>> = Vec.new()
+    if edges.len() > 0 {
+        if !fits { return .None }
+        let .Some(cover) = cover_figures(pool, edges.view_of(), sign, grid) else { return .None }
+        figures = move cover
+    }
+    let .Some(exact) = resolve(pool, parts.view_of(), grid) else { return .None }
+    let all = Figures.of(edges, figures, grid.width)
+    let .Some(covered) = (if fits { cover_single(pool, parts.view_of(), all, grid) } else { cover_wide(pool, parts.view_of(), grid) }) else { return .None }
     let full = if fits { SINGLE_FULL } else { UNION_FULL }
-    .Some(Density { width: view.width, height: view.height, covered, full, exact, color: fill.color })
+    .Some(Density { width: view.width, height: view.height, covered, full, figures, exact, color: fill.color })
 }
 
 /// La unión con tres líneas en todos los píxeles, para páginas de lado mayor que `MAX_SIDE`.
@@ -214,8 +237,8 @@ priv fn jobs(verbs: [u8]) -> Option<Vec<Job>> {
     pub out: [std.sync.Mutex<Vec<Worker>>]
 }
 
-/// Los lazos del trazado. `.None` si no se descompone en lazos convexos del mismo sentido con bastantes agujas.
-pub fn accumulate(pool: par.Pool, path: scene.PathRef, matrix: geom.Matrix) -> Option<Vec<Loops>> needs { par.Par, Jobs } {
+/// Los lazos del trazado. `.None` si no tiene bastantes agujas de un sentido o lo demás es demasiado.
+pub fn accumulate(pool: par.Pool, path: scene.PathRef, matrix: geom.Matrix) -> Option<Pieces> needs { par.Par, Jobs } {
     let .Some(list) = jobs(path.verbs) else { return .None }
     let cursor: Vec<std.sync.Atomic<u64>> = Vec.new()
     cursor.push(std.sync.Atomic.new(0u64))
@@ -261,32 +284,63 @@ pub fn work(job: AccumulateJob) {
     }
 }
 
-/// Exige un solo sentido.
-priv fn merge(move workers: Vec<Worker>) -> Option<Vec<Loops>> {
-    let needles: u64 = 0
-    for i in 0..workers.len() { needles += workers[i].needles }
-    if needles < MIN_NEEDLES { return .None }
+/// Se queda con el sentido que tiene más agujas; los lazos del otro son figuras. Con alguna figura, lo son también los que no son agujas:
+/// el hueco de una figura puede venir de un lazo convexo, y su contorno, de otro.
+priv fn merge(move workers: Vec<Worker>) -> Option<Pieces> {
+    let left: u64 = 0
+    let right: u64 = 0
     let hidden: u64 = 0
-    for i in 0..workers.len() { hidden = std.u64.saturating_add(hidden, workers[i].hidden) }
+    for i in 0..workers.len() {
+        left += workers[i].left.needles.len()
+        right += workers[i].right.needles.len()
+        hidden = std.u64.saturating_add(hidden, workers[i].hidden)
+    }
+    if std.num.max(left, right) < MIN_NEEDLES { return .None }
     if hidden.to_f64() > MAX_HIDDEN * HIDDEN_UNIT { return .None }
-    let sign: i8 = 0
-    for i in 0..workers.len() {
-        if sign == 0 { sign = workers[i].sign }
-    }
-    if sign == 0 { return .None }
-    for i in 0..workers.len() {
-        if workers[i].sign != 0 && workers[i].sign != sign { return .None }
-    }
+    let positive = left >= right
     let loops: Vec<Loops> = Vec.new()
+    let edges: Vec<[f32; 4]> = Vec.new()
     for w in move workers {
-        let Worker { loops: l, .. } = move w
-        loops.push(move l)
+        let Worker { left: l, right: r, edges: e, .. } = move w
+        for i in 0..e.len() { edges.push(e[i]) }
+        if !(if positive { r.outline(true, mut edges) } else { l.outline(true, mut edges) }) || edges.len() > MAX_EDGES { return .None }
+        if positive { loops.push(move l) } else { loops.push(move r) }
     }
-    .Some(move loops)
+    if edges.len() > 0 {
+        for i in 0..loops.len() {
+            if !loops[i].outline(false, mut edges) { return .None }
+            loops[i].corners.truncate(0)
+            loops[i].ends.truncate(0)
+        }
+    }
+    .Some(Pieces { loops, edges, sign: if positive { 1 } else { -1 } })
 }
 
-/// Descompone los subtrazados de `verbs` y deposita sus triángulos. `false` si queda algo que no sea un lazo convexo o
-/// una ida y vuelta.
+/// Añade a `edges` las aristas de los lazos que no son agujas y, con `all`, las de las agujas. `false` si pasan de `MAX_EDGES`.
+priv fn Loops.outline(l: Loops, all: bool, mut edges: Vec<[f32; 4]>) -> bool {
+    if l.corners.len() + (if all { 3 * l.needles.len() } else { 0u64 }) + edges.len() > MAX_EDGES { return false }
+    let from: u64 = 0
+    for i in 0..l.ends.len() {
+        let end = l.ends[i].to_u64()
+        for k in from..end {
+            let a = l.corners[k]
+            let b = l.corners[if k + 1 == end { from } else { k + 1 }]
+            edges.push([a[0], a[1], b[0], b[1]])
+        }
+        from = end
+    }
+    if all {
+        for i in 0..l.needles.len() {
+            let n = l.needles[i]
+            edges.push([n[0], n[1], n[2], n[3]])
+            edges.push([n[2], n[3], n[4], n[5]])
+            edges.push([n[4], n[5], n[0], n[1]])
+        }
+    }
+    true
+}
+
+/// Descompone los subtrazados de `verbs` y deposita sus lazos. `false` si no se puede o pasan de los topes.
 pub fn Worker.decompose(mut w: Worker, verbs: [u8], points: [geom.Point], matrix: geom.Matrix) -> bool {
     if points.len() == 0 { return false }
     let next: u64 = 0
@@ -307,7 +361,12 @@ pub fn Worker.decompose(mut w: Worker, verbs: [u8], points: [geom.Point], matrix
             let c2 = points[next + 1]
             let end = points[next + 2]
             let from = w.stack[w.stack.len() - 1]
-            if !(same(c1, from) || same(c1, end)) || !(same(c2, from) || same(c2, end)) { return false }
+            if !(same(c1, from) || same(c1, end)) || !(same(c2, from) || same(c2, end)) {
+                let .Some(n) = pieces(matrix.apply(from), matrix.apply(c1), matrix.apply(c2), matrix.apply(end)) else { return false }
+                for k in 1..n {
+                    if !w.visit(on_curve(from, c1, c2, end, k.to_f64() / n.to_f64()), matrix) { return false }
+                }
+            }
             if !w.visit(end, matrix) { return false }
             next += 3
         } else {
@@ -322,13 +381,70 @@ pub fn Worker.decompose(mut w: Worker, verbs: [u8], points: [geom.Point], matrix
 @inline
 priv fn same(a: geom.Point, b: geom.Point) -> bool { a.x == b.x && a.y == b.y }
 
-/// Cierra el subtrazado abierto, si lo hay, y exige que no sobre nada.
+/// Cierra el subtrazado abierto, si lo hay.
 priv fn Worker.finish(mut w: Worker, start: geom.Point, matrix: geom.Matrix) -> bool {
     if w.stack.is_empty() { return true }
     if !w.visit(start, matrix) { return false }
-    let closed = w.stack.len() == 1
+    let closed = w.stack.len() == 1 || w.untangle(matrix)
     w.stack.truncate(0)
     closed
+}
+
+/// Descompone lo que `visit` dejó sin cerrar, que solo busca los `MAX_SIDES` vértices de antes: aquí se busca cada vértice entre todos los
+/// del camino abierto, con una tabla. El camino acaba donde empieza, así que no queda nada.
+@overflow(wrap)
+priv fn Worker.untangle(mut w: Worker, matrix: geom.Matrix) -> bool {
+    let path = std.mem.replace(mut w.stack, Vec.new())
+    let size: u64 = 16
+    while size < 4 * path.len() { size *= 2 }
+    let mask = size - 1
+    // Puesto en el camino más uno; 0, libre. Un vértice que sale deja `GONE`, para no cortar las búsquedas.
+    let table: Vec<u32> = std.Vec.filled(size, 0u32)
+    if path.len() >= GONE.to_u64() / 8 { return false }
+    // El sitio en la tabla de cada vértice del camino.
+    let slots: Vec<u32> = Vec.new()
+    for i in 0..path.len() {
+        let p = path[i]
+        // Con el cero de más, -0 y 0, que son iguales, van al mismo sitio.
+        let h = ((p.x + 0.0).to_bits() * 0x9E37_79B9_7F4A_7C15u64) ^ ((p.y + 0.0).to_bits() * 0xC2B2_AE3D_27D4_EB4Fu64)
+        let at = (h ^ (h >> 29)) & mask
+        let known = false
+        while table[at] != 0 {
+            let k = table[at].to_u64() - 1
+            if table[at] != GONE && same(w.stack[k], p) {
+                known = true
+                if !w.cut_loop(k, matrix) { return false }
+                break
+            }
+            at = (at + 1) & mask
+        }
+        if known {
+            while slots.len() > w.stack.len() {
+                if slots.try_pop() is .Some(old) { table[old.to_u64()] = GONE }
+            }
+            continue
+        }
+        w.stack.push(p)
+        slots.push(at.to_u32())
+        table[at] = w.stack.len().to_u32()
+    }
+    w.stack.len() == 1
+}
+
+/// Saca del camino el lazo que empieza en `at` y acaba en el último vértice, y lo deposita.
+priv fn Worker.cut_loop(mut w: Worker, at: u64, matrix: geom.Matrix) -> bool {
+    let count = w.stack.len() - at
+    if count == 3 {
+        let a = matrix.apply(w.stack[at])
+        let b = matrix.apply(w.stack[at + 1])
+        let c = matrix.apply(w.stack[at + 2])
+        w.stack.truncate(at + 1)
+        return w.add(a, b, c)
+    }
+    if count > 3 { return w.close_loop(at, matrix) }
+    // Un punto repetido o una ida y vuelta.
+    w.stack.truncate(at + 1)
+    true
 }
 
 /// Añade el tramo hasta `to`. El último vértice de la pila es el actual: volver al anterior cancela una ida y vuelta, y
@@ -359,27 +475,30 @@ priv fn Worker.visit(mut w: Worker, to: geom.Point, matrix: geom.Matrix) -> bool
     true
 }
 
-/// Deposita el lazo de cuatro lados o más que empieza en `at`.
+/// Deposita el lazo de cuatro lados o más que empieza en `at`: con los convexos si lo es y es pequeño, y si no, como figura.
 priv fn Worker.close_loop(mut w: Worker, at: u64, matrix: geom.Matrix) -> bool {
-    let points: [geom.Point; 8] = [geom.Point { x: 0.0, y: 0.0 }; 8]
     let count = w.stack.len() - at
-    for i in 0..std.num.min(count, MAX_SIDES) { points[i] = matrix.apply(w.stack[at + i]) }
+    if count <= MAX_SIDES {
+        let points: [geom.Point; 8] = [geom.Point { x: 0.0, y: 0.0 }; 8]
+        for i in 0..count {
+            points[i] = matrix.apply(w.stack[at + i])
+            if !within_reach(points[i]) { return false }
+        }
+        if convex_sign(points, count) is .Some(sign) {
+            w.stack.truncate(at + 1)
+            return if sign > 0 { w.left.shape(points, count) } else if sign < 0 { w.right.shape(points, count) } else { true }
+        }
+    }
+    if w.edges.len() + count > MAX_EDGES { return false }
+    let from = matrix.apply(w.stack[w.stack.len() - 1])
+    for i in at..w.stack.len() {
+        let to = matrix.apply(w.stack[i])
+        if !within_reach(to) { return false }
+        w.edges.push([from.x.to_f32(), from.y.to_f32(), to.x.to_f32(), to.y.to_f32()])
+        from = to
+    }
     w.stack.truncate(at + 1)
-    for i in 0..std.num.min(count, MAX_SIDES) {
-        if !within_reach(points[i]) { return false }
-    }
-    let .Some(sign) = convex_sign(points, count) else { return false }
-    if sign != 0 {
-        if !w.agree(sign) { return false }
-        if !w.loops.shape(points, count) { return false }
-    }
     true
-}
-
-/// Todos los lazos giran en el mismo sentido.
-priv fn Worker.agree(mut w: Worker, sign: i8) -> bool {
-    if w.sign == 0 { w.sign = sign }
-    w.sign == sign
 }
 
 @inline
@@ -397,14 +516,13 @@ pub fn Worker.add(mut w: Worker, p0: geom.Point, p1: geom.Point, p2: geom.Point)
     let s1 = square(p2, p0)
     let s2 = square(p0, p1)
     let short = MIN_LENGTH * MIN_LENGTH
-    // Sin área no aporta nada; tan corta que no se ve, solo cuenta su área. Ninguna de las dos decide el sentido.
+    // Sin área no aporta nada; tan corta que no se ve, solo cuenta su área.
     if cross == 0.0 { return true }
     if s0 < short && s1 < short && s2 < short {
         let area = (0.5 * cross.abs() * HIDDEN_UNIT).ceil().to_u64()
         w.hidden = std.u64.saturating_add(w.hidden, area)
         return true
     }
-    if !w.agree(if cross > 0.0 { 1i8 } else { -1i8 }) { return false }
     // El lado corto es la base; el vértice opuesto, la punta.
     let apex: u64 = if s0 <= s1 && s0 <= s2 { 0 } else if s1 <= s2 { 1 } else { 2 }
     let tip = if apex == 0 { p0 } else if apex == 1 { p1 } else { p2 }
@@ -419,11 +537,10 @@ pub fn Worker.add(mut w: Worker, p0: geom.Point, p1: geom.Point, p2: geom.Point)
         let points: [geom.Point; 8] = [p0; 8]
         points[1] = p1
         points[2] = p2
-        return w.loops.shape(points, 3)
+        return if cross > 0.0 { w.left.shape(points, 3) } else { w.right.shape(points, 3) }
     }
-    w.needles += 1
     // La punta primero: de ella sale el eje, se escriba como se escriba.
-    w.loops.needle(tip, a, b)
+    if cross > 0.0 { w.left.needle(tip, a, b) } else { w.right.needle(tip, a, b) }
     true
 }
 
@@ -450,6 +567,8 @@ priv fn over(color: [f32; 3], c: f32, below: [u8; 3]) -> u32 {
     pub steep: [std.sync.Atomic<u64>]
     pub turned: [std.sync.Atomic<u64>]
     pub full: u32
+    /// Cobertura de las figuras; vacía si no hay.
+    pub figures: [std.sync.Atomic<u64>]
     pub exact: ExactView
     pub color: [f32; 3]
     pub table: [u32]
@@ -457,12 +576,16 @@ priv fn over(color: [f32; 3], c: f32, below: [u8; 3]) -> u32 {
     pub out: std.ffi.MutPtr<u64>
 }
 
-/// Las dos familias se cruzan en ángulo y se combinan como independientes.
+/// Las dos familias se cruzan en ángulo y se combinan como independientes. Con figuras, cuentan sobre la parte que dejan libre.
 @inline(always) @overflow(wrap)
 priv fn level_at(job: PaintJob, x: u64, y: u64) -> u32 {
     let h = stored(job.steep, y * job.width + x)
     let v = stored(job.turned, x * job.height + y)
-    if job.full == SINGLE_FULL { h + v - (h * v + SINGLE_FULL / 2) / SINGLE_FULL } else { h + v - (h * v + job.full / 2) / job.full }
+    if job.full != SINGLE_FULL { return h + v - (h * v + job.full / 2) / job.full }
+    let level = h + v - (h * v + SINGLE_FULL / 2) / SINGLE_FULL
+    if job.figures.len() == 0 { return level }
+    let f = stored(job.figures, y * job.width + x)
+    f + ((SINGLE_FULL - f) * level + SINGLE_FULL / 2) / SINGLE_FULL
 }
 
 /// Pinta la banda de filas `index`.
@@ -557,15 +680,15 @@ pub fn Density.render_over(d: Density, pool: par.Pool, a: mem.Arena, sheet: pape
     let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
     let out = std.ffi.MutPtr.from_raw<u64>(mem.address(a, rgb.view_of()))
     let job = PaintJob {
-        width, height, steep: d.covered.steep.view_of(), turned: d.covered.flat.view_of(), full: d.full, exact: d.exact.view(), color: d.color, table: table.view_of(), sheet, out
+        width, height, steep: d.covered.steep.view_of(), turned: d.covered.flat.view_of(), full: d.full, figures: d.figures.view_of(), exact: d.exact.view(), color: d.color, table: table.view_of(), sheet, out
     }
     pool.each(par.parts(height, BAND), Jobs.paint(), job)
     surface.Image.new(d.width, d.height, move rgb)?
 }
 
-/// Lo que hace la entrada `density_draw`: baldosas exactas, bandas de la unión, o preparar las agujas y marcar sus bandas con una
+/// Lo que hace la entrada `density_draw`: baldosas exactas, bandas de la unión, filas de las figuras, o preparar las agujas y marcar sus bandas con una
 /// línea por fila.
-@derive(Copy) pub enum Drawing { Tiles(DrawJob), Union(UnionJob), Prepare(PrepareJob), Strips(StripJob) }
+@derive(Copy) pub enum Drawing { Tiles(DrawJob), Union(UnionJob), Prepare(PrepareJob), Strips(StripJob), Figures(FigureJob) }
 
 /// Los trabajos que se reparten.
 pub shareable extern service Jobs {
@@ -599,6 +722,7 @@ pub shareable extern service Jobs {
             .Tiles(job) => while t.next() is .Some(piece) { draw(job, piece) }
             .Union(job) => while t.next() is .Some(band) { union_band(job, band) }
             .Prepare(job) => prepare(job, t)
+            .Figures(job) => while t.next() is .Some(piece) { figure_rows(job, piece) }
             .Strips(job) => {
                 let desk = Desk.new()
                 while t.next() is .Some(piece) { strip(job, mut desk, piece) }

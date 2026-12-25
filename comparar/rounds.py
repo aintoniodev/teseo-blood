@@ -465,6 +465,15 @@ def real_cases(r, rust, paths, work):
         read, skipped, len(programs), max((len(p[0]) for p in programs), default=0))
     return out, note
 
+def sin_plegado(blood, rust):
+    """Los tramos plegados solo existen en Blood: en esos casos se quitan de los dos lados los tramos de esa clase, con sus
+    bits, y se compara lo demás (rondas, colores contra Rust y contra el intérprete, y la tabla)."""
+    if b"tramo F" not in blood:
+        return blood, rust
+    corta = lambda v: re.sub(rb"^(tramo [MF]|gpu) [^\n]*\n(?:(?:[ \t]|largo )[^\n]*\n|\n)?|^sin reducir [^\n]*\n?", b"", v, flags=re.M)
+    return corta(blood), corta(rust)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("blood")
@@ -544,7 +553,11 @@ def main():
                 if ob == orr and cb == 0 and cr == 0:
                     continue
                 x, y = split.split(ob)[1:], split.split(orr)[1:]
+                x, y = zip(*(sin_plegado(p, q) for p, q in zip(x, y))) if len(x) == len(y) and x else (x, y)
                 wrong = [i for i in range(len(pack)) if i >= len(x) or i >= len(y) or x[i] != y[i]]
+                if not wrong and len(x) == len(y) == len(pack) and cb == 0 and cr == 0:
+                    seen["plegados"] = seen.get("plegados", 0) + sum(b"tramo F" in v for v in split.split(ob)[1:])
+                    continue
                 bad += max(len(wrong), 1)
                 print(f"DISTINTO {group} salida {cb}/{cr}: {len(wrong)} casos de {len(pack)}, primero {wrong[:5]}")
                 if wrong:

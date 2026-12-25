@@ -1,0 +1,138 @@
+/// Un núcleo que una ruta rápida sabe dibujar, con cualquier cosa debajo, encima y como recorte.
+///
+/// `layers` aparta unas pocas piezas lisas de los extremos y admite un recorte rectangular. Aquí el núcleo está en cualquier sitio de la
+/// lista de operaciones de la raíz: lo de antes se pinta por el camino general, el núcleo se pinta sobre ello y se compone con la
+/// cobertura de su recorte, sea el que sea, y lo de después se pinta encima por el camino general. Las tres partes son la misma escena
+/// con un tramo de la lista: no se copia nada.
+namespace fastr
+
+/// Puntos que tiene como poco el trazado de un ovillo.
+const MIN_TANGLE_POINTS: u64 = 3 * density.MIN_NEEDLES
+/// Trazos seguidos que tiene como poco una trama.
+const MIN_HATCH_STROKES: u64 = 64
+
+/// Partir la lista es pintar cada parte sobre una base opaca. Con mezclas que no son la normal eso solo es lo mismo si la página ya
+/// empezaba opaca.
+fn splits(r: Request, ops: [scene.Op]) -> bool {
+    if ops.len() == 0 || page_fill(r.scene, ops[0], r.view) is .Some(_) { return true }
+    for s in r.scene.states {
+        if s.blend != .Normal { return false }
+    }
+    true
+}
+
+/// La escena con otras operaciones en la raíz.
+fn with_ops(a: mem.Arena, s: scene.Scene, ops: [scene.Op]) -> scene.Scene from { s, ops } needs { mem.Mem } {
+    let nodes: Vec<scene.Node> = Vec.with_capacity(s.nodes.len())
+    for i in 0..s.nodes.len() { nodes.push(s.nodes[i].clone()) }
+    nodes[s.root.index()] = scene.Node { ops, ..s.nodes[s.root.index()] }
+    scene.Scene { nodes: a.keep(move nodes), ..s }
+}
+
+/// La página ya pintada como capa base: RGBA premultiplicado y opaco.
+priv fn opaque_base(rgb: [u8]) -> Vec<f32> {
+    let pixels = rgb.len() / 3
+    let base: Vec<f32> = std.Vec.filled(4 * pixels, 1.0f32)
+    for i in 0..pixels {
+        for ch in 0..3u64 { base[4 * i + ch] = rgb[3 * i + ch].to_f32() / 255.0f32 }
+    }
+    base
+}
+
+/// Deja `image` como `below` donde el recorte no llega, y a medias en sus bordes.
+fn clip_onto(r: Request, clip: scene.ClipId, mut image: surface.Image, below: surface.Image) -> bool needs { Render } fails { error.Error } {
+    let a = mem.Arena.open()
+    defer a.close()
+    let .Some(cover) = clip_scene(a, r.scene, clip, r.view) else { return false }
+    let plan = prepare(Tools { covers: .None, ..r.t }, a, cover, r.view, BAND_HEIGHT)?
+    // El recorte relleno de negro sobre blanco.
+    let mask = render_bands(r.t.pool, a, cover, plan, [])?
+    for i in 0..image.rgb.len() / 3 {
+        let out = mask.rgb[3 * i].to_u32()
+        if out == 0 { continue }
+        for ch in 3 * i..3 * i + 3 {
+            image.rgb[ch] = ((image.rgb[ch].to_u32() * (255 - out) + below.rgb[ch].to_u32() * out + 127) / 255).to_u8()
+        }
+    }
+    true
+}
+
+/// Las operaciones de la raíz, si se puede partir su lista.
+fn root_ops(s: scene.Scene) -> Option<[scene.Op]> from { s } {
+    if s.root.index() >= s.nodes.len() { return .None }
+    let root = s.nodes[s.root.index()]
+    if root.bbox is .Some(_) || root.group is .Some(_) { return .None }
+    .Some(root.ops)
+}
+
+/// Termina la página: `image` es el núcleo, sin su recorte, pintado sobre `below`.
+priv fn finish_around(r: Request, move image: surface.Image, below: surface.Image, clip: Option<scene.ClipId>, after: [scene.Op]) -> Option<surface.Image>
+    needs { Render } fails { error.Error }
+{
+    if clip is .Some(id) {
+        if !clip_onto(r, id, mut image, below)? { return .None }
+    }
+    .Some(paint_ops(r, after, .Some(move image))?)
+}
+
+/// Dibuja la página si alguna operación de la raíz es un ovillo de agujas. `.None` si no lo hay o la página no se puede partir.
+pub fn density_around(given: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let r = Request { scene: unfolded(given.a, given.scene, true, given.view), ..given }
+    let .Some(ops) = root_ops(r.scene) else { return .None }
+    for i in 0..ops.len() {
+        let .Fill { path, state, .. } = ops[i] else { continue }
+        let .Some(data) = r.scene.paths.get(path) else { continue }
+        if data.points.len() < MIN_TANGLE_POINTS || state.index() >= r.scene.states.len() { continue }
+        if !splits(r, ops) { return .None }
+        let clip = r.scene.states[state.index()].clip
+        let .Some(found) = density.recognize_ops(r.t.pool, r.scene, ops[i..i + 1], clip, r.view) else { continue }
+        let below = paint_ops(r, ops[..i], .None)?
+        let image = found.render_over(r.t.pool, r.a, paper.Paper.of(below.rgb.view_of()))?
+        return finish_around(r, move image, below, clip, ops[i + 1..])?
+    }
+    .None
+}
+
+/// El recorte de un trazo: `.None` si no es un trazo.
+priv fn stroke_clip(s: scene.Scene, op: scene.Op) -> Option<Option<scene.ClipId>> {
+    let .Stroke { state, .. } = op else { return .None }
+    if state.index() >= s.states.len() { return .None }
+    .Some(s.states[state.index()].clip)
+}
+
+priv fn same_clip(a: Option<scene.ClipId>, b: Option<scene.ClipId>) -> bool {
+    match a {
+        .Some(x) => if b is .Some(y) { x.id == y.id } else { false }
+        .None => b is .None
+    }
+}
+
+/// Dibuja la página si una racha de trazos de la raíz con el mismo recorte es una trama de guiones. `.None` si no.
+pub fn hatch_around(given: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let r = Request { scene: unfolded(given.a, given.scene, false, given.view), ..given }
+    let .Some(ops) = root_ops(r.scene) else { return .None }
+    let from: u64 = 0
+    while from < ops.len() {
+        let .Some(clip) = stroke_clip(r.scene, ops[from]) else {
+            from += 1
+            continue
+        }
+        let to = from + 1
+        while to < ops.len() {
+            let .Some(next) = stroke_clip(r.scene, ops[to]) else { break }
+            if !same_clip(clip, next) { break }
+            to += 1
+        }
+        if to - from >= MIN_HATCH_STROKES {
+            if !splits(r, ops) { return .None }
+            if hatch.recognize_ops(r.scene, ops[from..to], clip, r.view) is .Some(found) {
+                let lines = move found
+                let below = paint_ops(r, ops[..from], .None)?
+                let image = lines.render_over(r.t.pool, r.a, below.rgb.view_of())?
+                return finish_around(r, move image, below, clip, ops[to..])?
+            }
+        }
+        from = to
+    }
+    .None
+}

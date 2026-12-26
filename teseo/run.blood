@@ -10,22 +10,6 @@ pub shareable extern service Traps {
 
 priv bundle Root = { Page, pages.Open, std.sys.Env, PageJobs, Traps }
 
-priv struct Opened { d: document.Document, tree: pages.PageTree }
-
-/// Abre el documento y su árbol de páginas en `keep`, en el orden de Rust: `rouse` entre uno y otro.
-priv fn open_book(pool: par.Pool, fl: inflate.Flate, keep: mem.Arena, path: [u8]) -> Opened from {} needs { Root } fails { error.Error } {
-    let held: [document.Document] = keep.one(document.Document.open_on(keep, fl, path)?)
-    // Tras abrir un archivo grande los hilos duermen; que ya giren cuando llegue la primera región.
-    pool.rouse()
-    let tree: [pages.PageTree] = keep.one(pages.PageTree.open_later(held[0], keep, pool)?)
-    Opened { d: held[0], tree: tree[0] }
-}
-
-priv fn panic_text() -> str needs { Traps } {
-    let code = Traps.last_code()
-    if code == 0 { "pánico desconocido" } else { "pánico: trampa $code de Blood" }
-}
-
 /// Cada vez que se abre de nuevo se quedan sin soltar las arenas de antes (unas pocas de 32 GiB de direcciones de las
 /// unas 4000 que caben): pasado este tope se sigue con el último documento abierto.
 priv const MAX_REOPENS: u32 = 200
@@ -38,37 +22,34 @@ priv fn draw_all(run: Run, path: [u8], first: Book, wanted: [u32], keep: mem.Are
     let broken = false
     let reopens: u32 = 0
     let failures: u32 = 0
-    // La página que se repite sin leer fuentes por adelantado.
-    let again_plain = false
-    let k: u64 = 0
-    while k < wanted.len() {
-        let n = wanted[k]
-        k += 1
+    for n in wanted {
         if broken && reopens < MAX_REOPENS {
             reopens += 1
             // Lo de antes se abandona con sus cerrojos: el documento se abre de nuevo.
-            try {
-                let again = mem.Arena.open()
-                let opened = open_book(pool, run.tools.fl, again, path)?
-                book = Book { d: opened.d, tree: opened.tree, fonts: builder.Fonts.open(again).for_one_document() }
-                if again_plain { book.fonts.never_ahead() }
-                broken = false
-            } catch { e => {
-                emit_error("pagina", .Some(n), e.text())
-                failures += 1
-                continue
-            } }
+            let again = reopen(run, path)
+            match move again {
+                .Ok(opened) => { book = opened; broken = false }
+                .Err(text) => {
+                    emit_error("pagina", .Some(n), text)
+                    failures += 1
+                    continue
+                }
+            }
         }
         failed[0].store(0, .Relaxed)
-        if !pool.guard(PageJobs.page(), Job { run, book, number: n, failed }) {
+        let start = std.perf.now_ns()
+        let ok = pool.guard(PageJobs.page(), Job { run, book, number: n, failed, how: Attempt { plain: false, salvage: .None, emit: true, start: .None } })
+        if !ok {
             broken = true
-            // Una fuente que el contenido solo nombra no puede llevarse la página.
-            if book.fonts.took_ahead() && reopens < MAX_REOPENS {
-                again_plain = true
-                k -= 1
-                continue
+            contained(.Some(n))
+            run.tools.fl.stop_abandoned()
+            if reopens < MAX_REOPENS {
+                let r = Rescue { run, path, number: n, start, keep, failed, book: keep.hold(keep.one(book)), fresh: false, tries: 0, reopens: 0, lost: false }
+                ok = r.run()
+                reopens += r.reopens
             }
-            again_plain = false
+        }
+        if !ok {
             emit_error("pagina", .Some(n), panic_text())
             failures += 1
         } else if failed[0].load(.Acquire) != 0 {
@@ -83,7 +64,7 @@ priv fn run_pages(args: Args, tools: fastr.Tools, keep: mem.Arena) -> u8 needs {
     let options = if args.exact { surface.Options.exact(args.samples, args.seed) } else { surface.Options.new() }
     let path = keep.dup(args.file.view_of())
     // Solo lo que no lee el documento va antes del reloj (ADR 0010).
-    let kit = warm_up(tools, args.side)
+    let kit = flujo.Kit { canvas: tools.canvas, ..warm_up(tools, args.side) }
     let run = Run { tools, options, side: args.side, prefix: keep.dup(args.prefix.view_of()), kit }
     // La arena del documento y las fuentes, que Rust crea cuando le hacen falta, no lo leen: van también antes.
     let book_keep = mem.Arena.open()
@@ -91,18 +72,20 @@ priv fn run_pages(args: Args, tools: fastr.Tools, keep: mem.Arena) -> u8 needs {
     if tools.builtin is .Some(sans) { fonts.share(sans) }
     let probe = diag.Probe.start(pool)
     let start = std.perf.now_ns()
-    try {
-        let opened = open_book(pool, tools.fl, book_keep, path)?
-        // La primera página llega ya: que los hilos que se durmieron mientras se abría vuelvan a girar. No se les espera:
-        // lo que tarden se solapa con lo que esa página hace en serie.
-        pool.rouse()
-        let s = seconds_since(start)
-        let _ = cli.emit(open_line(s, opened.tree.len(), probe.finish(pool)))
-        let book = Book { d: opened.d, tree: opened.tree, fonts }
-        let failures = draw_all(run, path, book, args.pages.view_of(), keep)
-        return if failures == 0 { 0 } else { 1 }
-    } catch { e => emit_error("abrir", .None, e.text()) }
-    1
+    let done = open_guarded(tools, path, book_keep)
+    match move done {
+        .Ok(opened) => {
+            // La primera página llega ya: que los hilos que se durmieron mientras se abría vuelvan a girar. No se les espera:
+            // lo que tarden se solapa con lo que esa página hace en serie.
+            pool.rouse()
+            let s = seconds_since(start)
+            let _ = cli.emit(open_line(s, opened.tree.len(), probe.finish(pool)))
+            let book = Book { d: opened.d, tree: opened.tree, fonts }
+            let failures = draw_all(run, path, book, args.pages.view_of(), keep)
+            if failures == 0 { 0 } else { 1 }
+        }
+        .Err(text) => { emit_error("abrir", .None, text); 1 }
+    }
 }
 
 priv fn run_args(raw: [std.bytes.Bytes]) -> u8 needs { Root } {
@@ -126,7 +109,11 @@ priv fn with_tools(args: Args) -> u8 needs { Root } {
     let builtin: Option<font.Builtin> = .Some(font.Builtin.load(keep) catch { _ => return 101 })
     let engine = inflate.Engine.open(pool)
     let covers = raster.CoverStore.new(std.perf.now_ns())
-    let tools = fastr.Tools { pool, fl: engine.flate(), builtin, gpu: !gpu.disabled(), covers: .Some(covers.kept_in(keep)) }
+    let canvas = fastr.CanvasStore.new()
+    // Solo con una página. Una imagen decodificada ocupa tanto como el lienzo, y de página en página `malloc` turna los dos
+    // bloques: con uno guardado aparte, cada imagen algo mayor que la anterior pide otro y los viejos se quedan en su caché.
+    let shelf: Option<fastr.CanvasShelf> = if args.pages.len() == 1 { .Some(canvas.kept_in(keep)) } else { .None }
+    let tools = fastr.Tools { canvas: shelf, pool, fl: engine.flate(), builtin, gpu: !gpu.disabled(), covers: .Some(covers.kept_in(keep)) }
     let code = run_pages(args, tools, keep)
     // Parar los hilos es despertarlos uno a uno y esperarlos. Lo de abajo no llega a correr: cierra lo que es lineal.
     Traps.quit(code.to_i32())
@@ -134,6 +121,7 @@ priv fn with_tools(args: Args) -> u8 needs { Root } {
     pool.close()
     keep.close()
     covers.close()
+    canvas.close()
     code
 }
 

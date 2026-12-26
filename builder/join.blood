@@ -1,0 +1,192 @@
+/// Imágenes partidas en tiras o en cuadros que se tocan. Cada trozo se suaviza por su cuenta: donde dos comparten píxel, uno
+/// cubre `t` y el otro `1 - t`, y entre los dos dejan ver `t * (1 - t)` de lo de debajo. Con tiras más finas que un píxel eso
+/// pasa en todos y la foto entera sale pálida. Aquí los trozos seguidos vuelven a ser una sola imagen, que cubre sus píxeles
+/// una vez.
+///
+/// Son trozos de una imagen si se dibujan uno tras otro con el mismo estado, comparten un lado entero y sus muestras siguen la
+/// misma rejilla. Como no se pisan, unirlos no cambia nada más, haya la opacidad, la mezcla o la máscara que haya.
+namespace builder
+
+/// Lo que se puede apartar un borde de su sitio en la rejilla común, en muestras: los programas escriben las posiciones con
+/// dos o tres decimales. No se acumula, y los bordes de fuera se quedan donde estaban.
+priv const SLACK: f64 = 0.0625
+/// Bytes que se juntan como mucho en una escena: la mitad de lo que el camino rápido decodifica a la vez
+/// (`FAST_TOTAL_LIMIT`). Lo que pase de ahí se queda en trozos.
+priv const JOINED_BYTES: u64 = 134217728
+
+/// Hacia dónde sigue una serie, mirando la imagen del derecho.
+@derive(Copy, Eq) priv enum Edge { Below, Above, Right, Left }
+
+/// Un trozo, o varios ya unidos: su sitio y sus muestras. `channels` es 3 si son colores y 1 si es la cobertura de `ink`.
+@derive(Copy) priv struct Chunk { m: geom.Matrix, width: u64, height: u64, channels: u64, ink: u64, interpolate: bool, soft: bool, state: scene.StateId }
+
+/// Una serie: lo unido, cómo era el primero y dónde empieza en las operaciones.
+@derive(Copy) priv struct Series { whole: Chunk, first: Chunk, side: Option<Edge>, from: u64, count: u64 }
+
+/// Une los trozos seguidos de cada nodo. Primero salen filas o columnas y, en otra vuelta, los cuadros que forman.
+fn join_pieces(c: image.Ctx, mut s: scene.SceneBuf) needs { image.Io } {
+    let room = JOINED_BYTES
+    for n in 0..s.nodes.len() {
+        while join_once(c, mut s, n, mut room) {}
+    }
+}
+
+/// Una vuelta. Si unió algo, quedan menos operaciones: las vueltas se acaban.
+priv fn join_once(c: image.Ctx, mut s: scene.SceneBuf, n: u64, mut room: u64) -> bool needs { image.Io } {
+    let count = s.nodes[n].ops.len()
+    let runs: Vec<Series> = []
+    let open: Option<Series> = .None
+    for at in 0..count {
+        let next = chunk_at(s, s.nodes[n].ops[at])
+        if open is .Some(run) {
+            if next is .Some(p) { if extended(run, p) is .Some(more) {
+                open = .Some(more)
+                continue
+            } }
+            if run.count > 1 { runs.push(run) }
+        }
+        open = if next is .Some(p) { .Some(Series { whole: p, first: p, side: .None, from: at, count: 1 }) } else { .None }
+    }
+    if open is .Some(run) { if run.count > 1 { runs.push(run) } }
+    let drop: Vec<bool> = []
+    for run in runs {
+        let needed = run.whole.width * run.whole.height * run.whole.channels
+        if needed > room { continue }
+        let .Some(op) = joined_op(c, mut s, n, run) else { continue }
+        room -= needed
+        if drop.is_empty() { drop = std.Vec.filled(count, false) }
+        s.nodes[n].ops[run.from] = op
+        for at in run.from + 1..run.from + run.count { drop[at] = true }
+    }
+    if drop.is_empty() { return false }
+    let kept: u64 = 0
+    for at in 0..count {
+        if drop[at] { continue }
+        s.nodes[n].ops[kept] = s.nodes[n].ops[at]
+        kept += 1
+    }
+    s.nodes[n].ops.truncate(kept)
+    true
+}
+
+/// La operación como trozo, si es una imagen entera sin máscara propia o una plantilla de un color.
+priv fn chunk_at(s: scene.SceneBuf, op: scene.Op) -> Option<Chunk> {
+    let .Image { image: id, to_node, state } = op else { return .None }
+    let i = s.images[id.index()]
+    let m = s.matrices[to_node.index()]
+    if i.width == 0 || i.height == 0 || !(m.a * m.d - m.b * m.c).is_finite() || m.a * m.d - m.b * m.c == 0.0 { return .None }
+    let p = Chunk { m, width: i.width.to_u64(), height: i.height.to_u64(), channels: 3, ink: 0, interpolate: i.interpolate, soft: false, state }
+    match i.data {
+        .Rgb(_) => .Some(p)
+        .Flate { predictor, .. } => if predictor is .None { .Some(p) } else { .None }
+        .Masked { rgb, alpha } => {
+            if i.width != 1 || i.height != 1 || rgb.len() != 3 || alpha.width == 0 || alpha.height == 0 { return .None }
+            .Some(Chunk {
+                width: alpha.width.to_u64(), height: alpha.height.to_u64(), channels: 1, interpolate: alpha.interpolate, soft: alpha.replaces_soft_mask
+                ink: rgb[0].to_u64() << 16 | rgb[1].to_u64() << 8 | rgb[2].to_u64(), ..p
+            })
+        }
+        .Pending(_) => .None
+    }
+}
+
+/// Si dos vectores son el mismo, con el margen de una muestra que mide `unit`.
+priv fn matches(x: (f64, f64), y: (f64, f64), unit: (f64, f64)) -> bool {
+    let (dx, dy) = (x.0 - y.0, x.1 - y.1)
+    dx * dx + dy * dy <= SLACK * SLACK * (unit.0 * unit.0 + unit.1 * unit.1)
+}
+
+/// La serie con `p` al final, si `p` sigue por el lado por el que iba.
+priv fn extended(run: Series, p: Chunk) -> Option<Series> {
+    let w = run.whole
+    if p.channels != w.channels || p.ink != w.ink || p.interpolate != w.interpolate || p.soft != w.soft || p.state != w.state { return .None }
+    if run.side is .Some(side) { return next_to(run, p, side) }
+    for side in [Edge.Below, Edge.Above, Edge.Right, Edge.Left] { if next_to(run, p, side) is .Some(more) { return .Some(more) } }
+    .None
+}
+
+priv fn next_to(run: Series, p: Chunk, side: Edge) -> Option<Series> {
+    let w = run.whole
+    let stacked = side == .Below || side == .Above
+    if stacked && p.width != w.width || !stacked && p.height != w.height { return .None }
+    let f = run.first
+    // Lo que mide una muestra, a lo ancho y a lo alto.
+    let across = (f.m.a / f.width.to_f64(), f.m.b / f.width.to_f64())
+    let up = (f.m.c / f.height.to_f64(), f.m.d / f.height.to_f64())
+    // El lado que comparten: igual de largo y en el mismo sitio.
+    let same = if stacked { matches((p.m.a, p.m.b), (f.m.a, f.m.b), across) } else { matches((p.m.c, p.m.d), (f.m.c, f.m.d), up) }
+    if !same { return .None }
+    let (here, there): ((f64, f64), (f64, f64)) = match side {
+        .Below => ((w.m.e, w.m.f), (p.m.e + p.m.c, p.m.f + p.m.d))
+        .Above => ((w.m.e + w.m.c, w.m.f + w.m.d), (p.m.e, p.m.f))
+        .Right => ((w.m.e + w.m.a, w.m.f + w.m.b), (p.m.e, p.m.f))
+        .Left => ((w.m.e, w.m.f), (p.m.e + p.m.a, p.m.f + p.m.b))
+    }
+    if !matches(here, there, across) || !matches(here, there, up) { return .None }
+    let start = if side == .Below || side == .Left { (p.m.e, p.m.f) } else { (w.m.e, w.m.f) }
+    let whole = if stacked {
+        // De borde a borde, para que lo que falte o sobre entre dos no se acumule.
+        let end = if side == .Below { (w.m.e + w.m.c, w.m.f + w.m.d) } else { (p.m.e + p.m.c, p.m.f + p.m.d) }
+        Chunk { m: geom.Matrix.new(w.m.a, w.m.b, end.0 - start.0, end.1 - start.1, start.0, start.1), height: w.height + p.height, ..w }
+    } else {
+        let end = if side == .Right { (p.m.e + p.m.a, p.m.f + p.m.b) } else { (w.m.e + w.m.a, w.m.f + w.m.b) }
+        Chunk { m: geom.Matrix.new(end.0 - start.0, end.1 - start.1, w.m.c, w.m.d, start.0, start.1), width: w.width + p.width, ..w }
+    }
+    if whole.width > 0xffffffff || whole.height > 0xffffffff { return .None }
+    // El borde nuevo cae donde lo pone la rejilla del primero.
+    let on_grid = if stacked { matches((whole.m.c, whole.m.d), (up.0 * whole.height.to_f64(), up.1 * whole.height.to_f64()), up) }
+        else { matches((whole.m.a, whole.m.b), (across.0 * whole.width.to_f64(), across.1 * whole.width.to_f64()), across) }
+    if !on_grid { return .None }
+    .Some(Series { whole, side: .Some(side), count: run.count + 1, ..run })
+}
+
+/// La operación que dibuja la serie entera. `.None` si a algún trozo le faltan muestras: que siga por el camino de siempre.
+priv fn joined_op(c: image.Ctx, mut s: scene.SceneBuf, n: u64, run: Series) -> Option<scene.Op> needs { image.Io } {
+    let side = run.side ?? .Below
+    let w = run.whole
+    let stride = w.width * w.channels
+    let out: Vec<u8> = std.Vec.filled(stride * w.height, 0u8)
+    let along: u64 = 0
+    for k in 0..run.count {
+        // De arriba abajo y de izquierda a derecha.
+        let at = run.from + if side == .Below || side == .Right { k } else { run.count - 1 - k }
+        let .Image { image: id, .. } = s.nodes[n].ops[at] else { return .None }
+        let i = s.images[id.index()]
+        let opened: Vec<u8> = []
+        let (width, height): (u64, u64) = (i.width.to_u64(), i.height.to_u64())
+        let bytes: [u8] = match i.data {
+            .Rgb(rgb) => rgb
+            .Masked { alpha, .. } => {
+                width = alpha.width.to_u64()
+                height = alpha.height.to_u64()
+                alpha.data
+            }
+            .Flate { source: file, from, to, .. } => {
+                if from > to || to > file.bytes.len() { return .None }
+                let size = width * height * 3
+                let .Ok(got) = try c.d.flate().inflate_limited(file.bytes[from..to], .Some(size), size) else { return .None }
+                opened = move got
+                opened.view_of()
+            }
+            .Pending(_) => return .None
+        }
+        let row = width * w.channels
+        if bytes.len() < row * height { return .None }
+        if row == stride {
+            let _ = std.slice.copy_from(mut out.slice_mut(along * stride, (along + height) * stride), bytes[0..row * height])
+            along += height
+        } else {
+            for y in 0..height { let _ = std.slice.copy_from(mut out.slice_mut(y * stride + along, y * stride + along + row), bytes[y * row..(y + 1) * row]) }
+            along += row
+        }
+    }
+    let data = c.store.keep(move out)
+    let (width, height) = (w.width.to_u32(), w.height.to_u32())
+    let whole = if w.channels == 3 { scene.ImageSource { width, height, interpolate: w.interpolate, data: .Rgb(data) } } else {
+        let ink: Vec<u8> = [(w.ink >> 16).to_u8(), (w.ink >> 8 & 255).to_u8(), (w.ink & 255).to_u8()]
+        let alpha = scene.ImageAlpha { width, height, interpolate: w.interpolate, replaces_soft_mask: w.soft, data, levels: c.store.levels(width, height) }
+        scene.ImageSource { width: 1, height: 1, interpolate: false, data: .Masked { rgb: c.a.keep(move ink), alpha } }
+    }
+    let id = s.add_image(whole)
+    .Some(.Image { image: id, to_node: s.add_matrix(w.m), state: w.state })
+}

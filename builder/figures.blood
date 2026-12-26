@@ -1,0 +1,305 @@
+/// La figura de una anotación sin `/AP`, hecha con lo que dice su diccionario (ISO 32000-1, 12.5.6 y 12.5.6.19): líneas, cuadros,
+/// círculos, polígonos, tinta, marcas de texto y el recuadro de un campo. Sale como un contenido de página, en el espacio de
+/// la página, y se pinta por el mismo camino que cualquier otro.
+///
+/// No se dibuja lo que la norma deja a cada visor: los iconos (`Text`, `Stamp`, `FileAttachment`), las puntas de línea
+/// (`/LE`), el borde de nube (`/BE`) ni el texto de los campos y de `FreeText`, que hay que componer.
+namespace builder
+
+/// Bytes de figuras por página. Un vector compartido por muchas anotaciones no puede crecer sin límite.
+priv const FIGURE_BYTES: u64 = 4194304
+
+/// Picos de una línea ondulada como mucho: más no caben en una página de verdad.
+priv const MAX_WAVES: u64 = 4096
+
+/// Longitud de los tiradores que hacen de cuatro curvas una elipse, en radios.
+priv const ELLIPSE: f64 = 0.5522847498
+
+/// Lo que se pinta con una anotación: el contenido, y cómo se compone.
+@derive(Copy) struct Figure { content: [u8], blend: scene.Blend, alpha: f32 }
+
+priv struct Pen { out: Vec<u8> }
+
+priv fn Pen.word(mut p: Pen, text: [u8]) {
+    p.out.push_bytes(text)
+    p.out.push(' ')
+}
+
+/// Un número con cinco decimales, sin exponente: en un contenido no se admite.
+priv fn Pen.number(mut p: Pen, v: f64) fails { error.Error } {
+    if !(v.abs() < 1e9) { fail .Invalid("figura de anotación fuera de rango") }
+    let scaled = (v.abs() * 100000.0 + 0.5).to_u64()
+    if v < 0.0 { p.out.push('-') }
+    let whole = scaled / 100000
+    let text: str = "$whole"
+    p.out.push_bytes(text)
+    p.out.push('.')
+    let rest = scaled % 100000
+    let unit: u64 = 10000
+    while unit > 0 {
+        p.out.push('0' + (rest / unit % 10).to_u8())
+        unit = unit / 10
+    }
+    p.out.push(' ')
+}
+
+priv fn Pen.point(mut p: Pen, at: geom.Point) fails { error.Error } {
+    p.number(at.x)?
+    p.number(at.y)?
+}
+
+/// Una línea por `points`, dos números cada uno; sin cerrar ni pintar.
+priv fn Pen.trace(mut p: Pen, points: [f64]) fails { error.Error } {
+    for k in 0..points.len() / 2 {
+        p.point(geom.Point.new(points[2 * k], points[2 * k + 1]))?
+        p.word(if k == 0 { b"m" } else { b"l" })
+    }
+}
+
+priv fn Pen.ellipse(mut p: Pen, r: geom.Rect) fails { error.Error } {
+    let cx = (r.x0() + r.x1()) / 2.0
+    let cy = (r.y0() + r.y1()) / 2.0
+    let a = r.width() / 2.0
+    let b = r.height() / 2.0
+    let k = ELLIPSE
+    p.point(geom.Point.new(cx + a, cy))?
+    p.word(b"m")
+    let axes: [(f64, f64); 4] = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+    for (x, y) in axes {
+        // De (x, y) a su giro de 90 grados.
+        p.point(geom.Point.new(cx + a * (x - k * y), cy + b * (y + k * x)))?
+        p.point(geom.Point.new(cx + a * (k * x - y), cy + b * (k * y + x)))?
+        p.point(geom.Point.new(cx - a * y, cy + b * x))?
+        p.word(b"c")
+    }
+    p.word(b"h")
+}
+
+priv fn Pen.box(mut p: Pen, r: geom.Rect) fails { error.Error } {
+    p.point(geom.Point.new(r.x0(), r.y0()))?
+    p.number(r.width())?
+    p.number(r.height())?
+    p.word(b"re")
+}
+
+/// Pone el color de `key`: su número de componentes dice el espacio (12.5.2, `/C`). Dice si hay color.
+priv fn Pen.color(mut p: Pen, c: Context, dict: syntax.Dict, key: [u8], fill: bool) -> bool needs { Io } fails { error.Error } {
+    let .Some(raw) = values.get_optional(c.d, c.a, dict, key)? else { return false }
+    let parts = values.parse_number_array(c.d, c.a, raw, "color de anotación")?
+    if !(parts.len() == 1 || parts.len() == 3 || parts.len() == 4) { return false }
+    for v in parts { p.number(v)? }
+    match parts.len() {
+        1 => p.word(if fill { b"g" } else { b"G" })
+        3 => p.word(if fill { b"rg" } else { b"RG" })
+        _ => p.word(if fill { b"k" } else { b"K" })
+    }
+    true
+}
+
+/// El color del trazo. Sin `/C`, negro; con `/C []`, ninguno.
+priv fn Pen.ink(mut p: Pen, c: Context, dict: syntax.Dict) -> bool needs { Io } fails { error.Error } {
+    if values.get_optional(c.d, c.a, dict, b"C")? is .None { return true }
+    p.color(c, dict, b"C", false)?
+}
+
+/// El borde: `/BS` manda sobre `/Border` (12.5.4).
+priv struct Border { width: f64, dash: Vec<f64>, under: bool }
+
+priv fn border(c: Context, dict: syntax.Dict) -> Border needs { Io } fails { error.Error } {
+    let out = Border { width: 1.0, dash: [], under: false }
+    if values.get_optional(c.d, c.a, dict, b"BS")? is .Some(.Dict(style)) {
+        if values.get_optional(c.d, c.a, style, b"W")? is .Some(w) { out.width = values.as_number(w, "BS /W")? }
+        if values.get_optional(c.d, c.a, style, b"S")? is .Some(.Name(kind)) {
+            out.under = kind == b"U"
+            if kind == b"D" {
+                out.dash = if values.get_optional(c.d, c.a, style, b"D")? is .Some(d) { values.parse_number_array(c.d, c.a, d, "BS /D")? } else { [3.0] }
+            }
+        }
+        return out
+    }
+    if values.get_optional(c.d, c.a, dict, b"Border")? is .Some(.Array(items)) {
+        if items.len() >= 3 { out.width = values.as_number(c.d.deref(c.a, items[2])?, "Border")? }
+        if items.len() >= 4 { out.dash = values.parse_number_array(c.d, c.a, items[3], "Border")? }
+    }
+    out
+}
+
+priv fn Pen.stroke_style(mut p: Pen, b: Border) fails { error.Error } {
+    p.number(b.width)?
+    p.word(b"w")
+    let sum = 0.0
+    for v in b.dash { sum += v }
+    if sum > 0.0 {
+        p.word(b"[")
+        for v in b.dash { p.number(v)? }
+        p.word(b"] 0 d")
+    }
+}
+
+/// Pinta lo trazado con lo que haya: relleno, trazo o los dos.
+priv fn Pen.paint(mut p: Pen, filled: bool, stroked: bool) { p.word(if filled && stroked { b"B" } else if filled { b"f" } else if stroked { b"S" } else { b"n" }) }
+
+/// `r` sin `left`, `top`, `right` y `bottom`; `.None` si no queda nada.
+priv fn shrink_box(r: geom.Rect, left: f64, top: f64, right: f64, bottom: f64) -> Option<geom.Rect> {
+    let x0 = r.x0() + left
+    let y0 = r.y0() + bottom
+    let x1 = r.x1() - right
+    let y1 = r.y1() - top
+    if !(x0 < x1 && y0 < y1) { return .None }
+    .Some(geom.Rect.new(x0, y0, x1, y1))
+}
+
+priv fn numbers(c: Context, dict: syntax.Dict, key: [u8]) -> Vec<f64> needs { Io } fails { error.Error } {
+    let .Some(raw) = values.get_optional(c.d, c.a, dict, key)? else { return [] }
+    values.parse_number_array(c.d, c.a, raw, "figura de anotación")?
+}
+
+/// `/Rect`; una línea o una marca puede no tenerlo bien y no lo usa.
+priv fn own_rect(c: Context, dict: syntax.Dict) -> geom.Rect needs { Io } fails { error.Error } {
+    values.parse_rect_array(numbers(c, dict, b"Rect")?.view_of(), "Rect")?
+}
+
+/// Cuadro o círculo (12.5.6.8): el borde queda dentro del rectángulo.
+priv fn Pen.framed(mut p: Pen, c: Context, dict: syntax.Dict, round: bool) needs { Io } fails { error.Error } {
+    let edge = border(c, dict)?
+    let stroked = p.ink(c, dict)? && edge.width > 0.0
+    let filled = p.color(c, dict, b"IC", true)?
+    let half = if stroked { edge.width / 2.0 } else { 0.0 }
+    let away = numbers(c, dict, b"RD")?
+    if away.len() != 4 { away = [0.0, 0.0, 0.0, 0.0] }
+    let .Some(r) = shrink_box(own_rect(c, dict)?, away[0] + half, away[1] + half, away[2] + half, away[3] + half) else { return }
+    p.stroke_style(edge)?
+    if round { p.ellipse(r)? } else { p.box(r)? }
+    p.paint(filled, stroked)
+}
+
+/// Línea, polilínea, polígono o tinta (12.5.6.7, 12.5.6.9 y 12.5.6.13).
+priv fn Pen.lines(mut p: Pen, c: Context, dict: syntax.Dict, subtype: [u8]) needs { Io } fails { error.Error } {
+    let edge = border(c, dict)?
+    let closed = subtype == b"Polygon"
+    let stroked = p.ink(c, dict)? && edge.width > 0.0
+    let filled = closed && p.color(c, dict, b"IC", true)?
+    p.stroke_style(edge)?
+    if subtype == b"Ink" {
+        // Un trazo a mano: extremos y esquinas redondos.
+        p.word(b"1 J 1 j")
+        let .Some(.Array(strokes)) = values.get_optional(c.d, c.a, dict, b"InkList")? else { return }
+        for one in strokes {
+            p.trace(values.parse_number_array(c.d, c.a, one, "InkList")?.view_of())?
+            if p.out.len() > FIGURE_BYTES { return }
+        }
+    } else {
+        let points = if subtype == b"Line" { numbers(c, dict, b"L")? } else { numbers(c, dict, b"Vertices")? }
+        p.trace(points.view_of())?
+        if closed { p.word(b"h") }
+    }
+    p.paint(filled, stroked)
+}
+
+priv fn between(a: geom.Point, b: geom.Point, t: f64) -> geom.Point { geom.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t) }
+
+/// Resaltado, subrayado, ondulado o tachado de cada cuadrilátero de `/QuadPoints` (12.5.6.10).
+priv fn Pen.marked_text(mut p: Pen, c: Context, dict: syntax.Dict, subtype: [u8]) -> bool needs { Io } fails { error.Error } {
+    let fills = subtype == b"Highlight"
+    // Un resaltado sin color taparía el texto de negro.
+    if fills { if !p.color(c, dict, b"C", true)? { return false } } else if !p.ink(c, dict)? { return false }
+    let q = numbers(c, dict, b"QuadPoints")?
+    if q.len() < 8 {
+        let r = own_rect(c, dict)?
+        q = [r.x0(), r.y1(), r.x1(), r.y1(), r.x0(), r.y0(), r.x1(), r.y0()]
+    }
+    for k in 0..q.len() / 8 {
+        if p.out.len() > FIGURE_BYTES { return false }
+        let at = k * 8
+        let one = geom.Point.new(q[at], q[at + 1])
+        let two = geom.Point.new(q[at + 2], q[at + 3])
+        let three = geom.Point.new(q[at + 4], q[at + 5])
+        let four = geom.Point.new(q[at + 6], q[at + 7])
+        // La norma los da en círculo desde abajo a la izquierda; casi todos los programas, arriba y abajo de izquierda a derecha.
+        let rows = (two.x - one.x) * (four.x - three.x) + (two.y - one.y) * (four.y - three.y) > 0.0
+        let (top_left, top_right, left, right) = if rows { (one, two, three, four) } else { (four, three, one, two) }
+        if fills {
+            p.trace([top_left.x, top_left.y, top_right.x, top_right.y, right.x, right.y, left.x, left.y])?
+            p.word(b"h f")
+            continue
+        }
+        let tall = ((top_left.x - left.x) * (top_left.x - left.x) + (top_left.y - left.y) * (top_left.y - left.y)).sqrt()
+        // Grueso y altura de la raya de una fuente corriente (`UnderlineThickness` y `UnderlinePosition`): 1/16 del renglón.
+        let thick = tall / 16.0
+        p.number(thick)?
+        p.word(b"w")
+        if subtype == b"Squiggly" {
+            let long = ((right.x - left.x) * (right.x - left.x) + (right.y - left.y) * (right.y - left.y)).sqrt()
+            if !(tall > 0.0 && long > 0.0) { continue }
+            // Picos de dos gruesos de ancho y de alto.
+            let waves = std.num.min(1 + (long / (2.0 * thick)).to_u64(), MAX_WAVES)
+            for n in 0..waves + 1 {
+                let t = n.to_f64() / waves.to_f64()
+                let up = if n % 2 == 0 { 1.0 / 16.0 } else { 3.0 / 16.0 }
+                p.point(between(between(left, right, t), between(top_left, top_right, t), up))?
+                p.word(if n == 0 { b"m" } else { b"l" })
+            }
+        } else {
+            let up = if subtype == b"StrikeOut" { 0.5 } else { 1.0 / 16.0 }
+            p.point(between(left, top_left, up))?
+            p.word(b"m")
+            p.point(between(right, top_right, up))?
+            p.word(b"l")
+        }
+        p.word(b"S")
+    }
+    true
+}
+
+/// Fondo y borde de un campo (`/MK`, 12.5.6.19). Los botones de opción son redondos.
+priv fn Pen.field(mut p: Pen, c: Context, dict: syntax.Dict) needs { Io } fails { error.Error } {
+    let .Some(.Dict(look)) = values.get_optional(c.d, c.a, dict, b"MK")? else { return }
+    let edge = border(c, dict)?
+    let filled = p.color(c, look, b"BG", true)?
+    let stroked = p.color(c, look, b"BC", false)? && edge.width > 0.0
+    if !filled && !stroked { return }
+    let rect = own_rect(c, dict)?
+    let round = is_radio(c, dict)?
+    if filled {
+        if round { p.ellipse(rect)? } else { p.box(rect)? }
+        p.word(b"f")
+    }
+    if !stroked { return }
+    let half = edge.width / 2.0
+    let .Some(r) = shrink_box(rect, half, half, half, half) else { return }
+    p.stroke_style(edge)?
+    if edge.under { p.trace([r.x0(), r.y0(), r.x1(), r.y0()])? } else if round { p.ellipse(r)? } else { p.box(r)? }
+    p.word(b"S")
+}
+
+/// Un botón con el bit 16 de `/Ff`, que puede estar en su campo padre (12.7.4.2).
+priv fn is_radio(c: Context, dict: syntax.Dict) -> bool needs { Io } fails { error.Error } {
+    if values.get_optional(c.d, c.a, dict, b"Ff")? is .Some(.Int(flags)) { return flags & 32768 != 0 }
+    if values.get_optional(c.d, c.a, dict, b"Parent")? is .Some(.Dict(parent)) {
+        if values.get_optional(c.d, c.a, parent, b"Ff")? is .Some(.Int(flags)) { return flags & 32768 != 0 }
+    }
+    false
+}
+
+/// La figura de `dict`, o `.None` si no tiene. `spent` es lo que llevan gastado las de la página.
+fn figure(c: Context, dict: syntax.Dict, mut spent: u64) -> Option<Figure> from {} needs { Io } fails { error.Error } {
+    if spent > FIGURE_BYTES { return .None }
+    let .Some(.Name(subtype)) = values.get_optional(c.d, c.a, dict, b"Subtype")? else { return .None }
+    let p = Pen { out: [] }
+    let blend: scene.Blend = .Normal
+    if subtype == b"Square" { p.framed(c, dict, false)? }
+    else if subtype == b"Circle" { p.framed(c, dict, true)? }
+    else if subtype == b"Line" || subtype == b"Polygon" || subtype == b"PolyLine" || subtype == b"Ink" { p.lines(c, dict, subtype)? }
+    else if subtype == b"Highlight" || subtype == b"Underline" || subtype == b"Squiggly" || subtype == b"StrikeOut" {
+        if !p.marked_text(c, dict, subtype)? { return .None }
+        // Un rotulador: el texto de debajo se sigue leyendo.
+        if subtype == b"Highlight" { blend = .Multiply }
+    }
+    else if subtype == b"Widget" { p.field(c, dict)? }
+    if p.out.len() == 0 { return .None }
+    spent += p.out.len()
+    let alpha = 1.0f32
+    if values.get_optional(c.d, c.a, dict, b"CA")? is .Some(v) { alpha = gstate.clamp_unit(values.as_number(v, "CA")?) }
+    let content = c.a.keep(move p.out)
+    .Some(c.a.one(Figure { content, blend, alpha })[0])
+}

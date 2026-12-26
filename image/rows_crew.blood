@@ -1,0 +1,222 @@
+/// Las filas de una imagen repartidas entre hilos: cada uno convierte unas cuantas y las deja en su sitio, o las promedia y
+/// deja aparte las filas de salida que comparte con el vecino (`join_edges`). Lo que sale es lo mismo que en serie. Si algo
+/// falla no hay error: quien llama la lee como siempre, que es quien lo da.
+namespace image
+
+/// Píxeles por debajo de los que no compensa repartir.
+const ALONE: u64 = 131072
+
+/// Adónde van las filas de una imagen: a su sitio en `room` o a la media por áreas, que acaba también en `room`.
+@derive(Copy) struct Landing {
+    room: Room
+    size: (u32, u32)
+    target: Option<(u32, u32)>
+    weights: Option<Weights>
+    /// Componentes que se guardan de cada píxel RGB.
+    channels: u64
+    edges: mem.Cache<Edges>
+}
+
+/// Lo que mide lo que queda en `room`.
+priv fn Landing.shown(l: Landing) -> (u64, u64) {
+    let (width, height) = l.target ?? l.size
+    (width.to_u64(), height.to_u64())
+}
+
+/// Un destino con su sitio reservado, para como mucho `parts` trozos: se entrega con `take` o se suelta con `drop`.
+fn Landing.open(c: Ctx, size: (u32, u32), target: Option<(u32, u32)>, weights: Option<Weights>, channels: u64) -> Landing needs { Io } {
+    let l = Landing { room: Room.none(), size, target, weights, channels, edges: c.a.cache(if target is .Some(_) { size.1.to_u64() } else { 0 }) }
+    let (width, height) = l.shown()
+    Landing { room: c.store.room(width * height * channels), ..l }
+}
+
+/// Lo que un hilo lleva de las filas `[from, to)`.
+struct Lander { priv l: Landing, priv from: u64, priv to: u64, priv reducer: AreaReducer }
+
+fn Landing.part(l: Landing, from: u64, to: u64) -> Lander {
+    let reducer = AreaReducer.none()
+    if l.target is .Some(target) {
+        reducer = AreaReducer.strip(l.size, target, l.channels, from, to)
+        reducer.weighted(l.weights)
+    }
+    Lander { l, from, to, reducer: move reducer }
+}
+
+/// La fila `y`; las de un trozo llegan en orden.
+fn Lander.push(mut p: Lander, y: u64, row: [u8]) needs { inflate.Sys, std.Unsafe } {
+    if p.l.target is .Some(_) { p.reducer.push(row) } else { p.l.room.place(y * p.l.size.0.to_u64() * p.l.channels, row) }
+}
+
+/// Deja en su sitio lo que el trozo `i` ha acabado, y aparte lo que comparte.
+fn Lander.close(p: Lander, a: mem.Arena, i: u64) needs { Io } {
+    if p.l.target is .None { return }
+    let (first, rows) = p.reducer.whole(p.from)
+    p.l.room.place(first * p.l.shown().0 * p.l.channels, rows)
+    let _ = p.l.edges.put(a, i, p.reducer.edges(a, p.from, p.to))
+}
+
+/// Con los `parts` trozos cerrados, las filas de salida que había entre dos.
+fn Landing.settle(l: Landing, parts: u64) -> bool needs { Io } {
+    if l.target is .None { return true }
+    let length = l.shown().0 * l.channels
+    let line: Vec<u8> = Vec.filled(length, 0u8)
+    let area = l.size.0.to_u64() * l.size.1.to_u64()
+    let weighted = l.weights is .Some(_)
+    join_edges(l.edges, parts, { y, sums =>
+        settle_row(sums, area, l.channels, weighted, mut line.slice_mut(0, length))
+        l.room.place(y * length, line.view_of())
+    })
+}
+
+/// Muestras ya sin filtros que hay que convertir.
+@derive(Copy) struct RowsJob {
+    c: Ctx
+    dict: syntax.Dict
+    landing: Landing
+    data: [u8]
+    row_bytes: u64
+    components: u64
+    bits: u64
+    /// Las muestras son ya los bytes que se guardan.
+    straight: bool
+    step: u64
+    failed: [Atomic<u64>]
+}
+
+/// Filas de 1 bit que solo hay que promediar.
+@derive(Copy) struct BitsJob {
+    a: mem.Arena
+    room: Room
+    data: [u8]
+    /// El byte de lo que falte de unos datos cortados.
+    blank: u8
+    size: (u32, u32)
+    target: (u32, u32)
+    levels: (u8, u8)
+    channels: u64
+    step: u64
+    edges: mem.Cache<Edges>
+}
+
+@derive(Copy) enum RowsWork { Convert(RowsJob), Bits(BitsJob) }
+
+/// La dirección de esta función la da `document.Heap.rows_job`.
+@c_fn("image_rows_part") pub fn rows_job(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+            let t = par.Task.of(arg)
+            let work = t.context<RowsWork>()
+            while t.next() is .Some(i) { work.part(t.worker, i) }
+        }
+    }
+    1
+}
+
+priv fn RowsWork.part(w: RowsWork, worker: u64, i: u64) needs { Io } {
+    match w {
+        .Convert(j) => if !j.part(j.c.a.on(worker), i) { j.failed[0].store(1, .Release) }
+        .Bits(j) => j.part(j.a.on(worker), i)
+    }
+}
+
+/// Los trozos `0..jobs`, entre todos si son varios.
+priv fn RowsWork.run(w: RowsWork, pool: par.Pool, jobs: u64) needs { Io } {
+    if jobs == 1 { w.part(0, 0) } else { pool.each(jobs, document.Heap.rows_job(), w) }
+}
+
+/// Filas de cada trozo: cuatro trozos por hilo, y todas juntas si no compensa.
+priv fn step_of(pool: par.Pool, size: (u32, u32)) -> u64 {
+    let rows = size.1.to_u64()
+    if pool.threads() < 2 || size.0.to_u64() * rows < ALONE { return std.num.max(rows, 1) }
+    std.num.max(rows / (pool.threads() * 4), 1)
+}
+
+priv fn RowsJob.part(j: RowsJob, a: mem.Arena, i: u64) -> bool needs { Io } {
+    let (from, end) = par.part(j.landing.size.1.to_u64(), j.step, i)
+    let lander = j.landing.part(from, end)
+    if j.straight {
+        for y in from..end { lander.push(y, j.data[y * j.row_bytes..(y + 1) * j.row_bytes]) }
+        lander.close(a, i)
+        return true
+    }
+    let .Ok(converter) = try converter_for(Ctx { a, ..j.c }, j.dict, j.bits.to_u32()) else { return false }
+    let count = j.landing.size.0.to_u64() * j.components
+    let samples: Vec<u16> = Vec.filled(count, 0u16)
+    let length = converter.bytes_for(count)
+    let line: Vec<u8> = Vec.filled(length, 0u8)
+    let channels = j.landing.channels
+    let kept = if channels < 3 { length / 3 * channels } else { length }
+    for y in from..end {
+        unpack(j.data[y * j.row_bytes..(y + 1) * j.row_bytes], j.bits, mut samples.slice_mut(0, count))
+        if !converter.fill(samples.view_of(), mut line.slice_mut(0, length)) { return false }
+        if channels < 3 { keep_channels(mut line.slice_mut(0, length), length / 3, channels) }
+        lander.push(y, line[0..kept])
+    }
+    lander.close(a, i)
+    true
+}
+
+/// Deja en su destino la imagen. `false` si tiene que leerse como siempre: lo que haya en el destino no vale. Un Flate que se
+/// reduce no pasa por aquí: se lee por filas para no guardarlo entero.
+fn spread_image(c: Ctx, dict: syntax.Dict, input: Input, bits: i64, landing: Landing) -> bool needs { Io } fails { error.Error } {
+    if is_dct(c, dict)? { return read_jpeg(c, dict, input, landing)? }
+    if landing.target is .Some(_) && last_filter_is(c, dict, b"FlateDecode")? { return false }
+    if landing.size.0.to_u64() * landing.size.1.to_u64() > MOST_SOURCE_PIXELS { return false }
+    let depth = checked_bits(bits)?
+    let converter = converter_for(c, dict, depth.to_u32())?
+    let components = converter.count
+    let row_bytes = (landing.size.0.to_u64() * components * depth + 7) / 8
+    let data = packed_samples(c, dict, input, row_bytes, landing.size.1.to_u64())?
+    let job = RowsJob {
+        c, dict, landing, data: data.view_of(), row_bytes, components, bits: depth
+        straight: converter.mode == MODE_DIRECT && components == landing.channels
+        step: step_of(c.pool, landing.size), failed: c.a.zeroed<Atomic<u64>>(1)
+    }
+    let jobs = par.parts(landing.size.1.to_u64(), job.step)
+    RowsWork.Convert(job).run(c.pool, jobs)
+    job.failed[0].load(.Acquire) == 0 && landing.settle(jobs)
+}
+
+/// La fila `y` de unos datos que pueden acabar antes.
+priv fn BitsJob.push(j: BitsJob, mut r: BitReducer, y: u64, row_bytes: u64) {
+    let at = y * row_bytes
+    if at + row_bytes <= j.data.len() {
+        r.push(j.data[at..at + row_bytes])
+        return
+    }
+    let last: Vec<u8> = Vec.with_capacity(row_bytes)
+    if at < j.data.len() { last.push_bytes(j.data[at..j.data.len()]) }
+    last.resize_u8(row_bytes, j.blank)
+    r.push(last.view_of())
+}
+
+priv fn BitsJob.part(j: BitsJob, a: mem.Arena, i: u64) needs { Io } {
+    let (from, end) = par.part(j.size.1.to_u64(), j.step, i)
+    let row_bytes = (j.size.0.to_u64() + 7) / 8
+    let reducer = BitReducer.strip(j.size, j.target, j.levels, j.channels, from, end)
+    for y in from..end { j.push(mut reducer, y, row_bytes) }
+    let (first, rows) = reducer.whole(from)
+    j.room.place(first * j.target.0.to_u64() * j.channels, rows)
+    let _ = j.edges.put(a, i, reducer.edges(a, from, end))
+}
+
+/// El plano, todavía por entregar con `seal`, de unas muestras de 1 bit promediadas a `target`. `levels` son los bytes de un cero y de un uno,
+/// y `blank`, lo que se supone donde los datos no llegan.
+pub fn reduce_bits(c: Ctx, data: [u8], blank: u8, size: (u32, u32), target: (u32, u32), levels: (u8, u8), channels: u64) -> Room from {} needs { Io } {
+    let length = target.0.to_u64() * channels
+    let room = c.store.room(length * target.1.to_u64())
+    let step = step_of(c.pool, size)
+    let jobs = par.parts(size.1.to_u64(), step)
+    let j = BitsJob { a: c.a, room, data, blank, size, target, levels, channels, step, edges: c.a.cache(jobs) }
+    RowsWork.Bits(j).run(c.pool, jobs)
+    let line: Vec<u8> = Vec.filled(length, 0u8)
+    let area = size.0.to_u64() * size.1.to_u64()
+    let _ = join_edges(j.edges, jobs, { y, sums =>
+        for x in 0..target.0.to_u64() {
+            let mean = level(sums[x], area, levels.0.to_u64(), levels.1.to_u64())
+            for k in 0..channels { line[x * channels + k] = mean }
+        }
+        room.place(y * length, line.view_of())
+    })
+    room
+}

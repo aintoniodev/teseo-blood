@@ -1,0 +1,185 @@
+/// Pruebas del reparto de filas: cualquier corte da los bytes de hacerlo de una vez.
+namespace image
+
+/// Cortes al azar de `0..n`, con trozos de una fila y de muchas.
+@overflow(wrap)
+priv fn rc_cuts(n: u64, seed: u64) -> Vec<u64> {
+    let state = seed * 0x9E3779B97F4A7C15 + 1
+    let out: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < n {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        at = std.num.min(n, at + 1 + (state >> 33) % (1 + n / (1 + state % 9)))
+        out.push(at)
+    }
+    out
+}
+
+priv fn rc_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn rc_put(mut out: [u8], at: u64, bytes: [u8]) { for i in 0..bytes.len() { out[at + i] = bytes[i] } }
+
+priv fn rc_area(a: mem.Arena, w: u64, h: u64, tw: u64, th: u64, channels: u64, seed: u64) -> bool needs { mem.Mem } {
+    let source = noise(w * h * channels)
+    let size = (w.to_u32(), h.to_u32())
+    let target = (tw.to_u32(), th.to_u32())
+    let row = w * channels
+    let length = tw * channels
+    let serial = AreaReducer.new(size, target, channels)
+    for y in 0..h { serial.push(source[y * row..(y + 1) * row]) }
+    let want = serial.take()
+    let got: Vec<u8> = Vec.filled(length * th, 0u8)
+    let cuts = rc_cuts(h, seed)
+    let edges: mem.Cache<Edges> = a.cache(cuts.len())
+    for i in 0..cuts.len() - 1 {
+        let one = AreaReducer.strip(size, target, channels, cuts[i], cuts[i + 1])
+        for y in cuts[i]..cuts[i + 1] { one.push(source[y * row..(y + 1) * row]) }
+        let (first, rows) = one.whole(cuts[i])
+        rc_put(mut got.slice_mut(0, length * th), first * length, rows)
+        let _ = edges.put(a, i, one.edges(a, cuts[i], cuts[i + 1]))
+    }
+    let line: Vec<u8> = Vec.filled(length, 0u8)
+    let joined = join_edges(edges, cuts.len() - 1, { y, sums =>
+        settle_row(sums, w * h, channels, false, mut line.slice_mut(0, length))
+        rc_put(mut got.slice_mut(0, length * th), y * length, line.view_of())
+    })
+    joined && rc_equal(got.view_of(), want.view_of())
+}
+
+test "promediar por trozos da lo mismo que de una vez" {
+    provide { std.Unsafe } { provide { mem.Sys } {
+        let a = mem.Arena.open()
+        for seed in 1..40u64 {
+            assert rc_area(a, 37, 23, 11, 7, 1, seed)
+            assert rc_area(a, 19, 64, 5, 1, 3, seed)
+            assert rc_area(a, 8, 50, 8, 50, 3, seed)
+            assert rc_area(a, 21, 97, 13, 96, 3, seed)
+            assert rc_area(a, 9, 30, 3, 10, 4, seed)
+        }
+        a.close()
+    } }
+}
+
+/// Las plantillas y los escáneres: los hilos no cambian nada, ni los datos cortados.
+priv fn rc_bits(w: u64, h: u64, tw: u64, th: u64, short: u64) -> bool needs { Io } fails { error.Error } {
+    let row = (w + 7) / 8
+    let data = noise(row * h)
+    // Unas filas lisas en medio.
+    for i in row * h / 3..row * h / 2 { data[i] = 255 }
+    let size = (w.to_u32(), h.to_u32())
+    let target = (tw.to_u32(), th.to_u32())
+    let kept = data.len() - short
+    let whole = noise(row * h)
+    for i in 0..whole.len() { whole[i] = if i < kept { data[i] } else { 0xff } }
+    let good = true
+    for channels in [1u64, 3u64] {
+        let serial = BitReducer.new(size, target, (255, 0), channels)
+        for y in 0..h { serial.push(whole[y * row..(y + 1) * row]) }
+        let want = serial.finish()
+        for threads in [1u64, 3u64, 14u64] {
+            let a = mem.Arena.open()
+            defer a.close()
+            let store = Store.open()
+            defer store.close()
+            let pool = par.Pool.with_threads(threads)
+            defer pool.close()
+            let none: [[u8]; 0] = []
+            let c = Ctx { d: document.Document.from_bytes(a, file_of(none))?, a, store, pool }
+            good = good && rc_equal(store.seal(reduce_bits(c, data[0..kept], 0xff, size, target, (255, 0), channels)), want.view_of())
+        }
+    }
+    good
+}
+
+test "promediar bits entre hilos da lo mismo que en serie" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+        assert rc_bits(613, 401, 122, 77, 0)?
+        assert rc_bits(613, 401, 122, 400, 9001)?
+        assert rc_bits(1000, 300, 1000, 300, 1)?
+        assert rc_bits(1031, 303, 7, 1, 20000)?
+        assert rc_bits(64, 40, 21, 9, 3)?
+    } }
+}
+
+/// Una imagen leída con `threads` hilos y, aparte, por el camino de siempre.
+priv fn rc_read(extra: [u8], bits: u64, components: u64, target: Option<(u32, u32)>, channels: u64) -> bool needs { Io } fails { error.Error } {
+    let (w, h): (u64, u64) = (523, 307)
+    let samples = noise((w * components * bits + 7) / 8 * h)
+    let object = image_object(w, h, bits, extra, samples.view_of())
+    let objects: [[u8]; 1] = [object.view_of()]
+    let good = true
+    for threads in [1u64, 3u64, 14u64] {
+        let a = mem.Arena.open()
+        defer a.close()
+        let store = Store.open()
+        defer store.close()
+        let pool = par.Pool.with_threads(threads)
+        defer pool.close()
+        let d = document.Document.from_bytes(a, file_of(objects))?
+        let c = Ctx { d, a, store, pool }
+        let .Stream(found) = d.resolve(a, syntax.ObjRef { num: 5, gen: 0 })? else { return false }
+        let input = Input.Stream(found[0])
+        let size = (w.to_u32(), h.to_u32())
+        let want = read_plane(c, found[0].dict, input, size, bits.to_i64(), channels, target, .None)?
+        let .Some(room) = spread_plane(c, found[0].dict, input, size, bits.to_i64(), target, .None, channels) else { return false }
+        good = good && rc_equal(store.seal(room), want.view_of())
+    }
+    good
+}
+
+priv fn rc_all() -> bool needs { Io } fails { error.Error } {
+    let small: Option<(u32, u32)> = .Some((101u32, 47u32))
+    let whole: Option<(u32, u32)> = .None
+    for target in [whole, small] {
+        if !rc_read(b"/ColorSpace /DeviceCMYK", 8, 4, target, 3)? { return false }
+        if !rc_read(b"/ColorSpace /DeviceRGB", 8, 3, target, 3)? { return false }
+        if !rc_read(b"/ColorSpace /DeviceRGB", 16, 3, target, 3)? { return false }
+        if !rc_read(b"/ColorSpace /DeviceGray", 8, 1, target, 1)? { return false }
+        if !rc_read(b"/ColorSpace /DeviceGray /Decode [1 0]", 4, 1, target, 1)? { return false }
+        if !rc_read(b"/ColorSpace /DeviceGray", 1, 1, target, 3)? { return false }
+        if !rc_read(b"/ColorSpace [/Indexed /DeviceRGB 3 <000000ff000000ff00ffffff>]", 2, 1, target, 3)? { return false }
+    }
+    true
+}
+
+test "convertir entre hilos da lo mismo que en serie" {
+    provide { std.Unsafe } { provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+        assert rc_all()?
+    } }
+}
+
+/// Bit a bit, como dice la norma.
+priv fn rc_runs(row: [u8], width: u64, painted: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let on = false
+    for x in 0..width {
+        let now = x / 8 < row.len() && ((row[x / 8] & (0x80u8 >> (x % 8).to_u8())) != 0) == painted
+        if now != on { out.push(x) }
+        on = now
+    }
+    if on { out.push(width) }
+    out
+}
+
+test "los tramos de una plantilla son los de mirar bit a bit" {
+    let bytes = noise(64)
+    for i in 20..40u64 { bytes[i] = if i < 30 { 0 } else { 255 } }
+    for width in 1..400u64 {
+        for painted in [false, true] {
+            for from in [0u64, 13u64, 25u64] {
+                let row = bytes[from..std.num.min(64, from + width / 9 + 1)]
+                let got: Vec<u64> = []
+                runs(row, width, painted, mut got)
+                let want = rc_runs(row, width, painted)
+                assert got.len() == want.len()
+                for i in 0..got.len() { assert got[i] == want[i] }
+            }
+        }
+    }
+}

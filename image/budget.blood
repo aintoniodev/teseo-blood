@@ -86,15 +86,24 @@ pub struct AreaReducer {
     /// Con ellos el color se promedia por el alfa: lo escondido no tiñe. Cada píxel lleva entonces `[c·w…, w, c…]`,
     /// con `c` por si nada pesa. Los suelta quien los pidió.
     priv weights: Option<Weights>
+    /// La primera fila de salida empieza en el trozo de otro: en vez de promediarse, queda en `top`.
+    priv split: bool
+    priv top: Vec<u64>
 }
 
 /// Ninguno, para un destino que no reduce.
 pub fn AreaReducer.none() -> AreaReducer {
-    AreaReducer { source_width: 0, source_height: 0, target_width: 0, target_height: 0, channels: 0, columns: [], line: [], sums: [], row: 0, out: [], filled: 0, weights: .None }
+    AreaReducer { source_width: 0, source_height: 0, target_width: 0, target_height: 0, channels: 0, columns: [], line: [], sums: [], row: 0, out: [], filled: 0, weights: .None, split: false, top: [] }
 }
 
 /// `target` no pasa de `source` en ninguno de los dos lados.
 pub fn AreaReducer.new(source: (u32, u32), target: (u32, u32), channels: u64) -> AreaReducer {
+    AreaReducer.strip(source, target, channels, 0, source.1.to_u64())
+}
+
+/// El de las filas `[from, to)` del origen. Las filas de salida que comparte con otros trozos quedan a medias: las da
+/// `edges`, y `join_edges` las suma. Las sumas son enteros sin redondear, así que el reparto no cambia ni un byte.
+fn AreaReducer.strip(source: (u32, u32), target: (u32, u32), channels: u64, from: u64, to: u64) -> AreaReducer {
     let source_width = source.0.to_u64()
     let source_height = source.1.to_u64()
     let target_width = target.0.to_u64()
@@ -116,11 +125,61 @@ pub fn AreaReducer.new(source: (u32, u32), target: (u32, u32), channels: u64) ->
         columns: move columns
         line: Vec.filled(cells, 0u64)
         sums: Vec.filled(cells, 0u64)
-        row: 0
-        out: Vec.filled(target_width * target_height * channels, 0u8)
+        row: from
+        out: Vec.filled((to * target_height / source_height - from * target_height / source_height) * cells, 0u8)
         filled: 0
         weights: .None
+        split: from * target_height % source_height != 0
+        top: []
     }
+}
+
+/// Las filas de salida a medias del trozo `[from, to)`. La primera solo cuenta si se llegó a acabar: si no, es también la
+/// última.
+fn AreaReducer.edges(r: AreaReducer, a: mem.Arena, from: u64, to: u64) -> Edges needs { mem.Mem } {
+    Edges {
+        first: from * r.target_height / r.source_height, top: a.dup(r.top.view_of())
+        last: to * r.target_height / r.source_height
+        bottom: if to * r.target_height % r.source_height != 0 { a.dup(r.sums.view_of()) } else { a.dup(r.top[0..0]) }
+    }
+}
+
+/// Las filas acabadas y la posición de la primera en el destino.
+fn AreaReducer.whole(r: AreaReducer, from: u64) -> (u64, [u8]) {
+    let first = from * r.target_height / r.source_height
+    if r.top.len() == 0 { return (first, r.out.view_of()) }
+    (first + 1, r.out[r.target_width * r.channels..r.out.len()])
+}
+
+/// Lo que un trozo deja a medias: las sumas de su primera y de su última fila de salida, vacías si no las comparte.
+@derive(Copy) struct Edges { first: u64, top: [u64], last: u64, bottom: [u64] }
+
+/// Suma las filas a medias de los trozos `0..parts`, que van en orden, y entrega cada una ya completa. `false` si falta un
+/// trozo.
+fn join_edges(edges: mem.Cache<Edges>, parts: u64, row: (u64, [u64]) -> ()) -> bool {
+    let open: Vec<u64> = []
+    let at: u64 = 0
+    for i in 0..parts {
+        let .Some(e) = edges.get(i) else { return false }
+        for half in 0..2u64 {
+            let sums = if half == 0 { e.top } else { e.bottom }
+            let line = if half == 0 { e.first } else { e.last }
+            if sums.len() == 0 { continue }
+            if open.len() != 0 && at != line {
+                row(at, open.view_of())
+                open.clear()
+            }
+            at = line
+            if open.len() == 0 {
+                for x in sums { open.push(x) }
+            } else {
+                let n = open.len()
+                add_into(mut open.slice_mut(0, n), sums, 1)
+            }
+        }
+    }
+    if open.len() != 0 { row(at, open.view_of()) }
+    true
 }
 
 /// El mismo, pesando cada píxel por `weights`.
@@ -160,39 +219,85 @@ pub fn AreaReducer.push(mut r: AreaReducer, samples: [u8]) needs { std.Unsafe } 
     r.row += 1
 }
 
-/// Reparte la fila entre las columnas de salida.
+/// Suma en la columna `at`; la que sigue a la última no existe y no lleva nada.
+@inline(always)
+@overflow(wrap)
+priv fn put_rgb(mut line: [u64], at: u64, r: u64, g: u64, b: u64) {
+    let from = at * 3
+    if from + 3 > line.len() { return }
+    line[from] += r
+    line[from + 1] += g
+    line[from + 2] += b
+}
+
+/// Reparte la fila entre las columnas de salida. Cada columna se suma en registros y se escribe una vez.
 @overflow(wrap)
 priv fn spread(mut line: [u64], columns: [u32], samples: [u8], channels: u64) {
     let pixels = columns.len() / 3
-    // El RGB va aparte: sin el bucle de dentro son la mitad de instrucciones.
+    let cells = line.len()
+    let at: u64 = 0
     if channels == 3 {
+        let r: u64 = 0
+        let g: u64 = 0
+        let b: u64 = 0
         for x in 0..pixels {
-            let at = columns[x * 3].to_u64() * 3
+            let j = columns[x * 3].to_u64()
+            if j != at {
+                put_rgb(mut line[0..cells], at, r, g, b)
+                at = j
+                r = 0
+                g = 0
+                b = 0
+            }
             let first = columns[x * 3 + 1].to_u64()
             let second = columns[x * 3 + 2].to_u64()
-            let r = samples[x * 3].to_u64()
-            let g = samples[x * 3 + 1].to_u64()
-            let b = samples[x * 3 + 2].to_u64()
-            line[at] += first * r
-            line[at + 1] += first * g
-            line[at + 2] += first * b
+            let red = samples[x * 3].to_u64()
+            let green = samples[x * 3 + 1].to_u64()
+            let blue = samples[x * 3 + 2].to_u64()
+            r += first * red
+            g += first * green
+            b += first * blue
             if second != 0 {
-                line[at + 3] += second * r
-                line[at + 4] += second * g
-                line[at + 5] += second * b
+                put_rgb(mut line[0..cells], at, r, g, b)
+                at = j + 1
+                r = second * red
+                g = second * green
+                b = second * blue
             }
         }
+        put_rgb(mut line[0..cells], at, r, g, b)
+        return
+    }
+    if channels == 1 {
+        let sum: u64 = 0
+        for x in 0..pixels {
+            let j = columns[x * 3].to_u64()
+            if j != at {
+                if at < cells { line[at] += sum }
+                at = j
+                sum = 0
+            }
+            let v = samples[x].to_u64()
+            let second = columns[x * 3 + 2].to_u64()
+            sum += columns[x * 3 + 1].to_u64() * v
+            if second != 0 {
+                if at < cells { line[at] += sum }
+                at = j + 1
+                sum = second * v
+            }
+        }
+        if at < cells { line[at] += sum }
         return
     }
     for x in 0..pixels {
-        let at = columns[x * 3].to_u64() * channels
+        let to = columns[x * 3].to_u64() * channels
         let first = columns[x * 3 + 1].to_u64()
         let second = columns[x * 3 + 2].to_u64()
         let base = x * channels
         for k in 0..channels {
             let v = samples[base + k].to_u64()
-            line[at + k] += first * v
-            if second != 0 { line[at + channels + k] += second * v }
+            line[to + k] += first * v
+            if second != 0 { line[to + channels + k] += second * v }
         }
     }
 }
@@ -213,31 +318,40 @@ priv fn AreaReducer.add(mut r: AreaReducer, weight: u64) {
 @overflow(wrap)
 priv fn mean(sum: u64, of: u64) -> u8 { ((sum + of / 2) / of).to_u8() }
 
+/// Una fila de salida ya sumada entera. Con pesos cada píxel lleva `[c·w…, w, c…]`.
 @overflow(wrap)
-priv fn AreaReducer.flush(mut r: AreaReducer) {
-    let area = r.source_width * r.source_height
-    let length = r.target_width * r.channels
-    if r.filled + length <= r.out.len() {
-        let row = r.out.slice_mut(r.filled, r.filled + length)
-        if r.weights is .None {
-            let sums = r.sums[0..length]
-            for i in 0..length { row[i] = mean(sums[i], area) }
-        } else {
-            let channels = r.channels
-            let stride = 2 * channels + 1
-            let width = r.target_width
-            let sums = r.sums[0..width * stride]
-            for x in 0..width {
-                let base = x * stride
-                let weight = sums[base + channels]
-                for k in 0..channels {
-                    row[x * channels + k] = if weight == 0 { mean(sums[base + channels + 1 + k], area) } else { mean(sums[base + k], weight) }
-                }
-            }
+fn settle_row(sums: [u64], area: u64, channels: u64, weighted: bool, mut row: [u8]) {
+    let length = row.len()
+    if !weighted {
+        let from = sums[0..length]
+        for i in 0..length { row[i] = mean(from[i], area) }
+        return
+    }
+    let stride = 2 * channels + 1
+    let width = length / channels
+    for x in 0..width {
+        let base = x * stride
+        let weight = sums[base + channels]
+        for k in 0..channels {
+            row[x * channels + k] = if weight == 0 { mean(sums[base + channels + 1 + k], area) } else { mean(sums[base + k], weight) }
         }
     }
-    r.filled += length
+}
+
+@overflow(wrap)
+priv fn AreaReducer.flush(mut r: AreaReducer) {
+    let length = r.target_width * r.channels
     let n = r.sums.len()
+    if r.split {
+        r.split = false
+        r.top = std.mem.replace(mut r.sums, Vec.filled(n, 0u64))
+        r.filled += length
+        return
+    }
+    if r.filled + length <= r.out.len() {
+        settle_row(r.sums.view_of(), r.source_width * r.source_height, r.channels, r.weights is .Some(_), mut r.out.slice_mut(r.filled, r.filled + length))
+    }
+    r.filled += length
     let sums = r.sums.slice_mut(0, n)
     sums.fill(0u64)
 }

@@ -1,0 +1,169 @@
+/// Relleno de los trazados que son una plantilla de 1 bit: miles de rectángulos rectos que no se pisan, ordenados por
+/// filas (`scene.PathRef.boxes`). Con la página derecha o girada un cuarto de vuelta, la cobertura de un píxel es la suma de
+/// las áreas de los que lo tocan: no hace falta aplanar, recortar ni ordenar aristas, y cada franja busca los suyos.
+///
+/// Las posiciones van en 2^-20 de píxel, contadas desde el origen de la página, y las áreas, en 2^-40: las sumas son
+/// enteras, así que no dependen de la franja ni del orden, y dos rectángulos pegados llenan el píxel justo.
+namespace raster
+
+priv const ONE: i64 = 1048576
+priv const WHOLE: i64 = 1099511627776
+/// El margen de `snap` (`accum.blood`) a esta escala: lo que allí se toma por lleno o por vacío, aquí también.
+priv const NOISE: i64 = 109951163
+/// Con menos, preparar la fila cuesta lo que se ahorra, y las formas pequeñas ya se guardan de una página a otra.
+priv const MIN_BOXES: u64 = 16
+/// Más lejos que esto una posición no cabe con holgura en 64 bits con sus 20 de fracción.
+priv const FAR: f64 = 1073741824.0
+/// Celdas de una franja girada como mucho: 32 MB. Más grande, va por el camino de siempre.
+priv const MAX_GRID: u64 = 4194304
+
+/// Puntos de cada rectángulo: abajo a la izquierda, abajo a la derecha, arriba a la derecha y arriba a la izquierda.
+priv const CORNERS: u64 = 4
+
+@derive(Copy) priv struct Box { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+@derive(Copy) priv struct Boxes { points: [geom.Point], m: geom.Matrix, x0: i64, y0: i64, right: i64 }
+
+@inline(always)
+priv fn fixed(v: f64) -> i64 { (v * 1048576.0).round().to_i64() }
+
+@inline(always)
+priv fn between(v: i64, high: i64) -> i64 { if v < 0 { 0 } else if v > high { high } else { v } }
+
+/// El rectángulo `k`, relativo a la región. A los lados queda recortado; arriba y abajo no.
+@inline @overflow(wrap)
+priv fn Boxes.get(b: Boxes, k: u64) -> Box {
+    let p = b.m.apply(b.points[k * CORNERS])
+    let q = b.m.apply(b.points[k * CORNERS + 2])
+    let left = between(fixed(geom.min(p.x, q.x)) - b.x0, b.right)
+    let right = between(fixed(geom.max(p.x, q.x)) - b.x0, b.right)
+    Box { x0: left, x1: right, y0: fixed(geom.min(p.y, q.y)) - b.y0, y1: fixed(geom.max(p.y, q.y)) - b.y0 }
+}
+
+/// Suma a una fila de diferencias lo que cubre de ella `[x0, x1)` con el alto `h`.
+@inline(always) @overflow(wrap)
+priv fn add(mut row: [i64], x0: i64, x1: i64, h: i64) {
+    let a = (x0 >> 20).to_u64()
+    let fa = x0 & (ONE - 1)
+    row[a] += (ONE - fa) * h
+    row[a + 1] += fa * h
+    let b = (x1 >> 20).to_u64()
+    let fb = x1 & (ONE - 1)
+    row[b] -= (ONE - fb) * h
+    row[b + 1] -= fb * h
+}
+
+@inline(always) @overflow(wrap)
+priv fn alpha_of_area(area: i64) -> u16 {
+    if area >= WHOLE - NOISE { FULL_ALPHA } else if area <= NOISE { 0u16 } else { ((area * 65535 + WHOLE / 2) >> 40).to_u16() }
+}
+
+/// Emite la fila `y`, tocada entre las columnas `low` y `high`, y la deja a cero.
+@overflow(wrap)
+priv fn emit_boxes(mut row: [i64], low: u64, high: u64, y: u32, mut out: Coverage) {
+    let area: i64 = 0
+    let start = low
+    let alpha: u16 = 0
+    for col in low..high {
+        let change = row[col]
+        if change == 0 { continue }
+        row[col] = 0
+        area += change
+        let now = alpha_of_area(area)
+        if now == alpha { continue }
+        out.push_alpha_repeat(y, start.to_u32(), (col - start).to_u32(), alpha)
+        start = col
+        alpha = now
+    }
+    // Las dos columnas de más de la fila no son de la región.
+    let end = std.num.min(high, row.len() - 2)
+    if end > start { out.push_alpha_repeat(y, start.to_u32(), (end - start).to_u32(), alpha) }
+}
+
+/// Deja en `out` la cobertura de `path` y dice si lo ha hecho: si no es de rectángulos rectos en la página, no toca nada.
+@overflow(wrap)
+pub fn fill_boxes(path: scene.PathRef, m: geom.Matrix, clip: Region, mut out: Coverage) -> bool {
+    let count = path.points.len() / CORNERS
+    if !path.boxes || count < MIN_BOXES { return false }
+    let straight = m.b == 0.0 && m.c == 0.0
+    if !straight && !(m.a == 0.0 && m.d == 0.0) { return false }
+    // Todos caen en el cuadrado unidad, así que basta con sus esquinas. Un NaN no pasa la comparación.
+    for v in [m.a, m.b, m.c, m.d, m.e, m.f] { if !(v.abs() < FAR) { return false } }
+    out.clear()
+    if clip.is_empty() { return true }
+    let width = clip.width().to_u64()
+    let height = clip.height().to_u64()
+    let b = Boxes { points: path.points, m, x0: clip.x0.to_i64() * ONE, y0: clip.y0.to_i64() * ONE, right: width.to_i64() * ONE }
+    if straight {
+        fill_upright(b, count, width, height, mut out)
+        return true
+    }
+    if (width + 2) * height > MAX_GRID { return false }
+    fill_turned(b, count, width, height, mut out)
+    true
+}
+
+/// Sin giro, los rectángulos vienen ordenados de arriba abajo (o al revés, si la matriz la vuelve): cada fila sigue donde lo
+/// dejó la anterior.
+@overflow(wrap)
+priv fn fill_upright(b: Boxes, count: u64, width: u64, height: u64, mut out: Coverage) {
+    let down = b.m.d <= 0.0
+    let row: Vec<i64> = std.Vec.filled(width + 2, 0i64)
+    let cells = row.slice_mut(0, width + 2)
+    // El primero que asoma por debajo del borde de arriba.
+    let first: u64 = 0
+    let end = count
+    while first < end {
+        let middle = (first + end) / 2
+        if b.get(if down { middle } else { count - 1 - middle }).y1 <= 0 { first = middle + 1 } else { end = middle }
+    }
+    let y: u64 = 0
+    while first < count && y < height {
+        let top = y.to_i64() * ONE
+        let bottom = top + ONE
+        let low = width + 2
+        let high: u64 = 0
+        let at = first
+        while at < count {
+            let box = b.get(if down { at } else { count - 1 - at })
+            if box.y0 >= bottom {
+                // Con la fila vacía, se salta a la de este.
+                if high == 0 && at == first { y = std.num.max(y, std.num.min((box.y0 >> 20).to_u64(), height)) - 1 }
+                break
+            }
+            // Los de una misma fila de la plantilla acaban a la vez: los que ya no llegan a la siguiente quedan atrás.
+            if box.y1 <= bottom { first = at + 1 }
+            at += 1
+            let from = if box.y0 > top { box.y0 } else { top }
+            let to = if box.y1 < bottom { box.y1 } else { bottom }
+            if to <= from || box.x1 <= box.x0 { continue }
+            add(mut cells, box.x0, box.x1, to - from)
+            low = std.num.min(low, (box.x0 >> 20).to_u64())
+            high = std.num.max(high, (box.x1 >> 20).to_u64() + 2)
+        }
+        if high != 0 { emit_boxes(mut cells, low, high, y.to_u32(), mut out) }
+        y += 1
+    }
+}
+
+/// Girada un cuarto de vuelta, el orden es por columnas: se suman todos los que caen en la franja y se emite al final.
+@overflow(wrap)
+priv fn fill_turned(b: Boxes, count: u64, width: u64, height: u64, mut out: Coverage) {
+    let stride = width + 2
+    let grid: Vec<i64> = std.Vec.filled(stride * height, 0i64)
+    let tall = height.to_i64() * ONE
+    for k in 0..count {
+        let box = b.get(k)
+        let from = between(box.y0, tall)
+        let to = between(box.y1, tall)
+        if to <= from || box.x1 <= box.x0 { continue }
+        while from < to {
+            let row = (from >> 20).to_u64()
+            let next = (from | (ONE - 1)) + 1
+            let until = if next < to { next } else { to }
+            add(mut grid.slice_mut(row * stride, (row + 1) * stride), box.x0, box.x1, until - from)
+            from = until
+        }
+    }
+    for row in 0..height { emit_boxes(mut grid.slice_mut(row * stride, (row + 1) * stride), 0, stride, row.to_u32(), mut out) }
+}

@@ -105,8 +105,51 @@ pub fn size(data: [u8]) -> (u32, u32) fails { error.Error } {
 pub fn output_size(data: [u8], want: Option<(u32, u32)>) -> (u32, u32) fails { error.Error } {
     let found = split(data)?
     let stream = parse_codestream(data[found.start..found.end])?
-    let area = image_rect(stream.size).reduced(reduction(stream, want)?)
+    let area = image_rect(stream.size).reduced(reduction(stream, data[found.start..found.end], want)?)
     (area.width().to_u32(), area.height().to_u32())
+}
+
+/// Bits por muestra que trae como mucho el detalle que se quita sin que se note: `1 / CALM`.
+priv const CALM: u64 = 64
+
+/// Como `output_size`, pero con un nivel más si el detalle que se quitaría se iba a notar: si es mucho, o si tiene bordes
+/// fuertes y lo que queda no llega a 1,35 veces `want`. Al doble de `want` ya no se mira. No se decodifica nada: los bytes y
+/// los planos de bits de cada bloque están en las cabeceras de los paquetes.
+pub fn sharp_size(data: [u8], want: (u32, u32)) -> (u32, u32) fails { error.Error } {
+    let found = split(data)?
+    let code = data[found.start..found.end]
+    let stream = parse_codestream(code)?
+    let reduce = reduction(stream, code, .Some(want))?
+    let area = image_rect(stream.size)
+    if reduce > 0 && fits(stream.size, area, reduce - 1) {
+        let left = area.reduced(reduce)
+        let margin = std.num.min(left.width() * 100 / std.num.max(want.0, 1).to_u64(), left.height() * 100 / std.num.max(want.1, 1).to_u64())
+        if margin < 200 && shows(stream, code, reduce, margin < 135) { reduce -= 1 }
+    }
+    let kept = area.reduced(reduce)
+    (kept.width().to_u32(), kept.height().to_u32())
+}
+
+/// Si se nota la falta del último de los `reduce` niveles que se quitan; `tight`, si cuentan los bordes.
+priv fn shows(stream: Codestream, code: [u8], reduce: u32, tight: bool) -> bool {
+    let tiles = stream.tiles(code)
+    let count = stream.size.components.len()
+    let all: Vec<Lost> = std.Vec.filled(count, Lost { area: 0, bytes: 0, strong: 0 })
+    let built = MAX_BUILT
+    let visits = MAX_VISITS
+    for index in 0..tiles.len() {
+        if tiles[index].body.is_empty() { continue }
+        try {
+            let params = tile_params(stream.main, tiles[index].markers, count)?
+            let tile = build_tile(stream.size, index, params, mut built)?
+            read_packets(stream.size, mut tile, tile_rect(stream.size, index), params, tiles[index], mut visits)
+            for c in 0..tile.components.len() { all[c] = all[c].with(lost(tile, params, c, reduce, stream.size.components[c].depth)) }
+        } catch { e => ignore(e) }
+    }
+    for l in all {
+        if l.bytes * 8 * CALM > l.area || (tight && l.strong * 100 > l.area) { return true }
+    }
+    false
 }
 
 /// La imagen a la menor resolución que mida al menos `want`; sin él, entera.
@@ -115,14 +158,14 @@ pub fn decode(pool: par.Pool, data: [u8], want: Option<(u32, u32)>) -> Decoded n
     let Split { header, start, end } = split(data)?
     let code = data[start..end]
     let stream = parse_codestream(code)?
-    let reduce = reduction(stream, want)?
+    let reduce = reduction(stream, code, want)?
     let tiles = stream.tiles(code)
     let image = blank(stream.size, move header, reduce)?
     let budget = Budget { built: MAX_BUILT, visits: MAX_VISITS, work: MAX_WORK }
     let drawn = false
     let failure: Option<error.Error> = .None
     let zero = block_tables()
-    if decode_tiles(pool, stream, tiles, reduce, mut image, zero) { return finished_planes(move image, stream.size, reduce) }
+    if decode_tiles(pool, stream, tiles, reduce, mut image, zero) { return finished_planes(pool, move image, stream, reduce) }
     for index in 0..tiles.len() {
         if tiles[index].body.is_empty() || budget.built == 0 { continue }
         try {
@@ -134,22 +177,22 @@ pub fn decode(pool: par.Pool, data: [u8], want: Option<(u32, u32)>) -> Decoded n
         if failure is .Some(e) { fail e }
         fail bad("sin datos de imagen")
     }
-    finished_planes(move image, stream.size, reduce)
+    finished_planes(pool, move image, stream, reduce)
 }
 
-priv fn finished_planes(move image: Decoded, size: Size, reduce: u32) -> Decoded {
-    let area = image_rect(size)
+priv fn finished_planes(pool: par.Pool, move image: Decoded, stream: Codestream, reduce: u32) -> Decoded needs { std.tasks.Tasks } {
+    let area = image_rect(stream.size)
     for i in 0..image.components.len() {
-        finish_plane(mut image.components[i], area, reduce)
+        finish_plane(pool, mut image.components[i], area, reduce, stream.reversible(i))
     }
     image
 }
 
-priv fn finish_plane(mut plane: Plane, area: Rect, reduce: u32) {
+priv fn finish_plane(pool: par.Pool, mut plane: Plane, area: Rect, reduce: u32, reversible: bool) needs { std.tasks.Tasks } {
     if plane.data.len() == 0 { plane.data = gray(plane.depth, plane.width * plane.height) }
     if reduce > 0 {
         let full = component_rect(area, plane.dx, plane.dy)
-        shift_plane(mut plane, phase_offset(full.x0, reduce), phase_offset(full.y0, reduce))
+        shift_plane(pool, mut plane, Side { from: full.x0, to: full.x1, levels: reduce }, Side { from: full.y0, to: full.y1, levels: reduce }, reversible)
     }
 }
 
@@ -198,7 +241,7 @@ priv fn fits(size: Size, area: Rect, levels: u32) -> bool {
 
 /// Niveles que se descartan: los que dejen todavía `want` píxeles por eje y, en una imagen enorme, los que hagan falta
 /// para que quepa.
-priv fn reduction(stream: Codestream, want: Option<(u32, u32)>) -> u32 fails { error.Error } {
+priv fn reduction(stream: Codestream, code: [u8], want: Option<(u32, u32)>) -> u32 fails { error.Error } {
     let lowest: u8 = 255
     let any = false
     for i in 0..stream.main.styles.len() {
@@ -212,10 +255,12 @@ priv fn reduction(stream: Codestream, want: Option<(u32, u32)>) -> u32 fails { e
         any = true
     }
     let levels: u32 = if any { std.num.min<u32>(lowest.to_u32(), 24) } else { 0 }
+    // Una tesela con menos niveles saldría muestreada, no filtrada: por gusto no se baja de los suyos.
+    let common = if want is .Some(_) { std.num.min<u32>(levels, stream.least_levels(code)) } else { 0 }
     let area = image_rect(stream.size)
     let reduce: u32 = 0
     if want is .Some((width, height)) {
-        while reduce < levels && enough(area, reduce + 1, width, height) { reduce += 1 }
+        while reduce < common && enough(area, reduce + 1, width, height) { reduce += 1 }
     }
     while reduce < levels && !fits(stream.size, area, reduce) { reduce += 1 }
     if !fits(stream.size, area, reduce) { fail bad("imagen demasiado grande") }

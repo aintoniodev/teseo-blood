@@ -1,98 +1,251 @@
 /// Al quitar `n` niveles, la muestra `k` de la banda baja está en el píxel `2^n k` de la imagen entera, pero quien la
-/// dibuja la pone en el centro de los `2^n` píxeles que cubre. Se remuestrea en esos centros.
+/// dibuja reparte por igual el lado entre las muestras que hay. Cada una se cambia por la media de los píxeles que le tocan
+/// en la imagen que saldría de deshacer la ondícula con el detalle a cero: donde no lo hay, el promedio exacto.
 namespace jpx
 
-/// Cuántas muestras hay que desplazar un eje: `origin` es la esquina del componente entero, que con origen impar
-/// cambia de lado.
-fn phase_offset(origin: u32, levels: u32) -> f32 {
-    let one: u64 = 1
-    let step = one << std.num.min<u32>(levels, 24).to_u64()
-    let first = (origin.to_u64() + step - 1) / step * step - origin.to_u64()
-    ((step - 1).to_f32() / 2.0 - first.to_f32()) / step.to_f32()
+/// Un eje de un componente: `[from, to)` en la imagen entera, y cuántos niveles se le han quitado.
+@derive(Copy) struct Side { from: u32, to: u32, levels: u32 }
+
+priv fn Side.step(s: Side) -> u64 { 1u64 << std.num.min<u32>(s.levels, 24).to_u64() }
+
+/// Dónde empieza lo que cubre la `k` de las `count` que se dibujan, en muestras de la banda baja. Con un lado que no es
+/// múltiplo de `2^n` la última cubre menos: sin contarlo, la imagen se encogería hasta `2^n - 1` píxeles suyos.
+fn Side.edge(s: Side, k: u64, count: u64) -> f64 {
+    let step = s.step()
+    let first = (s.from.to_u64() + step - 1) / step
+    let share = (s.to - s.from).to_f64() / std.num.max(count, 1).to_f64()
+    (s.from.to_f64() + k.to_f64() * share) / step.to_f64() - first.to_f64()
 }
 
-/// Interpolación de cuatro puntos en `k + offset`, repitiendo los bordes.
-@derive(Copy) priv struct Shift {
-    base: i64
-    weights: [f32; 4]
+/// Lo que sigue a la banda por cada lado: la ondícula refleja la señal en su primer y su último píxel, y según caiga en ellos
+/// una muestra o no, la reflejada es la siguiente o ella misma.
+priv fn Side.mirrors(s: Side) -> (bool, bool) {
+    if s.levels == 0 { return (false, false) }
+    let half = s.step() / 2
+    let first = (s.from.to_u64() + half - 1) / half
+    let last = (s.to.to_u64() + half - 1) / half
+    (first % 2 == 0, last % 2 == 1)
 }
 
-priv fn Shift.new(offset: f32) -> Shift {
-    let base = offset.floor()
-    let f = offset - base
-    let w: [f32; 4] = [0.0; 4]
-    w[0] = (-f) * (f - 1.0) * (f - 2.0) / 6.0
-    w[1] = (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0
-    w[2] = (-(f + 1.0)) * f * (f - 2.0) / 2.0
-    w[3] = (f + 1.0) * f * (f - 1.0) / 6.0
-    Shift { base: base.to_i64(), weights: w }
+/// Muestras de más a cada lado de una fila, reflejadas.
+priv const PAD: u64 = 4
+/// Muestras que se mezclan para cada una de salida.
+priv const TAPS: u64 = 6
+/// Niveles que se deshacen para saber qué forma tiene una muestra; con más, la forma ya no cambia.
+priv const FINE: u32 = 5
+
+/// Lo que se acumula, desde la izquierda, de lo que una muestra de la banda baja deja en los píxeles al deshacer `levels`
+/// niveles sin detalle. El valor `i` es hasta el borde izquierdo del píxel `i - 3 * 2^levels` contando desde el suyo.
+priv fn footprint(levels: u32, reversible: bool) -> Vec<f64> {
+    // El filtro de síntesis de la banda baja, del centro afuera: 5/3 o 9/7 (F.3.8).
+    let filter: [f64; 4] = if reversible { [1.0, 0.5, 0.0, 0.0] } else { [1.115087052456994, 0.591271763114247, -0.05754352622849957, -0.09127176311424948] }
+    let shape: Vec<f64> = [1.0]
+    let reach: u64 = 0
+    for _ in 0..levels {
+        let wide = 2 * reach + 3
+        let next: Vec<f64> = std.Vec.filled(2 * wide + 1, 0.0)
+        for i in 0..shape.len() {
+            for j in 0..7u64 { next[2 * i + j] += shape[i] * filter[if j < 3 { 3 - j } else { j - 3 }] }
+        }
+        shape = move next
+        reach = wide
+    }
+    let ends = 3 * (1u64 << levels.to_u64())
+    let sums: Vec<f64> = std.Vec.filled(2 * ends + 1, 0.0)
+    for i in 0..2 * ends {
+        let at = i + reach
+        sums[i + 1] = sums[i] + (if at >= ends && at - ends < shape.len() { shape[at - ends] } else { 0.0 })
+    }
+    sums
+}
+
+/// Lo acumulado hasta `at`, en muestras de la banda baja desde la propia.
+priv fn upto(sums: [f64], at: f64) -> f64 {
+    let ends = (sums.len() - 1).to_f64()
+    let x = (at + 3.0) / 6.0 * ends
+    if x <= 0.0 { return 0.0 }
+    if x >= ends { return sums[sums.len() - 1] }
+    let i = x.floor()
+    let low = sums[i.to_u64()]
+    low + (x - i) * (sums[i.to_u64() + 1] - low)
+}
+
+/// Para cada muestra de salida, la primera de las suyas y sus pesos.
+priv struct Taps {
+    base: Vec<u64>
+    weights: [Vec<f32>; 6]
+    /// Dónde empieza cada tramo de salidas que cuentan desde el mismo sitio.
+    runs: Vec<u64>
+    mirrors: (bool, bool)
+}
+
+/// La base va contada con `PAD` muestras delante.
+priv fn Taps.new(s: Side, count: u64, reversible: bool) -> Taps {
+    let t = Taps { base: [], weights: [[], [], [], [], [], []], runs: [], mirrors: s.mirrors() }
+    let sums = footprint(std.num.min(s.levels, FINE), reversible)
+    let last: i64 = std.i64.MIN
+    for k in 0..count {
+        let from = s.edge(k, count) - k.to_f64()
+        let to = s.edge(k + 1, count) - k.to_f64()
+        // Lo que cubre nunca empieza a más de una muestra de la suya.
+        let away: i64 = if from < -0.5 { -3 } else { -2 }
+        if away != last { t.runs.push(k) }
+        last = away
+        t.base.push((k.to_i64() + away + PAD.to_i64()).to_u64())
+        let w: [f64; 6] = [0.0; 6]
+        let all: f64 = 0.0
+        for j in 0..TAPS {
+            let own = (away + j.to_i64()).to_f64()
+            w[j] = upto(sums.view_of(), to - own) - upto(sums.view_of(), from - own)
+            all += w[j]
+        }
+        for j in 0..TAPS { t.weights[j].push((w[j] / all).to_f32()) }
+    }
+    t.runs.push(count)
+    t
+}
+
+/// La muestra que hace de `at`, contada con `PAD` delante, en una banda de `count`.
+priv fn Taps.inside(t: Taps, at: u64, count: u64) -> u64 {
+    let last = count - 1
+    if at < PAD {
+        let out = PAD - at
+        return std.num.min(if t.mirrors.0 { out } else { out - 1 }, last)
+    }
+    let i = at - PAD
+    if i <= last { return i }
+    let back = if t.mirrors.1 { i - last } else { i - last - 1 }
+    if back > last { 0 } else { last - back }
+}
+
+/// La fila `line`, con sus `PAD` de más a cada lado, en `out`.
+@overflow(wrap)
+priv fn Taps.across(t: Taps, line: [f32], mut out: [f32]) {
+    for r in 1..t.runs.len() {
+        let from = t.runs[r - 1]
+        let n = t.runs[r] - from
+        let at = t.base[from]
+        let a = line[at..at + n]
+        let b = line[at + 1..at + 1 + n]
+        let c = line[at + 2..at + 2 + n]
+        let d = line[at + 3..at + 3 + n]
+        let e = line[at + 4..at + 4 + n]
+        let g = line[at + 5..at + 5 + n]
+        let w0 = t.weights[0][from..from + n]
+        let w1 = t.weights[1][from..from + n]
+        let w2 = t.weights[2][from..from + n]
+        let w3 = t.weights[3][from..from + n]
+        let w4 = t.weights[4][from..from + n]
+        let w5 = t.weights[5][from..from + n]
+        for i in 0..n { out[from + i] = w0[i] * a[i] + w1[i] * b[i] + w2[i] * c[i] + w3[i] * d[i] + w4[i] * e[i] + w5[i] * g[i] }
+    }
+}
+
+/// Seis filas ya hechas en horizontal, las de `rows` en `kept`, sumadas con sus pesos y recortadas.
+@overflow(wrap)
+priv fn blend(kept: [f32], rows: [u64; 6], w: [f32; 6], max: f32, mut out: [f32]) {
+    let n = out.len()
+    let a = kept[rows[0]..rows[0] + n]
+    let b = kept[rows[1]..rows[1] + n]
+    let c = kept[rows[2]..rows[2] + n]
+    let d = kept[rows[3]..rows[3] + n]
+    let e = kept[rows[4]..rows[4] + n]
+    let g = kept[rows[5]..rows[5] + n]
+    for i in 0..n {
+        let v = w[0] * a[i] + w[1] * b[i] + w[2] * c[i] + w[3] * d[i] + w[4] * e[i] + w[5] * g[i]
+        let above = if v > 0.0f32 { v } else { 0.0f32 }
+        out[i] = if above < max { above } else { max }
+    }
+}
+
+/// `1,5 * 2^23`: como en `narrow_floats`.
+priv const WHOLE: f32 = 12582912.0
+
+@overflow(wrap)
+priv fn to_bytes(from: [f32], mut out: [u8]) {
+    let n = out.len()
+    let v = from[0..n]
+    for i in 0..n { out[i] = (v[i] + WHOLE).to_bits().to_u8() }
 }
 
 @overflow(wrap)
-priv fn Shift.line(s: Shift, line: [u32], max: f32, mut out: [u32]) {
-    let last = line.len().to_i64() - 1
-    let w0 = s.weights[0]
-    let w1 = s.weights[1]
-    let w2 = s.weights[2]
-    let w3 = s.weights[3]
-    let first = s.base - 1
-    for k in 0..out.len() {
-        let at = k.to_i64() + first
-        let a = line[inside(at, last)].to_f32()
-        let b = line[inside(at + 1, last)].to_f32()
-        let c = line[inside(at + 2, last)].to_f32()
-        let d = line[inside(at + 3, last)].to_f32()
-        // Rust suma desde -0.0, que no cambia ningún primer sumando.
-        let v = (w0 * a + w1 * b + w2 * c + w3 * d).round()
-        if v < 0.0 { v = 0.0 }
-        if v > max { v = max }
-        out[k] = v.to_u32()
-    }
+priv fn to_words(from: [f32], mut out: [u16]) {
+    let n = out.len()
+    let v = from[0..n]
+    for i in 0..n { out[i] = (v[i] + WHOLE).to_bits().to_u16() }
 }
 
-/// El índice repitiendo los bordes.
-@inline(always)
-priv fn inside(at: i64, last: i64) -> u64 {
-    let low: i64 = if at < 0 { 0 } else { at }
-    (if low > last { last } else { low }).to_u64()
+/// Filas que hace un hilo de una vez.
+priv const SHIFT_ROWS: u64 = 64
+
+@overflow(wrap)
+priv fn bytes_line(from: [u8], mut out: [f32]) {
+    let n = from.len()
+    for i in 0..n { out[PAD + i] = from[i].to_f32() }
 }
 
 @overflow(wrap)
-priv fn shift_samples<T: std.Copy>(mut data: [T], width: u64, height: u64, across: Shift, down: Shift, max: f32, widen: T -> u32, narrow: u32 -> T) {
-    let longest = std.num.max<u64>(width, height)
-    let line: Vec<u32> = std.Vec.filled(longest, 0)
-    let out: Vec<u32> = std.Vec.filled(longest, 0)
-    let input = line.items.slice_mut(0, longest)
-    let output = out.items.slice_mut(0, longest)
-    for row in 0..height {
-        let start = row * width
-        for k in 0..width { input[k] = widen(data[start + k]) }
-        across.line(input[0..width], max, mut output[0..width])
-        for k in 0..width { data[start + k] = narrow(output[k]) }
-    }
-    for column in 0..width {
-        for k in 0..height { input[k] = widen(data[column + k * width]) }
-        down.line(input[0..height], max, mut output[0..height])
-        for k in 0..height { data[column + k * width] = narrow(output[k]) }
+priv fn words_line(from: [u16], mut out: [f32]) {
+    let n = from.len()
+    for i in 0..n { out[PAD + i] = from[i].to_f32() }
+}
+
+/// Las filas de salida desde `top`: `read` pone la fila `y` del plano en la que se le da y `write` guarda la fila hecha.
+priv fn shift_rows<T: std.Copy>(across: Taps, down: Taps, width: u64, height: u64, top: u64, max: f32, mut out: [T], read: |u64, mut [f32]| -> (), write: |[f32], mut [T]| -> ()) {
+    let line: Vec<f32> = std.Vec.filled(width + 2 * PAD, 0.0f32)
+    // Las últimas filas hechas en horizontal; la `y` va en el hueco `y % TAPS`.
+    let kept: Vec<f32> = std.Vec.filled(TAPS * width, 0.0f32)
+    let which: [u64; 6] = [std.u64.MAX; 6]
+    let done: Vec<f32> = std.Vec.filled(width, 0.0f32)
+    for k in 0..out.len() / width {
+        let y = top + k
+        let slots: [u64; 6] = [0; 6]
+        let w: [f32; 6] = [0.0f32; 6]
+        for j in 0..TAPS {
+            w[j] = down.weights[j][y]
+            // Las de fuera se guardan por su número de antes de reflejarlas.
+            let row = down.base[y] + j
+            let slot = row % TAPS
+            slots[j] = slot * width
+            if which[slot] == row { continue }
+            which[slot] = row
+            read(down.inside(row, height), mut line.slice_mut(0, width + 2 * PAD))
+            for p in 0..PAD {
+                line[p] = line[PAD + across.inside(p, width)]
+                line[PAD + width + p] = line[PAD + across.inside(PAD + width + p, width)]
+            }
+            across.across(line.view_of(), mut kept.slice_mut(slot * width, (slot + 1) * width))
+        }
+        blend(kept.view_of(), slots, w, max, mut done.slice_mut(0, width))
+        write(done.view_of(), mut out[k * width..(k + 1) * width])
     }
 }
 
-/// Desplaza el plano `(x, y)` muestras.
-fn shift_plane(mut plane: Plane, x: f32, y: f32) {
+/// Pone cada muestra del plano donde se dibuja; `reversible` es la ondícula 5/3.
+fn shift_plane(pool: par.Pool, mut plane: Plane, x: Side, y: Side, reversible: bool) needs { std.tasks.Tasks } {
     let width = plane.width
     let height = plane.height
     if width == 0 || height == 0 { return }
     let one: u32 = 1
     let max = ((one << std.num.min<u8>(plane.depth, 16).to_u32()) - 1).to_f32()
-    let across = Shift.new(x)
-    let down = Shift.new(y)
+    let across = Taps.new(x, width, reversible)
+    let down = Taps.new(y, height, reversible)
+    let rows = par.job_len(pool, height, SHIFT_ROWS)
     if plane.data.wide {
-        let count = plane.data.words.len()
-        shift_samples(mut plane.data.words.items.slice_mut(0, count), width, height, across, down, max,
-            { v => v.to_u32() }, { v => v.to_u16() })
+        let out: Vec<u16> = std.Vec.filled(width * height, 0u16)
+        let from = plane.data.words.view_of()
+        par.for_each_job(pool, mut out.slice_mut(0, width * height), width * rows) { i, mut part =>
+            shift_rows<u16>(across, down, width, height, i * rows, max, mut part,
+                { r, mut line => words_line(from[r * width..(r + 1) * width], mut line) }, { line, mut to => to_words(line, mut to) })
+        }
+        plane.data.words = move out
     } else {
-        let count = plane.data.bytes.len()
-        shift_samples(mut plane.data.bytes.items.slice_mut(0, count), width, height, across, down, max,
-            { v => v.to_u32() }, { v => v.to_u8() })
+        let out: Vec<u8> = std.Vec.filled(width * height, 0u8)
+        let from = plane.data.bytes.view_of()
+        par.for_each_job(pool, mut out.slice_mut(0, width * height), width * rows) { i, mut part =>
+            shift_rows<u8>(across, down, width, height, i * rows, max, mut part,
+                { r, mut line => bytes_line(from[r * width..(r + 1) * width], mut line) }, { line, mut to => to_bytes(line, mut to) })
+        }
+        plane.data.bytes = move out
     }
 }

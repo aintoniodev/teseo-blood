@@ -1,0 +1,128 @@
+/// Las fuentes de un documento que se guardan de una página a otra: leer un programa (inflarlo y analizarlo) cuesta más que
+/// dibujar una página de texto, y las páginas de un documento suelen compartir las suyas.
+///
+/// Solo acelera. Cada página recibe la suya con su propia cuenta de contornos (`PdfFont.for_page`), así que los topes y los
+/// errores son los de siempre y no dependen de las páginas anteriores. Lo que no se sabe guardar (una fuente que falla,
+/// una Type 3, una de reserva) queda apuntado y se lee en cada página como antes.
+namespace pdffonts
+
+/// Bytes que retienen como mucho, contando lo que ocupa leerlas. La última puede pasarse.
+priv const MAX_KEPT_BYTES: u64 = 33554432
+/// Bytes de cada flujo de una fuente que se lee por adelantado. Los hilos miran el tope a la vez, así que esto acota lo que se
+/// pasan entre todos; una mayor la lee quien la use.
+priv const MAX_AHEAD_BYTES: u64 = 4194304
+priv const NEVER_AHEAD: u64 = 2
+/// Números de objeto que caben, en páginas de 256: hasta el 1.048.575.
+priv const NUMBER_PAGES: u64 = 4096
+
+/// `font` va vacía si no hay que volver a intentarlo. `substitute`: ocupa una plaza de fuente sustituida.
+@derive(Copy) priv struct KeptFont { reference: syntax.ObjRef, font: mem.Held<PdfFont>, substitute: bool }
+
+/// `on` es falso mientras no se sepa que todo lo que se lea será de un mismo documento.
+@derive(Copy) struct KeptFonts { on: bool, a: mem.Arena, at: Sparse<KeptFont>, bytes: [Atomic<u64>], ahead: [Atomic<u64>] }
+
+fn KeptFonts.new(a: mem.Arena) -> KeptFonts from {} needs { mem.Mem } {
+    KeptFonts { on: false, a, at: Sparse.new(a, NUMBER_PAGES), bytes: a.zeroed(1), ahead: a.zeroed(1) }
+}
+
+/// Las mismas fuentes, guardando las del documento de una página a otra. El documento tiene que durar tanto como ellas, y
+/// no se pueden usar con otro.
+pub fn Shared.for_one_document(s: Shared) -> Shared from {} needs { mem.Mem } { s.a.one(Shared { kept: s.a.hold(s.a.one(KeptFonts { on: true, ..s.kept.get()[0] })), ..s })[0] }
+
+fn KeptFonts.has_room(k: KeptFonts) -> bool { k.bytes[0].load(.Relaxed) < MAX_KEPT_BYTES }
+
+fn KeptFonts.spend(k: KeptFonts, bytes: u64) { let _ = k.bytes[0].fetch_add(bytes, .Relaxed) }
+
+/// La fuente de `reference`, de las guardadas o leída ahora para guardarla. `.None`: hay que leerla como siempre, y también
+/// si algo falla, para que el error sea el de siempre.
+pub fn Loader.recall(l: Loader, reference: syntax.ObjRef) -> Option<PdfFont> from {} needs { pdffonts.Io } fails { error.Error } {
+    let k = l.shared[0].kept.get()[0]
+    if !k.on { return .None }
+    let found = k.at.get(reference.num.to_u64())
+    if found is .None {
+        if !k.has_room() { return .None }
+        found = l.read_to_keep(k, reference, MAX_PROGRAM_BYTES)
+    }
+    let .Some(one) = found else { return .None }
+    if one.reference != reference || one.font.get().len() == 0 { return .None }
+    if one.substitute { l.take()? }
+    .Some(one.font.get()[0].for_page(l.a))
+}
+
+fn Loader.read_to_keep(l: Loader, k: KeptFonts, reference: syntax.ObjRef, most: u64) -> Option<KeptFont> from {} needs { pdffonts.Io } {
+    let before = k.a.used_here()
+    let own = Loader { most, ..Loader.new(k.a, l.d(), l.shared[0]) }
+    let read = try own.keepable(reference)
+    k.spend(std.u64.saturating_sub(k.a.used_here(), before))
+    // No es que falle: es que no toca leerla aquí.
+    if most < MAX_PROGRAM_BYTES && own.over[0].load(.Relaxed) != 0 { return .None }
+    let one = match move read {
+        .Ok(found) => found
+        .Err(_) => nothing(k.a, reference)
+    }
+    .Some(k.at.put(k.a, reference.num.to_u64(), one))
+}
+
+/// Si leer `reference` con `ready` le ahorra trabajo a quien la pida después.
+pub fn Loader.wants(l: Loader, reference: syntax.ObjRef) -> bool needs { mem.Mem } {
+    let k = l.shared[0].kept.get()[0]
+    k.on && k.has_room() && k.at.get(reference.num.to_u64()) is .None
+}
+
+/// Deja leída la fuente de `reference` para `recall`. Se puede llamar a la vez desde varios hilos, cada uno con su `worker`.
+pub fn Loader.ready(l: Loader, reference: syntax.ObjRef, worker: u64) needs { pdffonts.Io } {
+    let k = l.shared[0].kept.get()[0]
+    if k.has_room() { let _ = l.read_to_keep(KeptFonts { a: k.a.on(worker), ..k }, reference, MAX_AHEAD_BYTES) }
+}
+
+/// Si se pueden leer fuentes por adelantado, y lo apunta. En un documento cifrado no: lo descifrado tiene un tope, y una que
+/// nadie usa se lo quitaría a otra.
+pub fn Loader.start_ahead(l: Loader) -> bool needs { pdffonts.Io } {
+    let k = l.shared[0].kept.get()[0]
+    if !k.on || l.d().is_encrypted() || k.ahead[0].load(.Relaxed) == NEVER_AHEAD { return false }
+    k.ahead[0].store(1, .Relaxed)
+    true
+}
+
+/// Que no se lea ninguna por adelantado.
+pub fn Shared.never_ahead(s: Shared) needs { mem.Mem } {
+    let ahead = s.kept.get()[0].ahead
+    ahead[0].store(NEVER_AHEAD, .Relaxed)
+}
+
+/// Si se ha leído alguna por adelantado desde la última vez que se preguntó.
+pub fn Shared.took_ahead(s: Shared) -> bool needs { mem.Mem } {
+    let ahead = s.kept.get()[0].ahead
+    if ahead[0].load(.Relaxed) != 1 { return false }
+    ahead[0].store(0, .Relaxed)
+    true
+}
+
+priv fn nothing(a: mem.Arena, reference: syntax.ObjRef) -> KeptFont needs { mem.Mem } {
+    KeptFont { reference, font: a.hold(a.keep(Vec<PdfFont>.new())), substitute: false }
+}
+
+/// Los mismos pasos que `parse_font` de `builder`.
+fn Loader.keepable(l: Loader, reference: syntax.ObjRef) -> KeptFont from {} needs { pdffonts.Io } fails { error.Error } {
+    let none = nothing(l.a, reference)
+    let raw: [syntax.Obj] = l.a.one(l.d().deref(l.a, .Ref(reference))?)
+    let .Some(dict) = raw[0].as_dict() else { return none }
+    let .Some(.Name(subtype)) = l.get(dict, b"Subtype")? else { return none }
+    if subtype == b"Type0" {
+        // Sin programa se dibuja carácter a carácter y sus glifos se numeran según se piden.
+        if !l.has_program(l.first_descendant(dict)?)? { return none }
+    } else if !(subtype == b"TrueType" || subtype == b"Type1" || subtype == b"MMType1") { return none }
+    if l.load(dict, subtype)? is .Some(font) {
+        if font.is_fallback() { return none }
+        return KeptFont { reference, font: l.a.hold(l.a.one(font)), substitute: false }
+    }
+    // La Helvetica incluida no pasa por aquí.
+    let .Some(.Name(base)) = l.get(dict, b"BaseFont")? else { return none }
+    if base == b"Helvetica" { return none }
+    KeptFont { reference, font: l.a.hold(l.a.one(l.read_substitute(dict)?)), substitute: true }
+}
+
+fn Loader.has_program(l: Loader, dict: syntax.Dict) -> bool needs { document.Io } fails { error.Error } {
+    let d = l.descriptor(dict)?
+    d.get(b"FontFile") is .Some(_) || d.get(b"FontFile2") is .Some(_) || d.get(b"FontFile3") is .Some(_)
+}

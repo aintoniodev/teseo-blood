@@ -1,0 +1,458 @@
+/// La tesela que cabe de una vez, en tres repartos para toda la imagen: los bloques, las ondículas (un componente por hilo)
+/// y el color. Reparto a reparto por nivel y por componente se iba más tiempo en despertar y esperar hilos que en
+/// calcular. Cada componente vive en una sola memoria, con las sub-bandas de cada nivel cada una en su cuadrante, en vez de
+/// en una nueva y entrelazada por nivel. Los números salen iguales que en `tile.blood`.
+namespace jpx
+
+/// Muestras de un componente hasta las que un hilo se basta con sus ondículas: con tres o más componentes a la vez, y con
+/// menos.
+priv const MOST_SHARED: u64 = 2097152
+priv const MOST_ALONE: u64 = 262144
+/// Planos que caben en 16 bits con el punto medio y el signo.
+priv const NARROW_PLANES: u32 = 14
+
+/// Un bloque decodificado: el signo en el bit 15 y el doble de la magnitud en los demás; si no cabe, sus coeficientes.
+priv struct Found {
+    small: Vec<u16>
+    large: Values
+}
+
+priv fn found_block(size: Size, tile: Tile, params: TileParams, index: u64, tables: [u8]) -> Found {
+    let c = tile.blocks[index].component
+    let band = tile.components[c].resolutions[tile.blocks[index].resolution].bands[tile.blocks[index].band]
+    let planes = coded_planes(params.components[c], band, tile.blocks[index].zero_planes)
+    let style = params.components[c].style.modes
+    if params.components[c].roi > 0 || planes > NARROW_PLANES || !fits_columns(style, planes) {
+        return Found { small: [], large: coefficients(tile, params.components[c], index, size.components[c].depth, tables) }
+    }
+    let rect = tile.blocks[index].rect
+    let values = decode_columns(rect.width(), rect.height(), band.kind, style, planes, tile.blocks[index].segments, used_segments(tile.blocks[index]), tables)
+    Found { small: narrowed(values), large: zero_values(true, 0) }
+}
+
+@overflow(wrap)
+priv fn narrowed(values: [u32]) -> Vec<u16> {
+    let n = values.len()
+    let out: Vec<u16> = std.Vec.filled(n, 0)
+    let to = out.items.slice_mut(0, n)
+    for i in 0..n { to[i] = (((values[i] >> 16) & 0x8000) | (values[i] & 0x7FFF)).to_u16() }
+    out
+}
+
+@overflow(wrap)
+priv fn widen_floats(mut out: [f32], from: [u16], half: f32) {
+    let n = out.len()
+    let source = from[0..n]
+    for i in 0..n {
+        let v = source[i].to_u32()
+        let size = (v & 0x7FFF).to_i32().to_f32() * half
+        out[i] = std.f32.from_bits(size.to_bits() | ((v & 0x8000) << 16))
+    }
+}
+
+@overflow(wrap)
+priv fn widen_ints(mut out: [i32], from: [u16]) {
+    let n = out.len()
+    let source = from[0..n]
+    for i in 0..n {
+        let v = source[i].to_i32()
+        let size = (v & 0x7FFF) >> 1
+        out[i] = if (v & 0x8000) != 0 { -size } else { size }
+    }
+}
+
+/// Deja el bloque en el cuadrante de su sub-banda.
+priv fn put_block(mut out: Values, stride: u64, tile: Tile, index: u64, found: Found, depth: u8) {
+    let c = tile.blocks[index].component
+    let r = tile.blocks[index].resolution
+    let band = tile.components[c].resolutions[r].bands[tile.blocks[index].band]
+    let whole = tile.components[c].resolutions[r].rect
+    let block = tile.blocks[index].rect
+    // Dónde empieza la sub-banda, en sus coordenadas y en la memoria.
+    let from_x = whole.x0.to_u64()
+    let from_y = whole.y0.to_u64()
+    let at_x: u64 = 0
+    let at_y: u64 = 0
+    if r > 0 {
+        let low = tile.components[c].resolutions[r - 1].rect
+        let odd_x = band.kind is .Hl | .Hh
+        let odd_y = band.kind is .Lh | .Hh
+        from_x = if odd_x { from_x / 2 } else { (from_x + 1) / 2 }
+        from_y = if odd_y { from_y / 2 } else { (from_y + 1) / 2 }
+        if odd_x { at_x = low.width() }
+        if odd_y { at_y = low.height() }
+    }
+    let width = block.width()
+    let half = half_step(band, depth)
+    let small = found.small.len() != 0
+    for j in 0..block.height() {
+        let to = (at_y + block.y0.to_u64() - from_y + j) * stride + at_x + block.x0.to_u64() - from_x
+        let from = j * width
+        if out.reversible {
+            if small {
+                widen_ints(mut out.ints.items.slice_mut(to, to + width), found.small.view_of()[from..from + width])
+            } else {
+                let _ = std.slice.copy_from(mut out.ints.items.slice_mut(to, to + width), found.large.ints.view_of()[from..from + width])
+            }
+        } else if small {
+            widen_floats(mut out.floats.items.slice_mut(to, to + width), found.small.view_of()[from..from + width], half)
+        } else {
+            let _ = std.slice.copy_from(mut out.floats.items.slice_mut(to, to + width), found.large.floats.view_of()[from..from + width])
+        }
+    }
+}
+
+/// Una muestra del margen de una fila extendida: de dónde sale y a dónde va.
+@derive(Copy) priv struct EdgeCopy {
+    odd: bool
+    to: u64
+    from: u64
+}
+
+/// Las muestras de los márgenes (F.3.7) de una fila de `width` con las `low` bajas delante, para `pairs` pares.
+priv fn row_edges(width: u64, pairs: u64, low: u64, first: u64) -> Vec<EdgeCopy> {
+    let out: Vec<EdgeCopy> = []
+    for k in 0..2 * pairs {
+        if k >= EXTEND && k < EXTEND + width { continue }
+        let at = reflect(k.to_i64() - EXTEND.to_i64(), width)
+        let odd = (k + first) & 1 == 1
+        out.push(EdgeCopy { odd, to: k / 2, from: stored_row(at, low, first) })
+    }
+    out
+}
+
+/// Dónde está guardada la muestra `at` de una señal que empieza en una coordenada de paridad `first`: las bajas (las de
+/// coordenada par) van delante y son `low`.
+@overflow(wrap)
+@inline(always)
+priv fn stored_row(at: u64, low: u64, first: u64) -> u64 { if (at + first) & 1 == 0 { at / 2 } else { low + at / 2 } }
+
+/// Deshace las filas de un nivel de `width` x `height` guardado en `data` de `stride` en `stride`: las `low` primeras
+/// muestras de cada fila son las bajas. Lo mismo que `horizontal_int`, sin entrelazar antes.
+@overflow(wrap)
+priv fn rows_int(mut data: [i32], stride: u64, width: u64, height: u64, low: u64, x0: u64) {
+    let first = x0 & 1
+    if width == 1 {
+        if first == 1 { for y in 0..height { data[y * stride] = data[y * stride] / 2 } }
+        return
+    }
+    let pairs = (width + 2 * EXTEND + 1) / 2
+    let even: Vec<i32> = std.Vec.filled(pairs, 0)
+    let odd: Vec<i32> = std.Vec.filled(pairs, 0)
+    let high = width - low
+    let edges = row_edges(width, pairs, low, first)
+    for y in 0..height {
+        let row = data[y * stride..y * stride + width]
+        let _ = std.slice.copy_from(mut even.slice_mut(2, 2 + low), row[0..low])
+        let _ = std.slice.copy_from(mut odd.slice_mut(2, 2 + high), row[low..width])
+        for k in 0..edges.len() {
+            let e = edges[k]
+            if e.odd { odd[e.to] = row[e.from] } else { even[e.to] = row[e.from] }
+        }
+        lift_row_int(mut even.slice_mut(0, pairs), mut odd.slice_mut(0, pairs), first)
+        let half = width / 2
+        if first == 0 {
+            join(mut data[y * stride..y * stride + 2 * half], even.view_of()[2..2 + half], odd.view_of()[2..2 + half])
+            if width & 1 == 1 { data[y * stride + width - 1] = even[2 + half] }
+        } else {
+            join(mut data[y * stride..y * stride + 2 * half], odd.view_of()[2..2 + half], even.view_of()[2..2 + half])
+            if width & 1 == 1 { data[y * stride + width - 1] = odd[2 + half] }
+        }
+    }
+}
+
+/// Deshace las filas de un nivel de `width` x `height` guardado en `data` de `stride` en `stride`: las `low` primeras
+/// muestras de cada fila son las bajas. Lo mismo que `horizontal_float`, sin entrelazar antes.
+@overflow(wrap)
+priv fn rows_float(mut data: [f32], stride: u64, width: u64, height: u64, low: u64, x0: u64) {
+    let first = x0 & 1
+    if width == 1 {
+        if first == 1 { for y in 0..height { data[y * stride] = data[y * stride] / 2.0 } }
+        return
+    }
+    let pairs = (width + 2 * EXTEND + 1) / 2
+    let even: Vec<f32> = std.Vec.filled(pairs, 0.0)
+    let odd: Vec<f32> = std.Vec.filled(pairs, 0.0)
+    let high = width - low
+    let edges = row_edges(width, pairs, low, first)
+    for y in 0..height {
+        let row = data[y * stride..y * stride + width]
+        let _ = std.slice.copy_from(mut even.slice_mut(2, 2 + low), row[0..low])
+        let _ = std.slice.copy_from(mut odd.slice_mut(2, 2 + high), row[low..width])
+        for k in 0..edges.len() {
+            let e = edges[k]
+            if e.odd { odd[e.to] = row[e.from] } else { even[e.to] = row[e.from] }
+        }
+        lift_row_float(mut even.slice_mut(0, pairs), mut odd.slice_mut(0, pairs), first)
+        let half = width / 2
+        if first == 0 {
+            join(mut data[y * stride..y * stride + 2 * half], even.view_of()[2..2 + half], odd.view_of()[2..2 + half])
+            if width & 1 == 1 { data[y * stride + width - 1] = even[2 + half] }
+        } else {
+            join(mut data[y * stride..y * stride + 2 * half], odd.view_of()[2..2 + half], even.view_of()[2..2 + half])
+            if width & 1 == 1 { data[y * stride + width - 1] = odd[2 + half] }
+        }
+    }
+}
+
+/// Deshace las columnas de un nivel, con las `low` primeras filas bajas. Lo mismo que `vertical_int`.
+@overflow(wrap)
+priv fn columns_int(mut data: [i32], stride: u64, width: u64, height: u64, low: u64, y0: u64) {
+    let first = y0 & 1
+    if height == 1 {
+        if first == 1 { for x in 0..width { data[x] = data[x] / 2 } }
+        return
+    }
+    let empty: [i32; 16] = [0; 16]
+    let held: Vec<[i32; 16]> = std.Vec.filled(height + 2 * EXTEND, empty)
+    let line = held.items.slice_mut(0, held.len())
+    let left: u64 = 0
+    while left < width {
+        let lanes = std.num.min<u64>(LANES, width - left)
+        for i in 0..height + 2 * EXTEND {
+            let at = if i >= EXTEND && i < EXTEND + height { i - EXTEND } else { reflect(i.to_i64() - EXTEND.to_i64(), height) }
+            line[i] = lane_at(data, stored_row(at, low, first) * stride + left, lanes, 0)
+        }
+        lift_columns_int(mut line, y0 + EXTEND)
+        for i in 0..height {
+            let to = i * stride + left
+            if lanes == LANES { put_lane(mut data[to..to + 16], line[EXTEND + i]) } else { put_some(mut data[to..to + lanes], line[EXTEND + i]) }
+        }
+        left += LANES
+    }
+}
+
+/// Deshace las columnas de un nivel, con las `low` primeras filas bajas. Lo mismo que `vertical_float`.
+@overflow(wrap)
+priv fn columns_float(mut data: [f32], stride: u64, width: u64, height: u64, low: u64, y0: u64) {
+    let first = y0 & 1
+    if height == 1 {
+        if first == 1 { for x in 0..width { data[x] = data[x] / 2.0 } }
+        return
+    }
+    let empty: [f32; 16] = [0.0; 16]
+    let held: Vec<[f32; 16]> = std.Vec.filled(height + 2 * EXTEND, empty)
+    let line = held.items.slice_mut(0, held.len())
+    let left: u64 = 0
+    while left < width {
+        let lanes = std.num.min<u64>(LANES, width - left)
+        for i in 0..height + 2 * EXTEND {
+            let at = if i >= EXTEND && i < EXTEND + height { i - EXTEND } else { reflect(i.to_i64() - EXTEND.to_i64(), height) }
+            line[i] = lane_at(data, stored_row(at, low, first) * stride + left, lanes, 0.0)
+        }
+        lift_columns_float(mut line, y0 + EXTEND)
+        for i in 0..height {
+            let to = i * stride + left
+            if lanes == LANES { put_lane(mut data[to..to + 16], line[EXTEND + i]) } else { put_some(mut data[to..to + lanes], line[EXTEND + i]) }
+        }
+        left += LANES
+    }
+}
+
+/// Un componente entero hasta su resolución `keep`: coloca sus bloques y deshace nivel a nivel.
+priv fn component_values(size: Size, tile: Tile, params: TileParams, c: u64, keep: u64, jobs: [Job], found: [Found]) -> Values {
+    let full = tile.components[c].resolutions[keep].rect
+    let stride = full.width()
+    let out = zero_values(params.components[c].style.reversible, full.area())
+    let next: u64 = 0
+    for r in 0..=keep {
+        // Los trabajos van por resoluciones.
+        while next < jobs.len() && tile.blocks[jobs[next].block].resolution == r {
+            let index = jobs[next].block
+            if tile.blocks[index].component == c { put_block(mut out, stride, tile, index, found[next], size.components[c].depth) }
+            next += 1
+        }
+        if r == 0 { continue }
+        let rect = tile.components[c].resolutions[r].rect
+        let low = tile.components[c].resolutions[r - 1].rect
+        let width = rect.width()
+        let height = rect.height()
+        if width == 0 || height == 0 { continue }
+        let x0 = rect.x0.to_u64()
+        let y0 = rect.y0.to_u64()
+        if out.reversible {
+            let data = out.ints.items.slice_mut(0, out.ints.len())
+            rows_int(mut data, stride, width, height, low.width(), x0)
+            columns_int(mut data, stride, width, height, low.height(), y0)
+        } else {
+            let data = out.floats.items.slice_mut(0, out.floats.len())
+            rows_float(mut data, stride, width, height, low.width(), x0)
+            columns_float(mut data, stride, width, height, low.height(), y0)
+        }
+    }
+    out
+}
+
+/// El plano `i` de 8 bits o menos, con el color deshecho si `mixed`.
+@overflow(wrap)
+priv fn shown_plane(parts: [Values], i: u64, mixed: bool, width: u64, height: u64, depth: u8) -> Vec<u8> {
+    let half = 1i32 << (depth.to_i32() - 1)
+    let max = (1i32 << depth.to_i32()) - 1
+    let plane: Vec<u8> = std.Vec.filled(width * height, 0u8)
+    let ints: Vec<i32> = std.Vec.filled(if mixed && parts[i].reversible { width } else { 0 }, 0)
+    let floats: Vec<f32> = std.Vec.filled(if mixed && !parts[i].reversible { width } else { 0 }, 0.0)
+    for y in 0..height {
+        let from = y * width
+        let to = from + width
+        if parts[i].reversible {
+            if mixed {
+                unmix_ints(mut ints.items.slice_mut(0, width), parts[0].ints.view_of()[from..to], parts[1].ints.view_of()[from..to], parts[2].ints.view_of()[from..to], i)
+                narrow_ints(mut plane.items.slice_mut(from, to), ints.view_of(), half, max)
+            } else {
+                narrow_ints(mut plane.items.slice_mut(from, to), parts[i].ints.view_of()[from..to], half, max)
+            }
+        } else if mixed {
+            unmix_floats(mut floats.items.slice_mut(0, width), parts[0].floats.view_of()[from..to], parts[1].floats.view_of()[from..to], parts[2].floats.view_of()[from..to], i)
+            narrow_floats(mut plane.items.slice_mut(from, to), floats.view_of(), half, max)
+        } else {
+            narrow_floats(mut plane.items.slice_mut(from, to), parts[i].floats.view_of()[from..to], half, max)
+        }
+    }
+    plane
+}
+
+/// El color `i` de `reversible_colour` (G.2).
+@overflow(wrap)
+priv fn unmix_ints(mut out: [i32], a: [i32], b: [i32], c: [i32], i: u64) {
+    let n = out.len()
+    let y0 = a[0..n]
+    let y1 = b[0..n]
+    let y2 = c[0..n]
+    if i == 0 {
+        for x in 0..n { out[x] = y2[x] + (y0[x] - ((y2[x] + y1[x]) >> 2)) }
+    } else if i == 1 {
+        for x in 0..n { out[x] = y0[x] - ((y2[x] + y1[x]) >> 2) }
+    } else {
+        for x in 0..n { out[x] = y1[x] + (y0[x] - ((y2[x] + y1[x]) >> 2)) }
+    }
+}
+
+/// El color `i` de `irreversible_colour` (G.3).
+@overflow(wrap)
+priv fn unmix_floats(mut out: [f32], a: [f32], b: [f32], c: [f32], i: u64) {
+    let n = out.len()
+    let y = a[0..n]
+    let cb = b[0..n]
+    let cr = c[0..n]
+    if i == 0 {
+        for x in 0..n { out[x] = y[x] + 1.402 * cr[x] }
+    } else if i == 1 {
+        for x in 0..n { out[x] = y[x] - 0.34413 * cb[x] - 0.71414 * cr[x] }
+    } else {
+        for x in 0..n { out[x] = y[x] + 1.772 * cb[x] }
+    }
+}
+
+/// Lo que hay que reconstruir de una tesela.
+priv struct Plan {
+    /// La resolución a la que llega cada componente.
+    keep: Vec<u64>
+    /// Todos los componentes.
+    group: Vec<u64>
+    /// Los bloques, por resoluciones.
+    jobs: Vec<Job>
+    /// Lo que queda de `work`.
+    left: u64
+}
+
+/// `.None` si la tesela no es para este camino: componentes de más de `most` muestras, menos niveles que la reducción o
+/// demasiados bloques.
+priv fn compact_plan(tile: Tile, reduce: u32, most: u64, work: u64) -> Option<Plan> {
+    let count = tile.components.len()
+    if count == 0 { return .None }
+    let keep: Vec<u64> = []
+    let group: Vec<u64> = []
+    let top: u64 = 0
+    for c in 0..count {
+        if reduce.to_u64() > tile.components[c].resolutions.len() - 1 { return .None }
+        let k = kept(tile.components[c], reduce)
+        if tile.components[c].resolutions[k].rect.area() > most { return .None }
+        keep.push(k)
+        group.push(c)
+        if k > top { top = k }
+    }
+    let left = work
+    let jobs: Vec<Job> = []
+    for r in 0..=top {
+        let some = blocks(tile, reduce, group, r, mut left)
+        for j in 0..some.len() { jobs.push(some[j]) }
+        if jobs.len() > BATCH { return .None }
+    }
+    .Some(Plan { keep, group, jobs, left })
+}
+
+/// La tesela entera en este hilo, un plano por componente de hasta 8 bits. `.None` si no es para este camino. `work` queda
+/// con lo que sobra.
+fn tile_alone(size: Size, tile: Tile, params: TileParams, reduce: u32, mut work: u64, tables: [u8]) -> Option<Vec<Vec<u8>>> {
+    let .Some(plan) = compact_plan(tile, reduce, std.u64.MAX, work) else { return .None }
+    work = plan.left
+    let found: Vec<Found> = []
+    for j in 0..plan.jobs.len() { found.push(found_block(size, tile, params, plan.jobs[j].block, tables)) }
+    let count = plan.keep.len()
+    let parts: Vec<Values> = []
+    for c in 0..count { parts.push(component_values(size, tile, params, c, plan.keep[c], plan.jobs, found)) }
+    let mixed = params.coding.transform && count >= 3 && alike(tile, plan.keep, parts)
+    let out: Vec<Vec<u8>> = []
+    for c in 0..count {
+        let rect = tile.components[c].resolutions[plan.keep[c]].rect
+        out.push(shown_plane(parts, c, mixed && c < 3, rect.width(), rect.height(), size.components[c].depth))
+    }
+    .Some(out)
+}
+
+/// Reconstruye la tesela y la pega en `planes`. `false`, sin gastar nada de `work`, si es de las que van mejor por el camino
+/// de siempre.
+fn decode_compact(pool: par.Pool, size: Size, tile: Tile, params: TileParams, reduce: u32, mut work: u64, mut planes: Vec<Plane>, tables: [u8]) -> bool
+    needs { std.tasks.Tasks } {
+    let count = tile.components.len()
+    let most = if pool.threads() <= 1 { std.u64.MAX } else if count >= 3 { MOST_SHARED } else { MOST_ALONE }
+    let .Some(plan) = compact_plan(tile, reduce, most, work) else { return false }
+    let Plan { keep, group, jobs, left } = plan
+    work = left
+    let found = par.map(pool, jobs.len()) { j => found_block(size, tile, params, jobs[j].block, tables) }
+    let parts = par.map(pool, count) { c => component_values(size, tile, params, c, keep[c], jobs, found) }
+    let mixed = params.coding.transform && count >= 3 && alike(tile, keep, parts)
+    if shows_whole(tile, keep, planes) {
+        let shown = par.map(pool, count) { c =>
+            let rect = tile.components[c].resolutions[keep[c]].rect
+            shown_plane(parts, c, mixed && c < 3, rect.width(), rect.height(), size.components[c].depth)
+        }
+        for c in 0..count { planes[c].data = Samples { wide: false, bytes: std.mem.replace(mut shown[c], []), words: [] } }
+        return true
+    }
+    let whole: Vec<Reconstructed> = []
+    for c in 0..count {
+        let rect = tile.components[c].resolutions[keep[c]].rect
+        whole.push(Reconstructed {
+            origin_x: rect.x0.to_u64(),
+            origin_y: rect.y0.to_u64(),
+            width: rect.width(),
+            height: rect.height(),
+            values: std.mem.replace(mut parts[c], zero_values(true, 0)),
+        })
+    }
+    if params.coding.transform { color_transform(mut whole) }
+    paste_group(mut planes, group, move whole)
+    true
+}
+
+/// Si los tres primeros componentes miden lo mismo y son de la misma clase: solo entonces se deshace el color.
+priv fn alike(tile: Tile, keep: Vec<u64>, parts: [Values]) -> bool {
+    let first = tile.components[0].resolutions[keep[0]].rect
+    for c in 1..3 {
+        let rect = tile.components[c].resolutions[keep[c]].rect
+        if rect.width() != first.width() || rect.height() != first.height() || parts[c].reversible != parts[0].reversible { return false }
+    }
+    true
+}
+
+/// Si la tesela es la imagen entera, aún sin pintar y de hasta 8 bits por muestra.
+priv fn shows_whole(tile: Tile, keep: Vec<u64>, planes: Vec<Plane>) -> bool {
+    for c in 0..keep.len() {
+        let rect = tile.components[c].resolutions[keep[c]].rect
+        if planes[c].data.len() != 0 || planes[c].depth > 8 || planes[c].depth == 0 { return false }
+        if planes[c].origin_x != rect.x0.to_u64() || planes[c].origin_y != rect.y0.to_u64() { return false }
+        if planes[c].width != rect.width() || planes[c].height != rect.height() || rect.area() == 0 { return false }
+    }
+    true
+}

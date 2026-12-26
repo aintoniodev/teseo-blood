@@ -1,0 +1,263 @@
+/// Imágenes opacas y derechas, por tramos: el mismo dibujo que `StraightRow.blend_rows` y `paint_line`, con las mismas cuentas,
+/// en dos atajos.
+///
+/// - **Lo liso.** Un escáner es casi todo papel. Las celdas van en bloques de dieciséis, y donde los bloques tienen un solo
+///   color en todas las filas de muestras que se mezclan, sus píxeles se rellenan de una vez.
+/// - **Lo demás** guarda las filas de muestras ya pasadas a `f64`: al ampliar, cada una entra en varias filas de la página.
+namespace fastr
+
+/// Celdas de un bloque.
+priv const CHUNK_CELLS: u64 = 16
+/// Ninguna fila de muestras.
+priv const NO_ROW: u64 = std.u64.MAX
+/// El tono blanco de `color_at`.
+priv const WHITE: u64 = 16777215
+/// 2^52: sumado a un número de 0 a 255 y restado, lo redondea al entero más cercano.
+priv const NEAREST: f64 = 4503599627370496.0
+
+/// Una fila de muestras en `f64`, por bloques: solo los que han hecho falta.
+priv struct WideRow { row: u64, ready: Vec<bool>, px: Vec<f64> }
+
+/// De qué se calcularon las columnas.
+@derive(Copy, Eq) priv struct ColumnsKey { slope: u64, start: u64, flip: bool, lo: i32, hi: i32, colors: u64, masks: u64 }
+
+/// Lo que comparten todas las bandas de una imagen y la memoria de sus filas.
+pub struct Columns {
+    priv key: Option<ColumnsKey>
+    priv xs: AxisSpan
+    ys: AxisSpan
+    priv row: StraightRow
+    /// Si las celdas son muestras seguidas y crecen con las columnas.
+    priv plain: bool
+    /// Si hay tantas celdas como columnas o más.
+    priv shrinks: bool
+    /// Por bloque, el primer píxel que ya no toca los de antes, y el primero que toca algo suyo.
+    priv inside: Vec<u64>
+    priv reaches: Vec<u64>
+    priv wide: [WideRow; 2]
+    priv turn: u64
+    /// Tramos de columnas de la última fila que son blanco liso. En `row.line` no están puestos.
+    whites: Vec<(u64, u64)>
+}
+
+pub fn Columns.new() -> Columns {
+    Columns {
+        key: .None
+        xs: AxisSpan.new()
+        ys: AxisSpan.new()
+        row: StraightRow.new()
+        shrinks: false
+        plain: false
+        inside: Vec.new()
+        reaches: Vec.new()
+        wide: [WideRow { row: NO_ROW, ready: Vec.new(), px: Vec.new() }, WideRow { row: NO_ROW, ready: Vec.new(), px: Vec.new() }]
+        turn: 0
+        whites: Vec.new()
+    }
+}
+
+/// Prepara las columnas `lo..hi` si no son ya las de la banda anterior.
+fn Columns.set(mut c: Columns, line: AxisLine, lo: i32, hi: i32, colors: u64, masks: u64) {
+    let key = ColumnsKey { slope: line.slope.to_bits(), start: line.start.to_bits(), flip: line.flip, lo, hi, colors, masks }
+    if c.key is .Some(old) && old == key { return }
+    c.key = .Some(key)
+    c.xs.fill(line, lo, hi, colors, masks)
+    c.row.restart((hi - lo).to_u64(), c.xs.cells.len())
+    c.shrinks = c.xs.cells.len() >= c.xs.touch.len()
+    c.inside.truncate(0)
+    c.reaches.truncate(0)
+    let n = c.xs.cells.len()
+    c.plain = masks == 0 && n != 0 && !line.flip && line.slope > 0.0 && c.xs.cells[n - 1].color - c.xs.cells[0].color == n - 1
+    if !c.plain { return }
+    let a = c.xs.whole.0
+    let z = c.xs.whole.1
+    let p = a
+    let q = a
+    for k in 0..n / CHUNK_CELLS + 1 {
+        while p < z && c.xs.touch[p].first < k * CHUNK_CELLS { p += 1 }
+        while q < z && c.xs.touch[q].first + c.xs.touch[q].count <= k * CHUNK_CELLS { q += 1 }
+        c.inside.push(p)
+        c.reaches.push(q)
+    }
+}
+
+/// Olvida las filas de muestras: puede empezar otra imagen con las mismas columnas.
+fn Columns.restart(mut c: Columns) {
+    c.row.only = MIXED
+    c.whites.truncate(0)
+    if !c.plain { return }
+    let n = c.xs.cells.len()
+    for i in 0..2u64 {
+        c.wide[i].row = NO_ROW
+        if c.wide[i].px.len() < (n + CHUNK_CELLS) * 4 {
+            c.wide[i].px = std.Vec.filled((n + CHUNK_CELLS) * 4, 0.0)
+            c.wide[i].ready = std.Vec.filled(n / CHUNK_CELLS + 1, false)
+        }
+    }
+}
+
+/// Si los 48 bytes desde `at` son dieciséis veces el mismo color: cada uno es igual al de tres más allá.
+@inline(always)
+priv fn one_color(rgb: [u8], at: u64) -> bool {
+    let same = std.simd.u8x16.load_slice(rgb, at) == std.simd.u8x16.load_slice(rgb, at + 3)
+    if !same.all() { return false }
+    let mid = std.simd.u8x16.load_slice(rgb, at + 16) == std.simd.u8x16.load_slice(rgb, at + 19)
+    let end = std.simd.u8x16.load_slice(rgb, at + 29) == std.simd.u8x16.load_slice(rgb, at + 32)
+    (mid & end).all()
+}
+
+@inline(always)
+priv fn color_at(rgb: [u8], at: u64) -> u64 { rgb[at].to_u64() | rgb[at + 1].to_u64() << 8 | rgb[at + 2].to_u64() << 16 }
+
+/// El color del bloque `k` si es liso en todas las filas de `touch`, o `MIXED`.
+@inline(always)
+priv fn block_color(p: Picture, first: u64, ys: AxisSpan, touch: AxisTouch, k: u64) -> u64 {
+    let tone = MIXED
+    for j in 0..touch.count {
+        let at = (ys.cells[touch.first + j].color * p.width + first + k * CHUNK_CELLS) * 3
+        if j != 0 && color_at(p.rgb, at) != tone { return MIXED }
+        if !one_color(p.rgb, at) { return MIXED }
+        if j == 0 { tone = color_at(p.rgb, at) }
+    }
+    tone
+}
+
+/// Las columnas enteras de una fila, en `c.row.line`: lo de `blend_rows` y `paint_line`. Los tramos blancos solo quedan
+/// apuntados en `c.whites`: los pone `Columns.fill_whites`, o la capa los deja como papel.
+fn Columns.paint_solid(mut c: Columns, p: Picture, ys: AxisSpan, touch: AxisTouch, size: f64) {
+    c.row.ties.truncate(0)
+    c.whites.truncate(0)
+    let first = c.xs.cells[0].color
+    let blocks = c.xs.cells.len() / CHUNK_CELLS
+    let end = c.xs.whole.1
+    let at = c.xs.whole.0
+    let k: u64 = 0
+    while k < blocks {
+        let tone = block_color(p, first, ys, touch, k)
+        let from = k
+        k += 1
+        if tone == MIXED { continue }
+        while k < blocks && block_color(p, first, ys, touch, k) == tone { k += 1 }
+        let a = c.inside[from]
+        let z = c.reaches[k]
+        if a >= z { continue }
+        if at < a { c.paint_mixed(p, first, ys, touch, size, at, a) }
+        at = z
+        if tone == WHITE {
+            c.whites.push((a, z))
+            continue
+        }
+        let px: [f32; 4] = [c.row.levels[tone & 255], c.row.levels[tone >> 8 & 255], c.row.levels[tone >> 16 & 255], 1.0f32]
+        fill_solid(mut c.row.line[a * 4..z * 4], px)
+    }
+    if at < end { c.paint_mixed(p, first, ys, touch, size, at, end) }
+}
+
+/// Pone en `row.line` lo blanco de las columnas `from..to`.
+@overflow(wrap)
+fn Columns.fill_whites(mut c: Columns, from: u64, to: u64) {
+    for k in 0..c.whites.len() {
+        let a = std.num.max(c.whites[k].0, from)
+        let z = std.num.min(c.whites[k].1, to)
+        if a < z { std.slice.fill(mut c.row.line[a * 4..z * 4], 1.0f32) }
+    }
+}
+
+/// Dónde está en `f64` la fila de muestras `row`, con los bloques de las celdas `lo..hi`.
+priv fn Columns.widen(mut c: Columns, p: Picture, first: u64, row: u64, lo: u64, hi: u64) -> u64 {
+    let w = if c.wide[0].row == row { 0 } else if c.wide[1].row == row { 1 } else {
+        // Las filas van en orden: se cambia la más vieja.
+        let i = c.turn
+        c.turn = 1 - i
+        c.wide[i].row = row
+        std.slice.fill(mut c.wide[i].ready[..], false)
+        i
+    }
+    let n = c.xs.cells.len()
+    for k in lo / CHUNK_CELLS..(hi - 1) / CHUNK_CELLS + 1 {
+        if c.wide[w].ready[k] { continue }
+        c.wide[w].ready[k] = true
+        let a = k * CHUNK_CELLS
+        let count = std.num.min(CHUNK_CELLS, n - a)
+        let from = (row * p.width + first + a) * 3
+        widen_cells(p.rgb[from..from + count * 3], mut c.wide[w].px[a * 4..(a + count) * 4])
+    }
+    w
+}
+
+@inline(always) @overflow(wrap)
+priv fn widen_cells(rgb: [u8], mut px: [f64]) {
+    for i in 0..rgb.len() / 3 {
+        let v: [f64; 4] = [rgb[i * 3].to_f64(), rgb[i * 3 + 1].to_f64(), rgb[i * 3 + 2].to_f64(), 1.0]
+        std.simd.f64x4.store_slice(std.simd.f64x4.from_array(v), mut px, i * 4)
+    }
+}
+
+/// Las columnas `from..to`, mezcladas por áreas.
+@inline(never)
+priv fn Columns.paint_mixed(mut c: Columns, p: Picture, first: u64, ys: AxisSpan, touch: AxisTouch, size: f64, from: u64, to: u64) {
+    if c.shrinks {
+        c.row.shrink_part(p, c.xs, ys, touch, from, to)
+        return
+    }
+    let lo = c.xs.touch[from].first
+    let hi = c.xs.touch[to - 1].first + c.xs.touch[to - 1].count
+    for j in 0..touch.count {
+        let weight = std.simd.f64x4.splat(ys.lengths[touch.from + j] * 255.0)
+        let w = c.widen(p, first, ys.cells[touch.first + j].color, lo, hi)
+        add_row(c.wide[w].px[lo * 4..hi * 4], mut c.row.mixes[lo * 4..hi * 4], weight, j == 0)
+    }
+    c.xs.paint_cells(c.row.mixes.view_of(), mut c.row.line, mut c.row.ties, size, from, to)
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_row(px: [f64], mut mixes: [f64], weight: simd<f64, 4>, start: bool) {
+    let i: u64 = 0
+    if start {
+        while i + 4 <= px.len() {
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(px, i) * weight, mut mixes, i)
+            i += 4
+        }
+        return
+    }
+    while i + 4 <= px.len() {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(mixes, i) + std.simd.f64x4.load_slice(px, i) * weight, mut mixes, i)
+        i += 4
+    }
+}
+
+/// El segundo paso de la mezcla: el de `paint_line`, sin buscar celdas iguales.
+@overflow(wrap)
+priv fn AxisSpan.paint_cells(xs: AxisSpan, mixes: [f64], mut line: [f32], mut ties: Vec<u64>, size: f64, from: u64, to: u64) {
+    let touch = xs.touch[0..to]
+    let lengths = xs.lengths.view_of()
+    let last = MIXED
+    let tied = false
+    let whole = std.simd.f64x4.splat(NEAREST)
+    let half = std.simd.f64x4.splat(0.5)
+    let slack = std.simd.f64x4.splat(1e-6)
+    let scale = std.simd.f64x4.splat(255.0)
+    for x in from..to {
+        let t = touch[x]
+        if t.count == 1 && t.first == last {
+            // Al ampliar, varias columnas seguidas ven la misma celda.
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(line, x * 4 - 4), mut line, x * 4)
+            if tied { ties.push(x) }
+            continue
+        }
+        last = if t.count == 1 { t.first } else { MIXED }
+        let sum = std.simd.f64x4.load_slice(mixes, t.first * 4) * std.simd.f64x4.splat(lengths[t.from])
+        for j in 1..t.count {
+            sum = sum + std.simd.f64x4.load_slice(mixes, (t.first + j) * 4) * std.simd.f64x4.splat(lengths[t.from + j])
+        }
+        let weight = std.simd.f64x4.lane(sum, 3)
+        let mean = sum / std.simd.f64x4.splat(weight)
+        // Lo que falta hasta el entero más cercano vale medio solo en un empate. El cuarto carril es uno justo.
+        let away = std.simd.f64x4.abs(std.simd.f64x4.abs(mean - ((mean + whole) - whole)) - half)
+        tied = (away < slack).any()
+        if tied { ties.push(x) }
+        let v = std.simd.f64x4.to_array(mean / scale)
+        let px: [f32; 4] = [v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), unit64(weight / size).to_f32()]
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array(px), mut line, x * 4)
+    }
+}

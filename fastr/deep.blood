@@ -1,0 +1,321 @@
+/// Cadenas largas de recortes (`W n` tras `W n`) en cualquier sitio de la escena.
+///
+/// El camino general resuelve la cadena de cada pieza, y con cien mil eslabones eso es cuadrático. `shrink` cuesta lo que se ve, pero
+/// solo sabe de rellenos lisos. Aquí se le da cada racha de ellos que vaya bajo una cadena larga: en la raíz, sobre lo que haya debajo;
+/// en un Form o grupo que equivale a no estar, sacándola a la raíz (`unfold.blood`); en otro grupo, aparte, y la escena sigue con ese grupo ya dibujado.
+namespace fastr
+
+/// Eslabones a partir de los que una cadena es larga: los mismos con los que `shrink` compensa.
+const DEEP_LINKS: u32 = 256
+/// Grupos que se dibujan aparte como mucho: cada uno guarda una capa del tamaño de la página.
+priv const MAX_DEEP_GROUPS: u64 = 8
+/// Memoria de todas esas capas.
+priv const MAX_DEEP_BYTES: u64 = 536870912
+
+/// Los eslabones de cada recorte, él incluido. Vacío si ninguno llega a `DEEP_LINKS`.
+fn chain_lengths(s: scene.Scene) -> Vec<u32> {
+    let none: Vec<u32> = []
+    if s.clips.len() < DEEP_LINKS.to_u64() { return none }
+    let out: Vec<u32> = Vec.with_capacity(s.clips.len())
+    let most: u32 = 0
+    for i in 0..s.clips.len() {
+        let own: u32 = 1
+        if s.clips[i].parent is .Some(p) {
+            if p.index() >= i { return none }
+            own = out[p.index()] + 1
+        }
+        most = std.num.max(most, own)
+        out.push(own)
+    }
+    if most < DEEP_LINKS { none } else { out }
+}
+
+/// El recorte del que cuelga cada uno: el primero de su cadena. Los padres van antes, que lo ha mirado `chain_lengths`.
+priv fn chain_heads(s: scene.Scene) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.clips.len())
+    for i in 0..s.clips.len() { out.push(if s.clips[i].parent is .Some(p) { out[p.index()] } else { i.to_u32() }) }
+    out
+}
+
+/// La cadena bajo la que va una operación, o ninguna.
+priv fn head_of(s: scene.Scene, heads: [u32], op: scene.Op) -> Option<u32> {
+    let .Some(clip) = s.states[op_state(op).index()].clip else { return .None }
+    .Some(heads[clip.index()])
+}
+
+fn is_deep(s: scene.Scene, lengths: [u32], op: scene.Op) -> bool {
+    let state = op_state(op)
+    if state.index() >= s.states.len() { return false }
+    let .Some(clip) = s.states[state.index()].clip else { return false }
+    clip.index() < lengths.len() && lengths[clip.index()] >= DEEP_LINKS
+}
+
+/// Un relleno de los que `shrink` sabe pintar entre otros: liso, normal y recortado, o del tamaño de la página.
+fn is_plain_fill(s: scene.Scene, op: scene.Op, view: surface.View) -> bool {
+    let .Fill { paint, state, .. } = op else { return false }
+    if state.index() >= s.states.len() || paint.index() >= s.paints.len() || !(s.paints[paint.index()] is .Rgb(_)) { return false }
+    let st = s.states[state.index()]
+    if st.blend != .Normal || st.soft_mask is .Some(_) { return false }
+    st.clip is .Some(_) || page_fill(s, op, view) is .Some(_)
+}
+
+/// Dibuja la página si la raíz lleva rachas bajo una cadena larga: ellas, por `shrink`; lo demás, por el camino general y en su orden.
+pub fn deep_page(r: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let .Some(ops) = root_ops(r.scene) else { return .None }
+    let lengths = chain_lengths(r.scene)
+    if lengths.len() == 0 { return .None }
+    let heads = chain_heads(r.scene)
+    let page: Option<surface.Image> = .None
+    // Hasta dónde está pintada la página, y si ya se ha partido.
+    let done: u64 = 0
+    let at: u64 = 0
+    while at < ops.len() {
+        if !is_plain_fill(r.scene, ops[at], r.view) {
+            at += 1
+            continue
+        }
+        let to = at
+        let deep = false
+        // Una sola cadena por racha: al soltarla del todo, lo pintado bajo ella ya no cambia, y seguir la siguiente en la misma pasada
+        // obligaría a guardar por filas lo de las dos.
+        let head = head_of(r.scene, heads.view_of(), ops[at])
+        while to < ops.len() && is_plain_fill(r.scene, ops[to], r.view) && head_of(r.scene, heads.view_of(), ops[to]) == head {
+            if !deep { deep = is_deep(r.scene, lengths.view_of(), ops[to]) }
+            to += 1
+        }
+        if deep {
+            if done == 0 && !splits(r, ops) { return .None }
+            let .Some(found) = shrink.recognize_ops(r.t.pool, r.scene, ops[at..to], r.view, false) else { return .None }
+            if at > done || page is .None { page = .Some(paint_ops(r, ops[done..at], page)?) }
+            let below = move page
+            let drawn: Option<surface.Image> = .None
+            if below is .Some(under) { drawn = found.render_over(r.t.pool, under) }
+            if drawn is .None { return .None }
+            page = move drawn
+            done = to
+        }
+        at = to
+    }
+    if done == 0 { return .None }
+    if done == ops.len() { return page }
+    .Some(paint_ops(r, ops[done..], page)?)
+}
+
+/// Lo que se copia como mucho abriendo Forms, en entradas de las tablas de la escena: cada uno la copia entera.
+priv const OPEN_BUDGET: u64 = 8388608
+
+fn copied<T: std.Copy>(xs: [T]) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+/// Qué tramo de un nodo de la raíz que se abre se saca a ella: del primer trozo de cadena larga al último.
+priv fn chain_range(s: scene.Scene, lengths: [u32], heads: [u32], op: scene.Op, view: surface.View, mut deep: Vec<u8>) -> Option<(u64, u64)> {
+    let .Child { node, to_node, state } = op else { return .None }
+    if !holds_deep(s, lengths, node, 0, mut deep) || !opens(s, node, state) || !invertible(s.matrices[to_node.index()]) { return .None }
+    if !is_seamless(s, op, .None, view) { return .None }
+    let ops = s.nodes[node.index()].ops
+    let from: u64 = 0
+    while from < ops.len() && !leads_deep(s, lengths, ops[from], 0, mut deep) { from += 1 }
+    if from == ops.len() { return .None }
+    let to = ops.len()
+    while !leads_deep(s, lengths, ops[to - 1], 0, mut deep) { to -= 1 }
+    // Los primeros eslabones de la cadena todavía no son larga, pero son suyos.
+    if head_of(s, heads, ops[from]) is .Some(head) { while from > 0 && head_of(s, heads, ops[from - 1]) == .Some(head) { from -= 1 } }
+    .Some((from, to))
+}
+
+/// La escena, ya validada, con las cadenas largas en la raíz si estaban en Forms o grupos que equivalen a no estar; si no, la misma. Abre con
+/// `unfold_range`, un Form cada vez, mientras las copias quepan en `OPEN_BUDGET`.
+fn with_open_chains(a: mem.Arena, s: scene.Scene, view: surface.View) -> scene.Scene from { s } needs { mem.Mem } {
+    let now = s
+    let left = OPEN_BUDGET
+    for _ in 0..UNFOLD_DEPTH {
+        let .Some(ops) = root_ops(now) else { return now }
+        let forms = false
+        for op in ops { if op is .Child { .. } { forms = true; break } }
+        if !forms { return now }
+        let lengths = chain_lengths(now)
+        if lengths.len() == 0 { return now }
+        let heads = chain_heads(now)
+        let size = ops.len() + now.clips.len() + now.states.len() + now.matrices.len() + now.nodes.len()
+        if size > left { return now }
+        left -= size
+        let deep: Vec<u8> = std.Vec.filled(now.nodes.len(), 0u8)
+        let next: Option<scene.Scene> = .None
+        for at in 0..ops.len() {
+            let .Some((from, to)) = chain_range(now, lengths.view_of(), heads.view_of(), ops[at], view, mut deep) else { continue }
+            next = unfold_range(a, now, ops, at, from, to, view, false)
+            if next is .Some(_) { break }
+        }
+        let .Some(open) = next else { return now }
+        now = a.hold(a.one(open)).get()[0]
+    }
+    now
+}
+
+/// Si el nodo, o algo de dentro, lleva una cadena larga. `known`, por nodo: 0 sin mirar, 1 sí, 2 no.
+fn holds_deep(s: scene.Scene, lengths: [u32], id: scene.NodeId, depth: u64, mut known: Vec<u8>) -> bool {
+    if id.index() >= known.len() || depth > MAX_DEPTH { return false }
+    if known[id.index()] != 0 { return known[id.index()] == 1 }
+    let found = false
+    for op in s.nodes[id.index()].ops { if leads_deep(s, lengths, op, depth, mut known) { found = true; break } }
+    known[id.index()] = if found { 1 } else { 2 }
+    found
+}
+
+priv fn leads_deep(s: scene.Scene, lengths: [u32], op: scene.Op, depth: u64, mut known: Vec<u8>) -> bool {
+    if is_deep(s, lengths, op) { return true }
+    let .Child { node, .. } = op else { return false }
+    holds_deep(s, lengths, node, depth + 1, mut known)
+}
+
+/// Si lo que se compone en el nodo usa siempre la mezcla normal. Un grupo aislado de dentro solo cuenta por la suya.
+fn only_normal(s: scene.Scene, id: scene.NodeId, depth: u64, mut known: Vec<u8>) -> bool {
+    if id.index() >= s.nodes.len() || depth > MAX_DEPTH { return false }
+    if known[id.index()] != 0 { return known[id.index()] == 1 }
+    let all = true
+    for op in s.nodes[id.index()].ops {
+        let state = op_state(op)
+        if state.index() >= s.states.len() || s.states[state.index()].blend != .Normal { all = false; break }
+        if op is .Child { node, .. } {
+            if node.index() >= s.nodes.len() { all = false; break }
+            if s.nodes[node.index()].group is .Some(g) {
+                if g.knockout { all = false; break }
+                if g.isolated { continue }
+            }
+            if !only_normal(s, node, depth + 1, mut known) { all = false; break }
+        }
+    }
+    known[id.index()] = if all { 1 } else { 2 }
+    all
+}
+
+/// Reescribe los nodos por los que se llega a los grupos con cadenas largas: cada uso, con el suyo ya dibujado.
+priv struct DeepFinder {
+    nodes: Vec<scene.Node>
+    painted: Vec<PaintedGroup>
+    /// Lo que sabe `holds_deep`.
+    deep: Vec<u8>
+    normal: Vec<u8>
+    /// Los que aún se pueden dibujar.
+    tries: u64
+}
+
+/// La escena cuya raíz es lo que pinta el nodo `id` puesto en píxeles con `m`, sin su caja ni su grupo. Con `ground`, sobre un relleno
+/// negro que tapa la página.
+priv fn apart_scene(a: mem.Arena, s: scene.Scene, id: scene.NodeId, m: geom.Matrix, view: surface.View, ground: bool) -> scene.Scene from { s } needs { mem.Mem } {
+    let nodes = copied<scene.Node>(s.nodes)
+    let matrices = copied<geom.Matrix>(s.matrices)
+    let states = copied<scene.State>(s.states)
+    let paints = copied<scene.Paint>(s.paints)
+    let ops: Vec<scene.Op> = []
+    let paths = s.paths
+    let plain = scene.StateId.of(states.len().to_u32())
+    states.push(scene.State.new())
+    if ground {
+        paths = with_rect(a, paths, geom.Rect.new(-1.0, -1.0, view.width.to_f64() + 1.0, view.height.to_f64() + 1.0))
+        ops.push(.Fill { path: scene.PathId.of((paths.len() - 1).to_u32()), to_node: scene.MatrixId.of(matrices.len().to_u32()), rule: .NonZero, paint: scene.PaintId.of(paints.len().to_u32()), state: plain })
+        matrices.push(geom.Matrix.identity())
+        paints.push(.Rgb([0.0f32; 3]))
+    }
+    ops.push(.Child { node: scene.NodeId.of(nodes.len().to_u32()), to_node: scene.MatrixId.of(matrices.len().to_u32()), state: plain })
+    matrices.push(m)
+    nodes.push(scene.Node { bbox: .None, group: .None, ops: s.nodes[id.index()].ops })
+    let root = scene.NodeId.of(nodes.len().to_u32())
+    nodes.push(scene.Node { bbox: .None, group: .None, ops: a.keep(move ops) })
+    scene.Scene { root, nodes: a.keep(move nodes), matrices: a.keep(move matrices), states: a.keep(move states), paints: a.keep(move paints), paths, ..s }
+}
+
+/// El dibujo de una escena suelta, si es de cadenas largas.
+priv fn deep_core(r: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    if shrink(r) is .Some(image) { return .Some(move image) }
+    if veiled(r)? is .Some(image) { return .Some(move image) }
+    deep_page(r)?
+}
+
+/// El grupo `id` puesto con `m`, en una capa: lo que da sobre blanco y sobre negro dice el color y la opacidad. Solo con mezcla normal.
+priv fn deep_layer(r: Request, id: scene.NodeId, m: geom.Matrix) -> Option<[[u16; 4]]> from {} needs { Render } fails { error.Error } {
+    let a = mem.Arena.open()
+    defer a.close()
+    let view = surface.View { page_to_pixel: geom.Matrix.identity(), ..r.view }
+    let bare = Request { t: Tools { canvas: .None, ..r.t }, a, view, scene: with_open_chains(a, apart_scene(a, r.scene, id, m, view, false), view) }
+    let .Some(white) = deep_core(bare)? else { return .None }
+    let ops = bare.scene.nodes[bare.scene.root.index()].ops
+    let solid = false
+    if ops.len() != 0 { solid = page_fill(bare.scene, ops[0], view) is .Some(_) }
+    let black: Option<surface.Image> = .None
+    if !solid {
+        black = deep_core(Request { scene: with_open_chains(a, apart_scene(a, r.scene, id, m, view, true), view), ..bare })?
+        if black is .None { return .None }
+    }
+    let count = white.rgb.len() / 3
+    let out: Vec<[u16; 4]> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p: [u16; 4] = [65535u16; 4]
+        if black is .Some(dark) {
+            let lift: u32 = 0
+            for ch in 0..3u64 {
+                p[ch] = dark.rgb[3 * i + ch].to_u16() * 257
+                lift += white.rgb[3 * i + ch].to_u32().saturating_sub(dark.rgb[3 * i + ch].to_u32())
+            }
+            // El color premultiplicado no pasa de la opacidad.
+            let alpha = ((765 - lift) * 257 / 3).to_u16()
+            p[3] = std.num.max(alpha, std.num.max(p[0], std.num.max(p[1], p[2])))
+        } else {
+            for ch in 0..3u64 { p[ch] = white.rgb[3 * i + ch].to_u16() * 257 }
+        }
+        out.push(p)
+    }
+    .Some(r.a.keep(move out))
+}
+
+/// El nodo que sustituye a `id`, colocado en píxeles con `m`, o nada si dentro no hay ningún grupo de esos.
+priv fn DeepFinder.visit(mut f: DeepFinder, r: Request, lengths: [u32], id: scene.NodeId, m: geom.Matrix, depth: u64) -> Option<scene.NodeId> needs { Render } fails { error.Error } {
+    if depth > MAX_DEPTH { return .None }
+    let ops = r.scene.nodes[id.index()].ops
+    let changed: Vec<scene.Op> = []
+    for i in 0..ops.len() {
+        let .Child { node, to_node, state } = ops[i] else { continue }
+        if f.tries == 0 { break }
+        if !holds_deep(r.scene, lengths, node, 0, mut f.deep) || !invertible(r.scene.matrices[to_node.index()]) { continue }
+        let place = r.scene.matrices[to_node.index()].then(m)
+        let next: Option<scene.NodeId> = .None
+        if r.scene.nodes[node.index()].group is .Some(g) {
+            if !g.knockout && only_normal(r.scene, node, 0, mut f.normal) {
+                f.tries -= 1
+                if deep_layer(r, node, place)? is .Some(pixels) {
+                    let new = scene.NodeId.of(f.nodes.len().to_u32())
+                    // Con solo mezcla normal, aislado o no da lo mismo, y la capa ya hecha trae su opacidad como la de uno aislado.
+                    f.nodes.push(scene.Node { ops: r.a.keep(Vec.new()), group: .Some(scene.Group { isolated: true, knockout: false }), ..r.scene.nodes[node.index()] })
+                    f.painted.push(PaintedGroup { node: new.id, pixels })
+                    next = .Some(new)
+                }
+            }
+        }
+        if next is .None { next = f.visit(r, lengths, node, place, depth + 1)? }
+        let .Some(other) = next else { continue }
+        if changed.len() == 0 { changed = copied<scene.Op>(ops) }
+        changed[i] = .Child { node: other, to_node, state }
+    }
+    if changed.len() == 0 { return .None }
+    let new = scene.NodeId.of(f.nodes.len().to_u32())
+    f.nodes.push(scene.Node { ops: r.a.keep(move changed), ..r.scene.nodes[id.index()] })
+    .Some(new)
+}
+
+/// La página con los grupos de cadenas largas que quedan sin abrir ya dibujados. La misma si no hay ninguno.
+pub fn with_deep_groups(r: Request) -> Request from { r } needs { Render } fails { error.Error } {
+    let any = false
+    for op in r.scene.nodes[r.scene.root.index()].ops { if op is .Child { .. } { any = true; break } }
+    if !any || r.t.painted is .Some(_) { return r }
+    let lengths = chain_lengths(r.scene)
+    if lengths.len() == 0 { return r }
+    let count = r.scene.nodes.len()
+    let layer = std.num.max(r.view.width.to_u64() * r.view.height.to_u64() * 8, 1)
+    let f = DeepFinder { nodes: copied<scene.Node>(r.scene.nodes), painted: [], deep: std.Vec.filled(count, 0u8), normal: std.Vec.filled(count, 0u8), tries: std.num.min(MAX_DEEP_GROUPS, MAX_DEEP_BYTES / layer) }
+    let .Some(root) = f.visit(r, lengths.view_of(), r.scene.root, r.view.page_to_pixel, 0)? else { return r }
+    let DeepFinder { nodes, painted, .. } = move f
+    Request { scene: scene.Scene { root, nodes: r.a.keep(move nodes), ..r.scene }, t: Tools { painted: .Some(r.a.keep(move painted)), ..r.t }, ..r }
+}

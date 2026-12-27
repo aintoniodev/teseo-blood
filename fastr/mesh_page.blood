@@ -54,6 +54,10 @@ priv const MOVE_CHUNK: u64 = 16384
     till: Till
     /// El color se puede calcular de cuatro en cuatro (`takes_quads`).
     quads: bool
+    /// Los píxeles RGB que hay bajo la malla; vacío si el fondo es el del programa.
+    under: [u8]
+    /// La malla que, donde está, no deja ver el fondo (`MeshProgram.cover`), o `NO_MESH`.
+    cover: u64
 }
 
 @derive(Copy) priv enum MeshJob { Move(MoveJob), Boxes(BoxesJob), Squares(SquaresJob), Tiles(TileJob) }
@@ -168,10 +172,19 @@ priv fn refine_offsets(a: mem.Arena, count: u64, axis: u64) -> [f32] from {} nee
 /// Dibuja la página en un pase por teselas. El número de muestras del refinado depende de cuántos píxeles se marcan en toda
 /// la página: el pase usa el de muchos y, si al final no coincide, se repite el refinado con el bueno.
 pub fn PreparedMesh.draw(m: PreparedMesh, backdrop: Option<[f32; 3]>) -> surface.Image needs { par.Par, mem.Mem, Jobs } fails { error.Error } {
+    m.draw_on(backdrop, [])?
+}
+
+/// Lo mismo sobre los píxeles `under`, si los hay.
+priv fn PreparedMesh.draw_on(m: PreparedMesh, backdrop: Option<[f32; 3]>, under: [u8]) -> surface.Image needs { par.Par, mem.Mem, Jobs } fails { error.Error } {
     let width = m.width.to_u64()
     let height = m.height.to_u64()
     let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
-    let program = MeshProgram { backdrop, ..m.program }
+    // Donde la primera malla es opaca el fondo no cuenta: ahí vale el programa sin él, que es el que sabe ir de cuatro en cuatro. Donde no
+    // la hay se pone el fondo (`TileJob.program_at`).
+    let bare = MeshProgram { backdrop: .None, ..m.program }
+    let cover = if under.len() != 0 { bare.cover() } else { NO_MESH }
+    let program = if under.len() != 0 { bare } else { MeshProgram { backdrop, ..m.program } }
     let tiles_x = shading.ceil_div(width, m.side)
     let tiles = tiles_x * shading.ceil_div(height, m.side)
     let flags: [u64] = m.a.zeroed(tiles * m.side)
@@ -183,6 +196,7 @@ pub fn PreparedMesh.draw(m: PreparedMesh, backdrop: Option<[f32; 3]>) -> surface
         program: ready, geoms: m.geoms, width, height, side: m.side, tiles_x
         xs: refine_offsets(m.a, count, 0), ys: refine_offsets(m.a, count, 1)
         flags, flags_at: std.ffi.MutPtr.from_raw<u64>(mem.address(m.a, flags)), rgb: mem.address(m.a, rgb.view_of()), a: m.a, again: false, plain: false, till: Till.open(m.a, most), quads: m.quads && ready.takes_quads()
+        under, cover
     }
     m.pool.each(tiles, Jobs.mesh(), MeshJob.Tiles(job))
     let refined: u64 = 0
@@ -298,7 +312,7 @@ priv fn TileJob.base_tile(j: TileJob, mut purse: Purse, tile: MeshTile, mut mark
     for lr in 0..tile.h {
         let jumps = if j.plain { 0 } else { j.fold_row(mut purse, tile, lr, n, mut s) }
         let rough = average_row(s.colors.view_of(), n, lr, tile.w, mut s.rgb[lr * tile.w * 3..(lr + 1) * tile.w * 3])
-        marks[lr] = if j.plain { 0 } else { jumps | rough }
+        marks[lr] = if j.plain { 0 } else { jumps | rough | j.foreign_row(tile, lr, n, s) }
     }
 }
 
@@ -328,11 +342,48 @@ priv fn TileJob.corner_row(j: TileJob, corners: MeshTile, row: u64, n: u64, quad
         while col < end {
             let at = row * corners.w + col
             let p = geom.Point { x: (corners.x0 + col).to_f64(), y }
-            let c = j.program.eval(MeshSample { vis: s.vis.view_of(), stride: n, index: at, at: p }, mut s.sample)
+            let q = MeshSample { vis: s.vis.view_of(), stride: n, index: at, at: p }
+            let c = if j.shows(q) { j.program_at(corners.x0 + col, corners.y0 + row).eval(q, mut s.sample) } else { j.program.eval(q, mut s.sample) }
             for ch in 0..3u64 { s.colors[ch * n + at] = c[ch] }
             col += 1
         }
     }
+}
+
+/// Si en esa muestra puede verse lo que hay bajo la malla.
+@inline @overflow(wrap)
+priv fn TileJob.shows(j: TileJob, q: MeshSample) -> bool {
+    j.under.len() != 0 && (j.cover == NO_MESH || q.vis[j.cover * q.stride + q.index] == 0)
+}
+
+/// Dónde empieza en `under` el píxel de una esquina; las del borde de la página toman el último.
+@inline @overflow(wrap)
+priv fn TileJob.under_at(j: TileJob, x: u64, y: u64) -> u64 { (std.num.min(y, j.height - 1) * j.width + std.num.min(x, j.width - 1)) * 3 }
+
+/// El programa sobre el color de ese píxel.
+priv fn TileJob.program_at(j: TileJob, x: u64, y: u64) -> MeshProgram {
+    let at = j.under_at(x, y)
+    let rgb: [f32; 3] = [j.under[at].to_f32() / 255.0f32, j.under[at + 1].to_f32() / 255.0f32, j.under[at + 2].to_f32() / 255.0f32]
+    MeshProgram { backdrop: .Some(rgb), simple: false, ..j.program }
+}
+
+/// Los píxeles de una fila en los que alguna esquina deja ver un fondo que no es el suyo: hay que mirarlos por dentro.
+@inline(never) @overflow(wrap)
+priv fn TileJob.foreign_row(j: TileJob, tile: MeshTile, lr: u64, n: u64, s: TileScratch) -> u64 {
+    if j.under.len() == 0 { return 0 }
+    let stride = tile.w + 1
+    let marks: u64 = 0
+    for lc in 0..tile.w {
+        let own = j.under_at(tile.x0 + lc, tile.y0 + lr)
+        for k in 1..4u64 {
+            let dx = k & 1
+            let dy = k >> 1
+            if j.cover != NO_MESH && s.vis[j.cover * n + (lr + dy) * stride + lc + dx] != 0 { continue }
+            let at = j.under_at(tile.x0 + lc + dx, tile.y0 + lr + dy)
+            if j.under[at] != j.under[own] || j.under[at + 1] != j.under[own + 1] || j.under[at + 2] != j.under[own + 2] { marks |= 1u64 << lc }
+        }
+    }
+    marks
 }
 
 /// Promedia las cuatro esquinas de cada píxel de una fila; da los que tienen un salto de color. `colors` lleva `n` valores por
@@ -519,7 +570,8 @@ priv fn TileJob.refine_tile(j: TileJob, mut purse: Purse, tile: MeshTile, flags:
                     }
                 }
                 let at = geom.Point { x: x + j.xs[k].to_f64(), y: y + j.ys[k].to_f64() }
-                let c = j.program.eval(MeshSample { vis: s.samples.view_of(), stride, index, at }, mut s.sample)
+                let q = MeshSample { vis: s.samples.view_of(), stride, index, at }
+                let c = if j.shows(q) { j.program_at(tile.x0 + lc, tile.y0 + lr).eval(q, mut s.sample) } else { j.program.eval(q, mut s.sample) }
                 index += 1
                 k += 1
                 for ch in 0..3u64 { sums[ch] += unit(c[ch]).to_f64() * 255.0 }
@@ -545,6 +597,8 @@ pub fn draw_mesh_page(r: Request) -> Option<surface.Image> needs { par.Par, mem.
     /// la imagen.
     Tone([f32; 3], [u8])
     Over([u8])
+    /// Cualquier dibujo opaco, con cualquier mezcla: cada muestra se compone sobre el píxel en que cae.
+    Shown([u8])
 }
 
 /// Menor distancia al blanco del canal que fija la cobertura de un tono.
@@ -609,6 +663,7 @@ pub fn MeshPage.draw_over(m: MeshPage, r: Request, under: MeshUnder) -> Option<s
             }
             .Some(move out)
         }
+        .Shown(rgb) => .Some(m.prepare(r.t, r.a, r.scene, r.view).draw_on(.None, rgb)?)
         .Over(rgb) => {
             if !normal { return .None }
             let ready = m.prepare(r.t, r.a, r.scene, r.view)

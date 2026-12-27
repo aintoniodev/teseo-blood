@@ -1,10 +1,12 @@
 /// Varias piezas seguidas bajo un mismo recorte se ven a través de él una sola vez.
 ///
-/// Si un relleno opaco cubre la página bajo un recorte y lo siguen más piezas bajo ese recorte, todas dejan ver los mismos
+/// Si un relleno opaco, o un sombreado que lo sea, cubre la página bajo un recorte y lo siguen más piezas bajo ese recorte, todas dejan ver los mismos
 /// trozos de cada píxel. Compuestas una a una con su cobertura `c`, el relleno asomaría en el borde con peso `c·(1 - c)`,
 /// aunque lo tape la siguiente. Aquí se pintan sin el recorte, y al final
 ///
 ///     página = debajo + (tramo - debajo) * c
+///
+/// Un grupo entero es una pieza más: por dentro empieza sin recorte, y el suyo solo cuenta al componerlo.
 ///
 /// `veil.blood` hace lo mismo con una página entera cuando el tramo tiene su propia ruta rápida; esto va banda a banda.
 namespace fastr
@@ -28,7 +30,7 @@ priv fn links_under(links: [ClipLink], id: u32, clip: u32) -> Option<Vec<u32>> {
 }
 
 /// Busca esos tramos en los pasos y les quita el recorte común.
-pub fn Expander.join(mut e: Expander, s: scene.Scene, view: surface.View) -> Vec<Joined> {
+pub fn Expander.join(mut e: Expander, s: scene.Scene, view: surface.View) -> Vec<Joined> needs { libm.Libm } {
     let out: Vec<Joined> = Vec.new()
     let open: u64 = 0
     let at: u64 = 0
@@ -40,16 +42,61 @@ pub fn Expander.join(mut e: Expander, s: scene.Scene, view: surface.View) -> Vec
             .GroupEnd(_) => { open -= 1 }
             .PairSwap(_) => {}
             .Draw { op, ctx, clip } => {
-                if open != 0 || clip == CLIP_NONE || !(op is .Fill { .. }) || !e.hangs(at, clip) { continue }
+                if open != 0 || clip == CLIP_NONE || clip == CLIP_EMPTY || !(op is .Fill { .. } || op is .Shade { .. }) || e.piece_end(at, clip) is .None { continue }
                 let place = e.contexts[ctx.to_u64()]
-                if place.in_cell || veil_paper(s, op, surface.View { page_to_pixel: place.node_to_device, ..view }) is .None { continue }
-                while e.hangs(at, clip) { at += 1 }
-                for k in from..at { e.loosen(s, k, clip) }
+                // El recorte puede ser la caja de un Form, que no está en el estado de la pieza.
+                if place.in_cell || !covers_page(s, op, surface.View { page_to_pixel: place.node_to_device, ..view }, 0) { continue }
+                while e.piece_end(at, clip) is .Some(end) { at = end }
+                // Una pieza sola ya se ve una sola vez.
+                if at == from + 1 { continue }
+                let base = e.around_clip(s, clip, view)
+                e.loosened = .None
+                for k in from..at { e.loosen(s, k, clip, base) }
+                e.loosened = .None
                 out.push(Joined { from: from.to_u32(), to: at.to_u32(), clip })
             }
         }
     }
     out
+}
+
+/// Los píxeles enteros que toca `clip`: el tramo no pinta fuera de ellos, y así cuesta lo que ocupa y no lo que mide la
+/// página. Si los toca todos no hace falta recorte.
+priv fn Expander.around_clip(mut e: Expander, s: scene.Scene, clip: u32, view: surface.View) -> u32 {
+    if clip.to_u64() >= e.links.len() { return CLIP_NONE }
+    let box = touched_box(e.links[clip.to_u64()].bounds, view.width.to_f64(), view.height.to_f64())
+    if box.x0 <= 0.0 && box.y0 <= 0.0 && box.x1 >= view.width.to_f64() && box.y1 >= view.height.to_f64() { return CLIP_NONE }
+    e.add_link(s, CLIP_NONE, ResolvedClip { source: .Rect(box), to_device: geom.Matrix.identity(), rule: .NonZero })
+}
+
+/// `r` hasta los bordes de píxel de fuera, dentro de la página. Lleva uno de más por lado: el rasterizador puede redondear.
+priv fn touched_box(r: geom.Rect, width: f64, height: f64) -> geom.Rect {
+    geom.Rect.new(
+        geom.min(geom.max(r.x0.floor() - 1.0, 0.0), width),
+        geom.min(geom.max(r.y0.floor() - 1.0, 0.0), height),
+        geom.min(geom.max(r.x1.ceil() + 1.0, 0.0), width),
+        geom.min(geom.max(r.y1.ceil() + 1.0, 0.0), height)
+    )
+}
+
+/// Dónde acaba la pieza que empieza en `at`, si va bajo `clip`: un paso, o un grupo con todo lo suyo.
+priv fn Expander.piece_end(e: Expander, at: u64, clip: u32) -> Option<u64> {
+    if e.hangs(at, clip) { return .Some(at + 1) }
+    if at >= e.steps.len() { return .None }
+    let .GroupStart(id) = e.steps[at] else { return .None }
+    if links_under(e.links.view_of(), e.groups[id.to_u64()].clip, clip) is .None { return .None }
+    let open: u64 = 0
+    for i in at..e.steps.len() {
+        match e.steps[i] {
+            .GroupStart(_) => { open += 1 }
+            .GroupEnd(_) => {
+                open -= 1
+                if open == 0 { return .Some(i + 1) }
+            }
+            _ => {}
+        }
+    }
+    .None
 }
 
 /// Si el paso `at` pinta bajo `clip`.
@@ -59,18 +106,27 @@ priv fn Expander.hangs(e: Expander, at: u64, clip: u32) -> bool {
     links_under(e.links.view_of(), own, clip) is .Some(_)
 }
 
-/// Deja al paso `at` solo los recortes que cuelgan de `clip`.
-priv fn Expander.loosen(mut e: Expander, s: scene.Scene, at: u64, clip: u32) {
-    let .Draw { op, ctx, clip: own } = e.steps[at] else { return }
+/// Deja al paso `at`, o al grupo que abre, solo los recortes que cuelgan de `clip`, puestos sobre `base`. Lo de dentro de un grupo no
+/// cuelga de él.
+priv fn Expander.loosen(mut e: Expander, s: scene.Scene, at: u64, clip: u32, base: u32) {
+    let own = match e.steps[at] {
+        .Draw { clip, .. } => clip
+        .GroupStart(id) => e.groups[id.to_u64()].clip
+        _ => return
+    }
     let .Some(chain) = links_under(e.links.view_of(), own, clip) else { return }
-    let loose = CLIP_NONE
+    let loose = base
     // Los pasos seguidos suelen compartir recorte: se reutiliza el del anterior.
     if at != 0 && e.loosened is .Some((before, now)) && before == own { loose = now }
     else {
         while chain.try_pop() is .Some(id) { loose = e.add_link(s, loose, e.links[id.to_u64()].clip) }
         e.loosened = .Some((own, loose))
     }
-    e.steps[at] = .Draw { op, ctx, clip: loose }
+    match e.steps[at] {
+        .Draw { op, ctx, .. } => { e.steps[at] = .Draw { op, ctx, clip: loose } }
+        .GroupStart(id) => { e.groups[id.to_u64()].clip = loose }
+        _ => {}
+    }
 }
 
 /// Unos píxeles seguidos de la banda que el recorte no deja ver del todo.
@@ -92,16 +148,20 @@ pub fn Band.open_joined(b: Band, mut st: BandState, clip: u32) needs { Draw } fa
     if !(mask is .Full) {
         let page = st.pop_layer()
         let cov = st.bufs.view(mask.buf())
-        for row in 0..b.rows {
-            let y = b.top + row.to_i32()
-            let col: u64 = 0
-            while col < b.width {
+        let around = if clip.to_u64() < b.plan.clip_links.len() { b.plan.clip_links[clip.to_u64()].bounds } else { geom.Rect.new(0.0, 0.0, b.width.to_f64(), 1.0e9) }
+        let box = touched_box(around, b.width.to_f64(), (b.top.to_u64() + b.rows).to_f64())
+        let first_row = std.num.max(box.y0.to_i32(), b.top)
+        let (left, right) = (box.x0.to_u64(), box.x1.to_u64())
+        for y in first_row..std.num.max(first_row, box.y1.to_i32()) {
+            let row = (y - b.top).to_u64()
+            let col = left
+            while col < right {
                 if mask.alpha_at(cov, col.to_i32(), y, b.top, b.width) >= 1.0f32 {
                     col += 1
                     continue
                 }
                 let first = col
-                while col < b.width {
+                while col < right {
                     let c = mask.alpha_at(cov, col.to_i32(), y, b.top, b.width)
                     if c >= 1.0f32 { break }
                     st.kept.cover.push(c)

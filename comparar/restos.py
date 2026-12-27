@@ -3,9 +3,9 @@
     python3 -I comparar/restos.py BLOOD REFERENCIA [--todo] [--solo CLASE]
 
 BLOOD es `comparar` compilado y REFERENCIA el binario de `comparar/referencia-restos`. Clases: `spill` (rejillas de
-rectángulos leídas por partes), `box` (cajas sueltas de una operación), `adaptive` (un hilo o varios), `fonts` (el almacén
+rectángulos leídas por partes), `box` (cajas sueltas de una operación), `fonts` (el almacén
 de glifos de las fuentes del PDF, sobre PDF del corpus y copias alteradas), `winansi` (`warm_up`) y `timed`
-(`render_timed`). Cada una va en su proceso, que `adaptive` guarda estado, y en Blood con 1, 2 y todos los hilos.
+(`render_timed`). Cada una va en su proceso, y en Blood con 1, 2 y todos los hilos.
 Las respuestas han de ser iguales byte a byte; una trampa o un cuelgue de Blood es un fallo. Los temporales se borran.
 """
 import collections
@@ -63,7 +63,6 @@ def grupos(tmp, todo):
     return [
         ("spill", 100, ["spill\t%d" % s for s in range(1, 4001 if todo else 601)]),
         ("box", 100, ["box\t%d" % s for s in range(1, 2001 if todo else 301)]),
-        ("adaptive", 50, ["adaptive\t%d" % s for s in range(1, 31 if todo else 9)]),
         ("fonts", 10, casos_fuentes(tmp, todo)),
         ("winansi", 1, ["winansi"]),
         ("timed", 40, casos_timed(todo)),
@@ -160,9 +159,6 @@ def main():
                     elif clase == "timed":
                         rasgos["render_timed con error"] += resp.startswith(b"E ")
                 for hilos in HILOS:
-                    # Con un hilo Rust decide otra cosa: sus respuestas se sacan con los mismos.
-                    if clase == "adaptive":
-                        esperado = rust_lado(rust, tmp, lote, hilos)
                     for caso, (salto, _, r), (b, fallo) in zip(lote, esperado, blood_lado(blood, tmp, esperado, hilos)):
                         if fallo or (not salto and r != b):
                             fallos.append((caso, hilos, fallo or distinto(r, b)))

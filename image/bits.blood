@@ -22,6 +22,8 @@ pub struct BitReducer {
     priv spans: Vec<Span>
     /// Por palabra de 64 píxeles del origen, la primera columna que empieza en ella o después.
     priv words: Vec<u32>
+    /// Lo mismo que `spans`, para contar de dieciséis en dieciséis; vacío si no caben.
+    priv sixteens: Vec<Sixteen>
     priv row: u64
     priv out: Vec<u8>
     priv filled: u64
@@ -31,6 +33,50 @@ pub struct BitReducer {
 }
 
 @derive(Copy) priv struct Span { first: u32, last: u32, before: u32, after: u32 }
+
+/// Dieciséis columnas seguidas que tocan hasta nueve píxeles cada una: caben, con lo que sobra delante del primero, en los dos
+/// bytes que empiezan en el suyo.
+@derive(Copy) priv struct Sixteen {
+    /// El byte del origen donde empiezan las ocho primeras y las otras ocho, y cuáles de los dieciséis que siguen son de cada una.
+    from: [u32; 2]
+    picks: [u8; 32]
+    /// Por lo que se multiplica para que el primer píxel quede en el bit más alto.
+    shift: [u16; 16]
+    before: [u16; 16]
+    middle: [u16; 16]
+    last: [u16; 16]
+    after: [u16; 16]
+}
+
+/// Los grupos completos de `spans`, o ninguno si alguna columna toca más píxeles de los que caben o las cuentas pasan de 16 bits.
+priv fn sixteens_of(spans: [Span], across: u64) -> Vec<Sixteen> {
+    let out: Vec<Sixteen> = []
+    if across > 65535 { return out }
+    for s in spans { if s.last - s.first > 8 { return out } }
+    out.reserve(spans.len() / 16)
+    for g in 0..spans.len() / 16 {
+        let one = Sixteen { from: [0; 2], picks: [0; 32], shift: [0; 16], before: [0; 16], middle: [0; 16], last: [0; 16], after: [0; 16] }
+        for k in 0..16u64 {
+            let s = spans[g * 16 + k]
+            let half = k / 8
+            if k % 8 == 0 { one.from[half] = s.first / 8 }
+            let at = (s.first / 8 - one.from[half]).to_u8()
+            one.picks[2 * k] = at + 1
+            one.picks[2 * k + 1] = at
+            let more = (s.last - s.first).to_u16()
+            one.shift[k] = 1u16 << (s.first % 8).to_u16()
+            one.before[k] = s.before.to_u16()
+            if more != 0 {
+                one.last[k] = 0x8000u16 >> more
+                one.after[k] = s.after.to_u16()
+                // Los de entre el primero y el último.
+                one.middle[k] = 0x7FFFu16 & ~((0x8000u16 >> (more - 1)) - 1)
+            }
+        }
+        out.push(one)
+    }
+    out
+}
 
 /// Los ocho bytes de `row` desde `first`, el primero el más alto. Los que falten del final son ceros.
 @inline(always)
@@ -91,6 +137,7 @@ fn BitReducer.strip(source: (u32, u32), target: (u32, u32), levels: (u8, u8), ch
         spans.push(Span { first: first.to_u32(), last: last.to_u32(), before: before.to_u32(), after: after.to_u32() })
     }
     while words.len() * 64 < across + 64 { words.push(width.to_u32()) }
+    let sixteens = sixteens_of(spans.view_of(), across)
     BitReducer {
         source_width: source.0.to_u64(), source_height: source.1.to_u64(), target_width: width, target_height: height
         zero: levels.0.to_u64(), one: levels.1.to_u64(), channels
@@ -99,6 +146,7 @@ fn BitReducer.strip(source: (u32, u32), target: (u32, u32), levels: (u8, u8), ch
         even: 0
         spans: move spans
         words: move words
+        sixteens: move sixteens
         row: from
         out: Vec.filled((to * height / source.1.to_u64() - from * height / source.1.to_u64()) * width * channels, 0u8)
         filled: 0
@@ -146,7 +194,11 @@ pub fn BitReducer.push(mut r: BitReducer, packed: [u8]) {
     // Una fila lisa, que en una página escaneada son muchas, suma lo mismo en todas las columnas.
     let flat = flat_row(packed, r.source_width)
     let value: u32 = if flat is .Some(true) { r.source_width.to_u32() } else { 0 }
-    if flat is .None { spread_bits(mut r.line.slice_mut(0, width), packed, r.spans, r.words, r.source_width.to_u32()) }
+    if flat is .None { 
+        let done = spread_sixteens(mut r.line.slice_mut(0, width), packed, r.sixteens.view_of())
+        if done == 0 { spread_bits(mut r.line.slice_mut(0, width), packed, r.spans, r.words, r.source_width.to_u32()) }
+        else { for j in done..width { r.line[j] = r.spans[j].count(packed, width.to_u32()) } }
+    }
     if flat is .Some(_) { r.even += value * first } else { add_bits(mut r.sums.slice_mut(0, width), r.line[0..width], first) }
     if to >= edge {
         r.flush()
@@ -201,6 +253,33 @@ priv fn spread_bits(mut line: [u32], packed: [u8], spans: [Span], words: [u32], 
     }
 }
 
+/// `spread_bits` de dieciséis en dieciséis columnas. Devuelve cuántas ha contado: las últimas, a las que ya no les queda una
+/// lectura entera, no.
+@overflow(wrap)
+priv fn spread_sixteens(mut line: [u32], packed: [u8], sixteens: [Sixteen]) -> u64 {
+    let across = std.simd.u16x16.splat(line.len().to_u16())
+    let top = std.simd.u16x16.splat(0x8000)
+    let none = std.simd.u16x16.splat(0)
+    let at: u64 = 0
+    for g in sixteens {
+        let near = g.from[0].to_u64()
+        let far = g.from[1].to_u64()
+        if far + 16 > packed.len() || at + 16 > line.len() { return at }
+        let pairs: [u8; 32] = [0; 32]
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(packed, near), std.simd.u8x16.load(g.picks, 0)), mut pairs, 0)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(packed, far), std.simd.u8x16.load(g.picks, 16)), mut pairs, 16)
+        let bits = std.simd.u16x16.load(pairs, 0) * std.simd.u16x16.load_slice(g.shift, 0)
+        let last = std.simd.u16x16.load_slice(g.last, 0)
+        let sum = std.simd.u16x16.select(bits & top == top, std.simd.u16x16.load_slice(g.before, 0), none)
+            + std.simd.u16x16.popcount(bits & std.simd.u16x16.load_slice(g.middle, 0)) * across
+            + std.simd.u16x16.select(bits & last == last, std.simd.u16x16.load_slice(g.after, 0), none)
+        let counted = std.simd.u16x16.to_array(sum)
+        for i in 0..16u64 { line[at + i] = counted[i].to_u32() }
+        at += 16
+    }
+    at
+}
+
 /// Lo que cubren los unos de una columna de salida.
 @inline(always) @overflow(wrap)
 priv fn Span.count(s: Span, packed: [u8], across: u32) -> u32 {
@@ -224,6 +303,10 @@ priv fn add_bits(mut sums: [u32], line: [u32], weight: u32) {
     for i in 0..n { sums[i] += weight * from[i] }
 }
 
+/// Píxeles de una imagen hasta los que vale multiplicar por el inverso: con `e < area` de más en él, el error es menor que
+/// `256 · area / 2^64`, y no llega a cambiar el cociente si no pasa de `1 / area`.
+priv const MOST_SCALED: u64 = 268435456
+
 @overflow(wrap)
 priv fn BitReducer.flush(mut r: BitReducer) {
     let area = r.source_width * r.source_height
@@ -239,22 +322,21 @@ priv fn BitReducer.flush(mut r: BitReducer) {
         let row = r.out.slice_mut(r.filled, r.filled + length)
         let sums = r.sums[0..width]
         let even = r.even
-        let last: u32 = 0
-        let mean = zero.to_u8()
-        let x: u64 = 0
-        while x < width {
-            let sum = sums[x] + even
-            // Lo liso, que es casi todo, sin dividir.
-            if sum != last {
-                last = sum
-                let s = sum.to_u64()
-                mean = if s == area { one.to_u8() } else { level(s, area, zero, one) }
+        if area <= MOST_SCALED {
+            // Dividir es multiplicar por el inverso: por debajo de `MOST_SCALED` sale siempre lo mismo que `level`.
+            let inverse = ~0u64 / area + 1
+            let base = zero * area + area / 2
+            let slope = one - zero
+            if channels == 1 {
+                for x in 0..width { row[x] = std.u64.mul_hi(base + slope * (sums[x] + even).to_u64(), inverse).to_u8() }
+            } else {
+                for x in 0..width {
+                    let mean = std.u64.mul_hi(base + slope * (sums[x] + even).to_u64(), inverse).to_u8()
+                    for k in 0..channels { row[x * channels + k] = mean }
+                }
             }
-            // Las columnas iguales a esta, de una vez.
-            let end = x + 1
-            while end < width && sums[end] + even == last { end += 1 }
-            std.slice.fill(mut row[x * channels..end * channels], mean)
-            x = end
+        } else {
+            for x in 0..width { std.slice.fill(mut row[x * channels..(x + 1) * channels], level((sums[x] + even).to_u64(), area, zero, one)) }
         }
     }
     r.even = 0

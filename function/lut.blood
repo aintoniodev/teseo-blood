@@ -279,8 +279,8 @@ pub struct LutGrid {
     priv lab: bool
     /// `Lut.to_linear` por columnas, con el blanco dentro si es L*a*b*.
     priv toward: [[f32; 4]; 4]
-    /// La curva de sRGB, en niveles, en `ENCODE_STEPS` pasos.
-    priv encode: Vec<f32>
+    /// El byte de sRGB de cada valor lineal, en `ENCODE_STEPS` pasos.
+    priv encode: Vec<u8>
 }
 
 /// Lo que puede apartarse la tabla intermedia en los `LUT_PROBES` colores con que se mide, en niveles de 255: uno, lo que ya
@@ -291,9 +291,24 @@ pub const LUT_ERROR: f64 = 1.0
 /// Puntos de la tabla intermedia como mucho: 8 MB por hilo, y solo los que se tocan.
 pub const LUT_NODES: u64 = 524288
 
-/// Pasos de la curva de sRGB; entre dos, en línea recta. Donde más se dobla, junto al final de su tramo recto, se aparta
-/// `h²/8 · |f''|` = (1/1024)²/8 · 2400 · 255 = 0,08 niveles.
-priv const ENCODE_STEPS: u64 = 1024
+/// Pasos de la curva de sRGB; se toma el más cercano. Donde más sube, en su tramo recto, medio paso son
+/// 12,92 · 255 / 32768 = 0,1 niveles.
+priv const ENCODE_STEPS: u64 = 16384
+
+/// Los bytes de la curva de sRGB. Se buscan los 255 saltos de un byte al siguiente en vez de elevar 16384 veces: el
+/// último paso y el 1 dan los dos 255.
+priv fn encode_bytes() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(ENCODE_STEPS, 255u8)
+    let at: u64 = 0
+    for b in 0..255u64 {
+        let y = (b.to_f64() + 0.5) / 255.0
+        let x = if y <= 0.04045 { y / 12.92 } else { std.f64.pow((y + 0.055) / 1.055, 2.4) }
+        // El primer paso que ya no redondea a `b`.
+        let end = std.f64.ceil(x * ENCODE_STEPS.to_f64()).to_u64()
+        while at < end && at < ENCODE_STEPS { out[at] = b.to_u8(); at += 1 }
+    }
+    out
+}
 
 /// Los puntos de cada entrada con las celdas divididas en `parts`; `.None` si son demasiados.
 pub fn Lut.divided(l: Lut, parts: u64) -> Option<[u64; 4]> {
@@ -343,10 +358,7 @@ pub fn LutGrid.new(l: Lut, parts: u64, range: u64, low: [f64], high: [f64]) -> O
         for k in 0..3u64 { toward[k][i] = (l.to_linear[3 * i + k] * (if l.lab { D50_WHITE[k] } else { XYZ_ONE })).to_f32() }
         toward[3][i] = l.to_linear[9 + i].to_f32()
     }
-    let encode: Vec<f32> = Vec.with_capacity(ENCODE_STEPS + 2)
-    // Uno de más, para el tope.
-    for i in 0..ENCODE_STEPS + 2 { encode.push((255.0 * encoded(geom.min(i.to_f64() / ENCODE_STEPS.to_f64(), 1.0))).to_f32()) }
-    .Some(LutGrid { lab: l.lab, toward, encode: move encode, at: move at, part: move part, range, inputs: l.inputs, grid, step, nodes: Vec.filled(stride * 4, std.f32.NAN) })
+    .Some(LutGrid { lab: l.lab, toward, encode: encode_bytes(), at: move at, part: move part, range, inputs: l.inputs, grid, step, nodes: Vec.filled(stride * 4, std.f32.NAN) })
 }
 
 /// Calcula el punto `index`.
@@ -378,103 +390,236 @@ priv fn LutGrid.ready(mut g: LutGrid, l: Lut, s: [u64; 4]) {
     }
 }
 
-/// Un cubo por tetraedros: `from` es su esquina, `mid` y `far` lo que hay hasta los dos puntos de en medio, `all` hasta el
-/// opuesto.
+/// Un cubo por tetraedros: `from` es su esquina, y `s` y `t`, lo que suma cada entrada al índice y su parte. Las dos
+/// primeras se ordenan entre sí y luego la tercera entre ellas: con empates, los puntos que cambian pesan cero.
 @inline(always)
-priv fn cube_of(nodes: [f32], from: u64, mid: u64, far: u64, all: u64, w: [f32; 4]) -> simd<f32, 4> {
-    std.simd.f32x4.load_slice(nodes, from * 4) * std.simd.f32x4.splat(w[0]) + std.simd.f32x4.load_slice(nodes, (from + mid) * 4) * std.simd.f32x4.splat(w[1])
-        + std.simd.f32x4.load_slice(nodes, (from + far) * 4) * std.simd.f32x4.splat(w[2]) + std.simd.f32x4.load_slice(nodes, (from + all) * 4) * std.simd.f32x4.splat(w[3])
+priv fn cube_of(nodes: [f32], from: u64, s: [u64; 3], t: [f32; 3]) -> simd<f32, 4> {
+    let a = t[0]
+    let b = t[1]
+    let c = t[2]
+    let swap = b > a
+    let high = if swap { b } else { a }
+    let low = if swap { a } else { b }
+    let large = if high >= c { high } else { c }
+    let small = if low >= c { c } else { low }
+    let rest = if high >= c { c } else { high }
+    let between = if low >= rest { low } else { rest }
+    let first = if high >= c { if swap { s[1] } else { s[0] } } else { s[2] }
+    let least = if low >= c { s[2] } else { if swap { s[0] } else { s[1] } }
+    let all = s[0] + s[1] + s[2]
+    std.simd.f32x4.load_slice(nodes, from * 4) * std.simd.f32x4.splat(1.0f32 - large)
+        + std.simd.f32x4.load_slice(nodes, (from + first) * 4) * std.simd.f32x4.splat(large - between)
+        + std.simd.f32x4.load_slice(nodes, (from + all - least) * 4) * std.simd.f32x4.splat(between - small)
+        + std.simd.f32x4.load_slice(nodes, (from + all) * 4) * std.simd.f32x4.splat(small)
+}
+
+/// Lo que hace falta por píxel, sin el resto del `LutGrid`: así no se vuelve a leer tras cada escritura.
+@derive(Copy) priv struct LutView { nodes: [f32], at: [u32], part: [f32], range: u64, inputs: u64, step: [u64; 4], lab: bool, toward: [[f32; 4]; 4] }
+
+@inline(always)
+priv fn LutGrid.view(g: LutGrid) -> LutView {
+    LutView { nodes: g.nodes.view_of(), at: g.at.view_of(), part: g.part.view_of(), range: g.range, inputs: g.inputs, step: g.step, lab: g.lab, toward: g.toward }
 }
 
 /// Las coordenadas de unas muestras por debajo de `range`. El cuarto valor no es un número si falta por
 /// calcular algún punto. No recibe el `Lut`, que ocupa más de 1 KB: copiarlo por píxel costaba más que la cuenta.
 @inline(always)
-priv fn LutGrid.place(g: LutGrid, s: [u64; 4]) -> [f32; 4] {
-    let nodes = g.nodes.view_of()
-    let at = g.at.view_of()
-    let part = g.part.view_of()
+priv fn LutView.place(g: LutView, s: [u64; 4]) -> simd<f32, 4> {
     if g.inputs == 1 {
-        let t = part[s[0]]
-        let from = at[s[0]].to_u64()
-        return std.simd.f32x4.to_array(std.simd.f32x4.load_slice(nodes, from * 4) * std.simd.f32x4.splat(1.0f32 - t) + std.simd.f32x4.load_slice(nodes, (from + g.step[0]) * 4) * std.simd.f32x4.splat(t))
+        let t = g.part[s[0]]
+        let from = g.at[s[0]].to_u64()
+        return std.simd.f32x4.load_slice(g.nodes, from * 4) * std.simd.f32x4.splat(1.0f32 - t) + std.simd.f32x4.load_slice(g.nodes, (from + g.step[0]) * 4) * std.simd.f32x4.splat(t)
     }
     let first = g.inputs - 3
     let i = first * g.range + s[first]
     let j = (first + 1) * g.range + s[first + 1]
     let k = (first + 2) * g.range + s[first + 2]
-    let from = at[i].to_u64() + at[j].to_u64() + at[k].to_u64()
-    let a = part[i]
-    let b = part[j]
-    let c = part[k]
-    let sa = g.step[first]
-    let sb = g.step[first + 1]
-    let sc = g.step[first + 2]
-    // La mayor, la menor y la otra: con empates, los puntos que cambian pesan cero.
-    let large = if a >= b { if a >= c { a } else { c } } else { if b >= c { b } else { c } }
-    let mid = if a >= b { if a >= c { sa } else { sc } } else { if b >= c { sb } else { sc } }
-    let small = if c <= b { if c <= a { c } else { a } } else { if b <= a { b } else { a } }
-    let least = if c <= b { if c <= a { sc } else { sa } } else { if b <= a { sb } else { sa } }
-    let all = sa + sb + sc
-    let between = a + b + c - large - small
-    let w: [f32; 4] = [1.0f32 - large, large - between, between - small, small]
-    if first == 0 { return std.simd.f32x4.to_array(cube_of(nodes, from, mid, all - least, all, w)) }
-    let t = part[s[0]]
-    let near = from + at[s[0]].to_u64()
-    let one = cube_of(nodes, near, mid, all - least, all, w)
-    let other = cube_of(nodes, near + g.step[0], mid, all - least, all, w)
-    std.simd.f32x4.to_array(one * std.simd.f32x4.splat(1.0f32 - t) + other * std.simd.f32x4.splat(t))
+    let from = g.at[i].to_u64() + g.at[j].to_u64() + g.at[k].to_u64()
+    let t: [f32; 3] = [g.part[i], g.part[j], g.part[k]]
+    let step: [u64; 3] = [g.step[first], g.step[first + 1], g.step[first + 2]]
+    if first == 0 { return cube_of(g.nodes, from, step, t) }
+    let u = g.part[s[0]]
+    let near = from + g.at[s[0]].to_u64()
+    cube_of(g.nodes, near, step, t) * std.simd.f32x4.splat(1.0f32 - u) + cube_of(g.nodes, near + g.step[0], step, t) * std.simd.f32x4.splat(u)
 }
 
-/// De coordenadas a niveles de sRGB, de 0 a 255.
+/// De coordenadas a RGB lineal, de 0 a 1.
 @inline(always)
-priv fn LutGrid.level(g: LutGrid, place: [f32; 4]) -> [f32; 3] {
-    let v = std.simd.f32x4.from_array(place)
+priv fn LutView.linear(g: LutView, place: simd<f32, 4>) -> simd<f32, 4> {
+    let v = place
     if g.lab {
         let straight = (v - std.simd.f32x4.splat(4.0f32 / 29.0f32)) * std.simd.f32x4.splat(108.0f32 / 841.0f32)
         v = std.simd.f32x4.select(v >= std.simd.f32x4.splat(6.0f32 / 29.0f32), v * v * v, straight)
     }
-    let p = std.simd.f32x4.to_array(v)
-    let sum = std.simd.f32x4.from_array(g.toward[0]) * std.simd.f32x4.splat(p[0]) + std.simd.f32x4.from_array(g.toward[1]) * std.simd.f32x4.splat(p[1])
-        + std.simd.f32x4.from_array(g.toward[2]) * std.simd.f32x4.splat(p[2]) + std.simd.f32x4.from_array(g.toward[3])
-    let at = std.simd.f32x4.to_array(std.simd.f32x4.max(std.simd.f32x4.min(sum, std.simd.f32x4.splat(1.0f32)), std.simd.f32x4.splat(0.0f32)) * std.simd.f32x4.splat(ENCODE_STEPS.to_f32()))
-    let table = g.encode.view_of()
-    let out: [f32; 3] = [0.0f32; 3]
-    for i in 0..3u64 {
-        let low = at[i].to_u64()
-        out[i] = table[low] + (table[low + 1] - table[low]) * (at[i] - low.to_f32())
-    }
-    out
+    let sum = std.simd.f32x4.from_array(g.toward[0]) * std.simd.f32x4.splat(std.simd.f32x4.lane(v, 0)) + std.simd.f32x4.from_array(g.toward[1]) * std.simd.f32x4.splat(std.simd.f32x4.lane(v, 1))
+        + std.simd.f32x4.from_array(g.toward[2]) * std.simd.f32x4.splat(std.simd.f32x4.lane(v, 2)) + std.simd.f32x4.from_array(g.toward[3])
+    std.simd.f32x4.max(std.simd.f32x4.min(sum, std.simd.f32x4.splat(1.0f32)), std.simd.f32x4.splat(0.0f32))
 }
 
+/// Sumado a un número menor, le deja la parte entera, ya redondeada, en los bits de abajo.
+priv const TO_INTEGER: f32 = 8388608.0f32
+
 @inline(always)
-priv fn level_byte(v: f32) -> u8 { if v > 0.0f32 { if v < 255.0f32 { (v + 0.5f32).to_u8() } else { 255 } } else { 0 } }
+priv fn encoded_bytes(encode: [u8], v: simd<f32, 4>) -> [u8; 3] {
+    let table = encode[0..ENCODE_STEPS]
+    let at = v * std.simd.f32x4.splat(ENCODE_STEPS.to_f32()) + std.simd.f32x4.splat(TO_INTEGER)
+    // El 1 pasa del último paso, que es también 255.
+    let last = std.simd.f32x4.min(at, std.simd.f32x4.splat(TO_INTEGER + (ENCODE_STEPS - 1).to_f32()))
+    [
+        table[(std.simd.f32x4.lane(last, 0).to_bits() & (ENCODE_STEPS - 1).to_u32()).to_u64()]
+        table[(std.simd.f32x4.lane(last, 1).to_bits() & (ENCODE_STEPS - 1).to_u32()).to_u64()]
+        table[(std.simd.f32x4.lane(last, 2).to_bits() & (ENCODE_STEPS - 1).to_u32()).to_u64()]
+    ]
+}
 
 /// Una fila de muestras a RGB.
 pub fn LutGrid.row(mut g: LutGrid, l: Lut, samples: [u16], mut out: [u8]) {
+    let done: u64 = 0
+    if g.inputs == 3 && g.range == 256 {
+        let pixels = std.num.min(samples.len(), out.len()) / 3
+        while done + 4 <= pixels {
+            done = fours(g.view(), g.encode.view_of(), samples, done, mut out)
+            if done + 4 <= pixels {
+                for i in 0..4u64 {
+                    let at = (done + i) * 3
+                    g.ready(l, [(samples[at] & 255).to_u64(), (samples[at + 1] & 255).to_u64(), (samples[at + 2] & 255).to_u64(), 0])
+                }
+            }
+        }
+    }
+    g.each(l, samples, done, mut out)
+}
+
+/// Los píxeles de una imagen de tres componentes de 8 bits desde `from`, de cuatro en cuatro. Devuelve por dónde va: o
+/// quedan menos de cuatro o a los cuatro siguientes les falta un punto por calcular.
+@overflow(wrap)
+priv fn fours(g: LutView, encode: [u8], samples: [u16], from: u64, mut out: [u8]) -> u64 {
+    let pixels = std.num.min(samples.len(), out.len()) / 3
+    let at0 = g.at[0..256]
+    let at1 = g.at[256..512]
+    let at2 = g.at[512..768]
+    let part0 = g.part[0..256]
+    let part1 = g.part[256..512]
+    let part2 = g.part[512..768]
+    let nodes = g.nodes
+    let s0 = std.simd.u32x4.splat(g.step[0].to_u32())
+    let s1 = std.simd.u32x4.splat(g.step[1].to_u32())
+    let s2 = std.simd.u32x4.splat(g.step[2].to_u32())
+    let sum = s0 + s1 + s2
+    let all = g.step[0] + g.step[1] + g.step[2]
+    let one = std.simd.f32x4.splat(1.0f32)
+    let x = from
+    while x + 4 <= pixels {
+        let s = samples[3 * x..3 * x + 12]
+        // Los fondos lisos repiten color. Se mira de cuatro en cuatro: uno a uno, el papel escaneado no hay quien lo acierte.
+        if x > 0 {
+            let before = samples[3 * x - 3..3 * x + 9]
+            let differ: u16 = 0
+            for i in 0..12u64 { differ |= s[i] ^ before[i] }
+            if differ == 0 {
+                let rgb: [u8; 3] = [out[3 * x - 3], out[3 * x - 2], out[3 * x - 1]]
+                for i in x..x + 4 {
+                    out[3 * i] = rgb[0]
+                    out[3 * i + 1] = rgb[1]
+                    out[3 * i + 2] = rgb[2]
+                }
+                x += 4
+                continue
+            }
+        }
+        let corner: [u64; 4] = [0; 4]
+        let pa: [f32; 4] = [0.0f32; 4]
+        let pb: [f32; 4] = [0.0f32; 4]
+        let pc: [f32; 4] = [0.0f32; 4]
+        for i in 0..4u64 {
+            let u = (s[3 * i] & 255).to_u64()
+            let v = (s[3 * i + 1] & 255).to_u64()
+            let w = (s[3 * i + 2] & 255).to_u64()
+            corner[i] = (at0[u] + at1[v] + at2[w]).to_u64()
+            pa[i] = part0[u]
+            pb[i] = part1[v]
+            pc[i] = part2[w]
+        }
+        // Lo mismo que `cube_of`, para los cuatro a la vez.
+        let a = std.simd.f32x4.from_array(pa)
+        let b = std.simd.f32x4.from_array(pb)
+        let c = std.simd.f32x4.from_array(pc)
+        let high = std.simd.f32x4.max(a, b)
+        let low = std.simd.f32x4.min(a, b)
+        let large = std.simd.f32x4.max(high, c)
+        let small = std.simd.f32x4.min(low, c)
+        let between = std.simd.f32x4.max(low, std.simd.f32x4.min(high, c))
+        let swap = b > a
+        let first = std.simd.u32x4.to_array(std.simd.u32x4.select(high >= c, std.simd.u32x4.select(swap, s1, s0), s2))
+        let second = std.simd.u32x4.to_array(sum - std.simd.u32x4.select(low >= c, s2, std.simd.u32x4.select(swap, s0, s1)))
+        let w0 = std.simd.f32x4.to_array(one - large)
+        let w1 = std.simd.f32x4.to_array(large - between)
+        let w2 = std.simd.f32x4.to_array(between - small)
+        let w3 = std.simd.f32x4.to_array(small)
+        let rgb: [u8; 12] = [0u8; 12]
+        let whole = 0.0f32
+        for i in 0..4u64 {
+            let near = corner[i]
+            let place = std.simd.f32x4.load_slice(nodes, near * 4) * std.simd.f32x4.splat(w0[i])
+                + std.simd.f32x4.load_slice(nodes, (near + first[i].to_u64()) * 4) * std.simd.f32x4.splat(w1[i])
+                + std.simd.f32x4.load_slice(nodes, (near + second[i].to_u64()) * 4) * std.simd.f32x4.splat(w2[i])
+                + std.simd.f32x4.load_slice(nodes, (near + all) * 4) * std.simd.f32x4.splat(w3[i])
+            whole += std.simd.f32x4.lane(place, 3)
+            let bytes = encoded_bytes(encode, g.linear(place))
+            rgb[3 * i] = bytes[0]
+            rgb[3 * i + 1] = bytes[1]
+            rgb[3 * i + 2] = bytes[2]
+        }
+        if whole != whole { return x }
+        for i in 0..12u64 { out[3 * x + i] = rgb[i] }
+        x += 4
+    }
+    x
+}
+
+/// Los píxeles desde `from`, uno a uno.
+@overflow(wrap)
+priv fn LutGrid.each(mut g: LutGrid, l: Lut, samples: [u16], from: u64, mut out: [u8]) {
     let n = g.inputs
     let pixels = std.num.min(samples.len() / n, out.len() / 3)
     let top = g.range - 1
-    let last: [u64; 4] = [0; 4]
+    let last = 0u64
     let rgb: [u8; 3] = [0u8; 3]
     let known = false
-    for x in 0..pixels {
-        let s: [u64; 4] = [0; 4]
-        for i in 0..n { s[i] = std.num.min(samples[x * n + i].to_u64(), top) }
-        // Los fondos lisos repiten color.
-        if !(known && s[0] == last[0] && s[1] == last[1] && s[2] == last[2] && s[3] == last[3]) {
-            let place = g.place(s)
-            if place[3] != place[3] {
-                g.ready(l, s)
-                place = g.place(s)
+    let x = from
+    while x < pixels {
+        // Hasta que falte un punto por calcular.
+        let missing: [u64; 4] = [0; 4]
+        {
+            let view = g.view()
+            let encode = g.encode.view_of()
+            while x < pixels {
+                let s: [u64; 4] = [0; 4]
+                let key = 0u64
+                for i in 0..n {
+                    let v = samples[x * n + i].to_u64()
+                    key |= v << (16 * i)
+                    s[i] = if v < top { v } else { top }
+                }
+                // Los fondos lisos repiten color.
+                if !(known && key == last) {
+                    let place = view.place(s)
+                    let whole = std.simd.f32x4.lane(place, 3)
+                    if whole != whole {
+                        missing = s
+                        break
+                    }
+                    rgb = encoded_bytes(encode, view.linear(place))
+                    last = key
+                    known = true
+                }
+                out[3 * x] = rgb[0]
+                out[3 * x + 1] = rgb[1]
+                out[3 * x + 2] = rgb[2]
+                x += 1
             }
-            let v = g.level(place)
-            rgb = [level_byte(v[0]), level_byte(v[1]), level_byte(v[2])]
-            last = s
-            known = true
         }
-        out[3 * x] = rgb[0]
-        out[3 * x + 1] = rgb[1]
-        out[3 * x + 2] = rgb[2]
+        if x < pixels { g.ready(l, missing) }
     }
 }
 
@@ -493,12 +638,13 @@ pub fn Lut.measured(l: Lut, parts: u64, probes: u64, enough: f64) -> Option<f64>
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
         let s: [u64; 4] = [seed >> 56, seed >> 48 & 255, seed >> 40 & 255, seed >> 32 & 255]
         g.ready(l, s)
-        let v = g.level(g.place(s))
+        let view = g.view()
+        let v = std.simd.f32x4.to_array(view.linear(view.place(s)))
         let c: [f64; 4] = [0.0; 4]
         for i in 0..l.inputs { c[i] = s[i].to_f64() / 255.0 }
         let exact = l.rgb(c)
         for k in 0..3u64 {
-            let away = (v[k].to_f64() - exact[k].to_f64() * 255.0).abs()
+            let away = (encoded(v[k].to_f64()) - exact[k].to_f64()).abs() * 255.0
             if away > worst { worst = away }
         }
         if worst > enough { break }

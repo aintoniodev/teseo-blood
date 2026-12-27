@@ -69,6 +69,8 @@ priv fn lengths_valid(payload: [u8], cl_lens: [u8; 19], code_start: u64, hlit: u
     let total = hlit + hdist
     let lens = [0u8; 320]
     let i: u64 = 0
+    // Lo que llevan los códigos de los símbolos, en 1/32768: uno falso se pasa del total a las pocas decenas, y ahí se deja.
+    let full: u64 = 0
     while i < total {
         bits.ensure_bits(flate.CODE_LEN_BITS)?
         let entry = table[bits.bitbuf & 127].to_u64()
@@ -77,6 +79,10 @@ priv fn lengths_valid(payload: [u8], cl_lens: [u8; 19], code_start: u64, hlit: u
         let sym = entry >> 4
         if sym < 16 {
             lens[i] = sym.to_u8()
+            if sym != 0 && i < hlit {
+                full += 32768u64 >> sym
+                if full > 32768 { return false }
+            }
             i += 1
             continue
         }
@@ -93,6 +99,10 @@ priv fn lengths_valid(payload: [u8], cl_lens: [u8; 19], code_start: u64, hlit: u
         }
         if i + repeat > total { return false }
         for k in i..i + repeat { lens[k] = fill }
+        if fill != 0 && i < hlit {
+            full += (32768u64 >> (fill.to_u64() & 15)) * std.num.min<u64>(repeat, hlit - i)
+            if full > 32768 { return false }
+        }
         i += repeat
     }
     if lens[256] == 0 { return false }
@@ -135,6 +145,32 @@ pub fn payload_bits(payload: [u8], start: u64, count: u64) -> Option<u64> {
     .Some(v)
 }
 
+/// Bloques guardados seguidos que se comprueban detrás de uno. En datos en crudo salen dos por casualidad a menudo; más, no.
+priv const STORED_LINKS: u64 = 4
+
+/// Si en el byte `from`, donde acabaría un bloque guardado, puede empezar otro bloque. Que `LEN` y `NLEN` casen no basta: los datos
+/// en crudo de una imagen están llenos de `FF FF 00 00`, y un comienzo falso ahí para a toda la cadena. Los bits de relleno, que
+/// todos los compresores dejan a cero, también cuentan. Uno de códigos fijos no vale: esos mismos datos se dejan leer así durante
+/// miles de símbolos. Descartar uno bueno solo cuesta seguir buscando. Donde no se puede mirar, vale.
+@inline(never) @overflow(wrap)
+priv fn leads_on(payload: [u8], from: u64) -> bool {
+    let at = from
+    let empty = false
+    for _ in 0..STORED_LINKS {
+        if at + 16 > payload.len() { return true }
+        let kind = (payload[at] >> 1) & 3
+        if kind == 2 { return dynamic_valid(payload, at * 8) catch { _ => false } }
+        if payload[at] > 1 { return false }
+        let len = std.bytes.load_u16_le(payload, at + 1)
+        if len ^ std.bytes.load_u16_le(payload, at + 3) != 0xFFFF { return false }
+        // Nadie escribe dos vacíos seguidos, y `00 00 FF FF` repetido lo parece.
+        if len == 0 && empty { return false }
+        empty = len == 0
+        at += 5 + len.to_u64()
+    }
+    true
+}
+
 /// Cerca del final de la entrada, donde no caben 16 bytes.
 @overflow(wrap)
 priv fn slow_candidate_valid(payload: [u8], p: u64) -> bool {
@@ -145,7 +181,7 @@ priv fn slow_candidate_valid(payload: [u8], p: u64) -> bool {
         if at + 4 > payload.len() { return false }
         let len = std.bytes.load_u16_le(payload, at).to_u64()
         let nlen = std.bytes.load_u16_le(payload, at + 2).to_u64()
-        return len ^ nlen == 0xFFFF && at + 4 + len <= payload.len()
+        return len ^ nlen == 0xFFFF && at + 4 + len <= payload.len() && leads_on(payload, at + 4 + len)
     }
     if btype == 2 { return dynamic_valid(payload, p) catch { _ => false } }
     false
@@ -164,14 +200,21 @@ priv const STORED_GROUPS: [u64; 5] = [0x0000_003F, 0x0000_3FC0, 0x003F_C000, 0x3
 /// Comprueba un candidato a bloque guardado dentro de la ventana de 32 bits que empieza en `base`. Devuelve el
 /// desplazamiento de bits dentro de ella.
 @inline(always) @overflow(wrap)
-priv fn stored_candidate_at(lo: u64, hi: u64, stored: u64, base: u64, len: u64) -> Option<u64> {
+priv fn stored_candidate_at(payload: [u8], lo: u64, hi: u64, stored: u64, base: u64) -> Option<u64> {
+    // Casi nunca hay 16 unos seguidos en `LEN ^ NLEN`, y dos bytes a la vez se miran de un golpe. El truco puede ver de más donde
+    // un acarreo pasa de byte: lo que diga que sí se comprueba bien debajo.
+    let near = shifted(lo, hi, 8)
+    let differ = ~(near ^ (near >> 16))
+    let ones = (differ - 0x0101_0101_0101_0101) & ~differ & 0x8080_8080_8080_8080
+    if ones & (ones >> 8) & 0x0000_0080_8080_8080 == 0 { return .None }
+    let len = payload.len()
     for g in 0..5u64 {
         let group = stored & STORED_GROUPS[g]
         if group == 0 { continue }
         let off = g + 1
         let word = shifted(lo, hi, off * 8)
         let stored_len = word & 0xFFFF
-        if stored_len ^ ((word >> 16) & 0xFFFF) == 0xFFFF && base + off + 4 + stored_len <= len {
+        if stored_len ^ ((word >> 16) & 0xFFFF) == 0xFFFF && base + off + 4 + stored_len <= len && leads_on(payload, base + off + 4 + stored_len) {
             return .Some(group.trailing_zeros())
         }
     }
@@ -242,7 +285,7 @@ pub fn find_candidate(payload: [u8], from_bit: u64, to_bit: u64) -> Option<u64> 
             let four = two & (two >> 2)
             let dynamic = low & high & mask & ~(four >> 4) & ~(four >> 9)
             let hi = std.bytes.load_u64_le(payload, base + 8)
-            if stored_candidate_at(lo, hi, stored, base, len) is .Some(k) { return .Some(base * 8 + k) }
+            if stored_candidate_at(payload, lo, hi, stored, base) is .Some(k) { return .Some(base * 8 + k) }
             while dynamic != 0 {
                 let k = dynamic.trailing_zeros()
                 dynamic &= dynamic - 1
@@ -259,4 +302,102 @@ pub fn find_candidate(payload: [u8], from_bit: u64, to_bit: u64) -> Option<u64> 
         }
     }
     .None
+}
+
+// Bloques de códigos fijos.
+//
+// Su cabecera son tres bits, así que no se pueden buscar como los demás. Pero sus códigos se conocen, y un código de Huffman se
+// sincroniza solo: leyendo desde un bit cualquiera se cae enseguida en los símbolos de verdad, y el primer fin de bloque que
+// salga después es el comienzo del bloque siguiente. Donde no hay códigos fijos, leer así falla a las pocas decenas de símbolos:
+// uno de cada setenta no existe. Un comienzo falso no rompe nada: lo rechaza la cadena.
+
+/// Cada cuántos bits se mira si se está dentro de un bloque fijo: lo que ocupa uno del zlib de siempre (32 KiB).
+priv const PROBE_STEP: u64 = 262144
+/// Símbolos seguidos que hacen creer que la lectura está en su sitio: por azar, uno de cada cien intentos.
+priv const SYNCED: u64 = 256
+/// Comienzos que se prueban: en un bloque fijo de verdad, casi siempre basta uno.
+priv const PROBE_STARTS: u64 = 8
+/// Bits que se leen buscando el final: zlib corta sus bloques, como muy tarde, a los 32.768 símbolos de 31 bits.
+priv const PROBE_MOST: u64 = 1048576
+
+/// Por dónde va la búsqueda de un trozo.
+struct Seek { at: u64, probed: bool }
+
+/// El siguiente comienzo creíble antes de `to`: al principio de cada tramo, el del bloque que sigue a uno fijo, y si no, los de
+/// `find_candidate`.
+fn Seek.next(mut s: Seek, payload: [u8], to: u64) -> Option<u64> {
+    while s.at < to {
+        if !s.probed {
+            s.probed = true
+            if after_fixed(payload, s.at, to) is .Some(p) { return .Some(p) }
+        }
+        let end = std.num.min((s.at / PROBE_STEP + 1) * PROBE_STEP, to)
+        if find_candidate(payload, s.at, end) is .Some(p) {
+            s.at = p + 1
+            if s.at >= end { s.probed = false }
+            return .Some(p)
+        }
+        s.at = end
+        s.probed = false
+    }
+    .None
+}
+
+/// Si `from` cae en un bloque de códigos fijos, dónde empieza el siguiente, si es antes de `to`.
+@inline(never) @overflow(wrap)
+fn after_fixed(payload: [u8], from: u64, to: u64) -> Option<u64> {
+    if payload.len() < 16 { return .None }
+    let last = std.num.min(std.num.min(to, (payload.len() - 8) * 8), from + PROBE_MOST)
+    let start = from
+    let at = from
+    let run: u64 = 0
+    let tries: u64 = 0
+    while at < last {
+        let used = fixed_symbol(std.bytes.load_u64_le(payload, at >> 3) >> (at & 7))
+        if used == FIXED_END {
+            if run >= SYNCED && starts_block(payload, at + 7) { return if at + 7 < to { .Some(at + 7) } else { .None } }
+        } else if used != 0 {
+            at += used
+            run += 1
+            continue
+        }
+        tries += 1
+        if tries == PROBE_STARTS { return .None }
+        // El siguiente intento, desde otro bit: si todos los códigos miden lo mismo, desde el mismo desfase no se sincroniza nunca.
+        start = std.num.max(at, start) + 1
+        at = start
+        run = 0
+    }
+    .None
+}
+
+/// Lo que devuelve `fixed_symbol` en un fin de bloque.
+priv const FIXED_END: u64 = 64
+
+/// Los bits del símbolo de códigos fijos con el que empieza `w`, con su distancia si es una copia; 0 si no existe.
+@inline(always) @overflow(wrap)
+priv fn fixed_symbol(w: u64) -> u64 {
+    let code = ((w & 511).to_u32().reverse_bits() >> 23).to_u64()
+    if code >= 400 { return 9 }
+    if code >= 96 && code < 384 { return 8 }
+    let sym: u64 = 0
+    let used: u64 = 7
+    if code < 96 {
+        sym = code >> 2
+        if sym == 0 { return FIXED_END }
+    } else {
+        sym = (code >> 1) - 192 + 24
+        used = 8
+        if sym > 29 { return 0 }
+    }
+    used += flate.LEN_EXTRA[sym - 1].to_u64()
+    let dist = (((w >> used) & 31).to_u32().reverse_bits() >> 27).to_u64()
+    if dist > 29 { return 0 }
+    used + 5 + flate.DIST_EXTRA[dist].to_u64()
+}
+
+/// Si en el bit `p` puede empezar un bloque de cualquier clase.
+priv fn starts_block(payload: [u8], p: u64) -> bool {
+    let kind = payload_bits(payload, p + 1, 2) ?? 3
+    kind == 1 || slow_candidate_valid(payload, p)
 }

@@ -1,49 +1,271 @@
-/// El núcleo de una página dentro de un Form que no cambia nada (sin grupo, mezcla, opacidad ni caja que recorte): pintarlo es pintar sus
-/// operaciones con la matriz compuesta y el recorte de fuera (ISO 32000, 8.10). Se sacan a la raíz solo las del núcleo; lo de antes y lo
-/// de después sigue dentro del Form, partido en dos.
+/// El núcleo de una página dentro de Forms o grupos que equivalen a no estar: pintarlos es pintar sus operaciones con la matriz compuesta y
+/// el recorte de fuera (ISO 32000, 8.10 y 11.4). Se saca a la raíz solo el núcleo; lo de antes y lo de después sigue dentro, partido en
+/// dos. Vale a cualquier profundidad y con cualquier recorte: el de dentro cuelga del de fuera, y la caja del Form es un recorte más.
 namespace fastr
 
-/// El tramo de `ops` que puede ser un núcleo: un relleno enorme (`tangle`) o la primera racha larga de trazos.
-priv fn core_range(s: scene.Scene, ops: [scene.Op], tangle: bool) -> Option<(u64, u64)> {
+/// Qué núcleo se busca.
+@derive(Copy) enum CoreKind {
+    /// Un relleno enorme.
+    Tangle
+    /// Una racha larga de trazos.
+    Strokes
+    /// Una racha de mallas.
+    Meshes
+    /// Un sombreado de función.
+    Function
+}
+
+/// Lados de un recorte que se comprueba.
+priv const HELD_POINTS: u64 = 64
+/// Eslabones que se miran por si contienen la página.
+priv const HELD_LINKS: u64 = 64
+/// Holgura, en píxeles, con la que algo contiene la página: la de `View.is_inside`.
+priv const HELD_SLACK: f64 = 0.001
+/// Forms unos dentro de otros que se abren como mucho: los mismos niveles que admite una escena.
+const UNFOLD_DEPTH: u64 = 300
+
+fn is_mesh(s: scene.Scene, op: scene.Op) -> bool {
+    let .Shade { shading, .. } = op else { return false }
+    shading.index() < s.shadings.len() && s.shadings[shading.index()].kind is .LatticeMesh { .. }
+}
+
+fn is_function(s: scene.Scene, op: scene.Op) -> bool {
+    let .Shade { shading, .. } = op else { return false }
+    shading.index() < s.shadings.len() && s.shadings[shading.index()].kind is .FunctionBased { .. }
+}
+
+/// El tramo de `ops` que puede ser un núcleo de esa clase.
+priv fn core_range(s: scene.Scene, ops: [scene.Op], kind: CoreKind) -> Option<(u64, u64)> {
     let from: u64 = 0
-    for i in 0..ops.len() {
-        if tangle {
-            if ops[i] is .Fill { path, .. } {
-                if s.paths.get(path) is .Some(data) && data.points.len() >= MIN_TANGLE_POINTS { return .Some((i, i + 1)) }
+    match kind {
+        .Tangle => {
+            for i in 0..ops.len() {
+                if ops[i] is .Fill { path, .. } {
+                    if s.paths.get(path) is .Some(data) && data.points.len() >= MIN_TANGLE_POINTS { return .Some((i, i + 1)) }
+                }
             }
-        } else if !(ops[i] is .Stroke { .. }) {
-            if i - from >= MIN_HATCH_STROKES { return .Some((from, i)) }
-            from = i + 1
         }
+        .Strokes => {
+            for i in 0..ops.len() {
+                if ops[i] is .Stroke { .. } { continue }
+                if i - from >= MIN_HATCH_STROKES { return .Some((from, i)) }
+                from = i + 1
+            }
+            if ops.len() - from >= MIN_HATCH_STROKES { return .Some((from, ops.len())) }
+        }
+        .Meshes => {
+            while from < ops.len() && !is_mesh(s, ops[from]) { from += 1 }
+            if from == ops.len() { return .None }
+            let to = from + 1
+            while to < ops.len() && is_mesh(s, ops[to]) { to += 1 }
+            return .Some((from, to))
+        }
+        .Function => for i in 0..ops.len() { if is_function(s, ops[i]) { return .Some((i, i + 1)) } }
     }
-    if !tangle && ops.len() - from >= MIN_HATCH_STROKES { return .Some((from, ops.len())) }
     .None
 }
 
-/// La vista de dentro de un Form pintado así, si no cambia nada más que la matriz y el recorte.
-priv fn inside_form(s: scene.Scene, node: scene.NodeId, to_node: scene.MatrixId, state: scene.StateId, view: surface.View) -> Option<surface.View> {
-    if node.index() >= s.nodes.len() || state.index() >= s.states.len() || to_node.index() >= s.matrices.len() { return .None }
-    let st = s.states[state.index()]
-    if st.blend != .Normal || st.fill_alpha != 1.0f32 || st.stroke_alpha != 1.0f32 || st.soft_mask is .Some(_) { return .None }
-    let child = s.nodes[node.index()]
-    if child.group is .Some(_) { return .None }
-    let inner = surface.View { page_to_pixel: s.matrices[to_node.index()].then(view.page_to_pixel), ..view }
-    if child.bbox is .Some(bbox) {
-        if !inner.is_inside(bbox, inner.page_to_pixel) { return .None }
+/// Si algo de lo que pinta el nodo, sin contar los grupos aislados de dentro, mezcla con lo que tiene debajo.
+priv fn mixes(s: scene.Scene, node: u64, mut seen: Vec<bool>, depth: u64) -> bool {
+    if node >= s.nodes.len() || depth > UNFOLD_DEPTH { return true }
+    if seen[node] { return false }
+    seen[node] = true
+    for op in s.nodes[node].ops {
+        let state = op_state(op)
+        if state.index() >= s.states.len() || s.states[state.index()].blend != .Normal || op_tiling(s, op) is .Some(_) { return true }
+        if op is .Child { node: child, .. } {
+            if child.index() >= s.nodes.len() { return true }
+            if s.nodes[child.index()].group is .Some(g) && g.isolated { continue }
+            if mixes(s, child.index(), mut seen, depth + 1) { return true }
+        }
     }
-    .Some(inner)
+    false
+}
+
+/// Si el recorte `path`, un polígono de una pieza, contiene la página. Una esquina que queda al mismo lado de todos los lados tiene
+/// vueltas a su alrededor; con cuatro lados, una sola, y vale también la regla par-impar.
+fn holds_view(paths: scene.PathStore, path: scene.PathId, to_pixel: geom.Matrix, rule: scene.FillRule, view: surface.View) -> bool {
+    let .Some(data) = paths.get(path) else { return false }
+    let n = data.points.len()
+    if n < 3 || n > HELD_POINTS || (rule == .EvenOdd && n > 4) { return false }
+    for i in 0..data.verbs.len() {
+        let verb = data.verbs[i]
+        let fits = if i == 0 { verb == scene.VERB_MOVE } else if i < n { verb == scene.VERB_LINE } else { i == n && verb == scene.VERB_CLOSE }
+        if !fits { return false }
+    }
+    let w = view.width.to_f64() - HELD_SLACK
+    let h = view.height.to_f64() - HELD_SLACK
+    for corner in [geom.Point.new(HELD_SLACK, HELD_SLACK), geom.Point.new(w, HELD_SLACK), geom.Point.new(w, h), geom.Point.new(HELD_SLACK, h)] {
+        let left = false
+        let right = false
+        for i in 0..n {
+            let p = to_pixel.apply(data.points[i])
+            let q = to_pixel.apply(data.points[if i + 1 == n { 0 } else { i + 1 }])
+            let side = (q.x - p.x) * (corner.y - p.y) - (q.y - p.y) * (corner.x - p.x)
+            if !side.is_finite() { return false }
+            if side > 0.0 { left = true }
+            if side < 0.0 { right = true }
+        }
+        if left == right { return false }
+    }
+    true
+}
+
+/// Si el nodo pinta una sola pieza. Un Form sin grupo no lo es por serlo: cuentan las suyas.
+priv fn is_single(s: scene.Scene, id: scene.NodeId, depth: u64) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let ops = s.nodes[id.index()].ops
+    if ops.len() != 1 { return ops.len() == 0 }
+    let .Child { node, .. } = ops[0] else { return true }
+    if s.nodes[node.index()].group is .Some(_) { return true }
+    is_single(s, node, depth + 1)
+}
+
+/// Si los recortes de `clip` contienen todos la página.
+priv fn clips_hold(s: scene.Scene, clip: Option<scene.ClipId>, view: surface.View) -> bool {
+    let at = clip
+    for _ in 0..HELD_LINKS {
+        let .Some(id) = at else { return true }
+        if id.index() >= s.clips.len() { return false }
+        let c = s.clips[id.index()]
+        if !holds_view(s.paths, c.path, c.to_node.then(view.page_to_pixel), c.rule, view) { return false }
+        at = c.parent
+    }
+    false
+}
+
+/// Si pintar el nodo con ese estado es pintar sus operaciones una a una, salvo por la matriz, el recorte y la caja.
+///
+/// Un grupo pintado con mezcla normal, opaco y sin máscara lo es si no es knockout y ve lo que tiene debajo. Si es aislado no lo ve, y da
+/// igual mientras nadie de dentro mezcle con ello: poner una capa sobre otra en modo normal es asociativo.
+fn opens(s: scene.Scene, node: scene.NodeId, state: scene.StateId) -> bool {
+    if node.index() >= s.nodes.len() || state.index() >= s.states.len() { return false }
+    let st = s.states[state.index()]
+    if st.blend != .Normal || st.fill_alpha != 1.0f32 || st.stroke_alpha != 1.0f32 || st.soft_mask is .Some(_) { return false }
+    let .Some(g) = s.nodes[node.index()].group else { return true }
+    if g.knockout { return false }
+    if !g.isolated { return true }
+    let seen: Vec<bool> = std.Vec.filled(s.nodes.len(), false)
+    !mixes(s, node.index(), mut seen, 0)
+}
+
+/// Si ni la caja del Form ni su recorte cortan la página.
+fn is_uncut(s: scene.Scene, op: scene.Op, view: surface.View) -> bool {
+    let .Child { node, to_node, state } = op else { return true }
+    if s.nodes[node.index()].bbox is .Some(r) {
+        if !view.is_inside(r, s.matrices[to_node.index()].then(view.page_to_pixel)) { return false }
+    }
+    clips_hold(s, s.states[state.index()].clip, view)
+}
+
+/// Lo que se saca de un Form que lleva `[from, to)`, un núcleo. Sin grupo y con un recorte que corta, todo: así es la misma escena que si
+/// estuviera suelto, y se ve a través del recorte igual. Partido en tres, cada parte se recortaría por su cuenta.
+fn lifted_range(s: scene.Scene, op: scene.Op, from: u64, to: u64, view: surface.View) -> (u64, u64) {
+    let .Child { node, .. } = op else { return (from, to) }
+    if s.nodes[node.index()].group is .Some(_) || is_uncut(s, op, view) { return (from, to) }
+    (0, s.nodes[node.index()].ops.len())
+}
+
+/// Si abrir la operación de la raíz `op`, que cumple `opens`, tampoco se nota en los bordes.
+///
+/// Un grupo se ve a través de su recorte y de su caja una vez; sus piezas sueltas, una vez cada una, y donde el recorte corta un píxel no da lo
+/// mismo: lo de abajo asoma. Tiene que contener la página o haber una sola pieza. Vale también si todo él es el núcleo y quien lo dibuja lo
+/// ve a través del recorte de una vez: los trazos y las mallas. A los demás los pinta `glass.blood` sin abrirlos.
+fn is_seamless(s: scene.Scene, op: scene.Op, kind: Option<CoreKind>, view: surface.View) -> bool {
+    let .Child { node, .. } = op else { return false }
+    let child = s.nodes[node.index()]
+    if child.group is .None || is_single(s, node, 0) { return true }
+    if is_uncut(s, op, view) { return true }
+    match kind {
+        .Some(.Strokes) => {
+            for one in child.ops { if !(one is .Stroke { .. }) || !(s.states[op_state(one).index()].clip is .None) { return false } }
+            true
+        }
+        .Some(.Meshes) => {
+            for one in child.ops { if !is_mesh(s, one) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Qué nodos llevan un núcleo, dentro de ellos o de los Forms que abren. Cada uno se recorre una vez: puede tener millones de operaciones y
+/// pintarse miles de veces.
+priv struct Seek { kind: CoreKind, known: Vec<u8> }
+priv const HOLDS: u8 = 1
+priv const BARREN: u8 = 2
+
+/// Si la operación es un Form que se abre y lleva un núcleo. Los nodos nuevos, los trozos de los ya abiertos, no se miran.
+priv fn Seek.leads(mut k: Seek, s: scene.Scene, op: scene.Op, depth: u64) -> bool {
+    let .Child { node, state, .. } = op else { return false }
+    let at = node.index()
+    if at >= k.known.len() || depth > UNFOLD_DEPTH { return false }
+    if k.known[at] == 0 {
+        // Mientras se mira, como si no: una escena con un ciclo no acabaría.
+        k.known[at] = BARREN
+        let found = core_range(s, s.nodes[at].ops, k.kind) is .Some(_)
+        if !found {
+            for inner in s.nodes[at].ops {
+                if k.leads(s, inner, depth + 1) {
+                    found = true
+                    break
+                }
+            }
+        }
+        if found { k.known[at] = HOLDS }
+    }
+    k.known[at] == HOLDS && opens(s, node, state)
 }
 
 /// Tablas nuevas al sacar un tramo: solo crecen.
-priv struct Lifted { matrices: Vec<geom.Matrix>, states: Vec<scene.State>, last: [u32; 4] }
+priv struct Lifted {
+    matrices: Vec<geom.Matrix>
+    states: Vec<scene.State>
+    clips: Vec<scene.Clip>
+    /// La última matriz y el último estado llevados fuera, y dónde.
+    last: [u32; 4]
+    /// Los recortes de dentro ya llevados fuera.
+    moved: std.Map<u32, u32>
+    /// Si se mira qué recortes tapan la página, para quitarlos. Con cadenas largas no: habría que seguir la de cada estado.
+    trims: bool
+}
 
-/// La operación de dentro del Form, llevada fuera. `.None` si va bajo un recorte propio que quita algo.
-priv fn Lifted.op(mut l: Lifted, s: scene.Scene, op: scene.Op, outer: geom.Matrix, clip: Option<scene.ClipId>, inner: surface.View) -> Option<scene.Op> {
+/// La cadena de recortes de dentro, colgada de `up`. `.None` si está rota.
+priv fn Lifted.clip(mut l: Lifted, s: scene.Scene, own: Option<scene.ClipId>, outer: geom.Matrix, up: Option<scene.ClipId>) -> Option<Option<scene.ClipId>> {
+    let chain: Vec<scene.ClipId> = Vec.new()
+    let parent = up
+    let current = own
+    while current is .Some(id) {
+        if l.moved.get_cloned(id.id) is .Some(done) {
+            parent = .Some(scene.ClipId.of(done))
+            break
+        }
+        if id.index() >= s.clips.len() || chain.len() > s.clips.len() { return .None }
+        chain.push(id)
+        current = s.clips[id.index()].parent
+    }
+    while chain.try_pop() is .Some(id) {
+        let c = s.clips[id.index()]
+        let made = l.clips.len().to_u32()
+        l.clips.push(scene.Clip { parent, to_node: c.to_node.then(outer), ..c })
+        l.moved.insert(id.id, made)
+        parent = .Some(scene.ClipId.of(made))
+    }
+    .Some(parent)
+}
+
+/// La operación de dentro del Form, llevada fuera.
+priv fn Lifted.op(mut l: Lifted, s: scene.Scene, op: scene.Op, outer: geom.Matrix, up: Option<scene.ClipId>, inner: surface.View) -> Option<scene.Op> {
     let (to_node, state) = match op {
         .Fill { to_node, state, .. } => (to_node, state)
         .Stroke { to_node, state, .. } => (to_node, state)
+        .Shade { to_node, state, .. } => (to_node, state)
+        .Child { to_node, state, .. } => (to_node, state)
+        .Image { to_node, state, .. } => (to_node, state)
         _ => return .None
     }
+    // La matriz de un mosaico es la del nodo.
+    if op_tiling(s, op) is .Some(_) { return .None }
     if to_node.index() >= s.matrices.len() || state.index() >= s.states.len() { return .None }
     // Las operaciones seguidas suelen compartir matriz y estado.
     if l.last[0] != to_node.id {
@@ -53,33 +275,70 @@ priv fn Lifted.op(mut l: Lifted, s: scene.Scene, op: scene.Op, outer: geom.Matri
     }
     if l.last[2] != state.id {
         let own = s.states[state.index()]
-        if !hatch.clip_chain_covers(s, own.clip, inner) { return .None }
+        let clip = up
+        if !l.trims || !hatch.clip_chain_covers(s, own.clip, inner) {
+            let .Some(hung) = l.clip(s, own.clip, outer, up) else { return .None }
+            clip = hung
+        }
+        let mask = own.soft_mask
+        if own.soft_mask is .Some(m) { mask = .Some(scene.SoftMask { to_node: m.to_node.then(outer), ..m }) }
         l.last[2] = state.id
         l.last[3] = l.states.len().to_u32()
-        l.states.push(scene.State { clip, ..own })
+        l.states.push(scene.State { clip, soft_mask: mask, ..own })
     }
     let matrix = scene.MatrixId.of(l.last[1])
     let kept = scene.StateId.of(l.last[3])
     match op {
         .Fill { path, rule, paint, .. } => .Some(.Fill { path, to_node: matrix, rule, paint, state: kept })
         .Stroke { path, style, paint, .. } => .Some(.Stroke { path, to_node: matrix, style, paint, state: kept })
+        .Shade { shading, .. } => .Some(.Shade { shading, to_node: matrix, state: kept })
+        .Child { node, .. } => .Some(.Child { node, to_node: matrix, state: kept })
+        .Image { image, .. } => .Some(.Image { image, to_node: matrix, state: kept })
         _ => .None
     }
 }
 
-/// Saca a la raíz el núcleo de su Form número `at`. `.None` si no lo tiene o el Form cambia algo.
-priv fn unfold_one(a: mem.Arena, s: scene.Scene, ops: [scene.Op], at: u64, tangle: bool, view: surface.View) -> Option<scene.Scene> from { s }
+/// Los trazados con uno más, el rectángulo `r`, que es el último.
+fn with_rect(a: mem.Arena, p: scene.PathStore, r: geom.Rect) -> scene.PathStore from {} needs { mem.Mem } {
+    let b = scene.PathBuilder.new()
+    b.rect(r)
+    let verbs: Vec<u8> = Vec.with_capacity(p.verbs.len() + b.verbs.len())
+    let points: Vec<geom.Point> = Vec.with_capacity(p.points.len() + b.points.len())
+    let spans: Vec<scene.PathSpan> = Vec.with_capacity(p.spans.len() + 1)
+    verbs.push_bytes(p.verbs)
+    for q in p.points { points.push(q) }
+    for q in p.spans { spans.push(q) }
+    spans.push(scene.PathSpan { verbs_from: verbs.len(), verbs_to: verbs.len() + b.verbs.len(), points_from: points.len(), points_to: points.len() + b.points.len() })
+    verbs.push_bytes(b.verbs.view_of())
+    for q in b.points { points.push(q) }
+    scene.PathStore { verbs: a.keep(move verbs), points: a.keep(move points), spans: a.keep(move spans) }
+}
+
+/// Saca a la raíz las operaciones `[from, to)` del Form número `at`, que se abre (`opens`). `trims`: sin los recortes que tapan la página.
+fn unfold_one(a: mem.Arena, s: scene.Scene, ops: [scene.Op], at: u64, from: u64, to: u64, view: surface.View, trims: bool) -> Option<scene.Scene> from { s }
     needs { mem.Mem }
 {
     let .Child { node, to_node, state } = ops[at] else { return .None }
-    let .Some(inner) = inside_form(s, node, to_node, state, view) else { return .None }
+    if to_node.index() >= s.matrices.len() { return .None }
     let child = s.nodes[node.index()]
-    let .Some((from, to)) = core_range(s, child.ops, tangle) else { return .None }
-    let clip = s.states[state.index()].clip
     let outer = s.matrices[to_node.index()]
-    let lifted = Lifted { matrices: Vec.with_capacity(s.matrices.len() + 4), states: Vec.with_capacity(s.states.len() + 4), last: [4294967295u32; 4] }
-    for i in 0..s.matrices.len() { lifted.matrices.push(s.matrices[i]) }
+    let inner = surface.View { page_to_pixel: outer.then(view.page_to_pixel), ..view }
+    let lifted = Lifted {
+        matrices: Vec.with_capacity(s.matrices.len() + 4), states: Vec.with_capacity(s.states.len() + 4), clips: Vec.with_capacity(s.clips.len() + 4)
+        last: [4294967295u32; 4], moved: std.Map.new(), trims
+    }
+    for m in s.matrices { lifted.matrices.push(m) }
     for i in 0..s.states.len() { lifted.states.push(s.states[i].clone()) }
+    for c in s.clips { lifted.clips.push(c) }
+    let up = s.states[state.index()].clip
+    let paths = s.paths
+    if child.bbox is .Some(bbox) {
+        if !inner.is_inside(bbox, inner.page_to_pixel) {
+            paths = with_rect(a, s.paths, bbox)
+            up = .Some(scene.ClipId.of(lifted.clips.len().to_u32()))
+            lifted.clips.push(scene.Clip { parent: s.states[state.index()].clip, path: scene.PathId.of((paths.len() - 1).to_u32()), to_node: outer, rule: .NonZero })
+        }
+    }
     let root: Vec<scene.Op> = Vec.with_capacity(ops.len() + to - from + 1)
     let nodes: Vec<scene.Node> = Vec.with_capacity(s.nodes.len() + 2)
     for i in 0..s.nodes.len() { nodes.push(s.nodes[i].clone()) }
@@ -89,7 +348,7 @@ priv fn unfold_one(a: mem.Arena, s: scene.Scene, ops: [scene.Op], at: u64, tangl
         nodes.push(scene.Node { ops: child.ops[..from], ..child })
     }
     for i in from..to {
-        let .Some(op) = lifted.op(s, child.ops[i], outer, clip, inner) else { return .None }
+        let .Some(op) = lifted.op(s, child.ops[i], outer, up, inner) else { return .None }
         root.push(op)
     }
     if to < child.ops.len() {
@@ -98,25 +357,81 @@ priv fn unfold_one(a: mem.Arena, s: scene.Scene, ops: [scene.Op], at: u64, tangl
     }
     for i in at + 1..ops.len() { root.push(ops[i]) }
     nodes[s.root.index()] = scene.Node { ops: a.keep(move root), ..s.nodes[s.root.index()] }
-    let Lifted { matrices, states, .. } = move lifted
-    .Some(scene.Scene { nodes: a.keep(move nodes), matrices: a.keep(move matrices), states: a.keep(move states), ..s })
+    let Lifted { matrices, states, clips, .. } = move lifted
+    .Some(scene.Scene { nodes: a.keep(move nodes), matrices: a.keep(move matrices), states: a.keep(move states), clips: a.keep(move clips), paths, ..s })
 }
 
-/// La escena con el núcleo en la raíz, si estaba dentro de un Form que no cambia nada; si no, la misma.
-fn unfolded(a: mem.Arena, s: scene.Scene, tangle: bool, view: surface.View) -> scene.Scene from { s } needs { mem.Mem } {
-    let .Some(ops) = root_ops(s) else { return s }
-    if core_range(s, ops, tangle) is .Some(_) { return s }
-    // Un Form sin núcleo no se vuelve a recorrer: puede tener millones de operaciones y pintarse miles de veces.
-    let barren: Vec<bool> = std.Vec.filled(s.nodes.len(), false)
-    for i in 0..ops.len() {
-        if ops[i] is .Child { node, .. } {
-            if node.index() >= barren.len() || barren[node.index()] { continue }
-            if core_range(s, s.nodes[node.index()].ops, tangle) is .None {
-                barren[node.index()] = true
-                continue
-            }
-        }
-        if unfold_one(a, s, ops, i, tangle, view) is .Some(open) { return open }
+/// `unfold_one` con lo que diga `lifted_range` o, si algo de lo demás no se puede sacar, solo con el núcleo.
+fn unfold_range(a: mem.Arena, s: scene.Scene, ops: [scene.Op], at: u64, from: u64, to: u64, view: surface.View, trims: bool) -> Option<scene.Scene> from { s }
+    needs { mem.Mem }
+{
+    let (first, end) = lifted_range(s, ops[at], from, to, view)
+    if first != from || end != to {
+        if unfold_one(a, s, ops, at, first, end, view, trims) is .Some(open) { return .Some(open) }
     }
+    unfold_one(a, s, ops, at, from, to, view, trims)
+}
+
+/// Hasta dónde se ha podido sacar un núcleo.
+@derive(Copy) enum Surfaced {
+    /// Está en la raíz de esa escena.
+    Core(scene.Scene)
+    /// Está en esa operación de la raíz, un grupo neutro que no se puede abrir porque su recorte corta (`is_seamless`).
+    Cut(scene.Scene, u64)
+    Nothing
+}
+
+/// La escena con un núcleo de esa clase en la raíz, si estaba dentro de Forms que equivalen a no estar; si no, la misma.
+fn unfolded(a: mem.Arena, s: scene.Scene, kind: CoreKind, view: surface.View) -> scene.Scene from { s } needs { mem.Mem } {
+    if surfaced(a, s, kind, view) is .Core(found) { return found }
     s
+}
+
+fn surfaced(a: mem.Arena, s: scene.Scene, kind: CoreKind, view: surface.View) -> Surfaced from { s } needs { mem.Mem } {
+    if kind is .Tangle && s.paths.points.len() < MIN_TANGLE_POINTS { return .Nothing }
+    let seek = Seek { kind, known: std.Vec.filled(s.nodes.len(), 0u8) }
+    let now = s
+    for _ in 0..UNFOLD_DEPTH {
+        let .Some(ops) = root_ops(now) else { return .Nothing }
+        if core_range(now, ops, kind) is .Some(_) { return .Core(now) }
+        let at: u64 = 0
+        let cut: Option<u64> = .None
+        while at < ops.len() {
+            if seek.leads(now, ops[at], 0) {
+                if is_seamless(now, ops[at], .Some(kind), view) { break }
+                if cut is .None { cut = .Some(at) }
+            }
+            at += 1
+        }
+        if at == ops.len() { return if cut is .Some(first) { .Cut(now, first) } else { .Nothing } }
+        let .Child { node, .. } = ops[at] else { return .Nothing }
+        let inside = now.nodes[node.index()].ops
+        let (from, to) = (0u64, 0u64)
+        if core_range(now, inside, kind) is .Some(range) {
+            from = range.0
+            to = range.1
+        } else {
+            // El núcleo está más adentro: sale el Form que lo lleva.
+            while from < inside.len() && !seek.leads(now, inside[from], 0) { from += 1 }
+            if from == inside.len() { return .Nothing }
+            to = from + 1
+        }
+        let .Some(open) = unfold_range(a, now, ops, at, from, to, view, true) else { return .Nothing }
+        // Todo lo suyo está en la arena o en `s`: no depende de la vuelta anterior.
+        now = a.hold(a.one(open)).get()[0]
+    }
+    .Nothing
+}
+
+/// La escena sin el grupo de la página (`/Group` en su diccionario), que muchos programas ponen siempre. La raíz se pinta sobre un lienzo
+/// transparente que al final se pone sobre blanco: eso ya es un grupo aislado, y el camino general solo mira si es knockout.
+pub fn without_page_group(a: mem.Arena, s: scene.Scene) -> scene.Scene from { s } needs { mem.Mem } {
+    if s.root.index() >= s.nodes.len() { return s }
+    let root = s.nodes[s.root.index()]
+    let .Some(g) = root.group else { return s }
+    if g.knockout { return s }
+    let nodes: Vec<scene.Node> = Vec.with_capacity(s.nodes.len())
+    for i in 0..s.nodes.len() { nodes.push(s.nodes[i].clone()) }
+    nodes[s.root.index()] = scene.Node { group: .None, ..root }
+    scene.Scene { nodes: a.keep(move nodes), ..s }
 }

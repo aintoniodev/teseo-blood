@@ -1,0 +1,393 @@
+/// Un contenido enorme metido en un formulario: la página equivalente con lo de dentro del formulario puesto en su sitio, para que los
+/// caminos en flujo lo lean igual que si estuviera suelto.
+///
+/// Pintar un formulario es (ISO 32000-1, 8.10.1) guardar el estado, aplicar su `/Matrix`, recortar con su `/BBox`, ejecutar su
+/// contenido y devolver el estado. Un grupo de transparencia da lo mismo que pintar directamente si no es knockout, se compone en
+/// modo `Normal` con opacidad 1 y sin máscara, y además no está aislado o nada de dentro se mezcla con lo de debajo (11.4).
+///
+/// La página nueva es lo de antes, `q cm re W n`, los flujos del formulario tal como están en el archivo, una marca, `Q` y lo de
+/// después. Un `Q` de más o un `q` sin cerrar dentro del formulario no salen de él, y aquí sí: lo comprueba quien lee, con
+/// `wall` y la marca (`directo.Start.wall`), y si no cuadra dibuja la página como estaba. Los recursos son los del formulario
+/// y, con otro nombre, los que nombra lo de fuera.
+namespace builder
+
+/// El operando del `MP` que acaba lo desenvuelto.
+pub const END_MARK: [u8] = b"TeseoFinDeFormulario"
+/// Con qué sigue el contenido justo en el `Q` que cierra lo desenvuelto.
+pub const CLOSING: [u8] = b"Q /TeseoTrasFormulario MP"
+/// Principio de los nombres de los recursos de fuera.
+priv const OUTER_NAME: [u8] = b"TeseoFuera"
+/// Lo de fuera es poco: inflado, por nivel.
+priv const MAX_OUTER: u64 = 1048576
+/// Formularios uno dentro de otro, y objetos que se miran para encontrar el grande.
+priv const MAX_LAYERS: u64 = 8
+priv const MAX_LOOKS: u64 = 256
+
+@derive(Copy) pub struct Unwrapped {
+    pub page: pages.PageInfo
+    pub raws: [[u8]]
+    /// Bytes del contenido antes de lo que había dentro del formulario, y los `q` abiertos ahí.
+    pub before: u64
+    pub wall: u64
+    /// Bytes del contenido desde el final de lo de dentro: la marca y lo de después.
+    pub after: u64
+    /// Algo de lo desenvuelto era un grupo: se veía a través de su recorte de una vez, y no pieza a pieza.
+    pub grouped: bool
+}
+
+/// Si algo del documento se puede ocultar por capas.
+pub fn has_layers(c: Context) -> bool needs { Io } { gstate.is_declared(c.d, c.a) }
+
+/// `layers`: vale aunque el documento declare capas opcionales, si lo de fuera no las usa; lo de dentro lo mira quien lo lee.
+/// La página sin el formulario que tiene casi todo su contenido, al menos `least` bytes comprimidos; ninguno si no es así o no equivale.
+pub fn unwrap(c: Context, page: pages.PageInfo, least: u64, layers: bool) -> Option<mem.Held<Unwrapped>> needs { Io } {
+    // Un archivo pequeño no lo puede tener.
+    if c.d.source().len() < least || page.contents.len() == 0 { return .None }
+    let declared = gstate.is_declared(c.d, c.a)
+    if declared && !layers { return .None }
+    try { return unwrap_layers(c, page, least, declared)? } catch { _ => return .None }
+}
+
+/// Un formulario por el que se baja.
+@derive(Copy) priv struct Inner { name: [u8], def: FormDef, big: bool }
+
+priv fn unwrap_layers(c: Context, given: pages.PageInfo, least: u64, declared: bool) -> Option<mem.Held<Unwrapped>> needs { Io } fails { error.Error } {
+    // En la arena, como lo que se devuelve.
+    let page = boxed(c.a, given).get()[0]
+    let looks: u64 = 0
+    let .Some(first) = find_inner(c, page.resources, least, 0, mut looks)? else { return .None }
+    let inner = first
+    let resources = page.resources
+    let outer = Around { spaces: [], before: [], after: [], level: 0 }
+    let grouped = false
+    let text: Vec<Vec<u8>> = [page_text(c, page)?]
+    for layer in 0..MAX_LAYERS {
+        if declared && (inner.def.stream.dict.get(b"OC") is .Some(_) || marks_content(text.view_of())?) { return .None }
+        outer.wrap(c, text.view_of(), resources, inner, layer)?
+        if inner.def.group is .Some(_) { grouped = true }
+        if inner.def.resources is .Own { dict, .. } { resources = dict }
+        if inner.big {
+            let .Some(packed) = packed_of(c, inner.def.stream)? else { return .None }
+            let .Some(raw) = packed.flate(c) else { return .None }
+            let .Some(merged) = outer.merge(c, resources)? else { return .None }
+            let tail: Vec<u8> = b"\n/".to_vec()
+            tail.push_bytes(END_MARK)
+            tail.push_bytes(b" MP")
+            for k in 0..outer.after.len() {
+                tail.push('\n')
+                if k == 0 { tail.push_bytes(CLOSING) } else { tail.push('Q') }
+                tail.push(' ')
+                tail.push_bytes(outer.after[outer.after.len() - 1 - k].view_of())
+            }
+            let raws: mem.List<[u8]> = mem.List.new()
+            // Detrás de lo de antes va el salto que separa los flujos.
+            let size = outer.before.len() + 1
+            raws.push(c.a, c.a.keep(stored(outer.before.view_of())))
+            raws.push(c.a, raw)
+            raws.push(c.a, c.a.keep(stored(tail.view_of())))
+            let whole = c.a.one(pages.PageInfo { resources: merged, ..page })
+            return .Some(c.a.hold(c.a.one(Unwrapped { page: whole[0], raws: raws.view(c.a), before: size, wall: outer.level, after: tail.len(), grouped })))
+        }
+        let .Some(next) = find_inner(c, resources, least, layer + 1, mut looks)? else { return .None }
+        text = [c.d.stream_data_capped(c.a, inner.def.stream, filters.Cap.strict(MAX_OUTER))?]
+        inner = next
+    }
+    .None
+}
+
+/// El contenido de la página, junto. Falla si no es poco.
+priv fn page_text(c: Context, page: pages.PageInfo) -> Vec<u8> needs { Io } fails { error.Error } {
+    let out: Vec<u8> = []
+    for reference in page.contents {
+        let .Stream(stream) = c.d.resolve(c.a, reference)? else { fail .Invalid("el contenido no es un flujo") }
+        if out.len() >= MAX_OUTER { fail .Invalid("lo de fuera no es poco") }
+        let part = c.d.stream_data_capped(c.a, stream[0], filters.Cap.strict(MAX_OUTER - out.len()))?
+        if out.len() != 0 { out.push(10u8) }
+        out.push_bytes(part.view_of())
+    }
+    out
+}
+
+priv fn entries_of(c: Context, resources: syntax.Dict, kind: [u8]) -> syntax.Dict from {} needs { Io } fails { error.Error } {
+    if resources.get(kind) is .Some(raw) { if c.d.deref(c.a, raw)? is .Dict(found) { return found } }
+    syntax.Dict { entries: c.a.keep(Vec.new()) }
+}
+
+/// El formulario enorme de `resources` o, si no hay, el que lleva hasta él. Con más de uno, ninguno.
+priv fn find_inner(c: Context, resources: syntax.Dict, least: u64, depth: u64, mut looks: u64) -> Option<Inner> from {} needs { Io } fails { error.Error } {
+    if depth >= MAX_LAYERS { return .None }
+    let found: Option<Inner> = .None
+    let small: mem.List<Inner> = mem.List.new()
+    for e in entries_of(c, resources, b"XObject")?.entries {
+        looks += 1
+        if looks > MAX_LOOKS { return .None }
+        let .Ref(reference) = e.value else { continue }
+        let .Stream(stream) = c.d.resolve(c.a, reference)? else { continue }
+        let .Some(kind) = stream[0].dict.get(b"Subtype") else { continue }
+        if !(c.d.deref(c.a, kind)? is .Name(name) && name == b"Form") { continue }
+        let big = c.d.raw_stream(c.a, stream[0])?.len() >= least
+        let one = Inner { name: e.key, def: parse_form_def(c.d, c.a, reference, stream[0])?, big }
+        if !big {
+            small.push(c.a, one)
+            continue
+        }
+        if found is .Some(_) { return .None }
+        found = .Some(one)
+    }
+    if found is .Some(_) { return found }
+    for one in small.view(c.a) {
+        let .Own { dict, .. } = one.def.resources else { continue }
+        if find_inner(c, dict, least, depth + 1, mut looks)? is .Some(_) {
+            if found is .Some(_) { return .None }
+            found = .Some(one)
+        }
+    }
+    found
+}
+
+/// Clases de recurso que nombra un contenido.
+priv const SPACES: [[u8]; 6] = [b"XObject", b"ExtGState", b"Shading", b"Font", b"ColorSpace", b"Pattern"]
+
+/// Un recurso de fuera, con su clase en `SPACES` y su nombre nuevo.
+@derive(Copy) priv struct Renamed { space: u64, name: mem.Held<u8>, value: mem.Held<syntax.Obj> }
+
+/// Lo de fuera de todos los niveles, ya con los nombres nuevos.
+priv struct Around {
+    spaces: Vec<Renamed>
+    before: Vec<u8>
+    after: Vec<Vec<u8>>
+    /// Los `q` abiertos donde acaba `before`.
+    level: u64
+}
+
+/// Lo que el estado gráfico hace con un grupo entero.
+@derive(Copy) priv struct Plain { blend: bool, fill: bool, stroke: bool, mask: bool }
+
+/// Suma un nivel: `text`, con sus recursos, pinta `inner` una vez. Falla si no se puede desenvolver.
+priv fn Around.wrap(mut o: Around, c: Context, text: [Vec<u8>], resources: syntax.Dict, inner: Inner, layer: u64) needs { Io } fails { error.Error } {
+    let def = inner.def
+    if def.group is .Some(g) {
+        if g.knockout || (g.isolated && !blends_nothing(c, if def.resources is .Own { dict, .. } { dict } else { resources })?) { fail unequal() }
+    }
+    let data = text[0].view_of()
+    let words = words_of(text)?
+    let out: Vec<u8> = []
+    let copied: u64 = 0
+    let state = Plain { blend: true, fill: true, stroke: true, mask: true }
+    let saved: Vec<Plain> = []
+    let path = false
+    let drawing = false
+    let seen = false
+    for i in 0..words.len() {
+        let w = words[i]
+        let op = data[w.from..w.to]
+        let named = w.name_to != 0
+        let at = w.name_from
+        if op == b"BI" { fail unequal() }
+        if op == b"q" { saved.push(state) }
+        else if op == b"Q" {
+            // Uno de más en la página no hace nada; en un formulario, aquí cerraría lo de fuera.
+            if saved.try_pop() is .Some(old) { state = old } else if layer != 0 { fail unequal() }
+        }
+        else if op == b"BT" { drawing = true }
+        else if op == b"ET" { drawing = false }
+        else if op == b"m" || op == b"re" || op == b"l" || op == b"c" || op == b"v" || op == b"y" || op == b"h" { path = true }
+        else if op == b"n" || op == b"f" || op == b"F" || op == b"f*" || op == b"S" || op == b"s" || op == b"B" || op == b"B*" || op == b"b" || op == b"b*" { path = false }
+        else if named {
+            let raw = data[at + 1..w.name_to]
+            let key = plain_name(raw)?
+            if op == b"Do" && key.view_of() == inner.name {
+                if seen || path || drawing || (!(def.group is .None) && !(state.blend && state.fill && state.stroke && state.mask)) { fail unequal() }
+                seen = true
+                out.push_bytes(data[copied..at])
+                o.level += saved.len() + 1
+                o.before.push_bytes(out.view_of())
+                if !put_wrapper(mut o.before, def) { fail unequal() }
+                out.clear()
+                copied = w.to
+            } else if space_of(op) is .Some(space) {
+                let device = space == 4 && (raw == b"DeviceGray" || raw == b"DeviceRGB" || raw == b"DeviceCMYK" || raw == b"Pattern")
+                if !device {
+                    let .Some(value) = entries_of(c, resources, SPACES[space])?.get(key.view_of()) else { fail unequal() }
+                    if !keeps_meaning(c, value)? { fail unequal() }
+                    if space == 1 { if !read_plain(c, value, mut state)? { fail unequal() } }
+                    out.push_bytes(data[copied..at])
+                    out.push('/')
+                    put_prefix(mut out, layer)
+                    out.push_bytes(raw)
+                    copied = w.name_to
+                    let name: Vec<u8> = []
+                    put_prefix(mut name, layer)
+                    name.push_bytes(key.view_of())
+                    o.spaces.push(Renamed { space, name: c.a.hold(c.a.keep(move name)), value: boxed(c.a, value) })
+                }
+            }
+        }
+    }
+    // Lo que un nivel de dentro deje a medias acababa con él.
+    if !seen || (layer != 0 && (saved.len() != 0 || path || drawing)) { fail unequal() }
+    out.push_bytes(data[copied..])
+    o.after.push(move out)
+}
+
+priv fn unequal() -> error.Error { .Invalid("lo de fuera no equivale a no estar") }
+
+/// Un operador de un contenido y el último nombre que lleva delante, con su barra; `name_to` es 0 si no hay.
+@derive(Copy) priv struct Worded { from: u64, to: u64, name_from: u64, name_to: u64 }
+
+priv fn words_of(text: [Vec<u8>]) -> Vec<Worded> fails { error.Error } {
+    let out: Vec<Worded> = []
+    let lx = content.Lexer.new()
+    let name_from: u64 = 0
+    let name_to: u64 = 0
+    loop {
+        let .Some(token) = lx.next(text)? else { break }
+        if token.kind is .Name(raw) {
+            name_from = token.offset
+            name_to = token.offset + 1 + raw.len()
+        }
+        if token.kind is .Keyword(op) {
+            if op == b"true" || op == b"false" || op == b"null" { continue }
+            out.push(Worded { from: token.offset, to: token.offset + op.len(), name_from, name_to })
+            name_to = 0
+            // Lo que sigue a una imagen en línea no son operadores.
+            if op == b"BI" { break }
+        }
+    }
+    out
+}
+
+/// Si el contenido tiene marcas con propiedades: podrían ser de una capa.
+priv fn marks_content(text: [Vec<u8>]) -> bool fails { error.Error } {
+    for w in words_of(text)? { if text[0][w.from..w.to] == b"BDC" { return true } }
+    false
+}
+
+priv fn plain_name(raw: [u8]) -> Vec<u8> fails { error.Error } {
+    let buf: Vec<u8> = []
+    content.decode_name(raw, mut buf)?.to_vec()
+}
+
+priv fn put_prefix(mut out: Vec<u8>, layer: u64) {
+    out.push_bytes(OUTER_NAME)
+    out.push('0' + layer.to_u8())
+    out.push('.')
+}
+
+priv fn space_of(op: [u8]) -> Option<u64> {
+    if op == b"Do" { return .Some(0) }
+    if op == b"gs" { return .Some(1) }
+    if op == b"sh" { return .Some(2) }
+    if op == b"Tf" { return .Some(3) }
+    if op == b"cs" || op == b"CS" { return .Some(4) }
+    if op == b"scn" || op == b"SCN" { return .Some(5) }
+    .None
+}
+
+/// `q`, la matriz y el recorte del formulario. `false` si algún número no se puede escribir.
+priv fn put_wrapper(mut out: Vec<u8>, def: FormDef) -> bool {
+    let text = "\nq"
+    let m = def.matrix
+    if m != geom.Matrix.identity() { text = "$text ${m.a} ${m.b} ${m.c} ${m.d} ${m.e} ${m.f} cm" }
+    if def.bbox is .Some(r) { text = "$text ${r.x0()} ${r.y0()} ${r.x1()} ${r.y0()} ${r.x1()} ${r.y1()} ${r.x0()} ${r.y1()}" }
+    // En PDF no hay exponentes, infinitos ni nulos.
+    let bytes = std.bytes.of_str(text)
+    for i in 2..bytes.len() { let b = bytes[i]; if b >= 'A' && b != 'c' && b != 'm' { return false } }
+    out.push_bytes(b"\nq")
+    if m != geom.Matrix.identity() { out.push_bytes(std.bytes.of_str(" ${m.a} ${m.b} ${m.c} ${m.d} ${m.e} ${m.f} cm")) }
+    if def.bbox is .Some(r) {
+        out.push_bytes(std.bytes.of_str(" ${r.x0()} ${r.y0()} m ${r.x1()} ${r.y0()} l ${r.x1()} ${r.y1()} l ${r.x0()} ${r.y1()} l h W n"))
+    }
+    out.push('\n')
+    true
+}
+
+/// Si un recurso de fuera significa lo mismo con los recursos juntos: uno con contenido propio y sin sus recursos usaría los de fuera, que
+/// ahora se llaman de otro modo.
+priv fn keeps_meaning(c: Context, value: syntax.Obj) -> bool needs { Io } fails { error.Error } {
+    let .Some(dict) = boxed(c.a, c.d.deref(c.a, value)?).get()[0].as_dict() else { return true }
+    if dict.get(b"Resources") is .Some(_) { return true }
+    if dict.get(b"Subtype") is .Some(raw) {
+        if c.d.deref(c.a, raw)? is .Name(kind) { if kind == b"Form" || kind == b"Type3" { return false } }
+    }
+    if dict.get(b"PatternType") is .Some(raw) { if c.d.deref(c.a, raw)? is .Int(1) { return false } }
+    true
+}
+
+/// Anota lo que un `gs` cambia de `Plain`. `false` si no se sabe.
+priv fn read_plain(c: Context, value: syntax.Obj, mut p: Plain) -> bool needs { Io } fails { error.Error } {
+    let .Dict(dict) = c.d.deref(c.a, value)? else { return false }
+    if dict.get(b"BM") is .Some(raw) { p.blend = is_normal(c, raw)? }
+    if dict.get(b"ca") is .Some(raw) { p.fill = c.d.deref(c.a, raw)?.as_f64() is .Some(v) && v == 1.0 }
+    if dict.get(b"CA") is .Some(raw) { p.stroke = c.d.deref(c.a, raw)?.as_f64() is .Some(v) && v == 1.0 }
+    if dict.get(b"SMask") is .Some(raw) { p.mask = c.d.deref(c.a, raw)? is .Name(name) && name == b"None" }
+    true
+}
+
+priv fn is_normal(c: Context, raw: syntax.Obj) -> bool needs { Io } fails { error.Error } { c.d.deref(c.a, raw)? is .Name(name) && (name == b"Normal" || name == b"Compatible") }
+
+/// Si con esos recursos no se puede mezclar nada con lo de debajo: ni otro modo que `Normal` ni formularios o
+/// mosaicos, que podrían traer los suyos. Es la condición de `fastr.unfolded` para una escena ya hecha, sin mirar dentro.
+priv fn blends_nothing(c: Context, resources: syntax.Dict) -> bool needs { Io } fails { error.Error } {
+    for e in entries_of(c, resources, b"ExtGState")?.entries {
+        let .Dict(dict) = c.d.deref(c.a, e.value)? else { fail unequal() }
+        if dict.get(b"BM") is .Some(raw) { if !is_normal(c, raw)? { fail unequal() } }
+    }
+    for e in entries_of(c, resources, b"Pattern")?.entries {
+        let .Some(dict) = boxed(c.a, c.d.deref(c.a, e.value)?).get()[0].as_dict() else { fail unequal() }
+        let .Some(raw) = dict.get(b"PatternType") else { fail unequal() }
+        if !(c.d.deref(c.a, raw)? is .Int(2)) { fail unequal() }
+    }
+    for e in entries_of(c, resources, b"XObject")?.entries {
+        let .Some(dict) = boxed(c.a, c.d.deref(c.a, e.value)?).get()[0].as_dict() else { fail unequal() }
+        let .Some(raw) = dict.get(b"Subtype") else { fail unequal() }
+        if !(c.d.deref(c.a, raw)? is .Name(kind) && kind == b"Image") { fail unequal() }
+    }
+    true
+}
+
+/// Los recursos de lo enorme con los de fuera. Ninguno si algún nombre ya estaba.
+priv fn Around.merge(o: Around, c: Context, resources: syntax.Dict) -> Option<syntax.Dict> from {} needs { Io } fails { error.Error } {
+    let all = syntax.Merger.new()
+    all.add_missing(c.a, resources)
+    for space in 0..SPACES.len() {
+        let inside = entries_of(c, resources, SPACES[space])?
+        let one = syntax.Merger.new()
+        one.add_missing(c.a, inside)
+        let any = false
+        for r in o.spaces {
+            if r.space != space { continue }
+            if inside.get(r.name.get()) is .Some(_) { return .None }
+            one.insert(c.a, r.name.get(), r.value.get()[0])
+            any = true
+        }
+        if any { all.insert(c.a, SPACES[space], .Dict(one.finish(c.a))) }
+    }
+    .Some(all.finish(c.a))
+}
+
+/// `data` como flujo zlib sin comprimir.
+priv fn stored(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + data.len() / 65535 * 5 + 16)
+    out.push(0x78)
+    out.push(0x01)
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(data.len() - at, 65535)
+        out.push(if at + n == data.len() { 1 } else { 0 })
+        for v in [n, n ^ 65535] {
+            out.push((v & 255).to_u8())
+            out.push((v >> 8).to_u8())
+        }
+        out.push_bytes(data[at..at + n])
+        at += n
+        if at == data.len() { break }
+    }
+    let (a, b): (u64, u64) = (1, 0)
+    for x in data {
+        a = (a + x.to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    for v in [b >> 8, b & 255, a >> 8, a & 255] { out.push(v.to_u8()) }
+    out
+}

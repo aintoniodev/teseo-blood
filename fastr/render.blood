@@ -44,6 +44,8 @@ pub bundle Render = { exactr.Render, gpu.Metal, batch.TableSys, mandel.Jobs, den
     pub painted: Option<[PaintedGroup]> = .None
     /// Con ella, las operaciones que fallan se apuntan y se saltan (`most.blood`).
     pub blame: Option<exactr.Blame> = .None
+    /// La página ya empezada, en bytes RGB, sobre la que pinta `paint_ops` cuando no se le da otra (`glass.blood`).
+    pub under: Option<[u8]> = .None
 }
 
 /// Sin letra de reserva ni GPU, e inflando en serie.
@@ -64,7 +66,7 @@ priv fn blank(view: surface.View) -> Option<surface.Image> fails { error.Error }
 pub fn render(t: Tools, s: scene.Scene, view: surface.View) -> surface.Image needs { Render } fails { error.Error } {
     s.validate()?
     if blank(view)? is .Some(image) { return image }
-    begin_meter(t, view)?
+    begin_meter(t, s, view)?
     let done = try render_somehow(t, s, view)
     end_meter(t)?
     done?
@@ -72,10 +74,13 @@ pub fn render(t: Tools, s: scene.Scene, view: surface.View) -> surface.Image nee
 
 /// Empieza a contar un dibujo de la página. Los atajos reparten su trabajo con el pool, y es el pool quien les corta: lo que
 /// quede a medias se tira.
-priv fn begin_meter(t: Tools, view: surface.View) needs { Render } fails { error.Error } {
+priv fn begin_meter(t: Tools, s: scene.Scene, view: surface.View) needs { Render } fails { error.Error } {
     t.fl.renew()
     t.fl.ink(0)
     t.fl.check()?
+    let mesh: u64 = 0
+    for shade in s.shadings { mesh = std.num.max(mesh, shade.packed) }
+    t.fl.feed_mesh(mesh)
     t.pool.allow(patience(t.fl, view.width.to_u64() * view.height.to_u64()))
 }
 
@@ -88,14 +93,25 @@ priv fn end_meter(t: Tools) needs { Render } fails { error.Error } {
 priv fn render_somehow(t: Tools, s: scene.Scene, view: surface.View) -> surface.Image needs { Render } fails { error.Error } {
     let a = mem.ArenaShelf.open(t.arenas)
     defer mem.ArenaShelf.give(t.arenas, a)
-    let s = without_plain_knockouts(a, s)
+    let s = with_filled_clips(a, without_page_group(a, without_plain_knockouts(a, s)), view)
     let given = Request { t, a, scene: s, view }
     if knockout_needed(s) {
         given.own_canvas()
         return knockout_render(t, s, view)?
     }
     if stream_image(given)? is .Some(image) { return image }
-    let r = Request { scene: materialize(given)?, ..given }
+    let open = Request { scene: with_open_chains(a, materialize(given)?, view), ..given }
+    if glass_page(open)? is .Some(image) { return image }
+    let r = with_deep_groups(open)?
+    // Un grupo ya dibujado es un nodo vacío: solo lo entienden el camino general y quien le deja lo que no es suyo.
+    if r.t.painted is .Some(_) {
+        r.own_canvas()
+        if density_page(r)? is .Some(image) { return image }
+        if hatch_around(r)? is .Some(image) { return image }
+        if veiled(r)? is .Some(image) { return image }
+        if deep_page(r)? is .Some(image) { return image }
+        return render_bands(t.pool, a, r.scene, prepare(r.t, a, r.scene, view, BAND_HEIGHT)?, [])?
+    }
     if density_page(r)? is .Some(image) { return image }
     if shrink(r) is .Some(image) { return image }
     if hatch(r)? is .Some(image) { return image }
@@ -104,6 +120,7 @@ priv fn render_somehow(t: Tools, s: scene.Scene, view: surface.View) -> surface.
     if memo_page(r)? is .Some(image) { return image }
     if mesh(r)? is .Some(image) { return image }
     if veiled(r)? is .Some(image) { return image }
+    if deep_page(r)? is .Some(image) { return image }
     if layers(r)? is .Some(image) { return image }
     let seen = without_hidden(r)
     if subpixel_simple(seen)? is .Some(image) { return image }
@@ -120,7 +137,7 @@ priv fn render_somehow(t: Tools, s: scene.Scene, view: surface.View) -> surface.
 /// knockout que no sean parejas.
 pub fn render_blaming(t: Tools, s: scene.Scene, view: surface.View, blame: exactr.Blame) -> surface.Image needs { Render } fails { error.Error } {
     if blank(view)? is .Some(image) { return image }
-    begin_meter(t, view)?
+    begin_meter(t, s, view)?
     let done = try blaming_rounds(Tools { blame: .Some(blame), ..t }, s, view, blame)
     end_meter(t)?
     done?
@@ -129,7 +146,7 @@ pub fn render_blaming(t: Tools, s: scene.Scene, view: surface.View, blame: exact
 priv fn blaming_rounds(t: Tools, s: scene.Scene, view: surface.View, blame: exactr.Blame) -> surface.Image needs { Render } fails { error.Error } {
     let shared = mem.ArenaShelf.open(t.arenas)
     defer mem.ArenaShelf.give(t.arenas, shared)
-    let ready = materialize(Request { t, a: shared, scene: s, view })?
+    let ready = materialize(Request { t, a: shared, scene: with_filled_clips(shared, s, view), view })?
     for _ in 0..exactr.BLAME_ROUNDS {
         let before = blame.total()
         let a = mem.ArenaShelf.open(t.arenas)
@@ -213,6 +230,11 @@ priv fn layer_workers(p: Plan) -> u64 {
     LAYER_BYTES / std.num.max(std.num.max(depth, 1) * layer, 1)
 }
 
+/// Nodos de una escena que puede dibujar el hilo que llama: no hay más niveles que nodos. Los 300 niveles que se admiten
+/// caben en los 64 MiB de un hilo del pool, unos 220 KiB cada uno; 16 son 3,5 MiB, menos de la mitad de los 8 MiB que da
+/// Linux al hilo principal.
+priv const OWN_STACK_NODES: u64 = 16
+
 /// Lo que comparten los hilos de una página.
 @derive(Copy) priv struct BandJob {
     scene: scene.Scene
@@ -249,17 +271,17 @@ pub fn render_bands(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, un
         let threads = std.num.max(std.num.min(pool.threads(), plan.turns()), 1)
         // Sin pasos en ninguna franja no merece la pena arrancar hilos.
         let empty = under.len() == 0 && plan.page is .None && plan.band_steps.len() == 0
-        // Una página pequeña puede costar menos que despertar a los demás: se mide (`adaptive.blood`).
-        let serial = plan.small && choose_serial(pool)
-        let started = if plan.small { std.perf.now_ns() } else { 0 }
-        let workers = if empty || serial { 1 } else { std.num.min(std.num.max(layer_workers(plan), 1), threads) }
-        // También con uno solo va en un hilo del pool: tiene la pila grande que piden 300 niveles.
-        if workers == 1 && s.nodes.len() == 1 {
+        let workers = if empty { 1 } else { std.num.min(std.num.max(layer_workers(plan), 1), threads) }
+        // Quien llama ya está en marcha: dibuja también, y si agota las bandas no espera a los hilos que no han
+        // despertado. Así una página pequeña nunca tarda mucho más que en un solo hilo y no hay que elegir. Con muchos
+        // niveles posibles se queda mirando: la pila grande la tienen los hilos del pool.
+        if s.nodes.len() > OWN_STACK_NODES {
+            pool.run(workers, Jobs.bands(), job)
+        } else if workers == 1 {
             draw_bands(job, 0)
         } else {
-            pool.run(workers, Jobs.bands(), job)
+            pool.share(workers, Jobs.bands(), job)
         }
-        if plan.small { record(pool, serial, std.perf.now_ns() - started) }
         let failed = job.first_failed[0].load(.Relaxed)
         if failed != std.u64.MAX {
             plan.fl.still()?

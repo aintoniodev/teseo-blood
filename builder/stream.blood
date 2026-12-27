@@ -29,35 +29,78 @@ priv const PREDICT_PREFIX: u64 = 65536
 priv const PARALLEL_STREAM: u64 = 16777216
 priv const PARALLEL_THREADS: u64 = 4
 
-/// Los flujos en bruto si todo el contenido son FlateDecode sin predictor y suficientemente grandes para ir en flujo.
+/// Los flujos en bruto si todo el contenido es Flate sin predictor, con `ASCII85Decode` encima o no, y suficientemente grandes para ir en flujo.
 pub fn raw_flate_contents(c: Context, page: pages.PageInfo) -> Option<[[u8]]> from {} needs { Io } { flate_contents_from(c, page, STREAM_MIN_COMPRESSED) }
 
-/// Los flujos en bruto si todo el contenido son FlateDecode sin predictor y suman al menos `least` bytes.
+/// Los flujos en bruto si todo el contenido es Flate sin predictor, con `ASCII85Decode` encima o no, y suman al menos `least` bytes.
 fn flate_contents_from(c: Context, page: pages.PageInfo, least: u64) -> Option<[[u8]]> from {} needs { Io } {
-    if page.contents.len() == 0 || gstate.is_declared(c.d, c.a) { return .None }
+    if gstate.is_declared(c.d, c.a) { return .None }
+    chain_contents(c, page, least)
+}
+
+/// Lo mismo aunque el documento declare capas opcionales: solo para quien renuncia ante lo que va en una.
+pub fn chain_contents(c: Context, page: pages.PageInfo, least: u64) -> Option<[[u8]]> from {} needs { Io } {
+    if page.contents.len() == 0 || c.d.source().len() < least { return .None }
     try {
-        let raws: mem.List<[u8]> = mem.List.new()
+        let found: mem.List<Packed> = mem.List.new()
         let total: u64 = 0
-        for reference in page.contents {
-            let .Stream(found) = c.d.resolve(c.a, reference)? else { return .None }
-            let stream = found[0]
-            if stream.dict.get(b"DecodeParms") is .Some(parms) {
-                if !(c.d.deref(c.a, parms)? is .Null) { return .None }
+        // Los que van de otra manera, pequeños al lado de los demás: se leen solo si el resto da para ir en flujo.
+        let odd: Vec<u64> = []
+        for i in 0..page.contents.len() {
+            let .Stream(stream) = c.d.resolve(c.a, page.contents[i])? else { return .None }
+            if packed_of(c, stream[0])? is .Some(packed) {
+                total += packed.weight()
+                found.push(c.a, packed)
+                continue
             }
-            let .Some(filter) = stream.dict.get(b"Filter") else { return .None }
-            let flate = match c.d.deref(c.a, filter)? {
-                .Name(name) => name == b"FlateDecode"
-                .Array(items) => items.len() == 1 && items[0] is .Name(_) && items[0].as_name() is .Some(n) && n == b"FlateDecode"
-                _ => false
-            }
-            if !flate { return .None }
-            let raw = c.d.raw_stream(c.a, stream)?
-            total += raw.len()
-            raws.push(c.a, raw)
+            if odd.len() >= MOST_ODD || c.d.raw_stream(c.a, stream[0])?.len() > ODD_BYTES { return .None }
+            odd.push(i)
+            found.push(c.a, Packed { raw: c.a.keep([]), armored: false })
         }
-        if total < least { return .None }
-        return .Some(raws.view(c.a))
+        if total < least || total == 0 { return .None }
+        let all = found.view(c.a).to_vec()
+        for i in odd {
+            let .Stream(stream) = c.d.resolve(c.a, page.contents[i])? else { return .None }
+            let data = c.d.stream_data_capped(c.a, stream[0], filters.Cap.strict(ODD_BYTES))?
+            all[i] = Packed { raw: c.a.keep(as_stored(data)), armored: false }
+        }
+        return flates_of(c, c.a.keep(move all))
     } catch { _ => return .None }
+}
+
+/// Cuántos flujos con otro filtro, o sin él, puede haber entre los Flate para leerlos todos en flujo, y lo que puede dar cada uno.
+priv const MOST_ODD: u64 = 64
+priv const ODD_BYTES: u64 = 1048576
+
+/// `data` como un flujo de zlib sin comprimir.
+fn as_stored(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + data.len() / 65535 * 5 + 16)
+    out.push_bytes([0x78u8, 0x01u8])
+    let at: u64 = 0
+    loop {
+        let n = std.num.min<u64>(data.len() - at, 65535)
+        let last = at + n == data.len()
+        out.push(if last { 1u8 } else { 0u8 })
+        let low = (n & 255).to_u8()
+        let high = (n >> 8).to_u8()
+        out.push_bytes([low, high, 255 - low, 255 - high])
+        out.push_bytes(data[at..at + n])
+        at += n
+        if last { break }
+    }
+    let sum = flate.adler32_columns(1, data)
+    out.push_bytes([(sum >> 24 & 255).to_u8(), (sum >> 16 & 255).to_u8(), (sum >> 8 & 255).to_u8(), (sum & 255).to_u8()])
+    out
+}
+
+/// Lo comprimido de cada flujo, sin armaduras.
+fn flates_of(c: Context, found: [Packed]) -> Option<[[u8]]> from {} needs { Io } {
+    let raws: mem.List<[u8]> = mem.List.new()
+    for p in found {
+        let .Some(raw) = p.flate(c) else { return .None }
+        raws.push(c.a, raw)
+    }
+    .Some(raws.view(c.a))
 }
 
 /// El principio del contenido inflado, para predecir el estado inicial.
@@ -109,10 +152,12 @@ struct Chunker {
     ready: std.VecDeque<Vec<u8>>
     /// Búferes para reutilizar.
     spare: Vec<Vec<u8>>
+    /// Con menos bytes que estos no se vuelve a buscar por dónde cortar.
+    retry: u64
 }
 
 fn Chunker.new(target: u64, checked: bool) -> Chunker {
-    Chunker { target, checked, current: Vec.with_capacity(target + 2 * PIECE), cutter: Cutter.new(), ready: std.VecDeque.new(), spare: [] }
+    Chunker { target, checked, current: Vec.with_capacity(target + 2 * PIECE), cutter: Cutter.new(), ready: std.VecDeque.new(), spare: [], retry: 0 }
 }
 
 priv fn Chunker.find_cut(mut k: Chunker) -> CutAt {
@@ -126,6 +171,11 @@ fn Chunker.feed(mut k: Chunker, piece: [u8]) -> bool {
     let from: u64 = 0
     if k.checked && k.current.len() == 0 { while from < piece.len() && scan_white(piece[from]) { from += 1 } }
     k.current.push_bytes(piece[from..])
+    k.current.len() < std.num.min(k.retry, MAX_BLOCK) || k.cut_ready()
+}
+
+/// Corta lo que se pueda de lo que hay.
+priv fn Chunker.cut_ready(mut k: Chunker) -> bool {
     // Con bloques más pequeños que una pieza, salen varios por pieza.
     while k.current.len() >= k.target {
         match k.find_cut() {
@@ -136,8 +186,14 @@ fn Chunker.feed(mut k: Chunker, piece: [u8]) -> bool {
                 next.push_bytes(k.current.view_of()[cut..])
                 k.current.truncate(cut)
                 k.ready.push_back(std.mem.replace(mut k.current, move next))
+                k.retry = 0
             }
-            .More => return k.current.len() < MAX_BLOCK
+            .More => {
+                // Un comentario o una cadena que no acaba se recorre desde que se abre: buscar con cada pieza costaría el cuadrado de lo que
+                // ocupa. Así, cinco veces lo que ocupa, y el corte es el mismo: el primero que valga.
+                k.retry = k.current.len() + k.current.len() / 4
+                return k.current.len() < MAX_BLOCK
+            }
             .Uncuttable => return false
         }
     }
@@ -148,6 +204,8 @@ fn Chunker.feed(mut k: Chunker, piece: [u8]) -> bool {
 /// comentario; `false` si quedaba una cadena abierta, que él rechaza.
 fn Chunker.end_stream(mut k: Chunker) -> bool {
     if k.checked && k.current.len() == 0 { return true }
+    if k.retry > k.current.len() && !k.cut_ready() { return false }
+    k.retry = 0
     if !k.cutter.closes(k.current.view_of()) { return false }
     k.current.push(10u8)
     true
@@ -218,6 +276,7 @@ priv fn read_piece(mut plain: Vec<flate.Decoder>, mut window: Vec<flate.WindowDe
     plain[0].read(mut buf.slice_mut(0, PIECE))?
 }
 
+priv fn keep_from(mut k: Chunker, buf: Vec<u8>, n: u64) { k.current.push_bytes(buf.view_of()[0..n]) }
 priv fn feed_from(mut k: Chunker, buf: Vec<u8>, n: u64) -> bool { k.feed(buf.view_of()[0..n]) }
 
 /// Un paso más: abre un flujo, infla un trozo o acaba. `false` si algo falla. Lo cortado queda en `chunker.ready`.
@@ -243,6 +302,31 @@ fn Producer.step(mut p: Producer, c: Context, raws: [[u8]]) -> bool needs { Io }
         return true
     }
     feed_from(mut p.chunker, p.buf, n)
+}
+
+/// Infla lo que quede del flujo en curso y lo deja como un solo bloque, el último.
+fn Producer.take_rest(mut p: Producer, c: Context, raws: [[u8]]) needs { Io } fails { error.Error } {
+    // Parado antes de abrir uno, ese es el que toca.
+    if !p.reading() && p.next != 0 { p.next -= 1 }
+    loop {
+        while p.reading() {
+            let n = read_piece(mut p.plain, mut p.window, c.d.source(), p.offset, mut p.buf)?
+            if n == 0 { break }
+            c.d.flate().spend(n * inflate.CONTENT_WEIGHT)?
+            if p.chunker.current.len() + n > inflate.BUFFER_MOST { fail c.d.flate().overflow(inflate.BUFFER_MOST) }
+            keep_from(mut p.chunker, p.buf, n)
+        }
+        p.plain.truncate(0)
+        p.window.truncate(0)
+        if p.next >= raws.len() { break }
+        // Entre flujos, un blanco.
+        if p.next != 0 { p.chunker.current.push(10u8) }
+        let raw = raws[p.next]
+        p.next += 1
+        if !p.open(c, raw) { fail .Invalid("flujo de contenido dañado") }
+    }
+    p.chunker.finish()
+    p.finished = true
 }
 
 /// El bloque siguiente de un contenido ya inflado, de unos `SLICE_BLOCK` bytes, o de lo que midan los bloques si las pruebas los bajan de `STREAM_LIMITS`.
@@ -371,6 +455,8 @@ pub struct Block {
     priv path_base: u64
     /// El primer trazado, entero, si seguía uno abierto antes: ninguno o uno.
     priv joined: Vec<scene.PathBuilder>
+    /// Lo que pinta con texto suyo, si se mira.
+    priv fresh: u64
 }
 
 /// La arena del bloque: lo que se guarde en ella dura hasta `release`.
@@ -478,17 +564,20 @@ priv fn delay(us: u64) needs { par.Threads } { let _ = par.Threads.usleep(us.to_
     /// El contenido ya inflado, para el que produce: ninguno o uno.
     preloaded: [std.sync.Mutex<Vec<Vec<u8>>>]
     delays: Delays
+    /// Si se mira lo que trae cada bloque (`fresh.blood`): solo si el contenido es tan grande que puede ganar algo con ello.
+    weighed: bool
 }
 
 /// Interpreta el bloque de `text`, que se queda para reutilizar, en una arena propia; en `out`, ninguno o uno.
 priv fn run_block(x: StreamCtx, text: [Vec<u8>], mut out: Vec<Block>) needs { Io } {
     let arena = mem.Arena.open_shards(1)
+    let fresh = if x.weighed { fresh_bytes(text[0]) } else { 0 }
     let got = run_chunk_in(Context { a: arena, ..x.c }, x.resources, text, 0, text[0].len(), x.predicted, x.scenes.take())
     if got.try_pop() is .Some(found) {
         let spec = found
         // Las letras ya son trazados o números de la incluida: nadie vuelve a mirar las fuentes del bloque.
         spec.loader.get()[0].release()
-        out.push(Block { spec, arena, clip_base: 0, path_base: 0, joined: [] })
+        out.push(Block { spec, arena, clip_base: 0, path_base: 0, joined: [], fresh })
         return
     }
     arena.close()
@@ -623,8 +712,10 @@ priv fn predict_only(c: Context, page: pages.PageInfo, raws: [[u8]]) -> Option<m
     pub delays: Delays
     /// Bytes de cada bloque; 0, los de siempre. Solo lo bajan las pruebas.
     pub block: u64
-    /// Lo que puede ocupar la escena.
-    pub most: u64 = MOST_SCENE
+    /// Lo que puede ocupar la escena; 0, lo de siempre.
+    pub most: u64 = 0
+    /// Si lo que trae el contenido puede subir los topes de la página.
+    pub weighed: bool = false
 }
 
 /// Lectura de un contenido en flujo: un hilo infla, otros interpretan y quien llama toma con `next` los bloques ya
@@ -693,7 +784,7 @@ priv fn BlockReader.open_with(c: Context, page: pages.PageInfo, raws: [[u8]], sc
     let x = c.a.hold(c.a.one(StreamCtx {
         c, resources: page.resources, raws, target: limits.target_block, predicted: guess ?? boxed(c.a, start)
         scenes: scenes.kept_in(c.a)
-        pipe, out: lasting(c.a, out.view_of()), preloaded: lasting(c.a, preloaded.view_of()), delays: o.delays
+        pipe, out: lasting(c.a, out.view_of()), preloaded: lasting(c.a, preloaded.view_of()), delays: o.delays, weighed: o.weighed
     }))
     let running: Vec<par.Region<mem.Held<StreamCtx>>> = Vec.new_linear()
     let producer: Vec<Producer> = []
@@ -823,6 +914,12 @@ fn Builder.build_streaming(mut b: Builder, page: pages.PageInfo, raws: [[u8]]) -
 /// `inflate.MEMORY_BUDGET_BYTES`. Son unos dos millones y medio de rectángulos; lo que venga detrás no se dibuja. Se mira al
 /// acabar cada bloque, y los bloques no dependen de los hilos.
 priv const MOST_SCENE: u64 = 402653184
+/// Lo que se le añade como mucho a la que trae de verdad más. Entre la escena, sus copias y los pasos, dibujar una enorme llega a ocupar
+/// cuatro veces lo que ella: con esto, 6 GB, que caben en la última red.
+priv const MOST_SCENE_GROWN: u64 = 1073741824
+
+/// Lo que puede ocupar la escena que se está leyendo, con lo que la página lleva traído.
+fn scene_most(c: Context) -> u64 needs { Io } { c.d.flate().grown(MOST_SCENE, MOST_SCENE_GROWN) }
 
 /// Como `build_streaming`, también con un solo hilo: para lo que no cabe entero.
 fn Builder.build_streaming_on_any(mut b: Builder, page: pages.PageInfo, raws: [[u8]]) -> bool needs { Io } {
@@ -831,10 +928,28 @@ fn Builder.build_streaming_on_any(mut b: Builder, page: pages.PageInfo, raws: [[
     b.build_streaming_with(page, raws, StreamOptions { interpreters: 0, preload: false, delays: Delays.none(), block: 0 }, SCENE_LIMITS)
 }
 
+/// Lo que ocupan `raws`, los contenidos de `page`, comprimidos: cada flujo una vez, por muchas que la página lo ponga.
+fn packed_once(page: pages.PageInfo, raws: [[u8]]) -> u64 {
+    let packed: u64 = 0
+    let told: std.Map<syntax.ObjRef, bool> = std.Map.new()
+    for i in 0..raws.len() {
+        if i < page.contents.len() {
+            if told.lookup(page.contents[i]) is .Some(_) { continue }
+            told.insert(page.contents[i], true)
+        }
+        packed += raws[i].len()
+    }
+    packed
+}
+
 /// `build_streaming` con los hilos y los tamaños dados. Las pruebas los bajan para que haya muchos bloques.
 fn Builder.build_streaming_with(mut b: Builder, page: pages.PageInfo, raws: [[u8]], options: StreamOptions, limits: PipeLimits) -> bool needs { Io } {
     let c = context(b.held)
     // Lo que solo hace falta mientras se lee.
+    let packed = packed_once(page, raws)
+    let options = StreamOptions { weighed: packed > inflate.SMALL_PAGE, ..options }
+    let fed = c.d.flate().fed()
+    let fresh: u64 = 0
     let own = mem.Arena.open()
     defer own.close()
     let scenes = ScenePool.new()
@@ -850,17 +965,24 @@ fn Builder.build_streaming_with(mut b: Builder, page: pages.PageInfo, raws: [[u8
         going = r.next(mut slot, mut open)
         if slot.try_pop() is .Some(found) {
             let block = found
+            // En el orden de la página, así que el tope al llegar a un bloque es siempre el mismo.
+            fresh += block.fresh
+            c.d.flate().feed(std.num.min(fresh, packed))
+            let most = if options.most == 0 { scene_most(c) } else { options.most }
             merge_block(mut made, c.a, mut block, mut ops)
             block.release(scenes.recycler())
             fits = (try c.d.flate().check()) is .Ok(_)
-            full = made.bytes() + bytes_of<scene.Op>(ops.len()) > options.most
+            full = made.bytes() + bytes_of<scene.Op>(ops.len()) > most
             going = going && fits && !full
         }
     }
     let whole = r.close() || full
     let peak = scenes.close()
     assert peak <= POOLED_SCENES
-    if !whole || !fits { return false }
+    if !whole || !fits {
+        c.d.flate().unfeed(fed)
+        return false
+    }
     if full { c.d.flate().cut() }
     made.nodes[0].ops = ops
     made.nodes[0].group = page.group

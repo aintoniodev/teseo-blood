@@ -13,8 +13,11 @@ priv const OVERLAP: u64 = 2048
     dict: syntax.Dict
     f: jpeg.Fast
     landing: Landing
+    /// Píxeles de una fila de las que se entregan.
     width: u64
-    /// Las muestras son ya el RGB.
+    /// Cada cuántos píxeles por eje se entrega su media; con más de uno, `landing` mide ya lo reducido.
+    each: u64
+    /// Las muestras son ya los bytes que se guardan.
     plain: bool
     /// En la primera vuelta, desde qué bit mira cada uno; vacío en la segunda.
     from: [u64]
@@ -58,12 +61,12 @@ priv fn draw_rows(j: JpegJob, a: mem.Arena, i: u64) -> bool needs { Io } {
     let to = std.num.min(from + j.step, rows)
     let start: Option<jpeg.Mark> = if i < j.marks.len() { .Some(j.marks[i]) } else { .None }
     let next: Option<jpeg.Mark> = if i + 1 < j.marks.len() { .Some(j.marks[i + 1]) } else { .None }
-    let tall = j.f.shape.tall()
+    let tall = j.f.shape.tall() / j.each
     let line = j.width * 3
     let channels = j.landing.channels
     let lander = j.landing.part(from * tall, std.num.min(to * tall, j.landing.size.1.to_u64()))
     if j.plain {
-        if !j.f.draw(from, to, start, next, { y, row => lander.push(y, row) }) { return false }
+        if !j.f.draw(from, to, start, next, j.each, { y, row => lander.push(y, row) }) { return false }
         lander.close(a, i)
         return true
     }
@@ -71,7 +74,7 @@ priv fn draw_rows(j: JpegJob, a: mem.Arena, i: u64) -> bool needs { Io } {
     let samples: Vec<u16> = Vec.filled(j.width * converter.count, 0u16)
     let out: Vec<u8> = Vec.filled(line, 0u8)
     let good = true
-    let drawn = j.f.draw(from, to, start, next, { y, row =>
+    let drawn = j.f.draw(from, to, start, next, j.each, { y, row =>
         unpack(row, 8, mut samples.slice_mut(0, samples.len()))
         if converter.fill(samples.view_of(), mut out.slice_mut(0, line)) {
             if channels < 3 { keep_channels(mut out.slice_mut(0, line), j.width, channels) }
@@ -83,13 +86,48 @@ priv fn draw_rows(j: JpegJob, a: mem.Arena, i: u64) -> bool needs { Io } {
     true
 }
 
+/// Lo que tiene que quedar de un JPEG que se decodifica ya promediado, en veces lo dibujado y por eje. Con el doble, los
+/// píxeles del borde de cada uno dibujado ya no se reparten bien: hasta 43 niveles en las letras y 3 de media en un mapa. Con el
+/// triple, 12 y 0,02.
+priv const KEPT: f64 = 3.0
+
+/// La medida a la que se lee un JPEG de `size` que cabe entero, si se dibuja mucho más pequeño: la media exacta de cada 2, 4
+/// u 8 píxeles por eje, sin dejar menos de `KEPT` veces lo dibujado. `.None` si se lee entero: también si las medidas no
+/// salen justas, porque estirar la última columna correría todas las demás.
+pub fn mean_size(c: Ctx, dict: syntax.Dict, shrink: Option<Shrink>, size: (u32, u32)) -> Option<(u32, u32)> needs { Io } fails { error.Error } {
+    let .Some(s) = shrink else { return .None }
+    let .Some(scaled) = s.scaled else { return .None }
+    if !is_dct(c, dict)? { return .None }
+    let out: Option<(u32, u32)> = .None
+    for each in [2u32, 4, 8] {
+        if size.0 % each != 0 || size.1 % each != 0 { break }
+        let small = (size.0 / each, size.1 / each)
+        if small.0.to_f64() < scaled.0 * KEPT || small.1.to_f64() < scaled.1 * KEPT { break }
+        out = .Some(small)
+    }
+    if out is .None { return out }
+    // La media de los colores es el color de la media si convertirlos es una cuenta lineal.
+    let converter = converter_for(c, dict, 8)?
+    if converter.mode == MODE_DIRECT || converter.mode == MODE_RGB { out } else { .None }
+}
+
+/// Cada cuántos píxeles por eje se puede decodificar ya la media, porque es lo que se pide: sin pesos y a una medida justa.
+priv fn means_of(l: Landing, shape: jpeg.Shape) -> u64 {
+    let .Some(target) = l.target else { return 1 }
+    if l.weights is .Some(_) { return 1 }
+    for each in [2u32, 4, 8] {
+        if target.0.wrapping_mul(each) == l.size.0 && target.1.wrapping_mul(each) == l.size.1 && shape.shrinks(each.to_u64()) { return each.to_u64() }
+    }
+    1
+}
+
 /// Deja la imagen en su destino. `false` si tiene que leerse como siempre: lo que haya en el destino no vale.
-fn read_jpeg(c: Ctx, dict: syntax.Dict, input: Input, landing: Landing) -> bool needs { Io } fails { error.Error } {
+fn read_jpeg(c: Ctx, dict: syntax.Dict, input: Input, given: Landing) -> bool needs { Io } fails { error.Error } {
     if !is_dct(c, dict)? { return false }
     let coded = coded_data(c, dict, input)?
     let decoder = jpeg.Decoder.new(coded.data())?
-    let width = landing.size.0.to_u64()
-    let height = landing.size.1.to_u64()
+    let width = given.size.0.to_u64()
+    let height = given.size.1.to_u64()
     if decoder.width() != width || decoder.height() != height { return false }
     c.d.flate().spend(width.saturating_mul(height).saturating_mul(3 * JPEG_WEIGHT))?
     let converter = converter_for(c, dict, 8)?
@@ -97,11 +135,13 @@ fn read_jpeg(c: Ctx, dict: syntax.Dict, input: Input, landing: Landing) -> bool 
     let .Some(loose) = decoder.loosen(coded.transform) else { return false }
     let jpeg.Loose { clean, starts, flat, shape } = move loose
     let f = jpeg.Fast { clean: clean.view_of(), starts: c.a.keep(move starts), flat: c.a.keep(move flat), shape }
+    let each = means_of(given, shape)
+    let landing = if each == 1 { given } else { Landing { size: given.target ?? given.size, target: .None, ..given } }
     let none: Vec<jpeg.Mark> = []
     let start: Vec<u64> = []
     let rows = shape.rows()
     let job = JpegJob {
-        c, dict, f, landing, width, plain: converter.is_plain_rgb() && landing.channels == 3, from: c.a.keep(move start), overlap: OVERLAP, seen: c.a.cache(1)
+        c, dict, f, landing, each, width: width / each, plain: converter.mode == MODE_DIRECT && converter.count == landing.channels, from: c.a.keep(move start), overlap: OVERLAP, seen: c.a.cache(1)
         step: rows, marks: c.a.keep(move none), failed: c.a.zeroed<Atomic<u64>>(1)
     }
     let threads = c.pool.threads()

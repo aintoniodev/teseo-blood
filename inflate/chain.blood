@@ -30,7 +30,9 @@ enum Found { Chunk(Chunk), Missing, Failed(error.Error) }
 
 struct Outcome { how: How, found: Found }
 
-struct RedoRequest { plan_id: u64, start_bit: u64, limit: Option<u64>, window: Vec<u8> }
+///
+/// `block`, como en `History`.
+struct RedoRequest { plan_id: u64, start_bit: u64, limit: Option<u64>, window: Vec<u8>, block: Option<u64> = .None }
 
 struct Delivery {
     plan_id: u64
@@ -63,9 +65,13 @@ fn Piece.size(p: Piece) -> u64 { p.head.len() + p.tail.len() - p.skip }
     pub resumed_spec_chunks: u64
     /// Trozos que fueron en fichas.
     pub listed: u64
+    /// Segmentos que ya había cubierto el trozo anterior.
+    pub passed: u64
+    /// Huecos rellenados delante de un trozo que empezaba más allá de donde acababa el anterior.
+    pub bridged: u64
 }
 pub fn Stats.zero() -> Stats {
-    Stats { spec_chunks: 0, exact_chunks: 0, redone: 0, capped: 0, skipped: 0, max_in_flight_bytes: 0, resumes: 0, resumed_spec_chunks: 0, listed: 0 }
+    Stats { spec_chunks: 0, exact_chunks: 0, redone: 0, capped: 0, skipped: 0, max_in_flight_bytes: 0, resumes: 0, resumed_spec_chunks: 0, listed: 0, passed: 0, bridged: 0 }
 }
 
 /// Lo que puede hacer ahora un hilo.
@@ -98,6 +104,8 @@ struct State {
     /// El trozo en fichas al que ha llegado la cadena, que no sigue hasta que se hagan sus copias.
     pending_lay: Option<Laying>
     prev_end_bit: u64
+    /// Si eso cae a mitad de un bloque, su cabecera.
+    prev_block: Option<u64>
     /// Ventana tras el último trozo encadenado.
     window: Vec<u8>
     /// Ventana a la que apuntan las marcas de la tanda de continuaciones en curso: la de antes de su primer trozo.
@@ -172,7 +180,7 @@ fn State.new(fl: Flate, payload_len: u64, cfg: Config, ahead: u64, room: Option<
         queue.push(n - 1 - i)
     }
     State {
-        fl, plans, results, histories, cursor: .Some(0), redoing: false, pending_redo: .None, pending_lay: .None, prev_end_bit: 0,
+        fl, plans, results, histories, cursor: .Some(0), redoing: false, pending_redo: .None, pending_lay: .None, prev_end_bit: 0, prev_block: .None,
         window: [], marker_window: [], lut: [], total_len: 0, expected_adler: .None, stream_finished: false,
         decode_queue: queue, deliveries: [], next_order: 0, order_lens: [], delivery_adlers: [], deliveries_pending: 0,
         ahead_limit: ahead, done_order: 0, done_bytes: 0, active_decodes: 0, in_flight_bytes: 0,
@@ -296,7 +304,36 @@ fn State.schedule_failure_redo(mut s: State, plan_id: u64, no_candidate: bool) -
     let span = s.serial_span
     let limit = s.absorb_serial_stretch(plan_id, span)
     s.redoing = true
-    RedoRequest { plan_id, start_bit: s.prev_end_bit, limit, window: s.window.clone() }
+    RedoRequest { plan_id, start_bit: s.prev_end_bit, limit, window: s.window.clone(), block: s.prev_block }
+}
+
+/// Si la cadena va ya por detrás del segmento de `plan`, porque un bloque de megas lo ha cruzado entero, no hay nada que rehacer:
+/// sigue con el siguiente.
+fn State.pass(mut s: State, plan_id: u64, plan: Plan) -> bool needs { std.Unsafe } {
+    let .Some(limit) = plan.limit else { return false }
+    if s.prev_end_bit < limit || plan.next is .None || s.prev_block is .Some(_) { return false }
+    s.cancel_continuations_after(plan_id)
+    s.cursor = s.plans[plan_id].next
+    s.stats.passed += 1
+    true
+}
+
+/// Mete delante de `plan_id` un plan exacto que va de donde está la cadena a `to`, donde empieza el trozo que ya hay. Si llega
+/// justo, el trozo vale; si se pasa, era falso y se rehace como siempre.
+@cold
+fn State.bridge(mut s: State, plan_id: u64, to: u64) -> RedoRequest {
+    let id = s.plans.len()
+    let from = s.prev_end_bit
+    s.plans.push(Plan {
+        next: .Some(plan_id), continuation: false, candidate: .None, search_start: from, search_end: from, limit: .Some(to)
+        exact: true, cancelled: false, issued: true, probe: false,
+    })
+    s.results.push(.None)
+    s.histories.push(.None)
+    s.cursor = .Some(id)
+    s.redoing = true
+    s.stats.bridged += 1
+    RedoRequest { plan_id: id, start_bit: from, limit: .Some(to), window: s.window.clone() }
 }
 
 /// Un bloque guardado se lee por su cabecera `LEN/NLEN`. Si la cadena espera un comienzo en `prev` y el trozo se
@@ -325,6 +362,7 @@ fn State.advance(mut s: State, payload: [u8]) needs { Sys, std.Unsafe } {
         let Outcome { how, found } = move outcome
         match move found {
             .Missing => {
+                if s.pass(plan_id, plan) { continue }
                 s.pending_redo = .Some(s.schedule_failure_redo(plan_id, true))
                 return
             }
@@ -336,8 +374,16 @@ fn State.advance(mut s: State, payload: [u8]) needs { Sys, std.Unsafe } {
             .Chunk(c) => {
                 if how == .Spec {
                     if c.start_bit != s.prev_end_bit && !stored_shift_equivalent(payload, c, s.prev_end_bit) {
+                        let start = c.start_bit
+                        // Lo de en medio no se supo encontrar, pero el trozo puede ser bueno.
+                        if start > s.prev_end_bit {
+                            s.results[plan_id] = .Some(Outcome { how, found: .Chunk(move c) })
+                            s.pending_redo = .Some(s.bridge(plan_id, start))
+                            return
+                        }
                         s.drop_in_flight(c.body.memory())
                         s.fl.recycle_found(.Chunk(move c))
+                        if s.pass(plan_id, plan) { continue }
                         s.pending_redo = .Some(s.schedule_failure_redo(plan_id, false))
                         return
                     }
@@ -367,7 +413,8 @@ fn State.advance(mut s: State, payload: [u8]) needs { Sys, std.Unsafe } {
 
 /// Incorpora un trozo ya decodificado a la cadena y programa su entrega.
 fn State.process_chunk(mut s: State, plan_id: u64, plan: Plan, move c: Chunk, redone: bool) -> Option<RedoRequest> needs { Sys, std.Unsafe } {
-    let Chunk { end_bit, finished, expected_adler, body, inherits, .. } = move c
+    let goes_on = c.goes_on(plan.limit)
+    let Chunk { end_bit, finished, expected_adler, body, inherits, block, .. } = move c
     let bytes = body.memory()
     let len = body.size()
     let order = s.next_order
@@ -396,7 +443,7 @@ fn State.process_chunk(mut s: State, plan_id: u64, plan: Plan, move c: Chunk, re
         }
     }
     // Aquí pasa todo lo que se infla en paralelo, y en orden: el punto en que se agota no depende de los hilos.
-    let paid = try s.fl.spend(len)
+    let paid = try s.fl.charge(s.total_len, len)
     if move paid is .Err(e) {
         s.drop_in_flight(bytes)
         s.fl.recycle(move body)
@@ -407,6 +454,7 @@ fn State.process_chunk(mut s: State, plan_id: u64, plan: Plan, move c: Chunk, re
     s.deliveries.push(Delivery { plan_id, order, offset: s.total_len, mem_bytes: bytes, body: move body, window: move marks })
     s.total_len += len
     s.prev_end_bit = end_bit
+    s.prev_block = block
     s.next_order += 1
     s.order_lens.push(len)
     s.delivery_adlers.push(.None)
@@ -417,10 +465,10 @@ fn State.process_chunk(mut s: State, plan_id: u64, plan: Plan, move c: Chunk, re
         s.cursor = .None
         return .None
     }
-    if redone && is_capped(false, end_bit, plan.limit) {
+    if redone && goes_on {
         s.stats.capped += 1
         s.redoing = true
-        return .Some(RedoRequest { plan_id, start_bit: end_bit, limit: plan.limit, window: s.window.clone() })
+        return .Some(RedoRequest { plan_id, start_bit: end_bit, limit: plan.limit, window: s.window.clone(), block })
     }
     s.cursor = s.plans[plan_id].next
     if s.cursor is .None {
@@ -565,7 +613,7 @@ fn State.store_decoded(mut s: State, payload: [u8], plan_id: u64, plan: Plan, mo
     let Outcome { how, found } = move o
     let kept = match move found {
         .Chunk(c) => {
-            if is_capped(c.finished, c.end_bit, plan.limit) {
+            if c.goes_on(plan.limit) {
                 let history = std.mem.replace(mut c.history, .None)
                 s.create_continuation(plan_id, plan, c.end_bit, move history)
             }

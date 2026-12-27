@@ -1,0 +1,211 @@
+/// Las filas de una imagen Flate, con o sin predictor, convertidas y promediadas mientras se infla, entre todos los hilos y sin
+/// guardar nunca las muestras enteras.
+///
+/// Las filas llegan por tramos en cualquier orden (`filters.inflate_rows`). Quien recibe uno lo convierte y lo promedia; las filas de
+/// salida que comparte con otros tramos se suman en `Gather` y se ponen en su sitio en cuanto están completas. Son sumas de enteros
+/// sin redondear: ni el reparto ni el orden cambian un byte de lo que sale en serie.
+///
+/// Si algo falla no hay error: quien llama la lee fila a fila, que es quien lo da.
+namespace image
+
+/// Una fila de salida a medias, y cuánto lleva de lo que la completa.
+struct Partial { line: u64, sums: Vec<u64>, got: u64 }
+/// Las que hay a medias a la vez. El inflado no se adelanta más de unos megas, así que son pocas.
+struct Gather { open: Vec<Partial>, spare: Vec<Vec<u64>> }
+
+/// Lo que un hilo usa en todos sus tramos.
+struct Desk { converter: Converter, reducer: AreaReducer, samples: Vec<u16>, line: Vec<u8> }
+
+@derive(Copy) struct FlowJob {
+    c: Ctx
+    dict: syntax.Dict
+    landing: Landing
+    row_bytes: u64
+    components: u64
+    bits: u64
+    /// Las muestras son ya los bytes que se guardan.
+    straight: bool
+    gather: [std.sync.Mutex<Gather>]
+    /// Uno por hilo, que lo monta en su primer tramo.
+    desks: [std.sync.Mutex<Vec<Desk>>]
+    failed: [Atomic<u64>]
+    /// Filas recibidas.
+    rows: [Atomic<u64>]
+}
+
+/// La dirección de esta función la da `document.Heap.flate_rows`.
+@c_fn("image_flate_rows") pub fn flate_rows(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks } {
+            let s = inflate.Slice.of(arg)
+            let j = s.context<FlowJob>()
+            // Con un fallo ya no vale nada de lo que se haga.
+            if j.failed[0].load(.Relaxed) == 0 && !j.take(s) { j.failed[0].store(1, .Release) }
+        }
+    }
+    1
+}
+
+priv fn FlowJob.take(j: FlowJob, s: inflate.Slice) -> bool needs { Io } {
+    let stride = if s.rows != 0 { j.row_bytes + 1 } else { j.row_bytes }
+    let count = if s.rows != 0 { s.rows } else { s.bytes.len() / j.row_bytes }
+    let from = s.pos / j.row_bytes
+    let desks: Vec<Desk> = Vec.with_capacity(1)
+    let seat = s.worker % j.desks.len()
+    move_desk(j.desks[seat], mut desks, false)
+    if desks.len() == 0 {
+        let a = j.c.a.on(s.worker)
+        let .Ok(converter) = try converter_for(Ctx { a, ..j.c }, j.dict, j.bits.to_u32()) else { return false }
+        let reducer = AreaReducer.none()
+        if j.landing.target is .Some(target) {
+            reducer = AreaReducer.strip(j.landing.size, target, j.landing.channels, from, from + count)
+            reducer.weighted(j.landing.weights)
+        }
+        desks.push(Desk { converter: move converter, reducer: move reducer, samples: [], line: [] })
+    }
+    let good = j.rows_of(mut desks[0], s.bytes, stride, from, count)
+    move_desk(j.desks[seat], mut desks, true)
+    let _ = j.rows[0].fetch_add(count, .Relaxed)
+    good
+}
+
+/// Saca el de este hilo, si lo hay, o lo vuelve a dejar.
+priv fn move_desk(m: std.sync.Mutex<Vec<Desk>>, mut own: Vec<Desk>, back: bool) {
+    if back { m.with { mut v => if own.try_pop() is .Some(d) { v.push(move d) } } } else { m.with { mut v => if v.try_pop() is .Some(d) { own.push(move d) } } }
+}
+
+/// Las filas `[from, from + count)`, que empiezan cada `stride` bytes de `bytes`.
+priv fn FlowJob.rows_of(j: FlowJob, mut d: Desk, bytes: [u8], stride: u64, from: u64, count: u64) -> bool needs { Io } {
+    let reduced = j.landing.target is .Some(_)
+    if reduced { d.reducer.again(from, from + count) }
+    let samples = j.landing.size.0.to_u64() * j.components
+    let length = d.converter.bytes_for(samples)
+    let channels = j.landing.channels
+    let kept = if channels < 3 { length / 3 * channels } else { length }
+    if !j.straight && d.samples.len() == 0 {
+        d.samples = Vec.filled(samples, 0u16)
+        d.line = Vec.filled(length, 0u8)
+    }
+    for i in 0..count {
+        let row = bytes[i * stride..i * stride + j.row_bytes]
+        if j.straight {
+            j.put(mut d.reducer, from + i, row)
+            continue
+        }
+        unpack(row, j.bits, mut d.samples.slice_mut(0, samples))
+        if !d.converter.fill(d.samples.view_of(), mut d.line.slice_mut(0, length)) { return false }
+        if channels < 3 { keep_channels(mut d.line.slice_mut(0, length), length / 3, channels) }
+        j.put(mut d.reducer, from + i, d.line[0..kept])
+    }
+    if reduced { j.settle(d.reducer, from, from + count) }
+    true
+}
+priv fn FlowJob.put(j: FlowJob, mut r: AreaReducer, y: u64, row: [u8]) needs { inflate.Sys, std.Unsafe } {
+    if j.landing.target is .Some(_) { r.push(row) } else { j.landing.room.place(y * j.landing.size.0.to_u64() * j.landing.channels, row) }
+}
+
+/// Pone en su sitio las filas de salida acabadas y suma las que comparte con otros tramos.
+priv fn FlowJob.settle(j: FlowJob, r: AreaReducer, from: u64, to: u64) needs { Io } {
+    let length = j.landing.shown().0 * j.landing.channels
+    let (first, rows) = r.whole(from)
+    j.landing.room.place(first * length, rows)
+    r.loose(from, to, { line, sums, part => j.share(line, sums, part) })
+}
+priv fn FlowJob.share(j: FlowJob, line: u64, sums: [u64], part: u64) needs { Io } {
+    let height = j.landing.size.1.to_u64()
+    let done: Vec<Vec<u64>> = Vec.with_capacity(1)
+    j.gather[0].with { mut g => g.add(line, sums, part, height, mut done) }
+    let .Some(full) = done.try_pop() else { return }
+    let length = j.landing.shown().0 * j.landing.channels
+    let row: Vec<u8> = Vec.filled(length, 0u8)
+    settle_row(full.view_of(), j.landing.size.0.to_u64() * height, j.landing.channels, j.landing.weights is .Some(_), mut row.slice_mut(0, length))
+    j.landing.room.place(line * length, row.view_of())
+    done.push(move full)
+    j.gather[0].with { mut g => if done.try_pop() is .Some(b) { g.spare.push(move b) } }
+}
+
+/// Suma a la fila `line` las de un tramo, que llevan `part` de los `whole` que la completan; si ya está, la deja en `done`.
+priv fn Gather.add(mut g: Gather, line: u64, sums: [u64], part: u64, whole: u64, mut done: Vec<Vec<u64>>) {
+    let i: u64 = 0
+    while i < g.open.len() && g.open[i].line != line { i += 1 }
+    if i == g.open.len() {
+        let own = g.spare.try_pop() ?? []
+        own.clear()
+        for x in sums { own.push(x) }
+        g.open.push(Partial { line, sums: move own, got: part })
+    } else {
+        let n = g.open[i].sums.len()
+        add_into(mut g.open[i].sums.slice_mut(0, n), sums, 1)
+        g.open[i].got += part
+    }
+    if g.open[i].got < whole { return }
+    let gone = try g.open.remove(i)
+    if move gone is .Ok(p) {
+        let Partial { sums, .. } = move p
+        done.push(move sums)
+    }
+}
+
+/// Deja en su destino una imagen que solo lleva Flate. `false` si tiene que leerse como siempre: no se deja repartir, o algo no ha
+/// ido bien.
+fn flow_image(c: Ctx, dict: syntax.Dict, input: Input, bits: i64, landing: Landing) -> bool needs { Io } fails { error.Error } {
+    let width = landing.size.0.to_u64()
+    let height = landing.size.1.to_u64()
+    if c.pool.threads() < 2 || width * height < ALONE { return false }
+    let doc: document.Document = c.d
+    let arena: mem.Arena = c.a
+    let chain = filters.parse(arena, dict, { obj => doc.deref(arena, obj)? })?
+    if chain.len() != 1 || chain[0].name != b"FlateDecode" { return false }
+    let depth = checked_bits(bits)?
+    let converter = converter_for(c, dict, depth.to_u32())?
+    let components = converter.count
+    let row_bytes = (width * components * depth + 7) / 8
+    let predictor = filters.Predictor.parse(chain[0].parms)?
+    let straight = converter.mode == MODE_DIRECT && components == landing.channels
+    let gather: Vec<std.sync.Mutex<Gather>> = Vec.new_linear()
+    gather.push_linear(std.sync.Mutex.new(Gather { open: [], spare: [] }))
+    let desks: Vec<std.sync.Mutex<Vec<Desk>>> = Vec.new_linear()
+    for _ in 0..std.num.max(doc.flate().threads(), 1) { desks.push_linear(std.sync.Mutex.new([])) }
+    let counts = std.Vec.zeroed_atomic_u64(2)
+    let j = FlowJob { c, dict, landing, row_bytes, components, bits: depth, straight, gather: gather.view_of(), desks: desks.view_of(), failed: counts[0..1], rows: counts[1..2] }
+    let done = try run_flow(j, input, predictor, height)
+    let good = done is .Ok(true) && j.failed[0].load(.Acquire) == 0 && j.rows[0].load(.Acquire) == height
+    for m in move desks { let _ = std.sync.Mutex.into_inner(move m) }
+    for m in move gather {
+        let left = std.sync.Mutex.into_inner(move m)
+        if left.open.len() != 0 { good = false }
+    }
+    good
+}
+
+/// Una imagen por inflar.
+@derive(Copy) priv struct FlowRun { j: FlowJob, raw: [u8], predictor: Option<filters.Predictor>, expected: u64 }
+priv const FLOWN: u64 = 2
+
+/// La dirección de esta función la da `document.Heap.flate_run`. Devuelve `FLOWN` si ha llegado entera.
+@c_fn("image_flate_run") pub fn flate_run(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, filters.PredictorJobs } {
+            let r = std.ffi.Ptr.from_raw<FlowRun>(arg).read()
+            let done = try filters.inflate_rows(r.j.c.d.flate(), r.raw, r.predictor, r.j.row_bytes, r.expected, document.Heap.flate_rows(), r.j)
+            if done is .Ok(true) { return FLOWN }
+        }
+    }
+    1
+}
+
+/// Paga la imagen, como quien la lee por filas, y la infla. Lo pagado se devuelve si no sale, porque se va a repetir.
+priv fn run_flow(j: FlowJob, input: Input, predictor: Option<filters.Predictor>, height: u64) -> bool needs { Io } fails { error.Error } {
+    let raw = input.raw(j.c)?
+    let fl = j.c.d.flate()
+    let expected = j.row_bytes.saturating_mul(height)
+    fl.spend(expected)?
+    let at = inflate.context_at(FlowRun { j, raw, predictor, expected })
+    let done = par.Indirect.call(document.Heap.flate_run().raw(), at)
+    inflate.Sys.free(at)
+    // Un trap suyo es también nuestro.
+    assert done != 0
+    if done == FLOWN { return true }
+    fl.refund(expected)
+    false
+}

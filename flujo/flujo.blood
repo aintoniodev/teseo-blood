@@ -12,6 +12,7 @@
 ///   - desde 32 MB, `dots` (trazos sueltos) y, si no lo es, `render_streaming_tuned` (`stream.blood`): el lector directo y, si no
 ///     sabe leerlo, el general;
 ///   - desde 4 MB, `shrinkstream` (recortes que menguan y rellenos lisos);
+///   - desde 256 KB, lo mismo si el principio ya es una cadena de recortes, también en un formulario;
 ///   - con menos, `.None`: la escena entera es barata.
 namespace flujo
 
@@ -19,6 +20,8 @@ namespace flujo
 priv const MIN_STREAMING_BYTES: u64 = 33554432
 /// Bytes comprimidos a partir de los que se prueba el flujo de recortes.
 priv const MIN_SHRINK_STREAM_BYTES: u64 = 4194304
+/// Bytes comprimidos a partir de los que se mira si es una cadena de recortes, que se sabe con el principio.
+priv const MIN_CHAIN_BYTES: u64 = 262144
 
 /// Lo que da la raíz.
 pub bundle Render = { shrinkstream.Render, fastr.Render, dots.Render, directo.Io, Jobs }
@@ -70,7 +73,11 @@ pub fn render_page_streaming(c: builder.Context, page: pages.PageInfo, v: surfac
 /// Como `render_page_streaming`, con lo ya preparado, y dice por dónde fue.
 pub fn stream_page(c: builder.Context, page: pages.PageInfo, v: surface.View, kit: Kit) -> Streamed needs { Render } fails { error.Error } {
     c.d.flate().open_page()
-    let .Some(raws) = builder.raw_flate_contents(c, page) else { return unstreamed() }
+    let .Some(raws) = builder.raw_flate_contents(c, page) else {
+        let unwrapped = stream_unwrapped(c, page, v, kit)
+        if unwrapped.image is .Some(_) { return unwrapped }
+        return stream_chain(c, page, v, kit)
+    }
     let total: u64 = 0
     for raw in raws { total += raw.len() }
     // Las rutas en flujo leen solo el contenido: con anotaciones que dibujar, decide la escena.
@@ -79,13 +86,60 @@ pub fn stream_page(c: builder.Context, page: pages.PageInfo, v: surface.View, ki
     if total >= MIN_SHRINK_STREAM_BYTES && builder.page_has_defaults(c, page) { return unstreamed() }
     if total >= MIN_SHRINK_STREAM_BYTES && kit.canvas is .Some(shelf) { shelf.clear() }
     // Con poco contenido la escena entera es barata, y probar el flujo para abandonarlo después cuesta más de lo que ahorra.
-    if total >= MIN_STREAMING_BYTES { return render_streaming(c, page, raws, v, kit) }
+    if total >= MIN_STREAMING_BYTES { return render_streaming(c, pages.PageInfo { group: real_group(page), ..page }, raws, v, kit) }
     if total >= MIN_SHRINK_STREAM_BYTES {
-        let veiled = render_veiled(c, page, raws, v, kit)
+        let veiled = render_veiled(c, page, raws, v, kit, .None)
         if veiled is .Some(_) { return routed(move veiled, .Shrink) }
     }
     if total >= MIN_SHRINK_STREAM_BYTES { return routed(shrinkstream.render_shrink_streaming(c, page, raws, v), .Shrink) }
     unstreamed()
+}
+
+/// El grupo de la página, si no es knockout, se pinta entero sobre blanco: es como si no estuviera, y el camino general tampoco lo mira.
+priv fn real_group(page: pages.PageInfo) -> Option<scene.Group> { if page.group is .Some(g) && g.knockout { .Some(g) } else { .None } }
+
+/// Lo mismo cuando lo enorme está en un formulario o en un grupo que equivale a no estar (`builder.unwrap`).
+priv fn stream_unwrapped(c: builder.Context, page: pages.PageInfo, v: surface.View, kit: Kit) -> Streamed needs { Render } {
+    if real_group(page) is .Some(_) { return unstreamed() }
+    let bare = pages.PageInfo { group: .None, ..page }
+    let .Some(held) = builder.unwrap(c, bare, MIN_STREAMING_BYTES, false) else { return unstreamed() }
+    let u = held.get()[0]
+    // Ni lo de fuera ni lo de dentro pueden cambiar los colores de dispositivo del otro.
+    if (builder.adds_ink(c, page) catch { _ => true }) || builder.page_has_defaults(c, page) || builder.page_has_defaults(c, u.page) { return unstreamed() }
+    if kit.canvas is .Some(shelf) { shelf.clear() }
+    render_unwrapped(c, u, v, kit, Tuning.of(c.pool.threads()))
+}
+
+/// Una cadena de recortes, suelta o en un formulario, por pequeña que sea y aunque el documento declare capas opcionales: su lector
+/// renuncia ante cualquier cosa que vaya en una.
+priv fn stream_chain(c: builder.Context, page: pages.PageInfo, v: surface.View, kit: Kit) -> Streamed needs { Render } {
+    if real_group(page) is .Some(_) { return unstreamed() }
+    let bare = pages.PageInfo { group: .None, ..page }
+    if builder.chain_contents(c, bare, MIN_CHAIN_BYTES) is .Some(raws) {
+        if (builder.adds_ink(c, page) catch { _ => true }) || builder.page_has_defaults(c, page) { return unstreamed() }
+        let veiled = render_veiled(c, bare, raws, v, kit, .None)
+        if veiled is .Some(_) { return routed(move veiled, .Shrink) }
+        return routed(shrinkstream.chained(c, bare, raws, v), .Shrink)
+    }
+    let found = builder.unwrap(c, bare, MIN_SHRINK_STREAM_BYTES, true)
+    // Con uno grande, los demás no cuentan.
+    if found is .None { found = builder.unwrap(c, bare, MIN_CHAIN_BYTES, true) }
+    let .Some(held) = found else { return unstreamed() }
+    let u = held.get()[0]
+    if (builder.adds_ink(c, page) catch { _ => true }) || builder.page_has_defaults(c, page) || builder.page_has_defaults(c, u.page) { return unstreamed() }
+    if kit.canvas is .Some(shelf) { shelf.clear() }
+    routed(render_veiled(c, u.page, u.raws, v, kit, .Some(wrap_of(u))), .Shrink)
+}
+
+fn wrap_of(u: builder.Unwrapped) -> Wrap { Wrap { before: u.before, wall: u.wall, after: u.after, grouped: u.grouped } }
+
+/// La página de `u`, con los lectores que comprueban que lo desenvuelto acaba donde debe; sin imagen si no la leen.
+fn render_unwrapped(c: builder.Context, u: builder.Unwrapped, v: surface.View, kit: Kit, tuning: Tuning) -> Streamed needs { Render } {
+    let wrap: Option<Wrap> = .Some(wrap_of(u))
+    let between = render_between(c, u.page, u.raws, v, kit, wrap)
+    if between is .Some(_) { return routed(move between, .Dots) }
+    let Drawn { image, tail, .. } = render_streaming_tuned(c, u.page, u.raws, v, Tuning { wrap, ..tuning }, kit)
+    routed(move image, if tail { .DirectTail } else { .Direct })
 }
 
 /// Intenta dibujar una página en flujo sin construir la escena entera. `raws` son los flujos del contenido, comprimidos.
@@ -96,7 +150,7 @@ pub fn render_streaming(c: builder.Context, page: pages.PageInfo, raws: [[u8]], 
         let drawn = dots.render(c.pool, c.d.flate(), own, raws, v)
         own.close()
         if drawn is .Some(_) { return routed(move drawn, .Dots) }
-        let between = render_between(c, page, raws, v, kit)
+        let between = render_between(c, page, raws, v, kit, .None)
         if between is .Some(_) { return routed(move between, .Dots) }
     }
     let Drawn { image, direct, tail, .. } = render_streaming_tuned(c, page, raws, v, Tuning.of(c.pool.threads()), kit)

@@ -1,0 +1,106 @@
+/// Rellenar un trazado y recortar por él lo que sigue es pintar bajo ese recorte.
+///
+/// `camino W* f*` y `camino W* n q <página> f Q` dicen lo mismo: el relleno llega justo hasta donde llega el recorte. Si se
+/// componen por separado, con la cobertura `c` del mismo borde cada uno, el relleno asoma con peso `c·(1 - c)`, aunque lo
+/// tape lo siguiente. Aquí el relleno pasa a ser la página entera bajo el recorte, y `joined.blood`, `hidden.blood` y
+/// `veil.blood` ya ven el tramo una sola vez.
+namespace fastr
+
+/// Eslabones que se miran entre el recorte de lo que sigue y el del relleno.
+priv const FILLED_LINKS: u64 = 32
+
+priv fn same_outline(s: scene.Scene, x: scene.PathId, y: scene.PathId) -> bool {
+    if x.index() == y.index() { return true }
+    let .Some(a) = s.paths.get(x) else { return false }
+    let .Some(b) = s.paths.get(y) else { return false }
+    same_path(a.verbs, a.points, b)
+}
+
+/// El recorte, entre los de `next`, que es el propio trazado que rellena `op`, puesto justo después de él.
+priv fn clip_like(s: scene.Scene, op: scene.Op, next: scene.Op) -> Option<scene.ClipId> {
+    let .Fill { path, to_node, state, rule, .. } = op else { return .None }
+    let after = op_state(next)
+    if state.index() >= s.states.len() || after.index() >= s.states.len() || to_node.index() >= s.matrices.len() { return .None }
+    let own = s.states[state.index()].clip
+    let at = s.states[after.index()].clip
+    for _ in 0..FILLED_LINKS {
+        let .Some(id) = at else { return .None }
+        if id.index() >= s.clips.len() { return .None }
+        let clip = s.clips[id.index()]
+        if clip.parent == own {
+            if clip.rule != rule || clip.to_node != s.matrices[to_node.index()] || !same_outline(s, path, clip.path) { return .None }
+            return .Some(id)
+        }
+        at = clip.parent
+    }
+    .None
+}
+
+/// La escena con esos rellenos de la raíz, si son lisos y opacos, puestos bajo su recorte.
+fn with_filled_clips(a: mem.Arena, s: scene.Scene, view: surface.View) -> scene.Scene from { s } needs { mem.Mem } {
+    if s.clips.len() == 0 || s.root.index() >= s.nodes.len() { return s }
+    let root = s.nodes[s.root.index()]
+    if root.group is .Some(g) { if g.knockout { return s } }
+    let ops = root.ops
+    let found: Vec<(u64, scene.ClipId)> = Vec.new()
+    for at in 1..std.num.max(ops.len(), 1) {
+        let op = ops[at - 1]
+        let .Fill { paint, state, .. } = op else { continue }
+        let .Some(clip) = clip_like(s, op, ops[at]) else { continue }
+        let st = s.states[state.index()]
+        if st.blend != .Normal || st.soft_mask is .Some(_) || st.fill_alpha != 1.0f32 || paint.index() >= s.paints.len() { continue }
+        if !(s.paints[paint.index()] is .Rgb(_)) { continue }
+        found.push((at - 1, clip))
+    }
+    if found.is_empty() { return s }
+    let .Some(to_page) = view.page_to_pixel.invert() else { return s }
+
+    // La página, en píxeles, como un trazado más.
+    let b = scene.PathBuilder.new()
+    let w = view.width.to_f64()
+    let h = view.height.to_f64()
+    b.move_to(geom.Point.new(0.0, 0.0))
+    b.line_to(geom.Point.new(w, 0.0))
+    b.line_to(geom.Point.new(w, h))
+    b.line_to(geom.Point.new(0.0, h))
+    b.close()
+    let page = b.finish()
+    let verbs: Vec<u8> = Vec.with_capacity(s.paths.verbs.len() + page.verbs.len())
+    let points: Vec<geom.Point> = Vec.with_capacity(s.paths.points.len() + page.points.len())
+    let spans: Vec<scene.PathSpan> = Vec.with_capacity(s.paths.spans.len() + 1)
+    for v in s.paths.verbs { verbs.push(v) }
+    for p in s.paths.points { points.push(p) }
+    for x in s.paths.spans { spans.push(x) }
+    let whole = scene.PathId.of(spans.len().to_u32())
+    spans.push(scene.PathSpan { verbs_from: verbs.len(), verbs_to: verbs.len() + page.verbs.len(), points_from: points.len(), points_to: points.len() + page.points.len() })
+    for v in page.verbs.view_of() { verbs.push(v) }
+    for p in page.points.view_of() { points.push(p) }
+    let matrices: Vec<geom.Matrix> = Vec.with_capacity(s.matrices.len() + 1)
+    for m in s.matrices { matrices.push(m) }
+    let back = scene.MatrixId.of(matrices.len().to_u32())
+    matrices.push(to_page)
+
+    let states: Vec<scene.State> = Vec.with_capacity(s.states.len() + found.len())
+    for x in s.states { states.push(x.clone()) }
+    let changed: Vec<scene.Op> = Vec.with_capacity(ops.len())
+    for op in ops { changed.push(op) }
+    for (at, clip) in found.view_of() {
+        let .Fill { paint, state, .. } = ops[at] else { continue }
+        let under = scene.StateId.of(states.len().to_u32())
+        states.push(scene.State { clip: .Some(clip), ..s.states[state.index()] })
+        changed[at] = .Fill { path: whole, to_node: back, paint, state: under, rule: .NonZero }
+    }
+    let nodes: Vec<scene.Node> = Vec.with_capacity(s.nodes.len())
+    let kept = a.keep(move changed)
+    for i in 0..s.nodes.len() {
+        let node = s.nodes[i]
+        nodes.push(if i == s.root.index() { scene.Node { ops: kept, ..node } } else { node })
+    }
+    scene.Scene {
+        nodes: a.keep(move nodes)
+        paths: scene.PathStore { verbs: a.keep(move verbs), points: a.keep(move points), spans: a.keep(move spans) }
+        states: a.keep(move states)
+        matrices: a.keep(move matrices)
+        ..s
+    }
+}

@@ -1,0 +1,153 @@
+/// Un grupo sobre lo de debajo en modo normal, cuatro canales a la vez.
+///
+/// Son las cuentas de `composite_isolated` y `composite_non_isolated`, en el mismo orden y con los mismos bits. Lo que recortan
+/// el recorte y la máscara se apunta antes por filas: casi siempre valen lo mismo de lado a lado, y preguntarlo en cada píxel
+/// costaba más que mezclarlo.
+namespace fastr
+
+/// Lo que dejan pasar el recorte y la máscara en las columnas de una fila.
+priv struct Sieve { cut: Vec<f32>, soft: Vec<f32> }
+
+priv fn Sieve.new(ink: Ink, n: u64) -> Sieve {
+    Sieve { cut: std.Vec.filled(n, 1.0f32), soft: std.Vec.filled(if ink.mask is .None { 0 } else { n }, 1.0f32) }
+}
+
+/// La fila `row` desde la columna `x0`. Devuelve qué columnas mirar, contadas desde ahí: fuera no pasa nada.
+@overflow(wrap)
+priv fn Sieve.read(mut s: Sieve, b: Band, ink: Ink, clip: [f32], mask: [f32], x0: i32, row: i32) -> (u64, u64) {
+    let n = s.cut.len()
+    let x1 = x0 + n.to_i32()
+    let r = match ink.clip {
+        .Full => raster.Region { x0, y0: row, x1, y1: row + 1 }
+        .Empty => return (0, 0)
+        .Rect(r) => r
+        .Mask { bounds, .. } => bounds
+        .Frac { bounds, .. } => bounds
+    }
+    if row < r.y0 || row >= r.y1 { return (0, 0) }
+    let from = imax(x0, r.x0)
+    let to = imin(x1, r.x1)
+    if from >= to { return (0, 0) }
+    let (a, z) = ((from - x0).to_u64(), (to - x0).to_u64())
+    match ink.clip {
+        .Mask { .. } => {
+            let at = (row - b.top).to_u64() * b.width + from.to_u64()
+            let _ = std.slice.copy_from(mut s.cut[a..z], clip[at..at + (z - a)])
+        }
+        .Frac { .. } => {
+            // Las columnas del centro valen todas lo que la primera.
+            let (p, q) = if ink.clip.frac_row(row) is .Some(f) { (imin(imax(f.x0, from), to), imin(imax(f.x1, from), to)) } else { (to, to) }
+            for x in from..p { s.cut[(x - x0).to_u64()] = ink.clip.alpha_at(clip, x, row, b.top, b.width) }
+            if p < q {
+                std.slice.fill(mut s.cut[(p - x0).to_u64()..(q - x0).to_u64()], ink.clip.alpha_at(clip, p, row, b.top, b.width))
+            }
+            for x in imax(p, q)..to { s.cut[(x - x0).to_u64()] = ink.clip.alpha_at(clip, x, row, b.top, b.width) }
+        }
+        _ => {}
+    }
+    if s.soft.len() != 0 { for x in from..to { s.soft[(x - x0).to_u64()] = ink.mask.at(mask, x, row) } }
+    (a, z)
+}
+
+/// `color`, sin premultiplicar y entre cero y uno, con alfa `alpha` mayor que cero sobre `under`: `composite_normal`.
+@inline(always)
+priv fn over(under: simd<f32, 4>, color: simd<f32, 4>, alpha: f32) -> simd<f32, 4> {
+    let a = unit(alpha)
+    let ab = under.lane(3)
+    let ar = ab + a - ab * a
+    let mixed = under * std.simd.f32x4.splat(1.0f32 - a) + std.simd.f32x4.splat(a) * color
+    let held = between(mixed, ar)
+    std.simd.f32x4.select(std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]) > std.simd.f32x4.splat(0.0f32), std.simd.f32x4.splat(unit(ar)), held)
+}
+
+@inline(always)
+priv fn between(v: simd<f32, 4>, top: f32) -> simd<f32, 4> {
+    std.simd.f32x4.min(std.simd.f32x4.max(v, std.simd.f32x4.splat(0.0f32)), std.simd.f32x4.splat(top))
+}
+
+/// `composite_isolated` en modo normal sobre una capa que no lleva su alfa aparte.
+@overflow(wrap)
+fn isolated_over(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) {
+    let r = intersect(child.rect, parent.rect)
+    if r.is_empty() { return }
+    let sieve = Sieve.new(ink, r.width().to_u64())
+    let softly = sieve.soft.len() != 0
+    for row in r.y0..r.y1 {
+        let (from, to) = sieve.read(b, ink, clip, mask, r.x0, row)
+        if from >= to { continue }
+        let line = child.index_of(r.x0, row)
+        let under = parent.index_of(r.x0, row)
+        // Lo opaco pasa tal cual donde el recorte no corta.
+        let (p0, p1) = plain_columns(ink, r.x0, r.x1, row)
+        let (a, z) = ((p0 - r.x0).to_u64(), (p1 - r.x0).to_u64())
+        let i = from
+        while i < to {
+            let ca = unit(child.rgba[(line + i) * 4 + 3])
+            if ca <= 0.0f32 {
+                i += 1
+                continue
+            }
+            if ca >= 1.0f32 && i >= a && i < z {
+                i += copy_opaque(mut parent.rgba, under + i, child.rgba[(line + i) * 4..(line + z) * 4])
+                continue
+            }
+            let alpha = ca * ink.alpha
+            if softly { alpha *= sieve.soft[i] }
+            alpha *= sieve.cut[i]
+            if alpha > 0.0f32 {
+                let color = between(std.simd.f32x4.load_slice(child.rgba.view_of(), (line + i) * 4) / std.simd.f32x4.splat(ca), 1.0f32)
+                let old = std.simd.f32x4.load_slice(parent.rgba.view_of(), (under + i) * 4)
+                std.simd.f32x4.store_slice(over(old, color, alpha), mut parent.rgba, (under + i) * 4)
+            }
+            i += 1
+        }
+    }
+}
+
+/// `composite_non_isolated` en modo normal.
+@overflow(wrap)
+fn non_isolated_over(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) {
+    let r = intersect(child.rect, parent.rect)
+    if r.is_empty() { return }
+    let sieve = Sieve.new(ink, r.width().to_u64())
+    let softly = sieve.soft.len() != 0
+    let whole = ink.alpha == 1.0f32 && !softly
+    for row in r.y0..r.y1 {
+        let (from, to) = sieve.read(b, ink, clip, mask, r.x0, row)
+        let line = child.index_of(r.x0, row)
+        let under = parent.index_of(r.x0, row)
+        for i in from..to {
+            let ag = unit(child.own_alpha[line + i])
+            if ag <= 0.0f32 { continue }
+            let w = sieve.cut[i]
+            if w <= 0.0f32 { continue }
+            let new = std.simd.f32x4.load_slice(child.rgba.view_of(), (line + i) * 4)
+            let old = std.simd.f32x4.load_slice(parent.rgba.view_of(), (under + i) * 4)
+            let share = ag * w
+            if whole {
+                let mixed = if w >= 1.0f32 { new } else { old * std.simd.f32x4.splat(1.0f32 - w) + new * std.simd.f32x4.splat(w) }
+                std.simd.f32x4.store_slice(mixed, mut parent.rgba, (under + i) * 4)
+            } else {
+                let an = new.lane(3)
+                if an <= 0.0f32 { continue }
+                let alpha = ag * ink.alpha
+                if softly { alpha *= sieve.soft[i] }
+                alpha *= w
+                if !(alpha > 0.0f32) { continue }
+                // Se quita lo que el grupo ya llevaba de lo de debajo; si lo tapa del todo no queda nada que quitar.
+                let color = new / std.simd.f32x4.splat(an)
+                if ag < 1.0f32 {
+                    let a0 = old.lane(3)
+                    let before = if a0 > 0.0f32 { old / std.simd.f32x4.splat(a0) } else { std.simd.f32x4.splat(0.0f32) }
+                    color = color + (color - before) * std.simd.f32x4.splat(a0 / ag - a0)
+                }
+                std.simd.f32x4.store_slice(over(old, between(color, 1.0f32), alpha), mut parent.rgba, (under + i) * 4)
+                share = unit(alpha)
+            }
+            if parent.track_own {
+                let had = parent.own_alpha[under + i]
+                parent.own_alpha[under + i] = had + share - had * share
+            }
+        }
+    }
+}

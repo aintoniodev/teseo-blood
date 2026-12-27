@@ -9,6 +9,9 @@ priv const EPH: u8 = 4
 priv const MAX_SEGMENTS: u64 = 4096
 priv const MAX_ZERO_PLANES: u32 = 80
 
+/// El `from` de un segmento que aún no tiene sitio.
+priv const UNPLACED: u64 = std.u64.MAX
+
 /// Por dónde va la lectura del cuerpo y de las cabeceras aparte (`PPM`/`PPT`).
 @derive(Copy) priv struct Cursor {
     body: u64
@@ -22,11 +25,53 @@ priv const MAX_ZERO_PLANES: u32 = 80
     segment: u64
     bytes: u64
     passes: u32
+    /// Los que había, y dónde.
+    from: u64
+    size: u64
 }
 
 /// Lee todos los paquetes de la tesela. Para en el primero que no se entienda y lo leído queda en los bloques.
-/// `visits` son los paquetes y recintos que aún se pueden recorrer en toda la imagen.
-fn read_packets(size: Size, mut tile: Tile, area: Rect, params: TileParams, data: TileData, mut visits: u64) {
+/// De las resoluciones que se leen al quitar `reduce` niveles se guardan los bytes, juntos y en su sitio; de las demás, y de todas con
+/// `.None`, solo se cuentan. `code` es el flujo entero. `visits` son los paquetes y recintos que aún se pueden recorrer en toda la imagen.
+fn read_packets(size: Size, mut tile: Tile, area: Rect, params: TileParams, data: TileData, code: [u8], reduce: Option<u32>, mut visits: u64) {
+    let body = if data.joined.is_empty() { code[data.from..data.to] } else { data.joined.view_of() }
+    let taken: Vec<Taken> = []
+    walk(size, mut tile, area, params, data, body, reduce, mut visits, mut taken)
+    gather(mut tile, body, taken)
+}
+
+/// Bytes del cuerpo que son de un segmento.
+@derive(Copy) priv struct Taken { block: u64, segment: u64, from: u64, size: u64 }
+
+/// Junta los de cada segmento, que con varias capas vienen repartidos.
+priv fn gather(mut tile: Tile, body: [u8], taken: Vec<Taken>) {
+    let total: u64 = 0
+    // Mientras se llenan, `from` es donde va lo siguiente.
+    for one in taken { total += one.size }
+    let bytes: Vec<u8> = std.Vec.filled(total, 0u8)
+    let next: u64 = 0
+    for one in taken {
+        if tile.blocks[one.block].segments[one.segment].from != UNPLACED { continue }
+        tile.blocks[one.block].segments[one.segment].from = next
+        next += tile.blocks[one.block].segments[one.segment].size
+    }
+    for one in taken {
+        let to = tile.blocks[one.block].segments[one.segment].from
+        let _ = std.slice.copy_from(mut bytes.items.slice_mut(to, to + one.size), body[one.from..one.from + one.size])
+        tile.blocks[one.block].segments[one.segment].from = to + one.size
+    }
+    // Y al acabar vuelve al principio.
+    for i in 0..taken.len() {
+        let one = taken[taken.len() - 1 - i]
+        tile.blocks[one.block].segments[one.segment].from -= one.size
+    }
+    for b in 0..tile.blocks.len() {
+        for i in 0..tile.blocks[b].segments.len() { if tile.blocks[b].segments[i].from == UNPLACED { tile.blocks[b].segments[i].from = 0 } }
+    }
+    tile.bytes = move bytes
+}
+
+priv fn walk(size: Size, mut tile: Tile, area: Rect, params: TileParams, data: TileData, body: [u8], reduce: Option<u32>, mut visits: u64, mut taken: Vec<Taken>) {
     let cursor = Cursor { body: 0, packed: 0, flags: params.coding.flags }
     let all = tile_precincts(size, tile, area)
     // La capa siguiente de cada recinto, todos seguidos: `base` da dónde empiezan los de cada resolución.
@@ -69,7 +114,10 @@ fn read_packets(size: Size, mut tile: Tile, area: Rect, params: TileParams, data
                     if layer == next[done] {
                         next[done] += 1
                         let style = params.components[p.component].style.modes
-                        if !packet(mut cursor, mut tile, data, p, layer, style, mut chunks) { return }
+                        let whole = packet(mut cursor, mut tile, data, body, p, layer, style, mut chunks)
+                        let read = reduce is .Some(drop) && p.resolution <= kept(tile.components[p.component], drop)
+                        if read { for one in chunks { if one.size != 0 { taken.push(Taken { block: one.block, segment: one.segment, from: one.from, size: one.size }) } } }
+                        if !whole { return }
                     }
                 }
             }
@@ -80,11 +128,11 @@ fn read_packets(size: Size, mut tile: Tile, area: Rect, params: TileParams, data
 
 /// Un paquete: falso si los datos se acaban o no se entienden. Las pasadas anunciadas que se queden sin ningún byte
 /// no cuentan.
-priv fn packet(mut cursor: Cursor, mut tile: Tile, data: TileData, p: Precinct, layer: u16, style: u8, mut chunks: Vec<Chunk>) -> bool {
+priv fn packet(mut cursor: Cursor, mut tile: Tile, data: TileData, body: [u8], p: Precinct, layer: u16, style: u8, mut chunks: Vec<Chunk>) -> bool {
     chunks.clear()
     let taken: u64 = 0
     let whole = true
-    try { contents(mut cursor, mut tile, data, p, layer, style, mut chunks, mut taken)? } catch { Stop { .. } => whole = false }
+    try { contents(mut cursor, mut tile, data, body, p, layer, style, mut chunks, mut taken)? } catch { Stop { .. } => whole = false }
     if !whole {
         for i in taken..chunks.len() {
             let chunk = chunks[i]
@@ -95,23 +143,25 @@ priv fn packet(mut cursor: Cursor, mut tile: Tile, data: TileData, p: Precinct, 
 }
 
 /// Cabecera y datos del paquete; `taken` cuenta los trozos que han recibido algún byte o no pedían ninguno.
-priv fn contents(mut cursor: Cursor, mut tile: Tile, data: TileData, p: Precinct, layer: u16, style: u8, mut chunks: Vec<Chunk>, mut taken: u64) fails { Stop } {
-    let body_len = data.body.len()
-    if (cursor.flags & SOP) != 0 && body_len - cursor.body >= 2 && data.body[cursor.body] == 0xFF && data.body[cursor.body + 1] == 0x91 {
+priv fn contents(mut cursor: Cursor, mut tile: Tile, data: TileData, body: [u8], p: Precinct, layer: u16, style: u8, mut chunks: Vec<Chunk>, mut taken: u64) fails { Stop } {
+    let body_len = body.len()
+    if (cursor.flags & SOP) != 0 && body_len - cursor.body >= 2 && body[cursor.body] == 0xFF && body[cursor.body + 1] == 0x91 {
         if body_len - cursor.body < 6 { fail Stop {} }
         cursor.body += 6
     }
     let used = if data.has_headers {
         header_length(data.headers[cursor.packed..], mut tile, p, layer, style, cursor.flags, mut chunks)?
     } else {
-        header_length(data.body[cursor.body..], mut tile, p, layer, style, cursor.flags, mut chunks)?
+        header_length(body[cursor.body..], mut tile, p, layer, style, cursor.flags, mut chunks)?
     }
     if data.has_headers { cursor.packed += used } else { cursor.body += used }
     for i in 0..chunks.len() {
         let chunk = chunks[i]
         let left = body_len - cursor.body
         let take = if chunk.bytes < left { chunk.bytes } else { left }
-        tile.blocks[chunk.block].segments[chunk.segment].data.push_bytes(data.body[cursor.body..cursor.body + take])
+        tile.blocks[chunk.block].segments[chunk.segment].size += take
+        chunks[i].from = cursor.body
+        chunks[i].size = take
         cursor.body += take
         if take > 0 || chunk.bytes == 0 { taken += 1 }
         // Cortado a media: lo que hay ya está guardado.
@@ -205,7 +255,7 @@ priv fn lengths(source: [u8], mut bits: Bits, mut block: CodeBlock, index: u64, 
         }
         if !open {
             if count >= MAX_SEGMENTS { fail Stop {} }
-            block.segments.push(Segment { passes: 0, data: [] })
+            block.segments.push(Segment { passes: 0, from: UNPLACED, size: 0 })
         }
         let number = block.segments.len() - 1
         let have = block.segments[number].passes
@@ -217,6 +267,6 @@ priv fn lengths(source: [u8], mut bits: Bits, mut block: CodeBlock, index: u64, 
         block.segments[number].passes = have + added
         block.passes = block.passes.saturating_add(added)
         passes -= added
-        chunks.push(Chunk { block: index, segment: number, bytes: length, passes: added })
+        chunks.push(Chunk { block: index, segment: number, bytes: length, passes: added, from: 0, size: 0 })
     }
 }

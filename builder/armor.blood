@@ -1,0 +1,238 @@
+/// Contenido con `ASCII85Decode` encima del Flate: se le quita la armadura entre hilos y queda lo comprimido, que es lo que leen los
+/// caminos en flujo. Solo se guarda eso: el texto se lee del archivo a trozos, sin mapearlo entero.
+///
+/// Cada cifra va a un sitio que solo depende de cuántas hay antes (`z` vale por cinco): una pasada las cuenta por tramos y otra
+/// escribe cada trozo de la salida desde su primera cifra. Lo que `filters` no leería entero no se lee aquí: decide el camino general.
+namespace builder
+
+/// Texto que cuenta cada tarea; también lo que como mucho se recorre para encontrar una cifra.
+priv const ARMOR_PIECE: u64 = 65536
+/// Bytes de salida de cada tarea: grupos enteros.
+priv const ARMOR_JOB: u64 = 1048576
+
+@inline(always)
+priv fn armor_white(b: u8) -> bool { b == 0x00 || b == 0x09 || b == 0x0a || b == 0x0c || b == 0x0d || b == 0x20 }
+
+/// Lo que hay en un tramo: cifras hasta su final o hasta el `~`.
+priv struct ArmorCount { digits: u64, ended: bool, bad: bool }
+
+@overflow(wrap)
+priv fn count_digits(text: [u8]) -> ArmorCount {
+    let plain: u64 = 0
+    let zeros: u64 = 0
+    let blank: u64 = 0
+    for b in text {
+        plain += if b.wrapping_sub('!') <= 84 { 1u64 } else { 0u64 }
+        zeros += if b == 'z' { 1u64 } else { 0u64 }
+        blank += if armor_white(b) { 1u64 } else { 0u64 }
+    }
+    if plain + zeros + blank == text.len() { return ArmorCount { digits: plain + zeros * 5, ended: false, bad: false } }
+    // El último tramo, o uno roto.
+    let digits: u64 = 0
+    for b in text {
+        if b.wrapping_sub('!') <= 84 { digits += 1 } else if b == 'z' { digits += 5 } else if b == '~' { return ArmorCount { digits, ended: true, bad: false } }
+        else if !armor_white(b) { return ArmorCount { digits, ended: false, bad: true } }
+    }
+    ArmorCount { digits, ended: false, bad: true }
+}
+
+/// Lo que ven los hilos. `at`: dónde está `text` en el archivo, si está. Sin `starts` se cuentan las cifras de cada tramo,
+/// en `counts`; con ellos se escribe `out`.
+@derive(Copy) priv struct ArmorCtx { c: Context, text: [u8], at: Option<u64>, counts: mem.Raw<u64>, starts: [u64], out: mem.Raw<u8>, broken: [std.sync.Atomic<u64>] }
+
+@c_fn("builder_armor_worker") pub fn armor_worker(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, par.Threads, par.Indirect } {
+            let t = par.Task.of(arg)
+            let x = t.context<ArmorCtx>()
+            let buf: Vec<u8> = []
+            let piece: Vec<u8> = []
+            while t.next() is .Some(i) {
+                let good = if x.starts.len() == 0 { x.count(i, mut buf) } else { x.write(i, mut buf, mut piece) }
+                // Relaxed: solo se mira con todos acabados.
+                if !good { x.broken[0].store(1, .Relaxed) }
+            }
+        }
+    }
+    1
+}
+
+/// Deja en `buf` `text[lo..hi]`, leído del archivo para que no quede mapeado.
+priv fn ArmorCtx.load(x: ArmorCtx, lo: u64, hi: u64, mut buf: Vec<u8>) -> bool needs { source.Sys } {
+    let n = hi - lo
+    if x.at is .Some(from) {
+        buf.resize_u8(n, 0)
+        let read = try x.c.d.source().read_at(from + lo, mut buf.slice_mut(0, n))
+        return match read { .Ok(got) => got == n, .Err(_) => false }
+    }
+    buf.clear()
+    buf.push_bytes(x.text[lo..hi])
+    true
+}
+
+/// Las cifras del tramo `i`, por dos, y uno más si ahí acaba.
+priv fn ArmorCtx.count(x: ArmorCtx, i: u64, mut buf: Vec<u8>) -> bool needs { source.Sys, std.Unsafe } {
+    let (lo, hi) = par.part(x.text.len(), ARMOR_PIECE, i)
+    if !x.load(lo, hi, mut buf) { return false }
+    let found = count_digits(buf)
+    x.counts.put(i, found.digits * 2 + if found.ended { 1 } else { 0 })
+    // Lo malo tras el tramo donde acaba no cuenta, y eso solo se sabe con todos.
+    if found.bad { x.counts.put(i, std.u64.MAX) }
+    true
+}
+
+/// Los grupos del trozo `i` de la salida.
+priv fn ArmorCtx.write(x: ArmorCtx, i: u64, mut buf: Vec<u8>, mut piece: Vec<u8>) -> bool needs { mem.Sys, source.Sys, std.Unsafe } {
+    let (lo, hi) = par.part(x.out.len(), ARMOR_JOB, i)
+    let digit = lo / 4 * 5
+    let low = piece_with(x.starts, digit)
+    let high = piece_with(x.starts, digit + (hi - lo + 3) / 4 * 5 - 1) + 1
+    if !x.load(low * ARMOR_PIECE, std.num.min(high * ARMOR_PIECE, x.text.len()), mut buf) { return false }
+    piece.resize_u8(hi - lo, 0)
+    if !write_groups(buf, digit - x.starts[low], mut piece.slice_mut(0, hi - lo)) { return false }
+    x.out.write(x.c.a, lo, piece)
+    true
+}
+
+/// Lo de dentro de la armadura; ninguno si no está sana.
+fn unarmored(c: Context, raw: [u8]) -> Option<[u8]> from {} needs { Io } {
+    let from: u64 = 0
+    while from < raw.len() && armor_white(raw[from]) { from += 1 }
+    // Algunos productores conservan el `<~` de PostScript.
+    if raw.len() - from >= 2 && raw[from] == '<' && raw[from + 1] == '~' { from += 2 }
+    let text = c.a.hold(raw[from..]).get()
+    let flags = std.Vec.zeroed_atomic_u64(1)
+    let broken = lasting(c.a, flags.view_of())
+    let n = par.parts(text.len(), ARMOR_PIECE)
+    let x = ArmorCtx { c, text, at: c.d.source().offset_of(text), counts: c.a.raw(n), starts: [], out: mem.Raw.none(), broken }
+    c.pool.each(n, Jobs.armor(), x)
+    let failed = flags.view_of()
+    let unread = failed[0].load(.Relaxed)
+    if unread != 0 { return .None }
+    // Cifras antes de cada tramo, y las que hay.
+    let starts: Vec<u64> = Vec.with_capacity(n + 1)
+    let total: u64 = 0
+    for i in 0..n {
+        let found = x.counts.read(i)
+        if found == std.u64.MAX { return .None }
+        starts.push(total)
+        total += found / 2
+        if found % 2 == 1 { break }
+    }
+    let odd = total % 5
+    if odd == 1 { return .None }
+    let len = total / 5 * 4 + if odd == 0 { 0 } else { odd - 1 }
+    if len == 0 { return .None }
+    let paid = try c.d.flate().spend(len)
+    if paid is .Err(_) { return .None }
+    // Se escribe donde se queda: copiarlo al acabar ocuparía el doble.
+    let out: mem.Raw<u8> = c.a.raw(len)
+    c.pool.each(par.parts(len, ARMOR_JOB), Jobs.armor(), ArmorCtx { starts: c.a.keep(move starts), out, ..x })
+    let done = flags.view_of()
+    let failures = done[0].load(.Relaxed)
+    if failures != 0 { return .None }
+    // Lo que se haya mirado del archivo ya no hace falta en memoria.
+    if c.d.source().offset_of(raw) is .Some(start) { c.d.source().release(start, start + raw.len()) }
+    .Some(out.view(c.a, len))
+}
+
+/// El último tramo que empieza en esa cifra o antes.
+priv fn piece_with(starts: [u64], digit: u64) -> u64 {
+    let low: u64 = 0
+    let high = starts.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if starts[mid] <= digit { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// Escribe en `out` los grupos desde la cifra `skip` de `text`, la primera de uno. `false` si alguno no vale.
+@overflow(wrap)
+priv fn write_groups(text: [u8], skip: u64, mut out: [u8]) -> bool {
+    let pos: u64 = 0
+    let left = skip
+    while left != 0 {
+        if pos >= text.len() { return false }
+        let b = text[pos]
+        pos += 1
+        if b == 'z' {
+            // En mitad de un grupo no vale.
+            if left < 5 { return false }
+            left -= 5
+        } else if !armor_white(b) { left -= 1 }
+    }
+    let at: u64 = 0
+    while at < out.len() {
+        let group: u64 = 0
+        let count: u64 = 0
+        if pos + 5 <= text.len() {
+            let a = text[pos].wrapping_sub('!')
+            let b = text[pos + 1].wrapping_sub('!')
+            let c = text[pos + 2].wrapping_sub('!')
+            let d = text[pos + 3].wrapping_sub('!')
+            let e = text[pos + 4].wrapping_sub('!')
+            if a <= 84 && b <= 84 && c <= 84 && d <= 84 && e <= 84 {
+                group = (((a.to_u64() * 85 + b.to_u64()) * 85 + c.to_u64()) * 85 + d.to_u64()) * 85 + e.to_u64()
+                count = 5
+                pos += 5
+            }
+        }
+        while count < 5 {
+            let b: u8 = if pos < text.len() { text[pos] } else { '~' }
+            if b == '~' { break }
+            pos += 1
+            if b == 'z' {
+                if count != 0 { return false }
+                count = 5
+            } else if !armor_white(b) {
+                group = group * 85 + b.wrapping_sub('!').to_u64()
+                count += 1
+            }
+        }
+        let bytes: u64 = 4
+        if count < 5 {
+            if count < 2 { return false }
+            bytes = count - 1
+            for _ in count..5 { group = group * 85 + 84 }
+        }
+        if group > 4294967295 || bytes > out.len() - at { return false }
+        if bytes == 4 { std.bytes.store_u32_le_slice(mut out, at, group.to_u32().swap_bytes()) }
+        else { for k in 0..bytes { out[at + k] = (group >> (24 - 8 * k) & 255).to_u8() } }
+        at += bytes
+    }
+    true
+}
+
+/// Un flujo de contenido sin predictor: lo que ocupa en el archivo, y si lleva armadura encima del Flate.
+@derive(Copy) struct Packed { raw: [u8], armored: bool }
+
+/// Lo que ocupa comprimido, más o menos.
+fn Packed.weight(p: Packed) -> u64 { if p.armored { p.raw.len() / 5 * 4 } else { p.raw.len() } }
+
+/// Lo comprimido.
+fn Packed.flate(p: Packed, c: Context) -> Option<[u8]> from {} needs { Io } { if p.armored { unarmored(c, p.raw) } else { .Some(c.a.hold(p.raw).get()) } }
+
+/// Ninguno si sus filtros no son Flate solo o debajo de `ASCII85Decode`, sin parámetros.
+fn packed_of(c: Context, stream: syntax.Stream) -> Option<Packed> from {} needs { Io } fails { error.Error } {
+    if stream.dict.get(b"DecodeParms") is .Some(parms) {
+        match c.d.deref(c.a, parms)? {
+            .Null => {}
+            .Array(items) => { for item in items { if !(c.d.deref(c.a, item)? is .Null) { return .None } } }
+            _ => return .None
+        }
+    }
+    let .Some(filter) = stream.dict.get(b"Filter") else { return .None }
+    let armored = false
+    match c.d.deref(c.a, filter)? {
+        .Name(name) => if name != b"FlateDecode" { return .None }
+        .Array(items) => {
+            if items.len() == 0 || items.len() > 2 { return .None }
+            armored = items.len() == 2
+            if armored { if !(c.d.deref(c.a, items[0])? is .Name(name) && name == b"ASCII85Decode") { return .None } }
+            if !(c.d.deref(c.a, items[items.len() - 1])? is .Name(name) && name == b"FlateDecode") { return .None }
+        }
+        _ => return .None
+    }
+    .Some(Packed { raw: c.d.raw_stream(c.a, stream)?, armored })
+}

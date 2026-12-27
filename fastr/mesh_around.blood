@@ -1,0 +1,153 @@
+/// Mallas densas con cualquier cosa debajo, encima y como recorte.
+///
+/// `veil` pide que un relleno liso tape la página bajo el recorte. Aquí no hace falta: lo de antes se pinta por el camino general, la malla
+/// se evalúa sobre los píxeles que haya, con cualquier mezcla, y se ve a través de su recorte. Lo que decide es cuántas celdas se pintan.
+namespace fastr
+
+/// Píxeles de la página por celda hasta los que conviene este camino. Aquí se mira cada píxel aunque la malla sea pequeña: unas 1400
+/// instrucciones con dos mallas de nueve millones de celdas y una máscara. El general pinta cada celda aunque no se vea: con esas mismas, 5000
+/// por celda a 992 píxeles de lado y 390 000 a 6100, porque cuesta más cuanto más ocupa. Ocho píxeles son 11 000: a favor de este ya antes.
+priv const PIXELS_PER_CELL: u64 = 8
+
+/// Tramos que se miran como mucho: cada uno compone la página entera. Los demás van por el camino general.
+priv const MESH_RUNS: u64 = 8
+
+priv fn is_dense(cells: u64, view: surface.View) -> bool {
+    std.u64.saturating_mul(cells, PIXELS_PER_CELL) >= view.width.to_u64() * view.height.to_u64()
+}
+
+/// Las celdas de todas las mallas de la escena.
+priv fn scene_cells(s: scene.Scene) -> u64 {
+    let total: u64 = 0
+    for shade in s.shadings {
+        if shade.kind is .LatticeMesh { columns, rows, .. } { total = total.saturating_add(columns.to_u64() * rows.to_u64()) }
+    }
+    total
+}
+
+/// Las celdas que pinta un tramo ya reconocido.
+priv fn page_cells(m: MeshPage) -> u64 {
+    let total: u64 = 0
+    for g in m.specs { total = total.saturating_add(g.cols * g.rows) }
+    total
+}
+
+/// Lo que puede ir en un tramo de mallas: una malla, o un grupo que `recognize_meshes` mirará por dentro.
+priv fn may_mesh(s: scene.Scene, op: scene.Op) -> bool {
+    if is_mesh(s, op) { return true }
+    let .Child { node, .. } = op else { return false }
+    if node.index() >= s.nodes.len() { return false }
+    let ops = s.nodes[node.index()].ops
+    if ops.len() == 0 { return false }
+    // Basta con mirar el principio: lo demás lo rechaza el reconocedor.
+    is_mesh(s, ops[0]) || ops[0] is .Child { .. }
+}
+
+/// El recorte del que cuelgan todas las operaciones, el más hondo. `.None` si no hay o alguna va sin recorte. Cada recorte se sube una
+/// vez, por muchas operaciones que cuelguen de él.
+fn shared_clip(s: scene.Scene, ops: [scene.Op]) -> Option<scene.ClipId> {
+    // La cadena de la primera, de dentro a fuera, y cuántos se han quitado ya de su principio.
+    let chain: Vec<scene.ClipId> = Vec.new()
+    let from: u64 = 0
+    // Por recorte, en qué eslabón de `chain` se junta con ella, más uno. Hace falta desde el segundo recorte distinto.
+    let met: Vec<u32> = Vec.new()
+    let last: u32 = 0
+    for i in 0..ops.len() {
+        let state = op_state(ops[i])
+        if state.index() >= s.states.len() { return .None }
+        let .Some(own) = s.states[state.index()].clip else { return .None }
+        if i > 0 && own.id == last { continue }
+        last = own.id
+        let current: Option<scene.ClipId> = .Some(own)
+        if i == 0 {
+            while current is .Some(id) {
+                if id.index() >= s.clips.len() || chain.len() > s.clips.len() { return .None }
+                chain.push(id)
+                current = s.clips[id.index()].parent
+            }
+            continue
+        }
+        if met.is_empty() {
+            met = std.Vec.filled(s.clips.len(), 0u32)
+            for k in 0..chain.len() { met[chain[k].index()] = (k + 1).to_u32() }
+        }
+        let steps: u64 = 0
+        let link: u32 = 0
+        while current is .Some(id) {
+            if id.index() >= s.clips.len() || steps > s.clips.len() { return .None }
+            link = met[id.index()]
+            if link != 0 { break }
+            steps += 1
+            current = s.clips[id.index()].parent
+        }
+        if link == 0 { return .None }
+        current = .Some(own)
+        while current is .Some(id) {
+            if met[id.index()] != 0 { break }
+            met[id.index()] = link
+            current = s.clips[id.index()].parent
+        }
+        from = std.num.max(from, link.to_u64() - 1)
+    }
+    if from < chain.len() { .Some(chain[from]) } else { .None }
+}
+
+/// Dibuja la página si lleva alguna malla densa en la raíz o dentro de Forms que equivalen a no estar. `.None` si no.
+pub fn mesh_around(given: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    if !is_dense(scene_cells(given.scene), given.view) { return .None }
+    let r = Request { scene: unfolded(given.a, given.scene, .Meshes, given.view), ..given }
+    let .Some(ops) = root_ops(r.scene) else { return .None }
+    if !splits(r, ops) { return .None }
+    let page: Option<surface.Image> = .None
+    // Lo que ya está pintado, y por dónde se busca.
+    let painted: u64 = 0
+    let at: u64 = 0
+    let tries: u64 = 0
+    while at < ops.len() && tries < MESH_RUNS {
+        if !may_mesh(r.scene, ops[at]) {
+            at += 1
+            continue
+        }
+        tries += 1
+        let from = at
+        while at < ops.len() && may_mesh(r.scene, ops[at]) { at += 1 }
+        let clip = shared_clip(r.scene, ops[from..at])
+        let bare = Request { scene: if clip is .Some(id) { without_clip(r.a, r.scene, id) } else { r.scene }, ..r }
+        let .Some(found) = recognize_meshes(r.a, bare.scene, .Some(ops[from..at]), r.view)? else { continue }
+        if !is_dense(page_cells(found), r.view) { continue }
+        let (lo, hi) = same_layer(r.scene, ops, from, at, clip)
+        // Lo ya pintado no es de esta capa.
+        lo = std.num.max(lo, painted)
+        let ground = ground_of(r, ops, painted, lo, from, clip, page)?
+        let .Some(core) = found.draw_over(bare, .Shown(ground.shown()))? else { return .None }
+        let layer = move core
+        // Lo demás del mismo recorte, también las otras mallas, va en esta capa: partirla dejaría su borde compuesto dos veces.
+        while at < hi {
+            let next = at
+            while next < hi && !may_mesh(r.scene, ops[next]) { next += 1 }
+            if next > at { layer = over_core(r, move layer, ops[at..next], clip)? }
+            at = next
+            if at == hi { break }
+            let end = at
+            while end < hi && may_mesh(r.scene, ops[end]) { end += 1 }
+            tries += 1
+            // Si llevan además un recorte suyo, se ven a través de él dentro de la capa.
+            let own = shared_clip(bare.scene, ops[at..end])
+            let free = Request { scene: if own is .Some(id) { without_clip(r.a, bare.scene, id) } else { bare.scene }, ..r }
+            let more: Option<MeshPage> = if tries <= MESH_RUNS { recognize_meshes(r.a, free.scene, .Some(ops[at..end]), r.view)? } else { .None }
+            // Lo que no se reconoce queda para otra capa, o para el camino general.
+            let .Some(run) = more else { hi = at; break }
+            let .Some(over) = run.draw_over(free, .Shown(layer.rgb.view_of()))? else { hi = at; break }
+            if own is .Some(id) { show_through(bare, id, mut over, layer)? }
+            layer = move over
+            at = end
+        }
+        if clip is .Some(id) { show_through(r, id, mut layer, ground.below)? }
+        page = .Some(move layer)
+        painted = hi
+        at = hi
+    }
+    if painted == 0 { return .None }
+    if painted == ops.len() { return page }
+    .Some(paint_ops(r, ops[painted..], page)?)
+}

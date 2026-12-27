@@ -339,37 +339,54 @@ priv fn moved_found(move f: Found, base_bits: u64) -> Found {
         .Chunk(c) => {
             c.start_bit += base_bits
             c.end_bit += base_bits
+            c.block = raised(c.block, base_bits)
+            let kept = std.mem.replace(mut c.history, .None)
+            if move kept is .Some(h) {
+                h.block = c.block
+                c.history = .Some(move h)
+            }
             .Chunk(move c)
         }
         other => move other
     }
 }
+priv fn raised(bit: Option<u64>, base_bits: u64) -> Option<u64> { if bit is .Some(b) { .Some(b + base_bits) } else { .None } }
 priv fn moved_limit(limit: Option<u64>, base_bits: u64) -> Option<u64> { if limit is .Some(l) { .Some(l - base_bits) } else { .None } }
 
 /// Decodifica un plan: la continuación con la historia de su trozo anterior, el primero exacto y los demás especulando
-/// desde un candidato. Si el flujo se lee del archivo, sobre la ventana; un fallo exacto puede deberse a que se queda
-/// corta, así que se repite con el flujo entero, y uno especulativo ya lo rehace la cadena.
+/// desde un candidato. Si el flujo se lee del archivo, sobre la ventana; si se queda corta, porque el último bloque es de
+/// megas, se repite con una mayor y, si tampoco, con el flujo entero.
 priv fn Job.decode_plan(j: Job, mut h: Hand, plan: Plan, move history: Option<History>) -> Outcome needs { Io } {
     let how = if plan.exact { How.Exact } else { How.Spec }
     h.ready(j)
-    let windowed = h.view.load(j.payload.len(), j.file, plan.search_start, plan.limit)
-    if windowed {
+    let plan = plan.clone()
+    for margin in [MARGIN, WIDE_MARGIN] {
+        let block: Option<u64> = if history is .Some(from) { from.block } else { .None }
+        if !h.view.load(j.payload.len(), j.file, block ?? plan.search_start, plan.limit, margin) { break }
         let shift = h.view.base * 8
         let local = plan.clone()
         if plan.candidate is .Some(c) { local.candidate = .Some(c - shift) }
         local.search_start = plan.search_start - shift
         local.search_end = plan.search_end.saturating_sub(shift)
         local.limit = moved_limit(plan.limit, shift)
-        let found = decode_local(mut h.kit, h.view.buf, j.cfg, local, history)
+        h.kit.cut = h.view.is_short(j.payload.len())
+        h.kit.stuck = .None
+        let found = decode_local(mut h.kit, h.view.buf, j.cfg, local, history, shift)
+        h.kit.cut = false
+        if h.kit.stuck is .Some(at) {
+            // Lo de antes de ese comienzo ya está mirado.
+            if history is .None && !plan.exact { plan.candidate = .Some(at + shift) }
+            continue
+        }
         let retry = if found is .Failed(_) { plan.exact } else { false }
         if !retry { return Outcome { how, found: moved_found(move found, shift) } }
     }
-    Outcome { how, found: decode_local(mut h.kit, j.payload, j.cfg, plan, history) }
+    Outcome { how, found: decode_local(mut h.kit, j.payload, j.cfg, plan, history, 0) }
 }
 
-priv fn decode_local(mut k: Kit, payload: [u8], cfg: Config, plan: Plan, history: Option<History>) -> Found needs { std.Unsafe } {
-    if history is .Some(h) { return found_or_missing(decode_continuation(mut k, payload, plan.search_start, plan.limit, cfg, h)) }
-    if plan.exact { return found_or_failed(try decode_exact(mut k, payload, 0, plan.limit, [], cfg)) }
+priv fn decode_local(mut k: Kit, payload: [u8], cfg: Config, plan: Plan, history: Option<History>, shift: u64) -> Found needs { std.Unsafe } {
+    if history is .Some(h) { return found_or_missing(decode_continuation(mut k, payload, plan.search_start, plan.limit, cfg, h, shift)) }
+    if plan.exact { return found_or_failed(try decode_exact(mut k, payload, 0, plan.limit, [], cfg, .None)) }
     found_or_missing(decode_speculative(mut k, payload, plan.candidate, plan.search_start, plan.search_end, plan.limit, cfg))
 }
 priv fn found_or_missing(move c: Option<Chunk>) -> Found {
@@ -388,13 +405,13 @@ priv fn found_or_failed(move c: Result<Chunk, error.Error>) -> Found {
 /// Rehace en exacto un trozo, sobre la ventana si basta.
 priv fn Job.redo(j: Job, mut h: Hand, r: RedoRequest) -> Found needs { Io } {
     h.ready(j)
-    let windowed = h.view.load(j.payload.len(), j.file, r.start_bit, r.limit)
-    if windowed {
+    for margin in [MARGIN, WIDE_MARGIN] {
+        if !h.view.load(j.payload.len(), j.file, r.block ?? r.start_bit, r.limit, margin) { break }
         let shift = h.view.base * 8
-        let c = try decode_exact(mut h.kit, h.view.buf, r.start_bit - shift, moved_limit(r.limit, shift), r.window, j.cfg)
+        let c = try decode_exact(mut h.kit, h.view.buf, r.start_bit - shift, moved_limit(r.limit, shift), r.window, j.cfg, moved_limit(r.block, shift))
         if c is .Ok(_) { return moved_found(found_or_failed(move c), shift) }
     }
-    found_or_failed(try decode_exact(mut h.kit, j.payload, r.start_bit, r.limit, r.window, j.cfg))
+    found_or_failed(try decode_exact(mut h.kit, j.payload, r.start_bit, r.limit, r.window, j.cfg, r.block))
 }
 
 // Entregar.
@@ -418,11 +435,18 @@ priv fn Job.deliver(j: Job, mut h: Hand, move d: Delivery, mut piece: Vec<Piece>
             return sum
         }
     }
-    j.fl.recycle(move body)
+    j.release(move body)
     match move sum {
         .Ok(a) => a
         .Err(e) => { fail e }
     }
+}
+/// Suelta un trozo entregado, y del todo lo que haya crecido de más.
+priv fn Job.release(j: Job, move body: Body) needs { std.Unsafe } {
+    let Body { wide, start, len, tail, skip, holes, tokens, made } = move body
+    let kept: Vec<u8> = []
+    if wide.cap() >= WIDE_BYTES { j.fl.keep_wide(move wide, j.cfg) } else { kept = move wide }
+    j.fl.recycle(Body { wide: move kept, start, len, tail: move tail, skip, holes: move holes, tokens: move tokens, made })
 }
 
 /// Resuelve las marcas en tramos que caben en la caché y copia cada uno a `to`.

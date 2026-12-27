@@ -1,0 +1,516 @@
+/// Perfiles ICC con tablas (`lut8Type`, `lut16Type` y `lutAToBType`; ICC.1:2010, 10.10 a 10.12), ya leídos: de 1, 3 o 4
+/// componentes al espacio de conexión y de ahí a sRGB. Los lee `color/icc_lut.blood`.
+///
+/// Las etapas son siempre las mismas; lo que un tipo no trae va vacío:
+///
+///     curvas de entrada, tabla, curvas intermedias, matriz, curvas de salida
+///
+/// En la tabla se interpola por tetraedros, como hacen los motores de color: el eje de los grises sale sin mezclar vecinos
+/// de otro tono. Con cuatro tintas, la primera va en línea recta entre dos cubos de las otras tres.
+namespace color
+
+/// Una curva: una tabla de muestras de 1 o 2 bytes, o una fórmula.
+@derive(Copy) pub struct LutCurve {
+    /// 0, identidad; 1, muestras de un byte; 2, de dos; 3 a 7, las fórmulas 0 a 4 de `para`.
+    pub kind: u8
+    /// Dónde empiezan sus muestras en `Lut.bytes`.
+    pub from: u64
+    pub count: u64
+    pub params: [f64; 7]
+}
+
+/// Las tablas de un perfil para un propósito, y la cuenta que falta hasta sRGB.
+@derive(Copy) pub struct Lut {
+    /// El mismo número, el mismo perfil con el mismo propósito.
+    pub id: u64
+    pub inputs: u64
+    pub outputs: u64
+    /// La etiqueta del perfil: las curvas y la tabla son trozos suyos. Todo lo demás va por valor, sin tramos dentro de tramos.
+    pub bytes: [u8]
+    pub first: [LutCurve; 4]
+    /// Puntos de la tabla en cada entrada, y dónde empieza en `bytes`; 0 si no hay tabla: pasan las entradas tal cual.
+    pub grid: [u64; 4]
+    pub nodes: u64
+    /// Bytes de cada valor de la tabla: 1 o 2.
+    pub wide: u64
+    pub middle: [LutCurve; 4]
+    /// Tres filas de tres y el desplazamiento.
+    pub matrix: Option<[f64; 12]>
+    pub last: [LutCurve; 4]
+    /// El espacio de conexión es L*a*b*; si no, XYZ. `lab16` es la codificación de 16 bits de la versión 2.
+    pub lab: bool
+    pub lab16: bool
+    /// De XYZ (con el blanco D50) al RGB lineal de sRGB: por filas, y el desplazamiento. Lleva dentro la adaptación al
+    /// blanco, el punto negro y, en el colorimétrico absoluto, el papel.
+    pub to_linear: [f64; 12]
+    /// `hides_nothing`.
+    pub even: bool
+}
+
+/// Las cuatro lecturas de un perfil, por propósito: 0, colorimétrico relativo, que es el de omisión en PDF; 1,
+/// perceptual; 2, saturación; 3, colorimétrico absoluto.
+pub const INTENTS: u64 = 4
+
+/// El propósito que nombra `ri`, `/RI` o `/Intent`; uno desconocido vale el de omisión (ISO 32000-1, 8.6.5.8).
+pub fn intent_of(name: [u8]) -> u8 {
+    if name == b"Perceptual" { return 1 }
+    if name == b"Saturation" { return 2 }
+    if name == b"AbsoluteColorimetric" { return 3 }
+    0
+}
+
+pub fn intent_name(intent: u8) -> [u8] {
+    match intent { 1 => b"Perceptual", 2 => b"Saturation", 3 => b"AbsoluteColorimetric", _ => b"RelativeColorimetric" }
+}
+
+/// Un número acabado en `[0, 1]`: lo que no es un número da 0.
+@inline(always)
+priv fn unit_of(v: f64) -> f64 { if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 } }
+
+@inline(always)
+priv fn sample_of(c: LutCurve, bytes: [u8], i: u64) -> f64 {
+    if c.kind == 1 { return bytes[c.from + i].to_f64() / 255.0 }
+    ((bytes[c.from + 2 * i].to_u64() << 8) | bytes[c.from + 2 * i + 1].to_u64()).to_f64() / 65535.0
+}
+
+priv fn raised(base: f64, g: f64) -> f64 { if base > 0.0 { std.f64.pow(base, g) } else { 0.0 } }
+
+/// La que no cambia nada.
+pub fn LutCurve.plain() -> LutCurve { LutCurve { kind: 0, from: 0, count: 0, params: [0.0; 7] } }
+
+pub fn LutCurve.at(c: LutCurve, bytes: [u8], x: f64) -> f64 {
+    if c.kind == 0 { return x }
+    if c.kind <= 2 {
+        let v = unit_of(x)
+        if c.count == 1 { return sample_of(c, bytes, 0) }
+        let at = v * (c.count - 1).to_f64()
+        let low = std.num.min(at.to_u64(), c.count - 2)
+        let below = sample_of(c, bytes, low)
+        return below + (sample_of(c, bytes, low + 1) - below) * (at - low.to_f64())
+    }
+    let p = c.params
+    if c.kind == 3 { return raised(x, p[0]) }
+    let power = raised(p[1] * x + p[2], p[0])
+    if c.kind == 4 { return power }
+    if c.kind == 5 { return power + p[3] }
+    if c.kind == 6 { return if x >= p[4] { power } else { p[3] * x } }
+    if x >= p[4] { power + p[5] } else { p[3] * x + p[6] }
+}
+
+@inline(always)
+priv fn Lut.node(l: Lut, at: u64, k: u64) -> f64 {
+    let i = at + k
+    if l.wide == 1 { return l.bytes[l.nodes + i].to_f64() / 255.0 }
+    ((l.bytes[l.nodes + 2 * i].to_u64() << 8) | l.bytes[l.nodes + 2 * i + 1].to_u64()).to_f64() / 65535.0
+}
+
+/// Suma a `out` los valores del nodo `at` por `weight`.
+@inline(always)
+priv fn Lut.add(l: Lut, at: u64, weight: f64, mut out: [f64; 4]) {
+    if weight == 0.0 { return }
+    for k in 0..l.outputs { out[k] += l.node(at, k) * weight }
+}
+
+/// La celda de cada entrada en la tabla y lo que queda dentro. La última celda llega hasta el último punto.
+@derive(Copy) pub struct LutCell { pub low: [u64; 4], pub part: [f64; 4] }
+
+/// El orden de tres partes, de mayor a menor. Con empates, el primero: los pesos de los que empatan salen iguales.
+@inline(always)
+priv fn falling(a: f64, b: f64, c: f64) -> [u64; 3] {
+    if a >= b {
+        if b >= c { return [0, 1, 2] }
+        if a >= c { return [0, 2, 1] }
+        return [2, 0, 1]
+    }
+    if a >= c { return [1, 0, 2] }
+    if b >= c { return [1, 2, 0] }
+    [2, 1, 0]
+}
+
+/// Los valores de la tabla en `v`, que ya está en `[0, 1]`.
+fn Lut.table(l: Lut, v: [f64; 4]) -> [f64; 4] {
+    let n = l.inputs
+    let step: [u64; 4] = [0; 4]
+    let low: [u64; 4] = [0; 4]
+    let part: [f64; 4] = [0.0; 4]
+    let stride = l.outputs
+    let base: u64 = 0
+    for j in 0..n {
+        let i = n - 1 - j
+        let points = l.grid[i]
+        if points > 1 {
+            let at = v[i] * (points - 1).to_f64()
+            low[i] = std.num.min(at.to_u64(), points - 2)
+            part[i] = at - low[i].to_f64()
+            step[i] = stride
+        }
+        base += low[i] * stride
+        stride *= points
+    }
+    let out: [f64; 4] = [0.0; 4]
+    if n == 1 {
+        l.add(base, 1.0 - part[0], mut out)
+        l.add(base + step[0], part[0], mut out)
+        return out
+    }
+    let first = n - 3
+    let order = falling(part[first], part[first + 1], part[first + 2])
+    let p = first + order[0]
+    let q = first + order[1]
+    let r = first + order[2]
+    for side in 0..(if n == 4 { 2u64 } else { 1u64 }) {
+        let share = if n == 3 { 1.0 } else if side == 0 { 1.0 - part[0] } else { part[0] }
+        let at = if side == 0 { base } else { base + step[0] }
+        l.add(at, share * (1.0 - part[p]), mut out)
+        at += step[p]
+        l.add(at, share * (part[p] - part[q]), mut out)
+        at += step[q]
+        l.add(at, share * (part[q] - part[r]), mut out)
+        at += step[r]
+        l.add(at, share * part[r], mut out)
+    }
+    out
+}
+
+/// Lo que da el perfil, codificado como lo codifique: todas las etapas menos las curvas de entrada, que ya están dadas.
+pub fn Lut.after_first(l: Lut, given: [f64; 4]) -> [f64; 4] {
+    let v: [f64; 4] = [0.0; 4]
+    for i in 0..l.inputs { v[i] = unit_of(given[i]) }
+    if l.nodes != 0 { v = l.table(v) }
+    for i in 0..l.outputs { v[i] = l.middle[i].at(l.bytes, v[i]) }
+    if l.matrix is .Some(m) {
+        let w = v
+        for i in 0..3u64 { v[i] = m[3 * i] * w[0] + m[3 * i + 1] * w[1] + m[3 * i + 2] * w[2] + m[9 + i] }
+    }
+    for i in 0..l.outputs { v[i] = l.last[i].at(l.bytes, v[i]) }
+    v
+}
+
+pub fn Lut.connection(l: Lut, components: [f64; 4]) -> [f64; 4] {
+    let v: [f64; 4] = [0.0; 4]
+    for i in 0..l.inputs { v[i] = l.first[i].at(l.bytes, unit_of(components[i])) }
+    l.after_first(v)
+}
+
+priv const D50_WHITE: [f64; 3] = [0.9642, 1.0, 0.8249]
+/// 1,0 en XYZ de 16 bits es 0x8000.
+priv const XYZ_ONE: f64 = 65535.0 / 32768.0
+
+/// Lo codificado, en XYZ con el blanco D50.
+pub fn Lut.xyz(l: Lut, v: [f64; 4]) -> [f64; 3] {
+    if !l.lab { return [v[0] * XYZ_ONE, v[1] * XYZ_ONE, v[2] * XYZ_ONE] }
+    let f = l.bent(v)
+    [D50_WHITE[0] * inverse(f[0]), D50_WHITE[1] * inverse(f[1]), D50_WHITE[2] * inverse(f[2])]
+}
+
+/// Lo codificado en L*a*b*, como `f(x)`, `f(y)` y `f(z)`: las raíces cúbicas de XYZ, con su tramo recto.
+@inline
+priv fn Lut.bent(l: Lut, v: [f64; 4]) -> [f64; 3] {
+    // En la versión 2, con 16 bits, el 100 es 0xff00 y el 0 de `a` y `b`, 0x8000.
+    let scale = if l.lab16 { 65535.0 / 65280.0 } else { 1.0 }
+    let fy = (v[0] * scale * 100.0 + 16.0) / 116.0
+    [fy + (v[1] * scale * 255.0 - 128.0) / 500.0, fy, fy - (v[2] * scale * 255.0 - 128.0) / 200.0]
+}
+
+priv fn encoded(x: f64) -> f64 { if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 } }
+
+/// El color de unas componentes, exacto.
+pub fn Lut.rgb(l: Lut, components: [f64; 4]) -> [f32; 3] {
+    let p = l.xyz(l.connection(components))
+    let m = l.to_linear
+    let out: [f32; 3] = [0.0f32; 3]
+    for i in 0..3u64 { out[i] = unit_of(encoded(unit_of(m[3 * i] * p[0] + m[3 * i + 1] * p[1] + m[3 * i + 2] * p[2] + m[9 + i]))).to_f32() }
+    out
+}
+
+/// Lo que puede volver atrás una curva que se da por creciente o decreciente: medio nivel de 8 bits, como la tabla del sombreado.
+priv const CURVE_SLACK: f64 = 0.5 / 255.0
+
+/// Puntos de una curva que se miran como mucho: con muestras de 16 bits, más no distinguen nada. De una mayor no se dice nada.
+priv const CURVE_CHECKED: u64 = 65536
+
+/// Si entre dos tramos de una tabla de `CURVE_SAMPLES` no cabe un pico: la curva tiene menos puntos que tramos, o solo sube o
+/// solo baja.
+priv fn LutCurve.hides_nothing(c: LutCurve, bytes: [u8]) -> bool {
+    if c.kind == 0 || c.kind > 2 || c.count <= CURVE_SAMPLES { return true }
+    if c.count > CURVE_CHECKED { return false }
+    let top = c.at(bytes, 0.0)
+    let bottom = top
+    let rises = true
+    let falls = true
+    for i in 1..c.count {
+        let v = c.at(bytes, i.to_f64() / (c.count - 1).to_f64())
+        rises = rises && v >= top - CURVE_SLACK
+        falls = falls && v <= bottom + CURVE_SLACK
+        if !rises && !falls { return false }
+        top = geom.max(top, v)
+        bottom = geom.min(bottom, v)
+    }
+    true
+}
+
+/// Lo mismo con todas las curvas de un perfil de tablas. Las recorre: se pregunta una vez, al leerlo (`Lut.even`). La tabla tiene como mucho 255 puntos por entrada.
+pub fn Lut.hides_nothing(l: Lut) -> bool {
+    for i in 0..4u64 {
+        if !l.first[i].hides_nothing(l.bytes) || !l.middle[i].hides_nothing(l.bytes) || !l.last[i].hides_nothing(l.bytes) { return false }
+    }
+    true
+}
+
+// La tabla intermedia de las imágenes.
+
+/// La misma tabla con todas las etapas de detrás ya dadas en cada punto, y las curvas de entrada, en la posición de cada
+/// muestra. Se interpola en el espacio de conexión, que es donde interpola el perfil: `f(x)`, `f(y)` y `f(z)` de L*a*b*, que
+/// son lineales en L, a y b, o XYZ. Por píxel quedan una interpolación, un cubo, la matriz y la curva de sRGB, que va por
+/// tabla. Los puntos se calculan la primera vez que hacen falta: una imagen pequeña no paga la tabla entera.
+///
+/// Si detrás de la tabla solo hay rectas, como en casi todos los perfiles, es la misma cuenta. Si hay curvas, darlas antes de
+/// interpolar se aparta algo: se mide con cada perfil (`Lut.fitting`), y según eso cada celda se divide en `parts`.
+pub struct LutGrid {
+    /// De cada muestra posible de cada entrada, lo que suma su celda al índice y lo que queda dentro.
+    priv at: Vec<u32>
+    priv part: Vec<f32>
+    priv range: u64
+    priv inputs: u64
+    priv grid: [u64; 4]
+    priv step: [u64; 4]
+    /// Las tres coordenadas y un 1; el 1 no es un número mientras no esté calculado.
+    priv nodes: Vec<f32>
+    priv lab: bool
+    /// `Lut.to_linear` por columnas, con el blanco dentro si es L*a*b*.
+    priv toward: [[f32; 4]; 4]
+    /// La curva de sRGB, en niveles, en `ENCODE_STEPS` pasos.
+    priv encode: Vec<f32>
+}
+
+/// Lo que puede apartarse la tabla intermedia en los `LUT_PROBES` colores con que se mide, en niveles de 255: uno, lo que ya
+/// pone el redondeo al sumarse con el de otra cuenta igual de buena.
+/// Con veinte mil colores por propósito (`icc_lut_tests.blood`), los siete perfiles de prueba quedan por debajo de 2 menos
+/// el de XYZ con curvas detrás, que en algún color junto al negro llega a 2,8.
+pub const LUT_ERROR: f64 = 1.0
+/// Puntos de la tabla intermedia como mucho: 8 MB por hilo, y solo los que se tocan.
+pub const LUT_NODES: u64 = 524288
+
+/// Pasos de la curva de sRGB; entre dos, en línea recta. Donde más se dobla, junto al final de su tramo recto, se aparta
+/// `h²/8 · |f''|` = (1/1024)²/8 · 2400 · 255 = 0,08 niveles.
+priv const ENCODE_STEPS: u64 = 1024
+
+/// Los puntos de cada entrada con las celdas divididas en `parts`; `.None` si son demasiados.
+pub fn Lut.divided(l: Lut, parts: u64) -> Option<[u64; 4]> {
+    let out: [u64; 4] = [1; 4]
+    let total: u64 = 1
+    for i in 0..l.inputs {
+        let points = if l.nodes == 0 { 2 } else { l.grid[i] }
+        out[i] = if points > 1 { (points - 1) * parts + 1 } else { 1 }
+        total = total.saturating_mul(out[i])
+        if total > LUT_NODES { return .None }
+    }
+    .Some(out)
+}
+
+/// Los puntos de la tabla intermedia con esas partes; 0 si no la admite.
+pub fn Lut.spread(l: Lut, parts: u64) -> u64 {
+    if parts == 0 { return 0 }
+    let .Some(grid) = l.divided(parts) else { return 0 }
+    grid[0] * grid[1] * grid[2] * grid[3]
+}
+
+/// La tabla intermedia para muestras de 0 a `range - 1` con su `/Decode`; `.None` si el perfil no la admite.
+pub fn LutGrid.new(l: Lut, parts: u64, range: u64, low: [f64], high: [f64]) -> Option<LutGrid> {
+    if parts == 0 || range < 2 { return .None }
+    let .Some(grid) = l.divided(parts) else { return .None }
+    let step: [u64; 4] = [0; 4]
+    let stride: u64 = 1
+    for j in 0..l.inputs {
+        let i = l.inputs - 1 - j
+        step[i] = if grid[i] > 1 { stride } else { 0 }
+        stride *= grid[i]
+    }
+    let at: Vec<u32> = Vec.with_capacity(range * l.inputs)
+    let part: Vec<f32> = Vec.with_capacity(range * l.inputs)
+    let most = (range - 1).to_f64()
+    for i in 0..l.inputs {
+        for v in 0..range {
+            let x = unit_of(low[i] + v.to_f64() * (high[i] - low[i]) / most)
+            let y = unit_of(l.first[i].at(l.bytes, x)) * (grid[i] - 1).to_f64()
+            let cell = if grid[i] > 1 { std.num.min(y.to_u64(), grid[i] - 2) } else { 0 }
+            at.push((cell * step[i]).to_u32())
+            part.push((y - cell.to_f64()).to_f32())
+        }
+    }
+    let toward: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+    for i in 0..3u64 {
+        for k in 0..3u64 { toward[k][i] = (l.to_linear[3 * i + k] * (if l.lab { D50_WHITE[k] } else { XYZ_ONE })).to_f32() }
+        toward[3][i] = l.to_linear[9 + i].to_f32()
+    }
+    let encode: Vec<f32> = Vec.with_capacity(ENCODE_STEPS + 2)
+    // Uno de más, para el tope.
+    for i in 0..ENCODE_STEPS + 2 { encode.push((255.0 * encoded(geom.min(i.to_f64() / ENCODE_STEPS.to_f64(), 1.0))).to_f32()) }
+    .Some(LutGrid { lab: l.lab, toward, encode: move encode, at: move at, part: move part, range, inputs: l.inputs, grid, step, nodes: Vec.filled(stride * 4, std.f32.NAN) })
+}
+
+/// Calcula el punto `index`.
+@cold
+priv fn LutGrid.fill(mut g: LutGrid, l: Lut, index: u64) {
+    let v: [f64; 4] = [0.0; 4]
+    let rest = index
+    for j in 0..g.inputs {
+        let i = g.inputs - 1 - j
+        if g.grid[i] > 1 { v[i] = (rest % g.grid[i]).to_f64() / (g.grid[i] - 1).to_f64() }
+        rest /= g.grid[i]
+    }
+    let given = l.after_first(v)
+    let place: [f64; 3] = if l.lab { l.bent(given) } else { [given[0], given[1], given[2]] }
+    // Lo que no es un número queda en cero; lo que se sale mucho, que solo puede venir de un perfil roto, acotado.
+    for k in 0..3u64 { g.nodes[index * 4 + k] = clamp(if place[k] == place[k] { place[k] } else { 0.0 }, -8.0, 8.0).to_f32() }
+    g.nodes[index * 4 + 3] = 1.0f32
+}
+
+/// Calcula los puntos de la celda de unas muestras.
+@cold
+priv fn LutGrid.ready(mut g: LutGrid, l: Lut, s: [u64; 4]) {
+    let from: u64 = 0
+    for i in 0..g.inputs { from += g.at[i * g.range + s[i]].to_u64() }
+    for corner in 0..1u64 << g.inputs {
+        let index = from
+        for i in 0..g.inputs { if corner >> i & 1 == 1 { index += g.step[i] } }
+        if g.nodes[index * 4 + 3] != g.nodes[index * 4 + 3] { g.fill(l, index) }
+    }
+}
+
+/// Un cubo por tetraedros: `from` es su esquina, `mid` y `far` lo que hay hasta los dos puntos de en medio, `all` hasta el
+/// opuesto.
+@inline(always)
+priv fn cube_of(nodes: [f32], from: u64, mid: u64, far: u64, all: u64, w: [f32; 4]) -> simd<f32, 4> {
+    std.simd.f32x4.load_slice(nodes, from * 4) * std.simd.f32x4.splat(w[0]) + std.simd.f32x4.load_slice(nodes, (from + mid) * 4) * std.simd.f32x4.splat(w[1])
+        + std.simd.f32x4.load_slice(nodes, (from + far) * 4) * std.simd.f32x4.splat(w[2]) + std.simd.f32x4.load_slice(nodes, (from + all) * 4) * std.simd.f32x4.splat(w[3])
+}
+
+/// Las coordenadas de unas muestras por debajo de `range`. El cuarto valor no es un número si falta por
+/// calcular algún punto. No recibe el `Lut`, que ocupa más de 1 KB: copiarlo por píxel costaba más que la cuenta.
+@inline(always)
+priv fn LutGrid.place(g: LutGrid, s: [u64; 4]) -> [f32; 4] {
+    let nodes = g.nodes.view_of()
+    let at = g.at.view_of()
+    let part = g.part.view_of()
+    if g.inputs == 1 {
+        let t = part[s[0]]
+        let from = at[s[0]].to_u64()
+        return std.simd.f32x4.to_array(std.simd.f32x4.load_slice(nodes, from * 4) * std.simd.f32x4.splat(1.0f32 - t) + std.simd.f32x4.load_slice(nodes, (from + g.step[0]) * 4) * std.simd.f32x4.splat(t))
+    }
+    let first = g.inputs - 3
+    let i = first * g.range + s[first]
+    let j = (first + 1) * g.range + s[first + 1]
+    let k = (first + 2) * g.range + s[first + 2]
+    let from = at[i].to_u64() + at[j].to_u64() + at[k].to_u64()
+    let a = part[i]
+    let b = part[j]
+    let c = part[k]
+    let sa = g.step[first]
+    let sb = g.step[first + 1]
+    let sc = g.step[first + 2]
+    // La mayor, la menor y la otra: con empates, los puntos que cambian pesan cero.
+    let large = if a >= b { if a >= c { a } else { c } } else { if b >= c { b } else { c } }
+    let mid = if a >= b { if a >= c { sa } else { sc } } else { if b >= c { sb } else { sc } }
+    let small = if c <= b { if c <= a { c } else { a } } else { if b <= a { b } else { a } }
+    let least = if c <= b { if c <= a { sc } else { sa } } else { if b <= a { sb } else { sa } }
+    let all = sa + sb + sc
+    let between = a + b + c - large - small
+    let w: [f32; 4] = [1.0f32 - large, large - between, between - small, small]
+    if first == 0 { return std.simd.f32x4.to_array(cube_of(nodes, from, mid, all - least, all, w)) }
+    let t = part[s[0]]
+    let near = from + at[s[0]].to_u64()
+    let one = cube_of(nodes, near, mid, all - least, all, w)
+    let other = cube_of(nodes, near + g.step[0], mid, all - least, all, w)
+    std.simd.f32x4.to_array(one * std.simd.f32x4.splat(1.0f32 - t) + other * std.simd.f32x4.splat(t))
+}
+
+/// De coordenadas a niveles de sRGB, de 0 a 255.
+@inline(always)
+priv fn LutGrid.level(g: LutGrid, place: [f32; 4]) -> [f32; 3] {
+    let v = std.simd.f32x4.from_array(place)
+    if g.lab {
+        let straight = (v - std.simd.f32x4.splat(4.0f32 / 29.0f32)) * std.simd.f32x4.splat(108.0f32 / 841.0f32)
+        v = std.simd.f32x4.select(v >= std.simd.f32x4.splat(6.0f32 / 29.0f32), v * v * v, straight)
+    }
+    let p = std.simd.f32x4.to_array(v)
+    let sum = std.simd.f32x4.from_array(g.toward[0]) * std.simd.f32x4.splat(p[0]) + std.simd.f32x4.from_array(g.toward[1]) * std.simd.f32x4.splat(p[1])
+        + std.simd.f32x4.from_array(g.toward[2]) * std.simd.f32x4.splat(p[2]) + std.simd.f32x4.from_array(g.toward[3])
+    let at = std.simd.f32x4.to_array(std.simd.f32x4.max(std.simd.f32x4.min(sum, std.simd.f32x4.splat(1.0f32)), std.simd.f32x4.splat(0.0f32)) * std.simd.f32x4.splat(ENCODE_STEPS.to_f32()))
+    let table = g.encode.view_of()
+    let out: [f32; 3] = [0.0f32; 3]
+    for i in 0..3u64 {
+        let low = at[i].to_u64()
+        out[i] = table[low] + (table[low + 1] - table[low]) * (at[i] - low.to_f32())
+    }
+    out
+}
+
+@inline(always)
+priv fn level_byte(v: f32) -> u8 { if v > 0.0f32 { if v < 255.0f32 { (v + 0.5f32).to_u8() } else { 255 } } else { 0 } }
+
+/// Una fila de muestras a RGB.
+pub fn LutGrid.row(mut g: LutGrid, l: Lut, samples: [u16], mut out: [u8]) {
+    let n = g.inputs
+    let pixels = std.num.min(samples.len() / n, out.len() / 3)
+    let top = g.range - 1
+    let last: [u64; 4] = [0; 4]
+    let rgb: [u8; 3] = [0u8; 3]
+    let known = false
+    for x in 0..pixels {
+        let s: [u64; 4] = [0; 4]
+        for i in 0..n { s[i] = std.num.min(samples[x * n + i].to_u64(), top) }
+        // Los fondos lisos repiten color.
+        if !(known && s[0] == last[0] && s[1] == last[1] && s[2] == last[2] && s[3] == last[3]) {
+            let place = g.place(s)
+            if place[3] != place[3] {
+                g.ready(l, s)
+                place = g.place(s)
+            }
+            let v = g.level(place)
+            rgb = [level_byte(v[0]), level_byte(v[1]), level_byte(v[2])]
+            last = s
+            known = true
+        }
+        out[3 * x] = rgb[0]
+        out[3 * x + 1] = rgb[1]
+        out[3 * x + 2] = rgb[2]
+    }
+}
+
+/// Colores con que se mide una tabla intermedia.
+priv const LUT_PROBES: u64 = 1024
+
+/// Lo más que se aparta de lo exacto la tabla intermedia de `parts` partes, en niveles, en `LUT_PROBES` colores repartidos
+/// por todo el espacio. Al pasar de `enough` deja de mirar. `.None` si no cabe.
+pub fn Lut.measured(l: Lut, parts: u64, probes: u64, enough: f64) -> Option<f64> {
+    let low: [f64; 4] = [0.0; 4]
+    let high: [f64; 4] = [1.0; 4]
+    let .Some(g) = LutGrid.new(l, parts, 256, low[..], high[..]) else { return .None }
+    let worst = 0.0
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..probes {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let s: [u64; 4] = [seed >> 56, seed >> 48 & 255, seed >> 40 & 255, seed >> 32 & 255]
+        g.ready(l, s)
+        let v = g.level(g.place(s))
+        let c: [f64; 4] = [0.0; 4]
+        for i in 0..l.inputs { c[i] = s[i].to_f64() / 255.0 }
+        let exact = l.rgb(c)
+        for k in 0..3u64 {
+            let away = (v[k].to_f64() - exact[k].to_f64() * 255.0).abs()
+            if away > worst { worst = away }
+        }
+        if worst > enough { break }
+    }
+    .Some(worst)
+}
+
+/// Las partes en que hay que dividir las celdas para no pasar de `LUT_ERROR`; 0 si ni con las que caben en `LUT_NODES`.
+pub fn Lut.fitting(l: Lut) -> u64 {
+    for parts in [1u64, 2, 4, 8, 16, 32] {
+        let .Some(worst) = l.measured(parts, LUT_PROBES, LUT_ERROR) else { return 0 }
+        if worst <= LUT_ERROR { return parts }
+    }
+    0
+}

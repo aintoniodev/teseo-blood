@@ -1,0 +1,165 @@
+/// Puntos del eje de un trazo alrededor de los cuales todo es tinta (`raster.Core`).
+///
+/// El contorno de un subtrazado es la suma de un rectángulo por tramo y una cuña por unión, todos girando en el mismo
+/// sentido; el atajo de `inner_corner` solo quita la segunda vuelta donde se pisan dos rectángulos seguidos. Así que un punto
+/// está cubierto si cae en un rectángulo o en una cuña. Lo está todo el que dista del eje menos de medio ancho, si lo más
+/// cercano a él es el interior de un tramo (rectángulo) o una unión con su cuña (`whole_join`). Solo falla junto a un extremo
+/// o una unión sin cuña: un punto a menos de medio ancho de ahí no puede estar a menos de medio ancho de otro del eje que
+/// diste de ellos más de uno entero, y los discos que quedan más cerca no se ponen.
+namespace faststroke
+
+/// Lo que puede faltarle al borde: el arco (`ARC_TOLERANCE`), el bisel de una unión casi recta (`BEVEL_LOSS`) y el redondeo
+/// de llevar los vértices a `f32`, en píxeles.
+priv const CORE_SLACK: f64 = 0.02
+/// Lo que puede entrar en la tinta el bisel de una unión que se da por entera, en píxeles.
+priv const BEVEL_LOSS: f64 = 0.01
+/// Ranura que se consiente entre un extremo y el lado de su tramo, en píxeles: menos de un nivel de 255.
+priv const CAP_SLIT: f64 = 0.003
+/// De un centro de píxel a su esquina.
+priv const PIXEL_REACH: f64 = 0.7071067811865476
+/// Radio desde el que un disco vale la pena: con menos no siempre cae un centro de píxel dentro.
+priv const LEAST_REACH: f64 = 0.7071067811865476
+/// Lo que pierde el borde de lo macizo entre dos discos seguidos, en píxeles. Decide cada cuánto se ponen.
+priv const CORE_RIPPLE: f64 = 0.05
+
+/// Discos de un trazo como mucho, 16 MB: sin los demás solo se tarda más.
+priv const MOST_CENTERS: u64 = 1048576
+/// Tramo más largo que se mira, en píxeles: hasta ahí un punto suyo se calcula con error de sobra menor que `CORE_SLACK`.
+priv const LONGEST: f64 = 1.0e7
+
+/// Lo que hace falta para poner los discos de un trazo.
+struct CoreWalk {
+    priv centers: Vec<geom.Point>
+    priv reach: f64
+    /// Medio ancho en el espacio del trazado y lo que mide ahí un píxel, como poco.
+    priv r: f64
+    priv scale: f64
+    /// Distancia entre discos, en píxeles.
+    priv step: f64
+}
+
+fn CoreWalk.new() -> CoreWalk { CoreWalk { centers: Vec.new(), reach: 0.0, r: 0.0, scale: 1.0, step: 0.0 } }
+
+fn CoreWalk.core(w: CoreWalk) -> raster.Core { raster.Core { reach: w.reach, centers: w.centers.view_of() } }
+
+/// Sin discos, y sin poner ninguno hasta que `start` diga el ancho.
+fn CoreWalk.clear(mut w: CoreWalk) {
+    w.centers.truncate(0)
+    w.reach = 0.0
+}
+
+/// Empieza un trazo de medio ancho `r`.
+fn CoreWalk.start(mut w: CoreWalk, r: f64, m: geom.Matrix, max_scale: f64) {
+    // El disco de radio `r` del trazado contiene en el dispositivo el de `r` por la escala menor.
+    let least = (m.a * m.d - m.b * m.c).abs() / max_scale
+    let reach = r * least - CORE_SLACK - PIXEL_REACH
+    w.reach = if reach >= LEAST_REACH && reach.is_finite() && max_scale.is_finite() { reach } else { 0.0 }
+    w.r = r
+    w.scale = max_scale
+    // La flecha entre dos discos de radio R a distancia d es d²/8R.
+    w.step = (8.0 * CORE_RIPPLE * w.reach).sqrt()
+}
+
+/// Si los lados del tramo van perpendiculares a su cuerda. Un guion que empieza a media curva los lleva según la tangente, y su
+/// rectángulo es un romboide que no llega a las cuñas.
+priv fn squared(p: Piece, o: Outline, scale: f64) -> bool {
+    let chord = geom.Point { x: p.b.x - p.a.x, y: p.b.y - p.a.y }
+    let skew = cross(chord, p.dir) * o.r * scale
+    skew * skew <= BEVEL_LOSS * BEVEL_LOSS * dot(chord, chord)
+}
+
+/// Si el remate de un extremo que mira hacia `dir` casa con los lados de su tramo. En una curva el remate sigue la tangente y los
+/// lados la cuerda: por un lado queda una ranura del borde al eje.
+priv fn whole_cap(p: Piece, dir: geom.Point, o: Outline, scale: f64) -> bool {
+    !(o.style.cap is .Butt) && squared(p, o, scale) && dot(p.dir, dir) > 0.0 && cross(p.dir, dir).abs() * o.r * scale <= CAP_SLIT
+}
+
+/// Si la unión cubre todo lo que dista de su vértice menos de medio ancho entre las normales de los dos tramos.
+priv fn whole_join(prev: Piece, cur: Piece, o: Outline, scale: f64) -> bool {
+    if !same(prev.b, cur.a) || !squared(prev, o, scale) || !squared(cur, o, scale) { return false }
+    let join: scene.LineJoin = if prev.curve_next { .Round } else { o.style.join }
+    if join is .Round { return true }
+    // El inglete elige el lado de fuera por las tangentes: han de girar hacia donde giran las cuerdas.
+    if join is .Miter && !(cross(prev.dir, cur.dir) * cross(prev.end_dir, cur.start_dir) >= 0.0) { return false }
+    let half = geom.max((1.0 + dot(prev.dir, cur.dir)) * 0.5, 0.0).sqrt()
+    if o.r * scale * (1.0 - half) <= BEVEL_LOSS { return true }
+    // La punta del inglete tapa la cuña entera, pero solo es la de las cuerdas en los tramos rectos.
+    join is .Miter && same(prev.dir, prev.end_dir) && same(cur.dir, cur.start_dir) && half > 0.0 && 1.0 / half < o.style.miter_limit * 0.999
+}
+
+priv fn all_whole(pieces: [Piece], o: Outline, scale: f64) -> bool {
+    let prev = pieces[pieces.len() - 1]
+    for cur in pieces {
+        if !whole_join(prev, cur, o, scale) { return false }
+        prev = cur
+    }
+    true
+}
+
+/// Los discos de un subtrazado, `closed` o con sus dos extremos.
+fn CoreWalk.walk(mut w: CoreWalk, o: Outline, pieces: [Piece], closed: bool) {
+    if w.reach == 0.0 || pieces.len() == 0 { return }
+    let n = pieces.len()
+    // El extremo redondo tapa su medio disco y el cuadrado más. Un subtrazado cerrado no tiene extremos si todas sus uniones
+    // están enteras; si no, se corta también en su comienzo.
+    let circle = closed && all_whole(pieces, o, w.scale)
+    let ends_whole = circle || !closed && whole_cap(pieces[n - 1], pieces[n - 1].end_dir, o, w.scale)
+    let from: u64 = 0
+    let from_whole = circle || !closed && whole_cap(pieces[0], pieces[0].start_dir, o, w.scale)
+    for i in 1..n + 1 {
+        let last = i == n
+        if !last && whole_join(pieces[i - 1], pieces[i], o, w.scale) { continue }
+        let to_whole = last && ends_whole
+        w.run(o, pieces[from..i], from_whole, to_whole)
+        from = i
+        from_whole = false
+    }
+}
+
+/// Los discos de unos tramos seguidos con todas sus uniones enteras. `first` y `last`: si lo están también sus extremos.
+priv fn CoreWalk.run(mut w: CoreWalk, o: Outline, pieces: [Piece], first: bool, last: bool) {
+    let a = pieces[0].a
+    let b = pieces[pieces.len() - 1].b
+    let away = 4.0 * w.r * w.r
+    let x0 = o.clip.x0.to_f64()
+    let y0 = o.clip.y0.to_f64()
+    let right = (o.clip.x1 - o.clip.x0).to_f64() + w.reach
+    let bottom = (o.clip.y1 - o.clip.y0).to_f64() + w.reach
+    // Lo que falta para el disco siguiente, en píxeles.
+    let left: f64 = 0.0
+    for piece in pieces {
+        let p = o.to_device.apply(piece.a)
+        let q = o.to_device.apply(piece.b)
+        let dx = q.x - p.x
+        let dy = q.y - p.y
+        let len = (dx * dx + dy * dy).sqrt()
+        if !(len > 0.0 && len <= LONGEST) || w.centers.len() >= MOST_CENTERS { return }
+        if len <= left {
+            left -= len
+            continue
+        }
+        // Solo el trozo que puede tocar la región.
+        let (t0, t1) = within(p.x - x0, dx, -w.reach, right, within(p.y - y0, dy, -w.reach, bottom, (0.0, 1.0)))
+        let at = geom.max(left, t0 * len)
+        let end = t1 * len
+        while at < end {
+            let t = at / len
+            let c = geom.Point { x: piece.a.x + (piece.b.x - piece.a.x) * t, y: piece.a.y + (piece.b.y - piece.a.y) * t }
+            if (first || distance_sq(c, a) > away) && (last || distance_sq(c, b) > away) {
+                w.centers.push(geom.Point { x: p.x + dx * t - x0, y: p.y + dy * t - y0 })
+            }
+            at += w.step
+        }
+        left = if t0 <= t1 && t1 == 1.0 { geom.max(at - len, 0.0) } else { 0.0 }
+    }
+}
+
+priv fn distance_sq(a: geom.Point, b: geom.Point) -> f64 { (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) }
+
+/// La parte de `span` en que `x + dx * t` está entre `low` y `high`; al revés si no hay ninguna.
+priv fn within(x: f64, dx: f64, low: f64, high: f64, span: (f64, f64)) -> (f64, f64) {
+    if dx == 0.0 { return if x >= low && x <= high { span } else { (1.0, 0.0) } }
+    let a = (low - x) / dx
+    let b = (high - x) / dx
+    (geom.max(span.0, geom.min(a, b)), geom.min(span.1, geom.max(a, b)))
+}

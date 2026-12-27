@@ -1,0 +1,273 @@
+/// Imágenes muy reducidas: en vez de sumar miles de muestras en cada píxel, se promedia la imagen una vez por ejes y se pinta
+/// la pequeña. Pintarla cuesta entonces según los píxeles que ocupa, y prepararla, según los bytes que trae.
+///
+/// Solo cuando los caminos de siempre dejan de sumar áreas (`MOST_PIECES`) o, inclinada, cuando sumarlas ya cuesta mucho más
+/// que el píxel (`SLANTED_PIECES`). Las demás se pintan como siempre, muestra a muestra. Todo sale de la imagen y de su matriz,
+/// nunca de la banda, y cada nivel se calcula de la imagen original: ni el camino ni los bytes dependen de los hilos.
+namespace fastr
+
+/// Muestras que quedan por píxel en cada eje, como mucho; al menos la mitad. Con ocho, lo que se desplaza un borde es la parte
+/// de una muestra que cae partida: menos de un octavo de píxel, y solo entre muestras que se reparten el mismo borde.
+priv const KEPT_PIECES: f64 = 16.0
+/// Muestras por píxel desde las que se reduce una inclinada: 32 por 32. Una hoja a 1200 puntos por pulgada vista a 1000 píxeles
+/// se queda en 14 por 14.
+priv const SLANTED_PIECES: u64 = 1024
+/// Muestras de un trozo al promediar, para que sus ejes quepan en la caché de un hilo.
+priv const TILE_CELLS: u64 = 16384
+/// Filas de la reducida que se preparan juntas.
+priv const TILE_ROWS: u64 = 16
+
+/// En cuántas partes se reparte como mucho promediar una imagen entre los hilos que la esperan.
+priv const MOST_PARTS: u64 = 64
+
+/// Una reducida haciéndose: la hacen entre todos los hilos que la piden. `next` es la primera parte que nadie ha tomado.
+@derive(Copy) struct Shrinking {
+    width: u64
+    height: u64
+    /// Columnas de un trozo; las filas son `TILE_ROWS`.
+    wide: u64
+    rgb: mem.Raw<u8>
+    alpha: mem.Raw<u8>
+    next: [std.sync.Atomic<u64>]
+    parts: mem.Held<mem.Once<bool>>
+    done: mem.Held<Shrunk>
+}
+
+/// Una imagen promediada; `alpha` va vacía si no lleva máscara.
+@derive(Copy) struct Shrunk { rgb: mem.Held<u8>, width: u64, height: u64, alpha: mem.Held<scene.ImageAlpha> }
+
+/// Los niveles de una imagen, cada uno hecho la primera vez que se pide. Nada si no tiene muestras para necesitarlos.
+@derive(Copy) pub struct ShrunkShelf { priv levels: Option<mem.Once<[mem.Once<Shrinking>]>> }
+
+fn shrunk_shelves(a: mem.Arena, s: scene.Scene) -> [ShrunkShelf] from {} needs { mem.Mem } {
+    let out: Vec<ShrunkShelf> = Vec.with_capacity(s.images.len())
+    for image in s.images {
+        let masks: u64 = if image.data is .Masked { alpha, .. } { alpha.width.to_u64() * alpha.height.to_u64() } else { 0 }
+        let many = image.width.to_u64() * image.height.to_u64() + masks > SLANTED_PIECES
+        out.push(ShrunkShelf { levels: if many { .Some(a.once<[mem.Once<Shrinking>]>()) } else { .None } })
+    }
+    a.keep(move out)
+}
+
+/// Cuántas veces se parte cada eje por la mitad.
+@derive(Copy, Eq) struct ShrinkStep { x: u64, y: u64 }
+
+/// Las muestras del eje más fino.
+@inline priv fn finest(colors: u64, masks: u64) -> u64 { if masks > colors { masks } else { colors } }
+
+/// Mitades de un eje de `count` muestras para que un píxel que mide `size` de la imagen toque pocas.
+priv fn halvings(size: f64, count: u64) -> u64 {
+    let k: u64 = 0
+    let left = size * count.to_f64()
+    let n = count
+    while left > KEPT_PIECES && n > 1 {
+        left *= 0.5
+        n = n / 2 + n % 2
+        k += 1
+    }
+    k
+}
+
+/// Muestras de un eje tras `k` mitades.
+@inline priv fn halved(count: u64, k: u64) -> u64 {
+    let n = count >> k
+    if n << k == count { n } else { n + 1 }
+}
+
+/// Lo que hay que reducir una imagen de `w` por `h` muestras, con `mw` por `mh` de máscara (0 si no lleva), o nada si se pinta
+/// como está.
+fn shrink_step(inv: geom.Matrix, w: u64, h: u64, mw: u64, mh: u64) -> Option<ShrinkStep> {
+    let du = inv.a.abs() + inv.c.abs()
+    let dv = inv.b.abs() + inv.d.abs()
+    if !(du.is_finite() && dv.is_finite()) || w == 0 || h == 0 { return .None }
+    // De un solo color, su máscara ya tiene niveles (`image_levels.blood`).
+    if w == 1 && h == 1 { return .None }
+    let straight = (inv.b == 0.0 && inv.c == 0.0) || (inv.a == 0.0 && inv.d == 0.0)
+    let x = AxisLine { slope: du, start: 0.0, flip: false }.pieces(w, mw)
+    let y = AxisLine { slope: dv, start: 0.0, flip: false }.pieces(h, mh)
+    let most = if straight { MOST_PIECES } else { SLANTED_PIECES }
+    if x <= most && y <= most && x * y <= most { return .None }
+    let step = ShrinkStep { x: halvings(du, finest(w, mw)), y: halvings(dv, finest(h, mh)) }
+    if step.x == 0 && step.y == 0 { .None } else { .Some(step) }
+}
+
+/// La reducida con que hay que pintar la imagen `id`, `p`, o nada si se pinta como está.
+fn Band.shrunk(b: Band, id: scene.ImageId, p: Picture) -> Option<Shrunk> from {} needs { mem.Mem } {
+    if id.index() >= b.plan.shrunk.len() { return .None }
+    let .Some(shelf) = b.plan.shrunk[id.index()].levels else { return .None }
+    let mw: u64 = 0
+    let mh: u64 = 0
+    if p.alpha is .Some(m) {
+        mw = m.width.to_u64()
+        mh = m.height.to_u64()
+        if mw == 0 || mh == 0 || m.data.len() < mw * mh { return .None }
+    }
+    if p.rgb.len() < p.width * p.height * 3 { return .None }
+    let .Some(step) = shrink_step(p.inv, p.width, p.height, mw, mh) else { return .None }
+    let a = b.a
+    let tall = most_halvings(finest(p.height, mh)) + 1
+    let slots = shelf.get_or(a, { => shrunk_slots(a, (most_halvings(finest(p.width, mw)) + 1) * tall) })
+    let job = slots[step.x * tall + step.y].get_or(a, { => start_shrink(a, p, step) })
+    .Some(job.complete(a, p))
+}
+
+priv fn most_halvings(count: u64) -> u64 { halvings(std.f64.INFINITY, count) }
+
+priv fn shrunk_slots(a: mem.Arena, n: u64) -> [mem.Once<Shrinking>] from {} needs { mem.Mem } {
+    let out: Vec<mem.Once<Shrinking>> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(a.once<Shrinking>()) }
+    a.keep(move out)
+}
+
+@inline(always) priv fn to_level(v: f32) -> u8 { (v * 255.0f32 + 0.5f32).to_u8() }
+
+/// Una fila de la reducida de una imagen con máscara. Como `blend_rows` y `paint_line`, sin buscar lo que es de un solo tono: al
+/// reducir tanto, casi nada lo es.
+@overflow(wrap)
+priv fn StraightRow.shrink_masked(mut r: StraightRow, p: Picture, mask: [u8], mask_width: u64, xs: AxisSpan, ys: AxisSpan, touch: AxisTouch, size: f64) {
+    let n = xs.cells.len()
+    let cells = xs.cells[0..n]
+    let mixes = r.mixes.slice_mut(0, n * 4)
+    std.slice.fill(mut mixes, 0.0)
+    for k in 0..touch.count {
+        let cell = ys.cells[touch.first + k]
+        let weight = ys.lengths[touch.from + k]
+        let rgb = p.rgb[cell.color * p.width * 3..(cell.color + 1) * p.width * 3]
+        let own = mask[cell.mask * mask_width..(cell.mask + 1) * mask_width]
+        let j: u64 = 0
+        while j < n {
+            // Casi todo el texto de un escaneo por capas es transparente, y eso no suma.
+            if j + 16 <= n && cells[j + 15].mask - cells[j].mask == 15 {
+                if (std.simd.u8x16.load_slice(own, cells[j].mask) == std.simd.u8x16.splat(0)).all() {
+                    j += 16
+                    continue
+                }
+            }
+            let end = std.num.min(j + 16, n)
+            for i in j..end {
+                let c = cells[i]
+                let alpha = own[c.mask]
+                if alpha == 0 { continue }
+                let tone = rgb[c.color * 3..c.color * 3 + 3]
+                let color: [f64; 4] = [tone[0].to_f64(), tone[1].to_f64(), tone[2].to_f64(), 1.0]
+                let sum = std.simd.f64x4.load_slice(mixes, i * 4) + std.simd.f64x4.from_array(color) * std.simd.f64x4.splat(weight * alpha.to_f64())
+                std.simd.f64x4.store_slice(sum, mut mixes, i * 4)
+            }
+            j = end
+        }
+    }
+    let line = r.line.slice_mut(0, r.line.len())
+    for x in 0..xs.touch.len() {
+        let t = xs.touch[x]
+        let sum = std.simd.f64x4.splat(0.0)
+        for j in 0..t.count {
+            sum = sum + std.simd.f64x4.load_slice(mixes, (t.first + j) * 4) * std.simd.f64x4.splat(xs.lengths[t.from + j])
+        }
+        let v = std.simd.f64x4.to_array(sum)
+        let px: [f32; 4] = [0.0f32; 4]
+        if v[3] > 0.0 {
+            let of = v[3] * 255.0
+            px = [(v[0] / of).to_f32(), (v[1] / of).to_f32(), (v[2] / of).to_f32(), unit64(v[3] / size).to_f32()]
+        }
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array(px), mut line, x * 4)
+    }
+}
+
+/// Trozos de `size` en `n`.
+@inline priv fn tiles_of(n: u64, size: u64) -> u64 { (n + size - 1) / size }
+
+/// Prepara la reducida de `p`, con el sitio de sus bytes.
+fn start_shrink(a: mem.Arena, p: Picture, step: ShrinkStep) -> Shrinking from {} needs { mem.Mem } {
+    let mw: u64 = 0
+    let mh: u64 = 0
+    let own: Vec<scene.ImageAlpha> = Vec.new()
+    if p.alpha is .Some(m) {
+        mw = m.width.to_u64()
+        mh = m.height.to_u64()
+    }
+    let width = halved(finest(p.width, mw), step.x)
+    let height = halved(finest(p.height, mh), step.y)
+    let rgb = a.raw<u8>(width * height * 3)
+    let alpha = a.raw<u8>(if mw == 0 { 0 } else { width * height })
+    if p.alpha is .Some(m) {
+        own.push(scene.ImageAlpha {
+            width: width.to_u32(), height: height.to_u32(), interpolate: m.interpolate, replaces_soft_mask: m.replaces_soft_mask
+            data: alpha.view(a, width * height), levels: scene.AlphaLevels.none()
+        })
+    }
+    let wide = std.num.max<u64>(TILE_CELLS / ((p.width + mw) / width + 2), 1)
+    let tiles = tiles_of(width, wide) * tiles_of(height, TILE_ROWS)
+    let parts: Vec<mem.Once<bool>> = Vec.new()
+    for _ in 0..std.num.min(tiles, MOST_PARTS) { parts.push(a.once<bool>()) }
+    let done = Shrunk { rgb: a.hold(rgb.view(a, width * height * 3)), width, height, alpha: a.hold(a.keep(move own)) }
+    Shrinking { width, height, wide, rgb, alpha, next: a.hold(a.zeroed<std.sync.Atomic<u64>>(1)).get(), parts: a.hold(a.keep(move parts)), done: a.hold(a.one(done)) }
+}
+
+/// Hace lo que quede por hacer y espera a lo que hagan otros. Cada byte sale de `p` y de su sitio, lo haga quien lo haga.
+fn Shrinking.complete(j: Shrinking, a: mem.Arena, p: Picture) -> Shrunk from {} needs { mem.Mem } {
+    let parts = j.parts.get()
+    let n = parts.len()
+    let next = j.next
+    while next[0].load(.Relaxed) < n {
+        let k = next[0].fetch_add(1, .Relaxed)
+        if k >= n { break }
+        let _ = parts[k].get_or(a, { => j.make_part(a, p, k) })
+    }
+    // Una parte tomada y sin empezar la hace el primero que llegue.
+    for k in 0..n { let _ = parts[k].get_or(a, { => j.make_part(a, p, k) }) }
+    j.done.get()[0]
+}
+
+/// La media por áreas de `p` en cada celda de una rejilla más gruesa: lo mismo que pintarla derecha a ese tamaño. El color se
+/// promedia por su alfa, así que lo transparente no tiñe. Hace los trozos que le tocan a la parte `k`.
+@overflow(wrap)
+priv fn Shrinking.make_part(j: Shrinking, a: mem.Arena, p: Picture, k: u64) -> bool needs { mem.Mem } {
+    let mask: [u8] = []
+    let mw: u64 = 0
+    let mh: u64 = 0
+    if p.alpha is .Some(m) {
+        mask = m.data
+        mw = m.width.to_u64()
+        mh = m.height.to_u64()
+    }
+    let across = AxisLine { slope: 1.0 / j.width.to_f64(), start: 0.0, flip: false }
+    let down = AxisLine { slope: 1.0 / j.height.to_f64(), start: 0.0, flip: false }
+    let size = across.slope * down.slope * 255.0
+    let tall = tiles_of(j.height, TILE_ROWS)
+    let tiles = tiles_of(j.width, j.wide) * tall
+    let count = j.parts.get().len()
+    let xs = AxisSpan.new()
+    let ys = AxisSpan.new()
+    let row = StraightRow.new()
+    let rgb: Vec<u8> = std.Vec.zeroed_u8(j.wide * 3)
+    let alpha: Vec<u8> = std.Vec.zeroed_u8(j.wide)
+    let column = std.u64.MAX
+    for tile in tiles * k / count..tiles * (k + 1) / count {
+        let x0 = tile / tall * j.wide
+        let x1 = std.num.min(x0 + j.wide, j.width)
+        let n = x1 - x0
+        if x0 != column {
+            column = x0
+            xs.fill(across, x0.to_i32(), x1.to_i32(), p.width, mw)
+            row.restart(n, xs.cells.len())
+        }
+        let y0 = tile % tall * TILE_ROWS
+        let y1 = std.num.min(y0 + TILE_ROWS, j.height)
+        ys.fill(down, y0.to_i32(), y1.to_i32(), p.height, mh)
+        for y in y0..y1 {
+            let touch = ys.touch[y - y0]
+            row.ties.truncate(0)
+            if mw == 0 { row.shrink_part(p, xs, ys, touch, 0, n) } else { row.shrink_masked(p, mask, mw, xs, ys, touch, size) }
+            for x in 0..n {
+                let px = row.line[x * 4..x * 4 + 4]
+                for ch in 0..3u64 { rgb[x * 3 + ch] = to_level(px[ch]) }
+                alpha[x] = to_level(px[3])
+            }
+            j.rgb.write(a, (y * j.width + x0) * 3, rgb[0..n * 3])
+            if mw != 0 { j.alpha.write(a, y * j.width + x0, alpha[0..n]) }
+        }
+    }
+    true
+}
+
+fn Shrunk.mask(s: Shrunk) -> Option<scene.ImageAlpha> from {} needs { mem.Mem } { if s.alpha.get().len() == 0 { .None } else { .Some(s.alpha.get()[0]) } }

@@ -423,7 +423,7 @@ def main():
     pocos = [k for k, n in CORTADAS.items() if rasgos[k] < n] if not capas and not opciones else []
     if pocos:
         print("POCOS CASOS de", ", ".join("%s (%d)" % (k, rasgos[k]) for k in pocos))
-    for (nombre, line), hilos, what in fallos[:40]:
+    for (nombre, line), hilos, what in fallos:
         print("DISTINTO %s (%s hilos): %s" % (nombre, hilos or "todos", what))
     sys.exit(1 if fallos or pocos else 0)
 

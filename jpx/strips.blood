@@ -1,0 +1,741 @@
+/// La imagen de una sola tesela, por franjas de arriba abajo: de cada nivel solo están en memoria las filas que hacen falta
+/// para las siguientes, y de los bloques, los que cruzan la franja. Una página de 8000 x 4500 en tres componentes son
+/// 430 MB de coeficientes; así son unos pocos.
+///
+/// Cada fila sale de las mismas operaciones, en el mismo orden, que en `compact.blood`: los números son iguales.
+namespace jpx
+
+/// Filas de salida de cada franja: una fila de bloques de 64 del nivel más fino.
+priv const STRIP: u64 = 128
+/// Filas de cada trozo que se convierte en un hilo.
+priv const PIECE: u64 = 32
+
+/// Un nivel de un componente: sus filas bajas y altas, ya deshechas en horizontal, desde la que aún hace falta.
+priv struct Flow {
+    lows: Values
+    highs: Values
+    low_from: u64
+    high_from: u64
+}
+
+/// Un componente a medias. `top` son las filas de la franja en la resolución pedida.
+priv struct Strand {
+    flows: Vec<Flow>
+    top: Values
+}
+
+/// Hasta qué fila llega cada banda de una resolución al acabar una franja: la imagen de ese nivel, sus bajas y sus altas.
+@derive(Copy) priv struct Reach { made: u64, low: u64, high: u64 }
+
+/// Lo que cada franja pide a cada resolución de un componente: `reach[strip * levels + r]`.
+priv struct Course { levels: u64, reach: Vec<Reach> }
+
+priv fn Course.at(s: Course, strip: u64, r: u64) -> Reach { s.reach[strip * s.levels + r] }
+/// Lo mismo al empezar la franja.
+priv fn Course.before(s: Course, strip: u64, r: u64) -> Reach { if strip == 0 { Reach { made: 0, low: 0, high: 0 } } else { s.at(strip - 1, r) } }
+
+/// La primera fila de las bajas o las altas que vuelve a hacer falta tras hacer `made`.
+priv fn retained(made: u64) -> u64 { made.saturating_sub(EXTEND + 1) / 2 }
+
+priv fn course(component: TileComponent, keep: u64, strips: u64, tall: u64) -> Course {
+    let levels = keep + 1
+    let none = Reach { made: 0, low: 0, high: 0 }
+    let reach: Vec<Reach> = std.Vec.filled(strips * levels, none)
+    for k in 0..strips {
+        let made = std.num.min<u64>((k + 1) * tall, component.resolutions[keep].rect.height())
+        let r = keep
+        while r > 0 {
+            let rect = component.resolutions[r].rect
+            let first = rect.y0.to_u64() & 1
+            // La ondícula mira `EXTEND` filas más allá.
+            let end = std.num.min<u64>(made + EXTEND, rect.height())
+            let low = (end + 1 - first) / 2
+            reach[k * levels + r] = Reach { made, low, high: end - low }
+            made = low
+            r -= 1
+        }
+        reach[k * levels] = Reach { made, low: made, high: 0 }
+    }
+    Course { levels, reach }
+}
+
+/// Un hueco del reparto: un componente que avanza una franja o un bloque de la siguiente.
+priv struct Turn {
+    strand: Strand
+    block: u64
+    found: Found
+}
+
+/// La fila de un plano de 8 bits que espera a que lleguen las de abajo.
+priv struct Waiting { bytes: Vec<u8>, from: u64, to: u64 }
+
+/// Una imagen que se lee por ventanas.
+pub struct Windows {
+    /// La imagen, con sus medidas; de cada componente solo está la ventana en curso.
+    pub image: Decoded
+    /// Si las filas llegan por franjas; si no, `image` se lee entera de una vez.
+    priv flowing: bool
+    priv size: Size
+    priv tile: Tile
+    priv params: TileParams
+    priv tables: [u8; 1280]
+    priv keep: u64
+    priv height: u64
+    /// Filas de cada franja.
+    priv tall: u64
+    priv strips: u64
+    priv strip: u64
+    priv mixed: bool
+    priv courses: Vec<Course>
+    priv strands: Vec<Strand>
+    /// Los bloques por decodificar y en qué franja empieza a hacer falta cada uno, en orden.
+    priv jobs: Vec<u64>
+    priv starts: Vec<u64>
+    /// Los decodificados que aún hacen falta.
+    priv alive: Vec<u64>
+    priv found: Vec<Found>
+    priv across: Option<Taps>
+    priv down: Option<Taps>
+    priv waiting: Vec<Waiting>
+    /// Filas ya entregadas.
+    priv given: u64
+}
+
+priv fn no_size() -> Size { Size { x1: 0, y1: 0, x0: 0, y0: 0, tile_width: 0, tile_height: 0, tile_x0: 0, tile_y0: 0, components: [] } }
+priv fn no_params() -> TileParams { TileParams { coding: Coding { flags: 0, order: 0, layers: 0, transform: false }, components: [], changes: [] } }
+priv fn no_found() -> Found { Found { small: [], large: zero_values(true, 0) } }
+priv fn no_strand() -> Strand { Strand { flows: [], top: zero_values(true, 0) } }
+
+/// Las filas de `values` desde la `from`, llevadas al principio.
+priv fn drop_rows(mut values: Values, stride: u64, from: u64, count: u64) {
+    if from == 0 || count == 0 { return }
+    if values.reversible {
+        std.slice.copy_within(mut values.ints.items.slice_mut(0, values.ints.len()), 0, from * stride, count * stride)
+    } else {
+        std.slice.copy_within(mut values.floats.items.slice_mut(0, values.floats.len()), 0, from * stride, count * stride)
+    }
+}
+
+/// A cero las columnas `left..stride` de las filas `from..to`.
+priv fn clear_rows(mut values: Values, stride: u64, left: u64, from: u64, to: u64) {
+    for y in from..to {
+        if values.reversible {
+            std.slice.fill(mut values.ints.items.slice_mut(y * stride + left, (y + 1) * stride), 0)
+        } else {
+            std.slice.fill(mut values.floats.items.slice_mut(y * stride + left, (y + 1) * stride), 0.0f32)
+        }
+    }
+}
+
+/// Las filas `from..to` de la banda que caen en un bloque, a `out`, cuya primera fila es la `first` de la banda; el bloque
+/// empieza en su columna `left`.
+priv fn put_rows(mut out: Values, stride: u64, first: u64, left: u64, band: Band, block: Rect, found: Found, from: u64, to: u64, depth: u8) {
+    let width = block.width()
+    let top = (block.y0 - band.rect.y0).to_u64()
+    let half = half_step(band, depth)
+    let small = found.small.len() != 0
+    for y in std.num.max<u64>(from, top)..std.num.min<u64>(to, top + block.height()) {
+        let at = (y - first) * stride + left
+        let own = (y - top) * width
+        if out.reversible {
+            if small {
+                widen_ints(mut out.ints.items.slice_mut(at, at + width), found.small.view_of()[own..own + width])
+            } else {
+                let _ = std.slice.copy_from(mut out.ints.items.slice_mut(at, at + width), found.large.ints.view_of()[own..own + width])
+            }
+        } else if small {
+            widen_floats(mut out.floats.items.slice_mut(at, at + width), found.small.view_of()[own..own + width], half)
+        } else {
+            let _ = std.slice.copy_from(mut out.floats.items.slice_mut(at, at + width), found.large.floats.view_of()[own..own + width])
+        }
+    }
+}
+
+/// Deshace en horizontal las filas `from..to` de `values`, con las bajas delante.
+priv fn across_rows(mut values: Values, stride: u64, from: u64, to: u64, low: u64, x0: u64) {
+    if to <= from { return }
+    if values.reversible {
+        rows_int(mut values.ints.items.slice_mut(from * stride, to * stride), stride, stride, to - from, low, x0)
+    } else {
+        rows_float(mut values.floats.items.slice_mut(from * stride, to * stride), stride, stride, to - from, low, x0)
+    }
+}
+
+/// Las filas que se hacen de un nivel: `[from, to)` de las `height` que tiene, con la primera en la coordenada `y0`.
+@derive(Copy) priv struct Rows { from: u64, to: u64, height: u64, y0: u64, width: u64 }
+
+/// Deshace en vertical las filas `rows` a partir de las bajas y las altas, y las deja en `out`, de `stride` en `stride`. Lo
+/// mismo que `columns_int`.
+@overflow(wrap)
+priv fn down_int(lows: [i32], low_from: u64, highs: [i32], high_from: u64, rows: Rows, mut out: [i32], stride: u64) {
+    let width = rows.width
+    let first = rows.y0 & 1
+    if rows.height == 1 {
+        for x in 0..width { out[x] = if first == 1 { highs[x] / 2 } else { lows[x] } }
+        return
+    }
+    let count = rows.to - rows.from
+    let empty: [i32; 16] = [0; 16]
+    let tall = count + 2 * EXTEND
+    let held: Vec<[i32; 16]> = std.Vec.filled(tall * SIDE_BY_SIDE, empty)
+    let line = held.items.slice_mut(0, held.len())
+    let left: u64 = 0
+    while left < width {
+        let wide = std.num.min<u64>(SIDE_BY_SIDE * LANES, width - left)
+        let groups = (wide + LANES - 1) / LANES
+        for i in 0..tall {
+            let at = rows.source(i)
+            let high = (at + first) & 1 == 1
+            let from = (if high { at / 2 - high_from } else { at / 2 - low_from }) * width + left
+            for g in 0..groups { line[g * tall + i] = lane_at(if high { highs } else { lows }, from + g * LANES, std.num.min<u64>(LANES, wide - g * LANES), 0) }
+        }
+        for g in 0..groups { lift_columns_int(mut line[g * tall..(g + 1) * tall], rows.y0 + rows.from + EXTEND) }
+        for i in 0..count {
+            for g in 0..groups {
+                let to = i * stride + left + g * LANES
+                let lanes = std.num.min<u64>(LANES, wide - g * LANES)
+                if lanes == LANES { put_lane(mut out[to..to + 16], line[g * tall + EXTEND + i]) } else { put_some(mut out[to..to + lanes], line[g * tall + EXTEND + i]) }
+            }
+        }
+        left += SIDE_BY_SIDE * LANES
+    }
+}
+
+/// Columnas que se deshacen a la vez: cada fila de una imagen grande está en otra página de memoria.
+priv const ABREAST: u64 = 64
+
+/// Lo que `down_float` lleva de una fila a la siguiente, a medio deshacer: la última alta, y las tres anteriores tras uno,
+/// dos y tres pasos.
+priv struct Lifting { odd: [f32; 64], even: [f32; 64], odd_one: [f32; 64], even_two: [f32; 64] }
+
+/// Como `down_int`, con reales. Los cuatro pasos van seguidos: con cada par de filas que entra sale otro acabado, con las
+/// mismas operaciones que en `lift_columns_float`.
+@overflow(wrap)
+priv fn down_float(lows: [f32], low_from: u64, highs: [f32], high_from: u64, rows: Rows, mut out: [f32], stride: u64) {
+    let width = rows.width
+    let first = rows.y0 & 1
+    if rows.height == 1 {
+        for x in 0..width { out[x] = if first == 1 { highs[x] / 2.0 } else { lows[x] } }
+        return
+    }
+    let count = rows.to - rows.from
+    let tall = count + 2 * EXTEND
+    let nothing: [f32; 64] = [0.0; 64]
+    let spare: [f32; 128] = [0.0; 128]
+    let left: u64 = 0
+    while left < width {
+        let wide = std.num.min<u64>(ABREAST, width - left)
+        let state = Lifting { odd: nothing, even: nothing, odd_one: nothing, even_two: nothing }
+        // Los huecos de las altas; el de la baja de cada una es el anterior.
+        let i = (rows.y0 + rows.from + 1) & 1
+        while i < tall {
+            let low = if i == 0 { nothing[0..wide] } else {
+                let from = (rows.source(i - 1) / 2 - low_from) * width + left
+                lows[from..from + wide]
+            }
+            let from = (rows.source(i) / 2 - high_from) * width + left
+            let high = highs[from..from + wide]
+            // Salen los huecos `i - 4` e `i - 3`, que son las filas `i - 8` e `i - 7` de `out`; las de fuera no se guardan.
+            if i + 1 < 2 * EXTEND {
+                state.pair(low, high, mut spare[0..128], 0, 64)
+            } else if i + 1 == 2 * EXTEND || i + 1 - 2 * EXTEND >= count {
+                state.pair(low, high, mut spare[0..128], 0, 64)
+                let (from, at) = if i + 1 == 2 * EXTEND { (64u64, left) } else { (0u64, (i - 2 * EXTEND) * stride + left) }
+                let _ = std.slice.copy_from(mut out[at..at + wide], spare[from..from + wide])
+            } else {
+                let at = (i - 2 * EXTEND) * stride + left
+                state.pair(low, high, mut out, at, at + stride)
+            }
+            i += 2
+        }
+        left += ABREAST
+    }
+}
+
+/// Entran una fila baja y la alta de detrás; salen, acabadas, una alta de dos pares antes, en `odd_to`, y la baja que la
+/// sigue, en `even_to`.
+@overflow(wrap)
+@inline(always)
+priv fn Lifting.pair(mut s: Lifting, low: [f32], high: [f32], mut out: [f32], odd_to: u64, even_to: u64) {
+    let n = low.len()
+    let high_scale = scale_of(1)
+    let k: u64 = 0
+    while k + 8 <= n {
+        let odd = std.simd.f32x8.load_slice(high, k) * std.simd.f32x8.splat(high_scale)
+        let before = std.simd.f32x8.load_slice(s.odd, k)
+        let even = std.simd.f32x8.load_slice(low, k) * std.simd.f32x8.splat(K) - std.simd.f32x8.splat(DELTA) * (before + odd)
+        let even_before = std.simd.f32x8.load_slice(s.even, k)
+        let odd_one = before - std.simd.f32x8.splat(GAMMA) * (even_before + even)
+        let odd_before = std.simd.f32x8.load_slice(s.odd_one, k)
+        let even_two = even_before - std.simd.f32x8.splat(BETA) * (odd_before + odd_one)
+        let odd_two = odd_before - std.simd.f32x8.splat(ALPHA) * (std.simd.f32x8.load_slice(s.even_two, k) + even_two)
+        std.simd.f32x8.store_slice(odd, mut s.odd, k)
+        std.simd.f32x8.store_slice(even, mut s.even, k)
+        std.simd.f32x8.store_slice(odd_one, mut s.odd_one, k)
+        std.simd.f32x8.store_slice(even_two, mut s.even_two, k)
+        std.simd.f32x8.store_slice(odd_two, mut out, odd_to + k)
+        std.simd.f32x8.store_slice(even_two, mut out, even_to + k)
+        k += 8
+    }
+    while k < n {
+        let odd = high[k] * high_scale
+        let even = low[k] * K - DELTA * (s.odd[k] + odd)
+        let odd_one = s.odd[k] - GAMMA * (s.even[k] + even)
+        let even_two = s.even[k] - BETA * (s.odd_one[k] + odd_one)
+        out[odd_to + k] = s.odd_one[k] - ALPHA * (s.even_two[k] + even_two)
+        out[even_to + k] = even_two
+        s.odd[k] = odd
+        s.even[k] = even
+        s.odd_one[k] = odd_one
+        s.even_two[k] = even_two
+        k += 1
+    }
+}
+
+/// La fila de la señal en el hueco `i` de la columna extendida.
+@inline(always)
+@overflow(wrap)
+priv fn Rows.source(r: Rows, i: u64) -> u64 {
+    let at = r.from + i
+    if at >= EXTEND && at < r.height + EXTEND { at - EXTEND } else { reflect(at.to_i64() - EXTEND.to_i64(), r.height) }
+}
+
+/// La fila de `c` en su banda desde la que hace falta el bloque `index`.
+priv fn local_top(tile: Tile, index: u64) -> u64 {
+    let b = tile.blocks[index].component
+    let band = tile.components[b].resolutions[tile.blocks[index].resolution].bands[tile.blocks[index].band]
+    (tile.blocks[index].rect.y0 - band.rect.y0).to_u64()
+}
+
+/// Las filas de su banda que pide `reach`.
+priv fn Reach.of(r: Reach, resolution: u64, kind: BandKind) -> u64 {
+    if resolution == 0 { r.made } else if kind is .Hl { r.low } else { r.high }
+}
+
+/// Coloca en la franja `strip` lo que le toca de cada bloque vivo de la resolución `r` del componente `c`: las bajas en
+/// `lows`, las altas en `highs`; en la resolución 0, todo en `lows`. `false` si no había ninguno.
+priv fn place_blocks(read: Windows, c: u64, r: u64, strip: u64, high: bool, mut out: Values, stride: u64, first: u64) -> bool {
+    let before = read.courses[c].before(strip, r)
+    let now = read.courses[c].at(strip, r)
+    let some = false
+    for index in read.alive {
+        let block = read.jobs[index]
+        if read.tile.blocks[block].component != c || read.tile.blocks[block].resolution != r { continue }
+        let band = read.tile.components[c].resolutions[r].bands[read.tile.blocks[block].band]
+        if r > 0 && (band.kind is .Lh | .Hh) != high { continue }
+        let rect = read.tile.blocks[block].rect
+        let left = (rect.x0 - band.rect.x0).to_u64()
+        if r > 0 && band.kind is .Hl | .Hh { left += read.tile.components[c].resolutions[r - 1].rect.width() }
+        put_rows(mut out, stride, first, left, band, rect, read.found[index], before.of(r, band.kind), now.of(r, band.kind), read.size.components[c].depth)
+        some = true
+    }
+    some
+}
+
+/// El componente `c` hace sus filas de la franja `strip`, de la resolución más baja a la pedida.
+priv fn Strand.advance(mut s: Strand, read: Windows, c: u64, strip: u64) {
+    let keep = read.keep
+    let plan = read.courses[c]
+    // Lo que ya no mira nadie se suelta antes de poner lo nuevo.
+    for r in 1..keep + 1 {
+        let stride = read.tile.components[c].resolutions[r].rect.width()
+        let before = plan.before(strip, r)
+        let from = retained(before.made)
+        let low = std.num.min<u64>(from, before.low)
+        drop_rows(mut s.flows[r].lows, stride, low - s.flows[r].low_from, before.low - low)
+        s.flows[r].low_from = low
+        let high = std.num.min<u64>(from, before.high)
+        drop_rows(mut s.flows[r].highs, stride, high - s.flows[r].high_from, before.high - high)
+        s.flows[r].high_from = high
+    }
+    for r in 0..keep + 1 {
+        let before = plan.before(strip, r)
+        let now = plan.at(strip, r)
+        if now.made == before.made { continue }
+        // Las filas de este nivel son las bajas del siguiente.
+        let (stride, first) = if r == keep {
+            (read.tile.components[c].resolutions[keep].rect.width(), before.made)
+        } else {
+            (read.tile.components[c].resolutions[r + 1].rect.width(), s.flows[r + 1].low_from)
+        }
+        if r == 0 {
+            let width = read.tile.components[c].resolutions[0].rect.width()
+            let out = if keep == 0 { std.mem.replace(mut s.top, zero_values(true, 0)) } else { std.mem.replace(mut s.flows[1].lows, zero_values(true, 0)) }
+            // Los bloques que falten valen cero; las altas de esas filas se limpian después.
+            if width != 0 { clear_rows(mut out, stride, 0, before.made - first, now.made - first) }
+            let _ = place_blocks(read, c, 0, strip, false, mut out, stride, first)
+            if keep == 0 { s.top = move out } else { s.flows[1].lows = move out }
+            continue
+        }
+        let rect = read.tile.components[c].resolutions[r].rect
+        let width = rect.width()
+        let low = read.tile.components[c].resolutions[r - 1].rect.width()
+        let x0 = rect.x0.to_u64()
+        let lows = std.mem.replace(mut s.flows[r].lows, zero_values(true, 0))
+        let highs = std.mem.replace(mut s.flows[r].highs, zero_values(true, 0))
+        let low_from = s.flows[r].low_from
+        let high_from = s.flows[r].high_from
+        clear_rows(mut lows, width, low, before.low - low_from, now.low - low_from)
+        let _ = place_blocks(read, c, r, strip, false, mut lows, width, low_from)
+        across_rows(mut lows, width, before.low - low_from, now.low - low_from, low, x0)
+        clear_rows(mut highs, width, 0, before.high - high_from, now.high - high_from)
+        // Lo que está a cero sigue a cero.
+        if place_blocks(read, c, r, strip, true, mut highs, width, high_from) { across_rows(mut highs, width, before.high - high_from, now.high - high_from, low, x0) }
+        let out = if r == keep { std.mem.replace(mut s.top, zero_values(true, 0)) } else { std.mem.replace(mut s.flows[r + 1].lows, zero_values(true, 0)) }
+        let rows = Rows { from: before.made, to: now.made, height: rect.height(), y0: rect.y0.to_u64(), width }
+        let from = (before.made - first) * stride
+        if lows.reversible {
+            down_int(lows.ints.view_of(), low_from, highs.ints.view_of(), high_from, rows, mut out.ints.items.slice_mut(from, out.ints.len()), stride)
+        } else {
+            down_float(lows.floats.view_of(), low_from, highs.floats.view_of(), high_from, rows, mut out.floats.items.slice_mut(from, out.floats.len()), stride)
+        }
+        if r == keep { s.top = move out } else { s.flows[r + 1].lows = move out }
+        s.flows[r].lows = move lows
+        s.flows[r].highs = move highs
+    }
+}
+
+/// El sitio que un componente necesita para su franja más ancha.
+priv fn strand(tile: Tile, c: u64, keep: u64, plan: Course, strips: u64, tall: u64, reversible: bool) -> Strand {
+    let flows: Vec<Flow> = []
+    for r in 0..keep + 1 {
+        let lows: u64 = 0
+        let highs: u64 = 0
+        if r > 0 {
+            for k in 0..strips {
+                let from = retained(plan.before(k, r).made)
+                lows = std.num.max<u64>(lows, plan.at(k, r).low - std.num.min<u64>(from, plan.before(k, r).low))
+                highs = std.num.max<u64>(highs, plan.at(k, r).high - std.num.min<u64>(from, plan.before(k, r).high))
+            }
+        }
+        let width = tile.components[c].resolutions[r].rect.width()
+        flows.push(Flow { lows: zero_values(reversible, lows * width), highs: zero_values(reversible, highs * width), low_from: 0, high_from: 0 })
+    }
+    let rect = tile.components[c].resolutions[keep].rect
+    Strand { flows, top: zero_values(reversible, std.num.min<u64>(tall, rect.height()) * rect.width()) }
+}
+
+/// Abre la imagen a la menor resolución que mida al menos `want`; sin él, entera. Lo que no se pueda leer por franjas queda
+/// ya leído.
+pub fn open(pool: par.Pool, data: [u8], want: Option<(u32, u32)>) -> Windows needs { std.tasks.Tasks } fails { error.Error } {
+    let work: u64 = 0
+    open_by(pool, data, want, STRIP, mut work)?
+}
+
+/// Como `open`; suma a `work` las muestras por pasada de bloque de toda la imagen, también las que se leerán después.
+pub fn open_counting(pool: par.Pool, data: [u8], want: Option<(u32, u32)>, mut work: u64) -> Windows needs { std.tasks.Tasks } fails { error.Error } {
+    open_by(pool, data, want, STRIP, mut work)?
+}
+
+/// `open` con franjas de `tall` filas.
+fn open_by(pool: par.Pool, data: [u8], want: Option<(u32, u32)>, tall: u64, mut work: u64) -> Windows needs { std.tasks.Tasks } fails { error.Error } {
+    if flowing(data, want, tall, mut work)? is .Some(r) { return r }
+    let image = decode_counting(pool, data, want, mut work)?
+    let read = still(move image)
+    read
+}
+
+priv fn still(move image: Decoded) -> Windows {
+    let height = image.height
+    Windows {
+        image, flowing: false, size: no_size(), tile: Tile.none(), params: no_params(), tables: [0u8; 1280], keep: 0, height, tall: height, strips: 1, strip: 0, mixed: false
+        courses: [], strands: [], jobs: [], starts: [], alive: [], found: [], across: .None, down: .None, waiting: [], given: 0
+    }
+}
+
+/// El lector por franjas, si la imagen es para él: una tesela, componentes de hasta 8 bits que miden todos lo de la imagen y
+/// los niveles que se quitan.
+priv fn flowing(data: [u8], want: Option<(u32, u32)>, tall: u64, mut spent: u64) -> Option<Windows> fails { error.Error } {
+    let Split { header, start, end } = split(data)?
+    let code = data[start..end]
+    let stream = parse_codestream(code)?
+    let reduce = reduction(stream, code, want)?
+    let tiles = stream.tiles(code)
+    if tiles.len() != 1 || tiles[0].body.is_empty() { return .None }
+    let count = stream.size.components.len()
+    if count == 0 { return .None }
+    for c in 0..count {
+        let info = stream.size.components[c]
+        if info.depth == 0 || info.depth > 8 || info.dx != 1 || info.dy != 1 { return .None }
+    }
+    let image = blank(stream.size, move header, reduce)?
+    // Lo que falle lo cuenta el camino de siempre.
+    let .Ok(params) = try tile_params(stream.main, tiles[0].markers, count) else { return .None }
+    let area = image_rect(stream.size)
+    if params.components.len() != count { return .None }
+    for c in 0..count {
+        if reduce > params.components[c].style.levels.to_u32() { return .None }
+        if params.components[c].style.levels != params.components[0].style.levels || params.components[c].style.reversible != params.components[0].style.reversible { return .None }
+    }
+    if area.reduced(reduce).area() * count > MAX_SAMPLES { return .None }
+    let built = MAX_BUILT
+    let .Ok(tile) = try build_tile(stream.size, 0, params, mut built) else { return .None }
+    let visits = MAX_VISITS
+    read_packets(stream.size, mut tile, tile_rect(stream.size, 0), params, tiles[0], mut visits)
+    let keep = kept(tile.components[0], reduce)
+    let rect = tile.components[0].resolutions[keep].rect
+    let height = rect.height()
+    if rect.width() != image.width || height != image.height { return .None }
+    let strips = (height + tall - 1) / tall
+    let courses: Vec<Course> = []
+    let strands: Vec<Strand> = []
+    let reversible = params.components[0].style.reversible
+    for c in 0..count {
+        let plan = course(tile.components[c], keep, strips, tall)
+        strands.push(strand(tile, c, keep, plan, strips, tall, reversible))
+        courses.push(move plan)
+    }
+    let all: Vec<u64> = []
+    for c in 0..count { all.push(c) }
+    // Qué bloques hay que decodificar, en el orden en que se cobran, y a qué franja va cada uno.
+    let work = MAX_WORK
+    let order: Vec<u64> = []
+    for r in 0..keep + 1 {
+        let some = blocks(tile, reduce, all, r, mut work)
+        for j in 0..some.len() {
+            let index = some[j].block
+            let c = tile.blocks[index].component
+            // Sin nada codificado vale cero, que es lo que hay donde no se pone nada.
+            if used_segments(tile.blocks[index]) == 0 { continue }
+            let kind = tile.components[c].resolutions[r].bands[tile.blocks[index].band].kind
+            let top = local_top(tile, index)
+            let k: u64 = 0
+            while k + 1 < strips && courses[c].at(k, r).of(r, kind) <= top { k += 1 }
+            order.push(k << 32 | index)
+        }
+    }
+    order.sort()
+    let jobs: Vec<u64> = []
+    let starts: Vec<u64> = std.Vec.filled(strips + 1, order.len())
+    let found: Vec<Found> = []
+    let next: u64 = 0
+    for j in 0..order.len() {
+        while next <= order[j] >> 32 {
+            starts[next] = j
+            next += 1
+        }
+        jobs.push(order[j] & 0xffffffff)
+        found.push(no_found())
+    }
+    let across: Option<Taps> = .None
+    let down: Option<Taps> = .None
+    if reduce > 0 {
+        let full = component_rect(area, 1, 1)
+        across = .Some(Taps.new(Side { from: full.x0, to: full.x1, levels: reduce }, image.width, stream.reversible(0)))
+        down = .Some(Taps.new(Side { from: full.y0, to: full.y1, levels: reduce }, height, stream.reversible(0)))
+    }
+    for c in 0..count { if stream.reversible(c) != stream.reversible(0) { return .None } }
+    let waiting: Vec<Waiting> = []
+    for _c in 0..count { waiting.push(Waiting { bytes: [], from: 0, to: 0 }) }
+    let mixed = params.coding.transform && count >= 3
+    spent += MAX_WORK - work
+    .Some(Windows {
+        image, flowing: true, size: stream.size, tile, params, tables: block_tables(), keep, height, tall, strips, strip: 0, mixed
+        courses, strands, jobs, starts, alive: [], found, across, down, waiting, given: 0
+    })
+}
+
+/// Si toda la imagen es de un color, la deja en una sola muestra y lo dice. Solo se mira cuando no hay nada codificado más
+/// allá de la banda más baja, y antes de leer ninguna ventana.
+pub fn Windows.flatten(mut read: Windows) -> bool {
+    if !read.flowing || read.strip != 0 { return false }
+    for block in read.jobs { if read.tile.blocks[block].resolution != 0 { return false } }
+    let strands: Vec<Strand> = []
+    for c in 0..read.strands.len() {
+        let band = read.tile.components[c].resolutions[0].bands[0]
+        let reversible = read.params.components[c].style.reversible
+        let top = zero_values(reversible, 1)
+        let filled: u64 = 0
+        let half = half_step(band, read.size.components[c].depth)
+        for block in read.jobs {
+            if read.tile.blocks[block].component != c { continue }
+            let rect = read.tile.blocks[block].rect
+            let found = found_block(read.size, read.tile, read.params, block, read.tables)
+            if found.small.len() == 0 || found.small.len() != rect.area() { return false }
+            for v in found.small { if v != found.small[0] { return false } }
+            let one = zero_values(reversible, 1)
+            if reversible { widen_ints(mut one.ints.items.slice_mut(0, 1), found.small.view_of()[0..1]) } else { widen_floats(mut one.floats.items.slice_mut(0, 1), found.small.view_of()[0..1], half) }
+            if filled != 0 && !same_values(one, top) { return false }
+            top = one
+            filled += rect.area()
+        }
+        // Un bloque sin nada vale cero.
+        if filled != band.rect.area() && !same_values(top, zero_values(reversible, 1)) { return false }
+        strands.push(Strand { flows: [], top })
+    }
+    for c in 0..strands.len() {
+        read.image.components[c].data = Samples { wide: false, bytes: shown_piece(strands.view_of(), c, read.mixed && c < 3, 1, 0, 1, read.size.components[c].depth), words: [] }
+        read.image.components[c].width = 1
+        read.image.components[c].height = 1
+        read.image.components[c].origin_x = read.image.origin_x
+        read.image.components[c].origin_y = read.image.origin_y
+    }
+    read.image.width = 1
+    read.image.height = 1
+    read.height = 1
+    read.flowing = false
+    true
+}
+
+priv fn same_values(a: Values, b: Values) -> bool {
+    if a.reversible { a.ints[0] == b.ints[0] } else { a.floats[0] == b.floats[0] }
+}
+
+/// Decodifica los bloques que empiezan en la franja `next` mientras los componentes hacen la `strip`; `strips` es ninguna.
+priv fn Windows.step(mut read: Windows, pool: par.Pool, strip: u64, next: u64) needs { std.tasks.Tasks } {
+    let slots: Vec<Turn> = []
+    let running = if strip < read.strips { read.strands.len() } else { 0 }
+    for c in 0..running { slots.push(Turn { strand: std.mem.replace(mut read.strands[c], no_strand()), block: 0, found: no_found() }) }
+    let from = if next < read.strips { read.starts[next] } else { 0 }
+    let to = if next < read.strips { read.starts[next + 1] } else { 0 }
+    for j in from..to { slots.push(Turn { strand: no_strand(), block: read.jobs[j], found: no_found() }) }
+    let shared = read
+    par.for_each_job(pool, mut slots.items.slice_mut(0, slots.len()), 1) { i, mut slot =>
+        if i < running {
+            slot[0].strand.advance(shared, i, strip)
+        } else {
+            slot[0].found = found_block(shared.size, shared.tile, shared.params, slot[0].block, shared.tables)
+        }
+    }
+    for c in 0..running { read.strands[c] = std.mem.replace(mut slots[c].strand, no_strand()) }
+    // Los que ya no toca ninguna franja se sueltan.
+    if strip < read.strips {
+        let left: Vec<u64> = []
+        for index in read.alive {
+            let block = read.jobs[index]
+            let c = read.tile.blocks[block].component
+            let r = read.tile.blocks[block].resolution
+            let kind = read.tile.components[c].resolutions[r].bands[read.tile.blocks[block].band].kind
+            if read.courses[c].at(strip, r).of(r, kind) >= local_top(read.tile, block) + read.tile.blocks[block].rect.height() {
+                read.found[index] = no_found()
+            } else {
+                left.push(index)
+            }
+        }
+        read.alive = move left
+    }
+    for j in from..to {
+        read.found[j] = std.mem.replace(mut slots[running + j - from].found, no_found())
+        read.alive.push(j)
+    }
+}
+
+/// Las `rows` primeras filas de `parts` en 8 bits, con el color deshecho si `mixed`.
+@overflow(wrap)
+priv fn shown_piece(strands: [Strand], c: u64, mixed: bool, width: u64, from: u64, to: u64, depth: u8) -> Vec<u8> {
+    let half = 1i32 << (depth.to_i32() - 1)
+    let max = (1i32 << depth.to_i32()) - 1
+    let plane: Vec<u8> = std.Vec.filled(width * (to - from), 0u8)
+    let reversible = strands[c].top.reversible
+    let ints: Vec<i32> = std.Vec.filled(if mixed && reversible { width } else { 0 }, 0)
+    let floats: Vec<f32> = std.Vec.filled(if mixed && !reversible { width } else { 0 }, 0.0)
+    for y in from..to {
+        let a = y * width
+        let b = a + width
+        let at = (y - from) * width
+        if reversible {
+            if mixed {
+                unmix_ints(mut ints.items.slice_mut(0, width), strands[0].top.ints.view_of()[a..b], strands[1].top.ints.view_of()[a..b], strands[2].top.ints.view_of()[a..b], c)
+                narrow_ints(mut plane.items.slice_mut(at, at + width), ints.view_of(), half, max)
+            } else {
+                narrow_ints(mut plane.items.slice_mut(at, at + width), strands[c].top.ints.view_of()[a..b], half, max)
+            }
+        } else if mixed {
+            unmix_floats(mut floats.items.slice_mut(0, width), strands[0].top.floats.view_of()[a..b], strands[1].top.floats.view_of()[a..b], strands[2].top.floats.view_of()[a..b], c)
+            narrow_floats(mut plane.items.slice_mut(at, at + width), floats.view_of(), half, max)
+        } else {
+            narrow_floats(mut plane.items.slice_mut(at, at + width), strands[c].top.floats.view_of()[a..b], half, max)
+        }
+    }
+    plane
+}
+
+/// La ventana siguiente: sus filas `[from, to)` quedan en `image`, donde cada componente dice en qué fila empieza. `.None`
+/// cuando no hay más.
+pub fn Windows.next(mut read: Windows, pool: par.Pool) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
+    if !read.flowing {
+        if read.strip > 0 { return .None }
+        read.strip = 1
+        return .Some((0, read.height))
+    }
+    loop {
+        if read.strip >= read.strips { return .None }
+        if read.strip == 0 { read.step(pool, read.strips, 0) }
+        let strip = read.strip
+        read.step(pool, strip, strip + 1)
+        read.strip += 1
+        if read.convert(pool, strip) is .Some(rows) { return .Some(rows) }
+    }
+}
+
+/// Pasa a 8 bits la franja `strip` y saca las filas que ya se pueden entregar.
+priv fn Windows.convert(mut read: Windows, pool: par.Pool, strip: u64) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
+    let count = read.strands.len()
+    let width = read.image.width
+    let top = strip * read.tall
+    let end = std.num.min<u64>(top + read.tall, read.height)
+    let pieces = par.parts(end - top, PIECE)
+    let shared = read
+    let shown = par.map(pool, count * pieces) { i =>
+        let (from, to) = par.part(end - top, PIECE, i % pieces)
+        let c = i / pieces
+        shown_piece(shared.strands.view_of(), c, shared.mixed && c < 3, width, from, to, shared.size.components[c].depth)
+    }
+    let given = read.given
+    if read.down is .None {
+        for c in 0..count { read.open_window(c, given, joined(shown.view_of()[c * pieces..(c + 1) * pieces])) }
+        read.given = end
+        return .Some((given, end))
+    }
+    // La reducción mira tres filas más abajo: las que aún no tienen las suyas esperan.
+    for c in 0..count {
+        let keep = given.saturating_sub(TAPS - 1)
+        let from = read.waiting[c].from
+        let gone = std.num.min<u64>(keep - from, read.waiting[c].to - from)
+        let bytes = Vec.with_capacity((end - from - gone) * width)
+        bytes.push_bytes(read.waiting[c].bytes.view_of()[gone * width..])
+        for i in 0..pieces { bytes.push_bytes(shown[c * pieces + i].view_of()) }
+        read.waiting[c] = Waiting { bytes, from: from + gone, to: end }
+    }
+    let ready = if end == read.height { end } else { std.num.max<u64>(end.saturating_sub(TAPS - 1), given) }
+    if ready == given { return .None }
+    let parts = par.parts(ready - given, PIECE)
+    let around = read
+    let moved = par.map(pool, count * parts) { i =>
+        let (from, to) = par.part(ready - given, PIECE, i % parts)
+        around.shifted(i / parts, given + from, given + to)
+    }
+    for c in 0..count { read.open_window(c, given, joined(moved.view_of()[c * parts..(c + 1) * parts])) }
+    read.given = ready
+    .Some((given, ready))
+}
+
+/// Las filas `from..to` del componente `c`, cada muestra donde se dibuja.
+priv fn Windows.shifted(read: Windows, c: u64, from: u64, to: u64) -> Vec<u8> {
+    let width = read.image.width
+    let out: Vec<u8> = std.Vec.filled(width * (to - from), 0u8)
+    let .Some(across) = read.across else { return out }
+    let .Some(down) = read.down else { return out }
+    let max = ((1u32 << read.size.components[c].depth.to_u32()) - 1).to_f32()
+    let first = read.waiting[c].from
+    let bytes = read.waiting[c].bytes.view_of()
+    shift_rows<u8>(across, down, width, read.height, from, max, mut out.items.slice_mut(0, out.len()),
+        { r, mut line => bytes_line(bytes[(r - first) * width..(r - first + 1) * width], mut line) }, { line, mut to => to_bytes(line, mut to) })
+    out
+}
+
+priv fn joined(parts: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 0
+    for i in 0..parts.len() { total += parts[i].len() }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for i in 0..parts.len() { out.push_bytes(parts[i].view_of()) }
+    out
+}
+
+/// Deja en el componente `c` las filas desde la `from`.
+priv fn Windows.open_window(mut read: Windows, c: u64, from: u64, move bytes: Vec<u8>) {
+    let width = read.image.width
+    read.image.components[c].origin_y = read.image.origin_y + from
+    read.image.components[c].height = bytes.len() / width
+    read.image.components[c].data = Samples { wide: false, bytes, words: [] }
+}

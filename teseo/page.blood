@@ -18,18 +18,60 @@ namespace teseo
     d: document.Document
     tree: pages.PageTree
     fonts: builder.Fonts
+    /// Dónde están las fuentes y dónde lo demás: suele ser la misma.
+    keep: mem.Arena
+    own: mem.Arena
+    /// La xref del fichero hace fallar a Teseo: al volver a abrirlo, ni se mira.
+    rebuild: bool
 }
+
+@derive(Copy) priv struct Stage { words: [Atomic<u64>] }
+
+/// Lo que tiene abierto una página en curso, para que quien contenga un trap lo devuelva.
+@derive(Copy) pub struct Open {
+    stage: mem.Held<Stage>
+    store: mem.Raw<image.Store>
+}
+
+pub const NOTHING_OPEN: u64 = 0
+pub const ARENA_OPEN: u64 = 1
+pub const STORE_OPEN: u64 = 2
+/// Además, hay lienzos.
+pub const PAINTING: u64 = 3
+
+pub fn Open.new(keep: mem.Arena) -> Open needs { mem.Mem } { Open { stage: keep.hold(keep.one(Stage { words: keep.zeroed(1) })), store: keep.raw(1) } }
+pub fn Open.at(o: Open) -> u64 needs { mem.Mem } { let s = o.stage.get()[0]; s.words[0].load(.Acquire) }
+pub fn Open.set(o: Open, stage: u64) needs { mem.Mem } { let s = o.stage.get()[0]; s.words[0].store(stage, .Release) }
+
+/// Lo que `Job.failed` dice de una página a la que le faltó memoria: hay que repetirla en serie, o el error ya se ha dicho. En
+/// los dos casos lo que el documento guarda de ella puede estar a medias: hay que abrirlo de nuevo.
+const REPEAT: u64 = 2
+const TAINTED: u64 = 3
 
 @derive(Copy) pub struct Job {
     run: Run
     book: Book
     number: u32
-    /// Recibe `true` si la página ha dado un error.
+    /// Recibe 1 si la página ha dado un error; ver `REPEAT` y `TAINTED`.
     failed: [Atomic<u64>]
+    how: Attempt
+    open: Open
+}
+
+/// Cómo se dibuja: lo corriente, o una de las pasadas de `rescue.blood`.
+@derive(Copy) pub struct Attempt {
+    /// Sin el lector en flujo.
+    plain: bool
+    salvage: Option<builder.Salvage>
+    /// Guardar la página y decirlo; si no, solo se prueba.
+    emit: bool
+    /// Cuándo empezó la primera pasada, para que el tiempo que se dice las cuente todas.
+    start: Option<u64>
 }
 
 pub shareable extern service PageJobs {
     @c_symbol("teseo_page") fn page() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("teseo_open") fn open() -> std.ffi.CFn<fn(u64) -> u64>;
 }
 
 /// Lo que pide dibujar y decir una página.
@@ -48,49 +90,87 @@ priv struct Drawn {
     warnings: Vec<Vec<u8>>
 }
 
+/// El aviso de `inflate.Flate.is_cut`.
+priv const CUT_WARNING: str = "la página pide demasiado trabajo: se dibuja solo el principio"
+
 priv struct Pixels { image: surface.Image, warnings: Vec<Vec<u8>> }
 
-priv fn scene_pixels(run: Run, c: builder.Context, page: pages.PageInfo, v: surface.View) -> Pixels needs { Page } fails { error.Error } {
-    if run.options.mode is .Fast {
-        let flujo.Streamed { image: streamed, .. } = flujo.stream_page(c, page, v, run.kit)?
-        if streamed is .Some(image) { return Pixels { image, warnings: Vec.new() } }
-        let held = builder.build_scene_for(c, page, view.View.new(page, run.side))?
-        let s = held.get()[0]
-        // Con el archivo del documento: una imagen enorme se lee por ventanas y no deja residente lo comprimido.
-        let image = fastr.render(fastr.Tools { fl: c.d.flate(), ..run.tools }, s, v)?
-        // Después de dibujar: lo que se corta al dibujar también cuenta.
-        let warnings = s.warnings()
-        return Pixels { image, warnings }
-    }
-    let held = builder.build_scene(c, page)?
-    let s = held.get()[0]
-    let image = exactr.render(run.tools.pool, c.d.flate(), s, v, run.options)?
+/// La escena sin las piezas que no se puedan dibujar, que se dicen.
+priv fn drawn_most(t: fastr.Tools, s: scene.Scene, v: surface.View, way: fastr.Way) -> Pixels needs { Page } fails { error.Error } {
+    let fastr.MostDrawn { image, dropped, untried, why } = fastr.render_most(t, s, v, way)?
+    // Después de dibujar: lo que se corta al dibujar también cuenta.
     let warnings = s.warnings()
+    if dropped > 0 {
+        let line: Vec<u8> = Vec.new()
+        line.push_str(if dropped == 1 { "1 pieza que no se puede dibujar: " } else { "$dropped piezas que no se pueden dibujar: " })
+        line.push_str(why)
+        warnings.push(move line)
+    }
+    if untried > 0 {
+        let line: Vec<u8> = Vec.new()
+        line.push_str(if untried == 1 { "1 pieza sin dibujar porque pide demasiadas operaciones" } else { "$untried piezas sin dibujar porque piden demasiadas operaciones" })
+        warnings.push(move line)
+    }
+    if t.fl.is_cut() { warnings.push(std.bytes.of_str(CUT_WARNING)) }
     Pixels { image, warnings }
 }
 
-/// La arena y las imágenes de la página se cierran aquí, antes de parar el reloj, como Rust suelta la escena.
-priv fn pixels_of(run: Run, book: Book, page: pages.PageInfo, a: mem.Arena, v: surface.View) -> Pixels needs { Page } fails { error.Error } {
-    let store = image.Store.open()
-    defer store.close()
-    scene_pixels(run, builder.Context { d: book.d, a, store, pool: run.tools.pool, fonts: book.fonts }, page, v)?
+priv fn scene_pixels(run: Run, c: builder.Context, page: pages.PageInfo, v: surface.View, plain: bool, open: Open) -> Pixels needs { Page } fails { error.Error } {
+    if run.options.mode is .Fast {
+        if !plain {
+            open.set(PAINTING)
+            let flujo.Streamed { image: streamed, .. } = flujo.stream_page(c, page, v, run.kit)?
+            if streamed is .Some(image) { return Pixels { image, warnings: Vec.new() } }
+        }
+        let held = builder.build_scene_for(c, page, view.View.new(page, run.side))?
+        let s = held.get()[0]
+        open.set(PAINTING)
+        // Con el archivo del documento: una imagen enorme se lee por ventanas y no deja residente lo comprimido.
+        return drawn_most(fastr.Tools { fl: c.d.flate(), ..run.tools }, s, v, .Fast)?
+    }
+    let held = builder.build_scene(c, page)?
+    let s = held.get()[0]
+    open.set(PAINTING)
+    drawn_most(fastr.Tools { fl: c.d.flate(), ..run.tools }, s, v, .Exact(run.options))?
 }
 
-priv fn draw_page(run: Run, book: Book, number: u32) -> Drawn needs { Page } fails { error.Error } {
+/// La arena y las imágenes de la página se cierran aquí, antes de parar el reloj, como Rust suelta la escena.
+priv fn pixels_of(run: Run, book: Book, page: pages.PageInfo, a: mem.Arena, v: surface.View, how: Attempt, open: Open) -> Pixels needs { Page } fails { error.Error } {
+    let store = image.Store.open()
+    defer store.close()
+    open.store.put(0, store)
+    open.set(STORE_OPEN)
+    // Antes de cerrarlo: lo que ya está cerrado no se devuelve otra vez.
+    defer open.set(ARENA_OPEN)
+    scene_pixels(run, builder.Context { d: book.d, a, store, pool: run.tools.pool, fonts: book.fonts, salvage: how.salvage }, page, v, how.plain, open)?
+}
+
+priv fn draw_page(run: Run, book: Book, number: u32, how: Attempt, open: Open) -> Drawn needs { Page } fails { error.Error } {
     let pool = run.tools.pool
     let probe = diag.Probe.start(pool)
-    let start = std.perf.now_ns()
+    let start = if how.start is .Some(first) { first } else { std.perf.now_ns() }
     pool.rouse()
     page_hook(pool, number)
-    let a = mem.Arena.open()
-    defer a.close()
+    let a = mem.ArenaShelf.open(run.tools.arenas)
+    defer mem.ArenaShelf.give(run.tools.arenas, a)
+    open.set(ARENA_OPEN)
+    // Antes de devolverla al estante: ahí ya no es de esta página.
+    defer open.set(NOTHING_OPEN)
+    let fl = book.d.flate()
+    if run.tools.arenas is .Some(shelf) { fl.know_arenas(mem.address<mem.ArenaShelf>(a, a.keep([shelf]))) }
+    fl.begin_page()
     let page = book.tree.page(book.d, a, number)?
     let v = surface.View.new(page, run.side)
-    let drawn = pixels_of(run, book, page, a, v)?
+    let done = try pixels_of(run, book, page, a, v, how, open)
+    // Aunque haya imagen: puede faltarle lo que no cupo.
+    fl.sound()?
+    let drawn = move done?
     let s = seconds_since(start)
     let used = probe.finish(pool)
     let (wpt, hpt) = surface.page_size_pt(page)
     let Pixels { image, warnings } = move drawn
+    if fl.is_trimmed() { warnings.push(std.bytes.of_str("un flujo ocupa demasiado y no se ha usado")) }
+    if fl.is_coarse() { warnings.push(std.bytes.of_str("pide demasiado trabajo: se dibuja con menos muestras y los bordes tienen menos tonos")) }
     Drawn { s, wpt, hpt, wpx: v.width, hpx: v.height, image, probe: used, warnings }
 }
 
@@ -121,7 +201,8 @@ priv fn emit_page(n: u32, page: Drawn) needs { cli.Out } {
 }
 
 priv fn draw_and_save(job: Job) needs { Page } fails { error.Error } {
-    let page = draw_page(job.run, job.book, job.number)?
+    let page = draw_page(job.run, job.book, job.number, job.how, job.open)?
+    if !job.how.emit { return }
     let path = file_of(job.run.prefix, job.number)
     ppm.write(path.view_of(), page.image)?
     emit_page(job.number, page)
@@ -129,8 +210,11 @@ priv fn draw_and_save(job: Job) needs { Page } fails { error.Error } {
 
 priv fn page_task(job: Job) needs { Page } {
     try { draw_and_save(job)? } catch { e => {
-        emit_error("pagina", .Some(job.number), e.text())
-        job.failed[0].store(1, .Release)
+        let short = job.book.d.flate().is_short()
+        // Con varios hilos puede ser que se juntaran: quien llama la repite en serie.
+        let again = short && job.how.emit && job.run.tools.pool.threads() > 1
+        if job.how.emit && !again { emit_error("pagina", .Some(job.number), e.text()) }
+        job.failed[0].store(if again { REPEAT } else if short { TAINTED } else { 1 }, .Release)
     } }
 }
 

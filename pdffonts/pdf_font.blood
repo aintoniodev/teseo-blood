@@ -29,13 +29,15 @@ priv const MAX_CACHED_POINTS: u64 = 8388608
     Type1([font.Type1Font])
     /// La fuente incluida en lugar de una sin incrustar.
     Substitute(mem.Held<font.Substitute>)
+    /// La del sistema con el nombre de una sin incrustar.
+    Named([NamedFont])
     /// CIDFont sin programa: se dibuja por carácter.
     Fallback([Fallback])
 }
 
 pub fn Program.outline(p: Program, shared: Shared, gid: u64) -> scene.PathData needs { pdffonts.Io } fails { error.Error } {
     match p {
-        .TrueType(f) => f[0].outline(gid)?
+        .TrueType(f) => f[0].outline_as_drawn(gid)?
         .Cff(f) => {
             let glyph = font.run_type2(f[0].font, gid, f[0].font.font_matrix(gid))?
             let font.Type2Glyph { path, width } = move glyph
@@ -47,6 +49,7 @@ pub fn Program.outline(p: Program, shared: Shared, gid: u64) -> scene.PathData n
             path
         }
         .Substitute(f) => substitute_outline(shared, f.get()[0], gid)?
+        .Named(f) => f[0].outline(shared, gid)?
         .Fallback(f) => f[0].outline(shared, gid)?
     }
 }
@@ -65,6 +68,7 @@ pub fn Program.advance(p: Program, shared: Shared, gid: u64) -> f64 needs { pdff
             glyph.width * f[0].matrix.a
         }
         .Substitute(f) => f.get()[0].advance(gid)
+        .Named(f) => f[0].advance(gid)
         .Fallback(f) => f[0].advance(gid)
     }
 }
@@ -74,7 +78,7 @@ priv fn Program.count(p: Program) -> u64 {
     match p {
         .TrueType(f) => f[0].num_glyphs
         .Cff(f) => f[0].font.glyph_count()
-        .Substitute(_) => 256
+        .Substitute(_) | .Named(_) => 256
         .Type1(_) | .Fallback(_) => std.u64.MAX
     }
 }
@@ -116,14 +120,12 @@ pub fn CidMetrics.get<T: std.Copy>(m: CidMetrics<T>, cid: u32) -> Option<T> {
 }
 
 priv fn Composite.gid(c: Composite, program: Program, cid: u32) -> Option<u32> {
-    if program is .Cff(cff) && c.cid_to_gid is .None {
-        let .Some(g) = cff[0].font.gid_for_cid(cid) else { return .None }
-        return .Some(g.to_u32())
-    }
-    let .Some(map) = c.cid_to_gid else { return .Some(cid) }
     let at = cid.to_u64() * 2
-    if at + 2 > map.len() { return .None }
-    .Some(std.bytes.load_u16_be(map, at).to_u32())
+    // Pasado su final, el mapa no dice nada: es como no traerlo.
+    if c.cid_to_gid is .Some(map) && at + 2 <= map.len() { return .Some(std.bytes.load_u16_be(map, at).to_u32()) }
+    let .Cff(cff) = program else { return .Some(cid) }
+    let .Some(g) = cff[0].font.gid_for_cid(cid) else { return .None }
+    .Some(g.to_u32())
 }
 
 /// El glifo de un código: por su carácter o por su CID.
@@ -134,7 +136,11 @@ priv fn Composite.glyph(c: Composite, shared: Shared, program: Program, bytes: [
     let predefined = c.cmap.predefined_unicode(shared, bytes)
     if program is .Fallback(fallback) {
         let text: Vec<u8> = Vec.new()
-        if !characters.text(shared, code, cid, predefined, mut text) { return .None }
+        if !characters.text(shared, code, cid, predefined, mut text) {
+            if !characters.by_glyph { return .None }
+            let .Some(gid) = c.gid(program, cid) else { return .None }
+            return fallback[0].own_glyph(gid, width)
+        }
         return fallback[0].glyph(text.view_of(), width)
     }
     if characters.by_cid && cid != std.u32.MAX { return c.gid(program, cid) }
@@ -215,6 +221,8 @@ priv fn Cache.new(a: mem.Arena) -> Cache from {} needs { mem.Mem } {
     priv cache: Cache
     priv shared: [Shared]
     priv a: mem.Arena
+    /// La guardada de la que sale: ninguna o una. Sus contornos ya interpretados valen.
+    priv kept: mem.Held<PdfFont>
 }
 
 /// La fuente, con el `BaseFont` de su diccionario.
@@ -223,7 +231,37 @@ fn PdfFont.new(a: mem.Arena, shared: [Shared], kind: Kind, dict: syntax.Dict) ->
         .Some(.Name(n)) => a.hold(n).get()
         _ => b""
     }
-    PdfFont { kind: a.one(kind.clone())[0], name, cache: Cache.new(a), shared: a.hold(shared).get(), a }
+    PdfFont { kind: a.one(kind.clone())[0], name, cache: Cache.new(a), shared: a.hold(shared).get(), a, kept: a.hold(a.keep(Vec<PdfFont>.new())) }
+}
+
+/// La misma fuente para una página: los contornos que pida se cuentan desde cero y van en `a`.
+fn PdfFont.for_page(f: PdfFont, a: mem.Arena) -> PdfFont from {} needs { mem.Mem } {
+    a.one(PdfFont { cache: Cache.new(a), a, kept: a.hold(a.one(f)), ..f })[0]
+}
+
+fn PdfFont.is_fallback(f: PdfFont) -> bool {
+    let .Outline(outline) = f.kind else { return false }
+    outline.program is .Fallback(_)
+}
+
+/// Un contorno para una página: el que ya tenga la fuente guardada, o el recién interpretado, que se guarda en ella si cabe.
+priv fn PdfFont.kept_outline(f: PdfFont, key: u64) -> Option<Kept> from {} needs { mem.Mem } {
+    if f.kept.get().len() == 0 { return .None }
+    f.kept.get()[0].cache.glyphs.get(key)
+}
+
+priv fn PdfFont.keep_outline(f: PdfFont, key: u64, kept_key: bool, move path: scene.PathData) -> Kept from {} needs { mem.Mem } {
+    let home = f.a
+    let shares = false
+    let limits = f.shared[0].kept.get()[0]
+    if kept_key && f.kept.get().len() != 0 && limits.has_room() {
+        shares = true
+        home = f.kept.get()[0].a
+        limits.spend(path.points.len() * 16 + path.verbs.len() + 128)
+    }
+    let scene.PathData { verbs, points } = move path
+    let made = Kept { verbs: home.hold(home.keep(move verbs)), points: home.hold(home.keep(move points)) }
+    if shares { f.kept.get()[0].cache.glyphs.put(home, key, made) } else { made }
 }
 
 pub fn PdfFont.is_vertical(f: PdfFont) -> bool {
@@ -273,6 +311,7 @@ pub fn PdfFont.lost(f: PdfFont, glyph: Option<u32>) -> bool needs { pdffonts.Io 
         .Some(g) => match outline.program {
             .Fallback(fallback) => fallback[0].is_visible(g.to_u64())
             .Substitute(sub) => sub.get()[0].is_missing(g.to_u64())
+            .Named(named) => named[0].is_missing(g.to_u64())
             _ => false
         }
         // Un código de una CIDFont del que no se sabe el carácter.
@@ -302,6 +341,12 @@ pub fn PdfFont.outline(f: PdfFont, gid: u32) -> Option<scene.PathRef> from {} ne
     let key = gid.to_u64()
     if key >= outline.program.count() { return .None }
     if f.cache.glyphs.get(key) is .Some(kept) { return .Some(kept.path()) }
+    if f.kept_outline(key) is .Some(kept) {
+        // Cuenta en esta página como si se acabara de interpretar.
+        let added = kept.points.get().len() + 1
+        if f.cache.points[0].fetch_add(added, .Relaxed) + added > MAX_CACHED_POINTS { fail .Invalid("fuente con demasiados contornos") }
+        return .Some(f.cache.glyphs.put(f.a, key, kept).path())
+    }
     let path = scene.PathData { verbs: Vec.new(), points: Vec.new() }
     try { path = outline.program.outline(f.shared[0], key)? } catch {
         // Un glifo dañado se salta; el resto de la página se dibuja.
@@ -314,8 +359,7 @@ pub fn PdfFont.outline(f: PdfFont, gid: u32) -> Option<scene.PathRef> from {} ne
     let kept_key = key < 65536
     let total = if kept_key { f.cache.points[0].fetch_add(added, .Relaxed) + added } else { f.cache.points[0].load(.Relaxed) + added }
     if total > MAX_CACHED_POINTS { fail .Invalid("fuente con demasiados contornos") }
-    let scene.PathData { verbs, points } = move path
-    let kept = Kept { verbs: f.a.hold(f.a.keep(move verbs)), points: f.a.hold(f.a.keep(move points)) }
+    let kept = f.keep_outline(key, kept_key, move path)
     if !kept_key { return .Some(kept.path()) }
     .Some(f.cache.glyphs.put(f.a, key, kept).path())
 }

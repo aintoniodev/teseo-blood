@@ -1,0 +1,204 @@
+/// Un tramo de la página bajo un recorte cualquiera, con cosas debajo y encima, sigue siendo una ruta rápida.
+///
+/// Si un relleno opaco y liso cubre la página entera a través del recorte C, y lo que sigue va también bajo C, ese tramo no
+/// depende de lo que hubiera debajo: es una capa opaca vista a través de C. Se dibuja sin C, sobre un papel del color del
+/// relleno, y después
+///
+///     página = debajo + (tramo - debajo) * cobertura de C
+///
+/// Lo de debajo, la cobertura y lo de encima salen del camino general, así que valen con cualquier operación. `veiled` lo
+/// aplica a una escena; `flujo/capa.blood`, a un contenido que se dibuja sin llegar a escena.
+namespace fastr
+
+/// Rellenos que se prueban como principio del tramo.
+priv const VEIL_TRIES: u64 = 8
+
+/// El tramo `ops[from..to]` va bajo `clip`, detrás de un relleno de `color` que lo cubre todo.
+@derive(Copy) struct Veil { from: u64, to: u64, clip: scene.ClipId, color: [f32; 3] }
+
+/// El color y el recorte de un relleno liso, opaco y sin mezcla que cubre la página, si va recortado.
+pub fn veil_paper(s: scene.Scene, op: scene.Op, view: surface.View) -> Option<(scene.ClipId, [f32; 3])> {
+    let .Fill { path, to_node, paint, state, rule } = op else { return .None }
+    if state.index() >= s.states.len() { return .None }
+    let st = s.states[state.index()]
+    let .Some(clip) = st.clip else { return .None }
+    let bare = scene.Scene { states: [scene.State { clip: .None, ..st }], ..s }
+    let .Some(color) = page_fill(bare, .Fill { path, to_node, paint, state: scene.StateId.of(0), rule }, view) else { return .None }
+    .Some((clip, color))
+}
+
+/// Qué recortes cuelgan de `clip`, él incluido. Nada si alguno va antes que el suyo.
+priv fn hung_from(s: scene.Scene, clip: scene.ClipId) -> Option<Vec<bool>> {
+    let hung: Vec<bool> = std.Vec.filled(s.clips.len(), false)
+    if clip.index() >= hung.len() { return .None }
+    for i in 0..s.clips.len() {
+        if i == clip.index() { hung[i] = true }
+        else if s.clips[i].parent is .Some(p) {
+            if p.index() >= i { return .None }
+            hung[i] = hung[p.index()]
+        }
+    }
+    .Some(hung)
+}
+
+/// El tramo que empieza tras `ops[at]`, si es un relleno de esos.
+priv fn veil_at(s: scene.Scene, ops: [scene.Op], at: u64, view: surface.View) -> Option<Veil> {
+    let .Some((clip, color)) = veil_paper(s, ops[at], view) else { return .None }
+    let .Some(hung) = hung_from(s, clip) else { return .None }
+    let to = at + 1
+    while to < ops.len() {
+        let state = op_state(ops[to])
+        if state.index() >= s.states.len() { return .None }
+        let .Some(own) = s.states[state.index()].clip else { break }
+        if own.index() >= hung.len() || !hung[own.index()] { break }
+        to += 1
+    }
+    if to == at + 1 { return .None }
+    .Some(Veil { from: at + 1, to, clip, color })
+}
+
+/// Si algún reconocedor podría quedarse con el tramo, sin preguntárselo.
+priv fn worth_asking(s: scene.Scene, ops: [scene.Op]) -> bool {
+    if ops.len() == 1 || s.clips.len() >= shrink.MIN_CLIPS { return true }
+    let strokes = true
+    for op in ops {
+        if op is .Shade { .. } { return true }
+        if !(op is .Stroke { .. }) { strokes = false }
+    }
+    strokes
+}
+
+/// La misma escena sin el recorte `clip`: lo que colgaba de él queda suelto.
+priv fn without_clip(a: mem.Arena, s: scene.Scene, clip: scene.ClipId) -> scene.Scene from { s } needs { mem.Mem } {
+    let clips: Vec<scene.Clip> = Vec.with_capacity(s.clips.len())
+    for c in s.clips {
+        let loose = if c.parent is .Some(p) { p.id == clip.id } else { false }
+        clips.push(if loose { scene.Clip { parent: .None, ..c } } else { c })
+    }
+    let states: Vec<scene.State> = Vec.with_capacity(s.states.len())
+    for i in 0..s.states.len() {
+        let st = s.states[i]
+        if st.clip is .Some(p) { if p.id == clip.id { st.clip = .None } }
+        states.push(st)
+    }
+    scene.Scene { clips: a.keep(move clips), states: a.keep(move states), ..s }
+}
+
+/// Dibuja `ops`, de la raíz de `s`, sobre `base` o sobre la página vacía, por el camino general. Las imágenes de `s` ya están
+/// leídas.
+pub fn paint_ops(r: Request, ops: [scene.Op], base: Option<surface.Image>) -> surface.Image needs { Render } fails { error.Error } {
+    let own = mem.Arena.open()
+    defer own.close()
+    let nodes: Vec<scene.Node> = Vec.with_capacity(r.scene.nodes.len())
+    for i in 0..r.scene.nodes.len() {
+        let node = r.scene.nodes[i]
+        nodes.push(if i == r.scene.root.index() { scene.Node { ops, ..node } } else { node })
+    }
+    let s = scene.Scene { nodes: own.keep(move nodes), ..r.scene }
+    let plan = prepare(r.t, own, s, r.view, BAND_HEIGHT)?
+    let under: Option<[u8]> = if base is .Some(image) { .Some(image.rgb.view_of()) } else { .None }
+    render_bands(r.t.pool, own, s, Plan { page: under, ..plan }, [])?
+}
+
+/// Cuánto deja ver `clip` de cada píxel, en 255 partes y tres veces seguidas: un relleno negro que lo cubre todo, del revés.
+priv fn coverage_of(r: Request, clip: scene.ClipId) -> surface.Image needs { Render } fails { error.Error } {
+    let own = mem.Arena.open()
+    defer own.close()
+    let .Some(back) = r.view.page_to_pixel.invert() else { fail .Invalid("matriz sin inversa") }
+    let w = r.view.width.to_f64() + 1.0
+    let h = r.view.height.to_f64() + 1.0
+    let built = scene.SceneBuf.new()
+    // La página entera con un píxel de más, en su espacio: la cadena de recortes conserva sus matrices.
+    let outline = scene.PathBuilder.new()
+    outline.move_to(back.apply(geom.Point.new(-1.0, -1.0)))
+    outline.line_to(back.apply(geom.Point.new(w, -1.0)))
+    outline.line_to(back.apply(geom.Point.new(w, h)))
+    outline.line_to(back.apply(geom.Point.new(-1.0, h)))
+    outline.close()
+    let chain: Vec<scene.ClipId> = Vec.new()
+    let at: Option<scene.ClipId> = .Some(clip)
+    while at is .Some(one) {
+        chain.push(one)
+        at = r.scene.clips[one.index()].parent
+    }
+    let parent: Option<scene.ClipId> = .None
+    while chain.try_pop() is .Some(one) {
+        let c = r.scene.clips[one.index()]
+        let .Some(path) = r.scene.paths.get(c.path) else { fail .Invalid("trazado inexistente") }
+        let copied = built.add_path_slice(path.verbs, path.points)
+        parent = .Some(built.add_clip(scene.Clip { parent, path: copied, ..c }))
+    }
+    let page = built.add_path(outline.finish())
+    let paint = built.add_paint(.Rgb([0.0f32; 3]))
+    let state = built.add_state(scene.State { clip: parent, ..scene.State.new() })
+    built.nodes[0].ops.push(.Fill { path: page, to_node: scene.MatrixId.of(0), rule: .NonZero, paint, state })
+    let s = built.freeze(own)
+    let image = render_bands(r.t.pool, own, s, prepare(r.t, own, s, r.view, BAND_HEIGHT)?, [])?
+    for i in 0..image.rgb.len() { image.rgb[i] = 255 - image.rgb[i] }
+    image
+}
+
+/// Deja en `layer` lo que se ve de ella a través del recorte de `r.scene`, y lo de `below` donde no.
+pub fn show_through(r: Request, clip: scene.ClipId, mut layer: surface.Image, below: surface.Image) needs { Render } fails { error.Error } {
+    let cover = coverage_of(r, clip)?
+    let n = layer.rgb.len() / 3
+    for i in 0..n {
+        let c = cover.rgb[i * 3].to_u32()
+        if c == 255 { continue }
+        for k in i * 3..i * 3 + 3 {
+            let mixed = below.rgb[k].to_u32() * (255 - c) + layer.rgb[k].to_u32() * c
+            layer.rgb[k] = ((mixed + 127) / 255).to_u8()
+        }
+    }
+}
+
+/// Si lo que se pinta encima da lo mismo sobre la página ya pintada que en su sitio: no hay mezclas, que dependen de si
+/// debajo hay algo, o `under` lleva algo opaco en toda la página.
+pub fn paints_over(s: scene.Scene, under: [scene.Op], over: [scene.Op], view: surface.View) -> bool {
+    for op in under { if page_fill(s, op, view) is .Some(_) { return true } }
+    let nested = false
+    for op in over {
+        let state = op_state(op)
+        if state.index() >= s.states.len() || s.states[state.index()].blend != .Normal { return false }
+        if op is .Child { .. } || op_tiling(s, op) is .Some(_) { nested = true }
+    }
+    if !nested { return true }
+    // Lo de dentro de un Form o de un mosaico: basta con que nadie más mezcle.
+    for st in s.states { if st.blend != .Normal { return false } }
+    true
+}
+
+/// Un nodo raíz que se pinta sobre la página como si no estuviera.
+priv fn plain_root(node: scene.Node) -> bool {
+    if node.bbox is .Some(_) { return false }
+    if node.group is .Some(g) { return !g.knockout && !g.isolated }
+    true
+}
+
+/// La página, si tiene un tramo así que alguna ruta rápida sabe dibujar.
+pub fn veiled(r: Request) -> Option<surface.Image> needs { Render } fails { error.Error } {
+    let s = r.scene
+    if s.root.index() >= s.nodes.len() || !plain_root(s.nodes[s.root.index()]) { return .None }
+    let ops = s.nodes[s.root.index()].ops
+    let tries: u64 = 0
+    for at in 0..ops.len() {
+        if !(ops[at] is .Fill { .. }) || veil_paper(s, ops[at], r.view) is .None { continue }
+        if tries == VEIL_TRIES { break }
+        tries += 1
+        let .Some(v) = veil_at(s, ops, at, r.view) else { continue }
+        let core = ops[v.from..v.to]
+        if !worth_asking(s, core) { continue }
+        let bare = Request { scene: without_clip(r.a, s, v.clip), ..r }
+        let .Some(kind) = recognize_core(bare, core, .None)? else { continue }
+        // Con mezclas encima y sin fondo opaco, el camino general.
+        if v.to < ops.len() && !paints_over(s, ops[..at], ops[v.to..], r.view) { return .None }
+        let white = v.color[0] == 1.0f32 && v.color[1] == 1.0f32 && v.color[2] == 1.0f32
+        let sheet: LayerBelow = if white { .Nothing } else { .Drawn(filled(r.view, paper.color_bytes(v.color))?) }
+        let .Some(layer) = render_core(move kind, bare, sheet, .Some(v.color), .None)? else { continue }
+        let below = paint_ops(r, ops[..at], .None)?
+        show_through(r, v.clip, mut layer, below)?
+        if v.to == ops.len() { return .Some(move layer) }
+        return .Some(paint_ops(r, ops[v.to..], .Some(move layer))?)
+    }
+    .None
+}

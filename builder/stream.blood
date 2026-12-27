@@ -30,7 +30,10 @@ priv const PARALLEL_STREAM: u64 = 16777216
 priv const PARALLEL_THREADS: u64 = 4
 
 /// Los flujos en bruto si todo el contenido son FlateDecode sin predictor y suficientemente grandes para ir en flujo.
-pub fn raw_flate_contents(c: Context, page: pages.PageInfo) -> Option<[[u8]]> from {} needs { Io } {
+pub fn raw_flate_contents(c: Context, page: pages.PageInfo) -> Option<[[u8]]> from {} needs { Io } { flate_contents_from(c, page, STREAM_MIN_COMPRESSED) }
+
+/// Los flujos en bruto si todo el contenido son FlateDecode sin predictor y suman al menos `least` bytes.
+fn flate_contents_from(c: Context, page: pages.PageInfo, least: u64) -> Option<[[u8]]> from {} needs { Io } {
     if page.contents.len() == 0 || gstate.is_declared(c.d, c.a) { return .None }
     try {
         let raws: mem.List<[u8]> = mem.List.new()
@@ -52,18 +55,19 @@ pub fn raw_flate_contents(c: Context, page: pages.PageInfo) -> Option<[[u8]]> fr
             total += raw.len()
             raws.push(c.a, raw)
         }
-        if total < STREAM_MIN_COMPRESSED { return .None }
+        if total < least { return .None }
         return .Some(raws.view(c.a))
     } catch { _ => return .None }
 }
 
 /// El principio del contenido inflado, para predecir el estado inicial.
-priv fn decode_prefix(raws: [[u8]]) -> Option<Vec<u8>> {
+priv fn decode_prefix(raws: [[u8]], apart: bool) -> Option<Vec<u8>> {
     let out: Vec<u8> = Vec.with_capacity(PREDICT_PREFIX + 1024)
     let buf: Vec<u8> = std.Vec.filled(PREDICT_PREFIX, 0u8)
     try {
         for raw in raws {
             if out.len() >= PREDICT_PREFIX { break }
+            if apart && out.len() != 0 { out.push('\n') }
             let decoder = flate.Decoder.new(raw)?
             while out.len() < PREDICT_PREFIX {
                 let n = decoder.read(mut buf.slice_mut(0, PREDICT_PREFIX))?
@@ -82,7 +86,7 @@ priv fn clip_delimiter(b: u8) -> bool { b == 32 || b == 9 || b == 13 || b == 10 
 
 /// Comprueba rápido si el prefijo del contenido contiene un operador de recorte (`W` o `W*`) antes de arrancar.
 pub fn prefix_has_clip(raws: [[u8]]) -> bool {
-    let .Some(prefix) = decode_prefix(raws) else { return false }
+    let .Some(prefix) = decode_prefix(raws, false) else { return false }
     let n = prefix.len()
     if n < 3 { return false }
     for i in 0..n - 2 {
@@ -91,8 +95,8 @@ pub fn prefix_has_clip(raws: [[u8]]) -> bool {
     false
 }
 
-/// El principio del contenido inflado, para mirarlo antes de leerlo entero.
-pub fn content_prefix(raws: [[u8]]) -> Option<Vec<u8>> { decode_prefix(raws) }
+/// El principio del contenido inflado, para mirarlo antes de leerlo entero. Con los flujos separados, como se leen.
+pub fn content_prefix(raws: [[u8]]) -> Option<Vec<u8>> { decode_prefix(raws, true) }
 
 /// Corta en bloques seguros lo que se va inflando.
 struct Chunker {
@@ -118,7 +122,10 @@ priv fn Chunker.find_cut(mut k: Chunker) -> CutAt {
 
 /// Añade inflado y corta un bloque si ya hay bastante; `false` si no aparece un corte seguro.
 fn Chunker.feed(mut k: Chunker, piece: [u8]) -> bool {
-    k.current.push_bytes(piece)
+    // Un bloque empieza tras un operador, fuera de cadenas: los blancos del principio no dicen nada, y puede haber gigas.
+    let from: u64 = 0
+    if k.checked && k.current.len() == 0 { while from < piece.len() && scan_white(piece[from]) { from += 1 } }
+    k.current.push_bytes(piece[from..])
     // Con bloques más pequeños que una pieza, salen varios por pieza.
     while k.current.len() >= k.target {
         match k.find_cut() {
@@ -140,6 +147,7 @@ fn Chunker.feed(mut k: Chunker, piece: [u8]) -> bool {
 /// Separa un flujo del siguiente como el lector general, para el que la frontera acaba cualquier pieza y cualquier
 /// comentario; `false` si quedaba una cadena abierta, que él rechaza.
 fn Chunker.end_stream(mut k: Chunker) -> bool {
+    if k.checked && k.current.len() == 0 { return true }
     if !k.cutter.closes(k.current.view_of()) { return false }
     k.current.push(10u8)
     true
@@ -227,6 +235,7 @@ fn Producer.step(mut p: Producer, c: Context, raws: [[u8]]) -> bool needs { Io }
     let n: u64 = 0
     try {
         n = read_piece(mut p.plain, mut p.window, c.d.source(), p.offset, mut p.buf)?
+        c.d.flate().spend(n * inflate.CONTENT_WEIGHT)?
     } catch { _ => return false }
     if n == 0 {
         p.plain.truncate(0)
@@ -446,7 +455,7 @@ pub struct OpenPath {
 pub fn OpenPath.new() -> OpenPath { OpenPath { builder: scene.PathBuilder.new(), ctm: geom.Matrix.identity(), open: false, reset: false } }
 
 /// El hilo que las pruebas hacen acabar en un trap: el que infla al entregar un bloque, un intérprete, o uno de bandas.
-@derive(Copy, Eq) pub enum Fault { None, Producer, Interpreter, Bands }
+@derive(Copy, Eq) pub enum Fault { None, Producer, Interpreter, Bands, Accept }
 
 /// Retrasos y fallos para las pruebas; los retrasos, en microsegundos por bloque: del que infla y del intérprete de índice 1.
 @derive(Copy) pub struct Delays { pub producer: u64, pub interpreter: u64, pub fault: Fault }
@@ -523,10 +532,11 @@ priv fn drain_ready(x: StreamCtx, mut k: Chunker) -> bool needs { Io } {
 }
 
 /// Un paso del lector en orden: 0 falla, 1 sigue, 2 se acabó el flujo. Sin copia intermedia: el lector presta sus trozos.
-priv fn ordered_step(mut r: inflate.OrderedReader, mut k: Chunker) -> u8 needs { Io } {
+priv fn ordered_step(c: Context, mut r: inflate.OrderedReader, mut k: Chunker) -> u8 needs { Io } {
     try {
         let piece = r.next_slice(PIECE)?
         if piece.len() == 0 { return 2 }
+        c.d.flate().spend(piece.len() * (inflate.CONTENT_WEIGHT - 1))?
         return if k.feed(piece) { 1 } else { 0 }
     } catch { _ => return 0 }
 }
@@ -536,7 +546,7 @@ priv fn pump_ordered(x: StreamCtx, raw: [u8], mut k: Chunker) -> bool needs { Io
     let r = x.c.d.flate().ordered(raw)
     let step: u8 = 1
     while step == 1 {
-        step = ordered_step(mut r, mut k)
+        step = ordered_step(x.c, mut r, mut k)
         if step != 0 && !drain_ready(x, mut k) { step = 0 }
     }
     r.close()
@@ -598,7 +608,7 @@ priv fn interpret(x: StreamCtx, lag: u64) needs { Io } {
 
 /// Predice el estado inicial de los bloques con el prefijo del contenido; ninguno si no se deja inflar.
 priv fn predict_only(c: Context, page: pages.PageInfo, raws: [[u8]]) -> Option<mem.Held<gstate.GraphicsState>> needs { Io } {
-    let .Some(prefix) = decode_prefix(raws) else { return .None }
+    let .Some(prefix) = decode_prefix(raws, false) else { return .None }
     let total = prefix.len() + 1
     let chunks: Vec<Vec<u8>> = [move prefix, [32u8]]
     .Some(predict(c, page.resources, chunks.view_of(), total))
@@ -613,6 +623,8 @@ priv fn predict_only(c: Context, page: pages.PageInfo, raws: [[u8]]) -> Option<m
     pub delays: Delays
     /// Bytes de cada bloque; 0, los de siempre. Solo lo bajan las pruebas.
     pub block: u64
+    /// Lo que puede ocupar la escena.
+    pub most: u64 = MOST_SCENE
 }
 
 /// Lectura de un contenido en flujo: un hilo infla, otros interpretan y quien llama toma con `next` los bloques ya
@@ -807,6 +819,18 @@ fn Builder.build_streaming(mut b: Builder, page: pages.PageInfo, raws: [[u8]]) -
     b.build_streaming_with(page, raws, StreamOptions { interpreters: std.num.min(threads, SCENE_LIMITS.max_ahead), preload: false, delays: Delays.none(), block: 0 }, SCENE_LIMITS)
 }
 
+/// Lo que puede ocupar una escena leída al vuelo: con ella viven su copia congelada y los pasos del dibujo, y las tres caben en
+/// `inflate.MEMORY_BUDGET_BYTES`. Son unos dos millones y medio de rectángulos; lo que venga detrás no se dibuja. Se mira al
+/// acabar cada bloque, y los bloques no dependen de los hilos.
+priv const MOST_SCENE: u64 = 402653184
+
+/// Como `build_streaming`, también con un solo hilo: para lo que no cabe entero.
+fn Builder.build_streaming_on_any(mut b: Builder, page: pages.PageInfo, raws: [[u8]]) -> bool needs { Io } {
+    let c = context(b.held)
+    if c.pool.threads() > 1 { return b.build_streaming(page, raws) }
+    b.build_streaming_with(page, raws, StreamOptions { interpreters: 0, preload: false, delays: Delays.none(), block: 0 }, SCENE_LIMITS)
+}
+
 /// `build_streaming` con los hilos y los tamaños dados. Las pruebas los bajan para que haya muchos bloques.
 fn Builder.build_streaming_with(mut b: Builder, page: pages.PageInfo, raws: [[u8]], options: StreamOptions, limits: PipeLimits) -> bool needs { Io } {
     let c = context(b.held)
@@ -819,6 +843,8 @@ fn Builder.build_streaming_with(mut b: Builder, page: pages.PageInfo, raws: [[u8
     let r = BlockReader.open_with(Context { a: own, ..c }, page, raws, scenes.recycler(), options, limits)
     let open = OpenPath.new()
     let going = true
+    let fits = true
+    let full = false
     while going {
         let slot: Vec<Block> = []
         going = r.next(mut slot, mut open)
@@ -826,12 +852,16 @@ fn Builder.build_streaming_with(mut b: Builder, page: pages.PageInfo, raws: [[u8
             let block = found
             merge_block(mut made, c.a, mut block, mut ops)
             block.release(scenes.recycler())
+            fits = (try c.d.flate().check()) is .Ok(_)
+            full = made.bytes() + bytes_of<scene.Op>(ops.len()) > options.most
+            going = going && fits && !full
         }
     }
-    let whole = r.close()
+    let whole = r.close() || full
     let peak = scenes.close()
     assert peak <= POOLED_SCENES
-    if !whole { return false }
+    if !whole || !fits { return false }
+    if full { c.d.flate().cut() }
     made.nodes[0].ops = ops
     made.nodes[0].group = page.group
     b.scene = made

@@ -153,6 +153,9 @@ pub fn Instance.period(it: Instance, m: geom.Matrix) -> Option<Period> {
     Shared(u32)
     /// Posición entre las del bloque.
     Own(u32)
+    /// Lo mismo, con una hoja de la textura fina.
+    Sheet(u32)
+    OwnSheet(u32)
 }
 
 /// Celda y huella (en bits) de las que depende un `Kind`.
@@ -163,6 +166,8 @@ pub struct Kinds {
     seen: Vec<Seen>
     last: u64
     own: Vec<OwnTable>
+    sheets: Vec<OwnSheet>
+    shards: Shards
     /// Tramo de fila en curso y trabajo que le queda.
     segment_x: i64
     segment_y: i64
@@ -170,7 +175,7 @@ pub struct Kinds {
 }
 
 pub fn Kinds.new() -> Kinds {
-    Kinds { seen: Vec.new(), last: 0, own: Vec.new(), segment_x: -9223372036854775807, segment_y: -9223372036854775807, left: 0 }
+    Kinds { seen: Vec.new(), last: 0, own: Vec.new(), sheets: Vec.new(), shards: Shards.new(), segment_x: -9223372036854775807, segment_y: -9223372036854775807, left: 0 }
 }
 
 /// `x.div_euclid(SEGMENT)`.
@@ -200,7 +205,7 @@ priv fn Kinds.spent(mut k: Kinds, x: i64, y: i32, work: u32) -> bool {
 @derive(Copy) pub struct Block { pub stride: u64, pub x_base: i32, pub y_base: i32 }
 
 /// Pinta `[x0, x1)` de la fila `y` de un color.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn fill_row(block: Block, mut out: [u8], y: i32, x0: i64, x1: i64, color: [u8; 3]) {
     let row = (y - block.y_base).to_u64() * block.stride
     let from = (row + (x0 - block.x_base.to_i64()).to_u64()) * 3
@@ -241,7 +246,8 @@ priv fn Instance.common(it: Instance, x: i32, y: i32, w: f64, h: f64) -> Frame {
     loop {
         let cell = it.model.cells[frame.cell.to_u64()]
         let free: u32 = std.u32.MAX
-        let .Some(found) = it.uniform(cell, frame, it.corner_x(x.to_i64()), it.corner_y(y), w, h, cell.ranges.len() != 0, mut free) else { return frame }
+        let near = Near.none()
+        let .Some(found) = it.uniform(cell, frame, it.corner_x(x.to_i64()), it.corner_y(y), w, h, cell.ranges.len() != 0, mut free, mut near) else { return frame }
         let .Child(index) = found.slot else { return frame }
         if !(frame.area <= STOP_AREA * cell.area) { return frame }
         frame = frame.descend(cell.children[index.to_u64()], found.off_x, found.off_y)
@@ -273,7 +279,7 @@ priv fn Instance.row_shaped(
     it.row_in(a, frame, block, mut out, mut kinds, y, x0, x1, true)
 }
 
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn Instance.row_in(
     it: Instance, a: mem.Arena, frame: Frame, block: Block, mut out: [u8], mut kinds: Kinds, y: i32, x0: i64, x1: i64,
     figures: bool,
@@ -283,7 +289,11 @@ priv fn Instance.row_in(
         fill_row(block, mut out, y, x0, x1, bytes_of(cell.mean))
         return
     }
+    if wants_weave(cell, frame.area) {
+        if it.row_sheet(a, frame, cell, block, mut out, mut kinds, y, x0, x1) { return }
+    }
     let x = x0
+    let near = Near.none()
     while x < x1 {
         let ux = it.corner_x(x)
         let uy = it.corner_y(y)
@@ -293,7 +303,12 @@ priv fn Instance.row_in(
             x = end
             continue
         }
-        let .Some(found) = it.uniform(cell, frame, ux, uy, 1.0, 1.0, figures, mut kinds.left) else {
+        let .Some(found) = it.uniform(cell, frame, ux, uy, 1.0, 1.0, figures, mut kinds.left, mut near) else {
+            if it.edge(a, frame, cell, near, mut kinds, x, y) is .Some(color) {
+                fill_row(block, mut out, y, x, x + 1, to_bytes(color))
+                x += 1
+                continue
+            }
             let left = kinds.left
             let color = it.straddling(a, frame, mut kinds, ux, uy, mut left)
             kinds.left = left
@@ -315,16 +330,147 @@ priv fn Instance.row_in(
     }
 }
 
+/// Fases de la fila `y` en la celda de `frame`.
+priv fn Instance.phase(it: Instance, frame: Frame, cell: Cell, y: i32) -> Phase {
+    let ux = it.corner_x(0) + 0.5
+    let uy = it.corner_y(y) + 0.5
+    Phase.new(
+        (frame.px(ux, uy) - cell.bbox.x0()) * cell.inv_step_x, (frame.py(ux, uy) - cell.bbox.y0()) * cell.inv_step_y,
+        frame.a * cell.inv_step_x, frame.b * cell.inv_step_y,
+    )
+}
+
+@inline(always)
+priv fn Frame.square(f: Frame, ux: f64, uy: f64) -> Square {
+    Square { a: f.a, b: f.b, c: f.c, d: f.d, x: f.px(ux + 0.5, uy + 0.5), y: f.py(ux + 0.5, uy + 0.5) }
+}
+
+/// El color de un trozo del píxel: `k` es su posición en `kinds.shards`, o `.None` si es el del centro, que es el píxel
+/// menos los demás. Baja mientras el píxel entero caiga en una sola casilla; no da nada si no acaba en algo liso o en una
+/// celda con hoja.
+priv fn Instance.part_color(
+    it: Instance, a: mem.Arena, frame: Frame, cell: Cell, mut kinds: Kinds, part: Part, k: Option<u64>, x: i64, y: i32,
+) -> Option<simd<f32, 4>> needs { mem.Mem } {
+    let index: u32 = match part.slot {
+        .Solid(c) => return .Some(flat4(c, part.area))
+        .Child(index) => index
+        .Mixed(_) => return .None
+    }
+    let ux = it.corner_x(x)
+    let uy = it.corner_y(y)
+    let f = frame.descend(cell.children[index.to_u64()], part.off_x, part.off_y)
+    loop {
+        let c = it.model.cells[f.cell.to_u64()]
+        if f.area > STOP_AREA * c.area { return .Some(flat4(c.mean, part.area)) }
+        if wants_weave(c, f.area) {
+            if !sheet_fits(c, [f.a, f.b, f.c, f.d]) { return .None }
+            return it.part_woven(a, f, c, mut kinds, k, x, y)
+        }
+        let free: u32 = std.u32.MAX
+        let near = Near.none()
+        let found = it.uniform(c, f, ux, uy, 1.0, 1.0, c.ranges.len() != 0, mut free, mut near)?
+        match found.slot {
+            .Solid(color) => return .Some(flat4(color, part.area))
+            .Child(next) => f = f.descend(c.children[next.to_u64()], found.off_x, found.off_y)
+            .Mixed(_) => return .None
+        }
+    }
+}
+
+/// `part_color` en la celda `c`, que tiene textura fina.
+priv fn Instance.part_woven(it: Instance, a: mem.Arena, f: Frame, c: Cell, mut kinds: Kinds, k: Option<u64>, x: i64, y: i32) -> Option<simd<f32, 4>> needs { mem.Mem } {
+    let woven = weave_for(a, it.model.cells, c)
+    if woven.len() == 0 { return .None }
+    let w = woven[0]
+    let map = f.square(it.corner_x(x), it.corner_y(y)).texels(c)
+    if k is .Some(own) { return .Some(kinds.shards.over(w, map, own)) }
+    let sum = if it.periodic { whole_footprint(w, map) } else { it.whole_pixel(a, f, c, mut kinds, x, y)? }
+    for other in 0..kinds.shards.count() { sum = sum - kinds.shards.over(w, map, other) }
+    .Some(sum)
+}
+
+@inline(always) priv fn flat4(c: [f32; 3], area: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([c[0], c[1], c[2], 0.0f32]) * std.simd.f32x4.splat(area)
+}
+
+/// El píxel entero en la hoja de su huella.
+priv fn Instance.whole_pixel(it: Instance, a: mem.Arena, f: Frame, c: Cell, mut kinds: Kinds, x: i64, y: i32) -> Option<simd<f32, 4>> needs { mem.Mem } {
+    let kind = it.kind_of(a, f, mut kinds)
+    let phase = it.phase(f, c, y)
+    match kind {
+        .Sheet(slot) => .Some(sheet_at(it.model.sheet_of(a, it.model.shared_table(slot)), phase, x))
+        .OwnSheet(at) => {
+            let woven = weave_for(a, it.model.cells, c)
+            kinds.sheets[at.to_u64()].touch(woven[0], phase, x, x + 1)
+            .Some(sheet_at(kinds.sheets[at.to_u64()].lines.view_of(), phase, x))
+        }
+        _ => .None
+    }
+}
+
+/// Color de un píxel a caballo de casillas por el camino corto (`edge.blood`), si vale.
+priv fn Instance.edge(it: Instance, a: mem.Arena, frame: Frame, cell: Cell, near: Near, mut kinds: Kinds, x: i64, y: i32) -> Option<[f64; 3]> needs { mem.Mem } {
+    if cell.textures.len() == 0 || frame.area >= WEAVE_FROM * cell.area { return .None }
+    let main = kinds.shards.split(cell, frame.square(it.corner_x(x), it.corner_y(y)), near)?
+    let sum = it.part_color(a, frame, cell, mut kinds, main, .None, x, y)?
+    for k in 0..kinds.shards.count() {
+        let part = kinds.shards.part(k)
+        sum = sum + it.part_color(a, frame, cell, mut kinds, part, .Some(k), x, y)?
+    }
+    let out = std.simd.f32x4.to_array(sum)
+    .Some([out[0].to_f64(), out[1].to_f64(), out[2].to_f64()])
+}
+
+/// Un tramo de una celda con textura fina: todos sus píxeles, a caballo o no, salen de la hoja de su huella. `false`, sin
+/// pintar, si la huella no es de las que tienen hoja.
+priv fn Instance.row_sheet(
+    it: Instance, a: mem.Arena, frame: Frame, cell: Cell, block: Block, mut out: [u8], mut kinds: Kinds, y: i32, x0: i64, x1: i64,
+) -> bool needs { mem.Mem } {
+    if it.periodic {
+        // Un solo periodo: sus píxeles no pagan una hoja, y medidos uno a uno salen además sin interpolar.
+        if !sheet_fits(cell, [frame.a, frame.b, frame.c, frame.d]) { return false }
+        let woven = weave_for(a, it.model.cells, cell)
+        if woven.len() == 0 { return false }
+        for x in x0..x1 {
+            let c = std.simd.f32x4.to_array(whole_footprint(woven[0], frame.square(it.corner_x(x), it.corner_y(y)).texels(cell)))
+            fill_row(block, mut out, y, x, x + 1, bytes_of([c[0], c[1], c[2]]))
+        }
+        return true
+    }
+    let kind = it.kind_of(a, frame, mut kinds)
+    match kind { .Sheet(_) => {}, .OwnSheet(_) => {}, _ => return false }
+    let phase = it.phase(frame, cell, y)
+    let row = (y - block.y_base).to_u64() * block.stride
+    let from = (row + (x0 - block.x_base.to_i64()).to_u64()) * 3
+    let to = (row + (x1 - block.x_base.to_i64()).to_u64()) * 3
+    match kind {
+        .Sheet(slot) => sheet_run(it.model.sheet_of(a, it.model.shared_table(slot)), phase, x0, x1, mut out[from..to])
+        .OwnSheet(at) => {
+            let woven = weave_for(a, it.model.cells, cell)
+            kinds.sheets[at.to_u64()].touch(woven[0], phase, x0, x1)
+            sheet_run(kinds.sheets[at.to_u64()].lines.view_of(), phase, x0, x1, mut out[from..to])
+        }
+        _ => {}
+    }
+    true
+}
+
 /// Cómo se cubre un píxel a caballo de casillas en la celda de `frame`: solo depende de la celda y de la huella.
 priv fn Instance.kind(it: Instance, a: mem.Arena, frame: Frame, mut kinds: Kinds) -> Kind needs { mem.Mem } {
     let cell = it.model.cells[frame.cell.to_u64()]
     let footprint: [f64; 4] = [frame.a, frame.b, frame.c, frame.d]
     if !affordable(cell, footprint) { return .Mean }
+    if wants_weave(cell, frame.area) && sheet_fits(cell, footprint) && weave_for(a, it.model.cells, cell).len() != 0 {
+        let key = TableKey.of(frame.cell, cell, footprint)
+        if it.model.table(a, key, cell, true) is .Some(slot) { return .Sheet(slot) }
+        kinds.sheets.push(OwnSheet.new(cell, key.footprint(cell)))
+        return .OwnSheet((kinds.sheets.len() - 1).to_u32())
+    }
     // Una huella muy estrecha la emborrona la rejilla.
     let from = if it.periodic { MIN_WIDTH_PERIODIC } else { MIN_WIDTH }
     if width_squared(cell, footprint) < from * from { return .Exact }
     let key = TableKey.of(frame.cell, cell, footprint)
-    if it.model.table(a, key, cell) is .Some(slot) { return .Shared(slot) }
+    if it.model.table(a, key, cell, false) is .Some(slot) { return .Shared(slot) }
     kinds.own.push(OwnTable.new(key, cell))
     .Own((kinds.own.len() - 1).to_u32())
 }
@@ -341,6 +487,7 @@ priv fn Instance.kind_of(it: Instance, a: mem.Arena, frame: Frame, mut kinds: Ki
     if kinds.seen.len() >= BLOCK_TABLES {
         kinds.seen.truncate(0)
         kinds.own.truncate(0)
+        kinds.sheets.truncate(0)
     }
     let kind = it.kind(a, frame, mut kinds)
     kinds.seen.push(Seen { cell: frame.cell, bits, kind })
@@ -348,11 +495,17 @@ priv fn Instance.kind_of(it: Instance, a: mem.Arena, frame: Frame, mut kinds: Ki
     kind
 }
 
+/// Lo que `uniform` ya sabe de una huella que no cabe en una casilla: su baldosa, si es una sola, y las casillas que toca.
+@derive(Copy) pub struct Near { pub single: bool, pub off_x: f64, pub off_y: f64, pub ix0: u64, pub ix1: u64, pub iy0: u64, pub iy1: u64 }
+
+@inline(always) pub fn Near.none() -> Near { Near { single: false, off_x: 0.0, off_y: 0.0, ix0: 0, ix1: 0, iy0: 0, iy1: 0 } }
+
 /// Casilla única que contiene la huella del rectángulo de `w × h` píxeles con esquina en `(ux, uy)`.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn Instance.uniform(
-    it: Instance, cell: Cell, frame: Frame, ux: f64, uy: f64, w: f64, h: f64, figures: bool, mut work: u32,
+    it: Instance, cell: Cell, frame: Frame, ux: f64, uy: f64, w: f64, h: f64, figures: bool, mut work: u32, mut near: Near,
 ) -> Option<Found> {
+    near.single = false
     let margin = HULL_MARGIN * geom.min(geom.min(w, h), 1.0)
     let inner_w = w - 2.0 * margin
     let inner_h = h - 2.0 * margin
@@ -382,7 +535,32 @@ priv fn Instance.uniform(
     let ix1 = cell.axis_x.index(hx)
     let iy0 = cell.axis_y.index(ly)
     let iy1 = cell.axis_y.index(hy)
+    near = Near { single: true, off_x, off_y, ix0, ix1, iy0, iy1 }
+    // Dos esquinas opuestas en la misma pieza, que es un rectángulo: la huella entera es suya.
+    let first = iy0 * nx + ix0
+    let piece = cell.owner[first]
+    if piece == cell.owner[iy1 * nx + ix1] && !(cell.slots[first] is .Mixed(_)) {
+        let r = cell.pieces[piece.to_u64()].rect
+        return .Some(Found {
+            slot: cell.slots[first], off_x, off_y, min_x: lx, min_y: ly, max_x: hx, max_y: hy
+            low_x: r[0], low_y: r[1], high_x: r[2], high_y: r[3]
+        })
+    }
     if figures {
+        // Dos por dos casillas, ninguna con figuras dentro: lo que diría `slot_over`, sin sus vueltas.
+        if ix1 <= ix0 + 1 && iy1 <= iy0 + 1 {
+            let one = cell.slots[first]
+            let two = cell.slots[iy0 * nx + ix1]
+            let three = cell.slots[iy1 * nx + ix0]
+            let four = cell.slots[iy1 * nx + ix1]
+            if !(one is .Mixed(_) || two is .Mixed(_) || three is .Mixed(_) || four is .Mixed(_)) {
+                if !(one.same(two) && one.same(three) && one.same(four)) { return .None }
+                return .Some(Found {
+                    slot: one, off_x, off_y, min_x: lx, min_y: ly, max_x: hx, max_y: hy
+                    low_x: cell.xs[ix0], low_y: cell.ys[iy0], high_x: cell.xs[ix1 + 1], high_y: cell.ys[iy1 + 1]
+                })
+            }
+        }
         let .Some(over) = cell.slot_over(ix0, ix1, iy0, iy1, [lx, ly, hx, hy], mut work) else { return .None }
         return .Some(Found {
             slot: over.slot, off_x, off_y, min_x: lx, min_y: ly, max_x: hx, max_y: hy
@@ -412,6 +590,9 @@ priv fn Instance.straddling(
         .Mean => widen3(cell.mean)
         .Shared(slot) => widen3(it.shared_color(a, it.model.shared_table(slot), cell, frame.cell, cx, cy))
         .Own(at) => widen3(it.own_color(a, mut kinds.own, at.to_u64(), cell, frame.cell, cx, cy))
+        // La fila ya pintó con la hoja; aquí solo llega un píxel suelto.
+        .Sheet(_) => widen3(cell.mean)
+        .OwnSheet(_) => widen3(cell.mean)
         .Exact => it.integrate(a, frame.cell, frame.area, cx, cy, [frame.a, frame.b, frame.c, frame.d], mut left)
     }
 }
@@ -504,8 +685,14 @@ pub fn Instance.pixel(it: Instance, a: mem.Arena, x: i32, y: i32) -> [u8; 3] nee
     loop {
         let cell = it.model.cells[frame.cell.to_u64()]
         if frame.area > STOP_AREA * cell.area { return bytes_of(cell.mean) }
+        if wants_weave(cell, frame.area) {
+            let one: [u8; 3] = [0; 3]
+            if it.row_sheet(a, frame, cell, Block { stride: 1, x_base: x, y_base: y }, mut one, mut kinds, y, x.to_i64(), x.to_i64() + 1) { return one }
+        }
         let free: u32 = std.u32.MAX
-        let .Some(found) = it.uniform(cell, frame, ux, uy, 1.0, 1.0, cell.ranges.len() != 0, mut free) else {
+        let near = Near.none()
+        let .Some(found) = it.uniform(cell, frame, ux, uy, 1.0, 1.0, cell.ranges.len() != 0, mut free, mut near) else {
+            if it.edge(a, frame, cell, near, mut kinds, x.to_i64(), y) is .Some(color) { return to_bytes(color) }
             return to_bytes(it.straddling(a, frame, mut kinds, ux, uy, mut free))
         }
         match found.slot {

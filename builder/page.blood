@@ -15,18 +15,26 @@ pub fn build_scene_with_options(c: Context, page: pages.PageInfo, v: Option<view
     finish(c, page, v, .Some(options), mut stats)?
 }
 
+/// Contenido ya inflado desde el que, si aún quedan flujos, se deja de guardar y se lee todo en flujo: uno comprimido a
+/// milésimas, o repetido, no llega a los megas que pide `raw_flate_contents` y ocupa gigas. Si no se puede, el resto no se
+/// dibuja: con lo guardado viven la escena que salga y sus copias, y todo tiene que caber en
+/// `inflate.MEMORY_BUDGET_BYTES`. De 4.561 páginas reales, la que más tiene no llega a 140 MB.
+const STREAM_INFLATED: u64 = 201326592
+
 priv fn finish_plain(c: Context, page: pages.PageInfo, v: Option<view.View>) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } {
     let stats = ParallelStats.new()
     finish(c, page, v, .None, mut stats)?
 }
 
 priv fn finish(c: Context, page: pages.PageInfo, v: Option<view.View>, options: Option<ParallelOptions>, mut stats: ParallelStats) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } {
+    c.d.flate().open_page()
     let built = run_whole(c, page, options, mut stats)?
     freeze_scene(c, move built, v, .Some(page.crop_box))?
 }
 
 /// Con `crop`, el recorte de la página, las marcas de lo omitido se deciden.
-priv fn freeze_scene(c: Context, move built: Tables, v: Option<view.View>, crop: Option<geom.Rect>) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } {
+fn freeze_scene(c: Context, move built: Tables, v: Option<view.View>, crop: Option<geom.Rect>) -> mem.Held<scene.Scene> needs { Io } fails { error.Error } {
+    c.d.flate().reserve(built.bytes())?
     // Con la escena acabada se leen las imágenes: ya se sabe a qué tamaño se dibuja cada una.
     let Tables { root, nodes, paths, states, clips, shadings, images, strokes, matrices, paints, tilings, runs, glyphs, alpha_is_shape, lost_text, skipped } = move built
     let s = scene.SceneBuf {
@@ -41,23 +49,26 @@ priv fn freeze_scene(c: Context, move built: Tables, v: Option<view.View>, crop:
 }
 
 /// Lo que el lector directo deja del final de una página: sus bytes, el estado con el que empiezan y la fuente vigente, por el
-/// nombre de su recurso. La escena no lleva nada de lo anterior; es la de `paint_tail` de `src/render/fast/stream/tail.rs`.
-pub fn build_tail_scene(c: Context, page: pages.PageInfo, bytes: [Vec<u8>], state: gstate.GraphicsState, font: Option<[u8]>, v: view.View) -> mem.Held<scene.Scene>
+/// nombre de su recurso. `saved` son los estados de los `q` que siguen abiertos. La escena no lleva nada de lo anterior; es la de `paint_tail` de `src/render/fast/stream/tail.rs`.
+pub fn build_tail_scene(c: Context, page: pages.PageInfo, bytes: [Vec<u8>], saved: [gstate.GraphicsState], state: gstate.GraphicsState, font: Option<[u8]>, v: view.View) -> mem.Held<scene.Scene>
     needs { Io } fails { error.Error }
 {
     let b = Builder.new(c)
-    let done = try b.run_tail(page, bytes, state, font)
+    let done = try b.run_tail(page, bytes, saved, state, font)
     b.loader.get()[0].release()
     done?
     let Builder { scene: built, .. } = move b
     freeze_scene(c, move built, .Some(v), .None)?
 }
 
-priv fn Builder.run_tail(mut b: Builder, page: pages.PageInfo, bytes: [Vec<u8>], state: gstate.GraphicsState, font: Option<[u8]>) needs { Io } fails { error.Error } {
+priv fn Builder.run_tail(mut b: Builder, page: pages.PageInfo, bytes: [Vec<u8>], saved: [gstate.GraphicsState], state: gstate.GraphicsState, font: Option<[u8]>) needs { Io } fails { error.Error } {
     b.ensure_scope(.Page, page.resources)
     let current: Option<gstate.FontDefId> = .None
     if font is .Some(name) { current = .Some(b.get_font(.Page, name)?) }
     let exec = Exec.new(.Page, gstate.GraphicsState { font: current, ..state }, 0)
+    // Los `q` abiertos antes, por si el final los cierra.
+    for s in saved { b.saved.push(context(b.held).a, s) }
+    exec.saved = saved.len()
     b.execute(mut exec, bytes)?
     b.scene.nodes[0].ops = exec.take_ops()
 }
@@ -76,6 +87,7 @@ priv fn Builder.run_all(mut b: Builder, page: pages.PageInfo, options: Option<Pa
     b.run_page(page, options, mut stats)?
     b.scene.validate(context(b.held).a)?
     b.append_annotations(page)?
+    b.check_something_left()?
 }
 
 /// El contenido de la página, sin anotaciones y con sus imágenes pendientes.
@@ -83,21 +95,45 @@ priv fn Builder.run_page(mut b: Builder, page: pages.PageInfo, options: Option<P
     let c = context(b.held)
     b.ensure_scope(.Page, page.resources)
     let forced = options is .Some(_)
-    let many = c.pool.threads() > 1
+    // Al rescatar, en serie y de una pieza: los operadores tienen que contarse siempre igual.
+    let many = c.pool.threads() > 1 && !c.salvages()
     if many && !forced && c.d.source().len() > SHADINGS_MIN_FILE { b.prefetch_shadings() }
     // Un contenido enorme se interpreta mientras se descomprime.
     if many && !forced { if raw_flate_contents(c, page) is .Some(raws) { if b.build_streaming(page, raws) { return } } }
+    // Si leerlo al vuelo gastó todo el trabajo, no se vuelve a intentar: se dibuja lo que quepa sin ello.
+    c.d.flate().has_room()?
+    let tired = (try c.d.flate().still()) is .Err(_)
+    if tired { c.d.flate().start_over() }
     let chunks: Vec<Vec<u8>> = Vec.with_capacity(page.contents.len())
     let total: u64 = 0
+    let streams = !forced && !c.salvages()
     for reference in page.contents {
+        if streams && total >= STREAM_INFLATED {
+            if !tired && b.skips.count == 0 && flate_contents_from(c, page, 0) is .Some(raws) {
+                // Lo guardado y la escena leída al vuelo no caben a la vez.
+                let kept = chunks.len()
+                chunks = []
+                if b.build_streaming_on_any(page, raws) {
+                    b.live_content = 0
+                    return
+                }
+                c.d.flate().start_over()
+                b.live_content = 0
+                for i in 0..kept { chunks.push(b.load_content_at(page.contents[i])?) }
+            }
+            c.d.flate().start_over()
+            c.d.flate().cut()
+            break
+        }
         // Un flujo ilegible no se lleva los demás.
         let loaded = try b.load_content_at(reference)
         match move loaded {
             .Ok(bytes) => {
                 total += bytes.len()
+                c.note_content(total)
                 chunks.push(move bytes)
             }
-            .Err(e) => b.forgive(move e)?
+            .Err(e) => if is_unreadable(e) { b.skips.add(1) } else { b.forgive(move e)? }
         }
     }
     if chunks.len() == 0 { b.check_something_drawn()? }
@@ -110,11 +146,19 @@ priv fn Builder.run_page(mut b: Builder, page: pages.PageInfo, options: Option<P
         stats = b.build_parallel(page, move chunks, if options is .Some(o) { o.chunk_bytes } else { CHUNK_BYTES })?
         return
     }
+    if many && total < FONTS_MAX_CONTENT { b.prefetch_fonts(chunks.view_of()) }
     if many && total < PATTERNS_MAX_CONTENT { b.prefetch_patterns(page.resources) }
     b.scene.nodes[0].bbox = .None
     b.scene.nodes[0].group = page.group
     let exec = Exec.new(.Page, gstate.GraphicsState.new(c.a), 0)
-    b.execute(mut exec, chunks.view_of())?
+    let done = try b.execute(mut exec, chunks.view_of())
+    // Lo hecho hasta agotar el trabajo se queda. Se cuenta en bytes: siempre se corta en el mismo operador.
+    c.d.flate().has_room()?
+    let spent = (try c.d.flate().still()) is .Err(_)
+    if spent {
+        c.d.flate().start_over()
+        c.d.flate().cut()
+    } else { done? }
     b.scene.nodes[0].ops = exec.take_ops()
     b.check_something_drawn()?
 }

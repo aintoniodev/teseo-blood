@@ -1,0 +1,315 @@
+/// Lo que comparten los campos de una página: cada objeto se lee una vez y se cobra lo que se mira, con lo que dice de un
+/// campo la cadena de sus padres (ISO 32000-1, 12.7.3.1).
+///
+/// El presupuesto es del documento y lo fijan los bytes del fichero: cada página tiene su parte, que depende de cuántas son y
+/// no de cuáles se han dibujado antes ni en qué hilo. Al agotarse, los campos que quedan salen sin lo que falte y la página lo avisa.
+namespace builder
+
+/// Lo que se puede mirar en cualquier página, y lo que se reparte entre todas: un tanto fijo y otro por cada byte del fichero.
+priv const PAGE_ROOM: u64 = 8388608
+priv const SHARED_ROOM: u64 = 25165824
+priv const ROOM_PER_BYTE: u64 = 4
+/// Lo que trae consigo cada anotación.
+priv const ITEM_ROOM: u64 = 1024
+
+/// Lo que se cobra por cada valor leído y por cada entrada de un diccionario, además de sus letras.
+priv const VALUE_COST: u64 = 16
+/// Un objeto que no se puede leer: no se sabe cuánto se ha mirado para descubrirlo.
+priv const UNREADABLE_COST: u64 = 262144
+/// Mirar las entradas de un campo o de uno de sus padres.
+priv const LEVEL_COST: u64 = 256
+/// Desde aquí se apunta lo que pesa un objeto, para no leerlo en las páginas donde no quepa.
+priv const HEAVY: u64 = 1048576
+
+/// Las entradas que un campo hereda de sus padres.
+enum Inherited { FT, Ff, V, DA, Q, MaxLen, Opt, TI, I }
+priv const KEYS: u64 = 9
+
+fn Inherited.at(k: Inherited) -> u64 { match k { .FT => 0, .Ff => 1, .V => 2, .DA => 3, .Q => 4, .MaxLen => 5, .Opt => 6, .TI => 7, .I => 8 } }
+
+/// Una entrada: si está, si se ha podido leer y un número propio si la comparten varios campos (0 si no).
+@derive(Copy) struct Slot { found: bool, good: bool, value: syntax.Obj, id: u64 }
+
+/// Lo que dice de un campo su cadena de padres. `cut`: la cadena no llega a su final, porque un padre falta, no es un
+/// diccionario o es hijo de sí mismo. Entonces no se sabe qué decían los de más arriba.
+@derive(Copy) struct Kin { slots: [Slot; 9], cut: bool }
+
+priv fn Kin.none(cut: bool) -> Kin { Kin { slots: [Slot { found: false, good: true, value: .Null, id: 0 }; 9], cut } }
+
+/// Lo de `k` y, donde no dice nada, lo de `above`.
+priv fn Kin.over(k: Kin, above: Kin) -> Kin {
+    let out = k
+    for i in 0..KEYS { if !k.slots[i].found { out.slots[i] = above.slots[i] } }
+    out.cut = above.cut
+    out
+}
+
+priv fn merged(a: mem.Arena, low: mem.Held<Kin>, high: mem.Held<Kin>) -> mem.Held<Kin> needs { mem.Mem } { boxed(a, low.get()[0].over(high.get()[0])) }
+
+fn Kin.value(k: Kin, key: Inherited) -> Option<syntax.Obj> fails { error.Error } {
+    let slot = k.slots[key.at()]
+    if !slot.found { return .None }
+    if !slot.good { fail .Invalid("entrada de campo ilegible") }
+    .Some(slot.value)
+}
+
+/// `/Ff`, 0 si nadie lo dice; `.None` si no se puede saber. Un real con valor entero vale como entero.
+fn Kin.flags(k: Kin) -> Option<i64> {
+    let slot = k.slots[Inherited.Ff.at()]
+    if !slot.found { return if k.cut { .None } else { .Some(0) } }
+    if !slot.good { return .None }
+    whole(slot.value)
+}
+
+/// Un objeto ya leído.
+@derive(Copy) priv struct Known { value: syntax.Obj, good: bool }
+
+/// Lo leído y lo que queda por gastar. Todo lo que guarda es de la arena de la página.
+struct FormReader {
+    held: mem.Held<Context>
+    left: u64
+    /// Si ya tiene la parte del documento, que no hace falta en casi ninguna página.
+    shared: bool
+    /// Si a lo que se está haciendo le falta algo: lo cuenta quien termina con la anotación.
+    short: bool
+    lost: u32
+    known: mem.List<Known>
+    refs: std.Map<syntax.ObjRef, u64>
+    kins: mem.List<Kin>
+    kin_refs: std.Map<syntax.ObjRef, u64>
+    /// Copias sin referencias de los diccionarios de aspecto.
+    plain: std.Map<syntax.ObjRef, u64>
+}
+
+fn FormReader.new(c: Context, items: u64) -> FormReader needs { mem.Mem } {
+    FormReader {
+        held: boxed(c.a, c), left: PAGE_ROOM + items * ITEM_ROOM, shared: false, short: false, lost: 0, known: mem.List.new(), refs: std.Map.new()
+        kins: mem.List.new(), kin_refs: std.Map.new(), plain: std.Map.new()
+    }
+}
+
+/// Pide la parte del documento cuando se acaba lo de la página.
+priv fn FormReader.has(mut r: FormReader, bytes: u64) -> bool needs { mem.Mem } {
+    if r.left < bytes && !r.shared {
+        r.shared = true
+        let d = context(r.held).d
+        r.left += (SHARED_ROOM + d.source().len().saturating_mul(ROOM_PER_BYTE)) / d.pages_noted()
+    }
+    r.left >= bytes
+}
+
+/// Cobra `bytes`. Cuando no caben, no cabe ya nada más.
+fn FormReader.spend(mut r: FormReader, bytes: u64) needs { mem.Mem } fails { error.Error } {
+    if !r.has(bytes) { r.run_out(); fail .Invalid("demasiados datos en los campos del formulario") }
+    r.left -= bytes
+}
+
+fn FormReader.run_out(mut r: FormReader) { r.left = 0; r.short = true }
+
+/// Cuánto más se puede gastar.
+fn FormReader.room(mut r: FormReader) -> u64 needs { mem.Mem } {
+    let _ = r.has(std.u64.MAX)
+    r.left
+}
+
+/// Suma lo que le falte a la anotación que acaba.
+fn FormReader.settle(mut r: FormReader) {
+    if r.short { r.lost = std.u32.saturating_add(r.lost, 1) }
+    r.short = false
+}
+
+/// Lo que cuesta mirar un objeto. No tiene más niveles que los que admite quien lo leyó.
+priv fn weight(o: syntax.Obj) -> u64 {
+    match o {
+        .Str(s) => VALUE_COST + s.len()
+        .Name(s) => VALUE_COST + s.len()
+        .Array(items) => {
+            let sum = VALUE_COST
+            for item in items { sum += weight(item) }
+            sum
+        }
+        .Dict(d) => {
+            let sum = VALUE_COST
+            for e in d.entries { sum += e.key.len() + weight(e.value) }
+            sum
+        }
+        .Stream(s) => weight(.Dict(s[0].dict))
+        _ => VALUE_COST
+    }
+}
+
+/// Dónde está en `known` el objeto de `reference`; se lee y se cobra la primera vez.
+priv fn FormReader.find(mut r: FormReader, reference: syntax.ObjRef) -> u64 needs { Io } fails { error.Error } {
+    if r.refs.lookup(reference) is .Some(at) { return at }
+    let c = context(r.held)
+    if c.d.weight_of(reference.num, .Object) is .Some(heavy) { if !r.has(heavy) { r.run_out(); fail .Invalid("demasiados datos en los campos del formulario") } }
+    let got = try c.d.resolve(c.a, reference)
+    let cost = UNREADABLE_COST
+    match got {
+        .Ok(value) => {
+            cost = weight(value)
+            r.known.push(c.a, Known { value, good: true })
+        }
+        .Err(e) => {
+            skip_or_fail(e.clone())?
+            r.known.push(c.a, Known { value: .Null, good: false })
+        }
+    }
+    let at = r.known.len() - 1
+    if cost >= HEAVY { c.d.note_weight(reference.num, .Object, cost) }
+    // Si no cabe es como si no se hubiera leído: otra página que ya sepa lo que pesa no lo lee.
+    r.spend(cost)?
+    r.refs.insert(reference, at)
+    at
+}
+
+/// `raw` sin referencia. Lo que no es una sale tal cual y sigue en su arena; `a` es la de paso.
+fn FormReader.at(mut r: FormReader, a: mem.Arena, raw: syntax.Obj) -> syntax.Obj from {} needs { Io } fails { error.Error } {
+    let .Ref(reference) = raw else { return context(r.held).d.deref(a, raw)? }
+    let one = r.known.get(r.find(reference)?)
+    if !one.good { fail .Invalid("objeto ilegible") }
+    one.value
+}
+
+/// Como `values.get_optional`.
+fn FormReader.get(mut r: FormReader, a: mem.Arena, dict: syntax.Dict, key: [u8]) -> Option<syntax.Obj> from {} needs { Io } fails { error.Error } {
+    let .Some(raw) = dict.get(key) else { return .None }
+    let value = r.at(a, raw)?
+    if value is .Null { .None } else { .Some(value) }
+}
+
+/// Lo que dice un solo diccionario. `keep`: es de la arena de la página y se va a consultar más veces.
+priv fn FormReader.level(mut r: FormReader, a: mem.Arena, dict: syntax.Dict, keep: bool) -> Kin from {} needs { Io } fails { error.Error } {
+    r.spend(LEVEL_COST)?
+    let out = Kin.none(false)
+    let names: [[u8]] = [b"FT"[..], b"Ff"[..], b"V"[..], b"DA"[..], b"Q"[..], b"MaxLen"[..], b"Opt"[..], b"TI"[..], b"I"[..]]
+    for i in 0..KEYS {
+        let .Some(raw) = dict.get(names[i]) else { continue }
+        let got = try r.at(a, raw)
+        match got {
+            .Ok(value) => {
+                if value is .Null { continue }
+                let id: u64 = 0
+                if raw is .Ref(reference) { id = (r.refs.lookup(reference) ?? 0) + 1 }
+                else if keep {
+                    r.known.push(context(r.held).a, Known { value, good: true })
+                    id = r.known.len()
+                }
+                out.slots[i] = Slot { found: true, good: true, value: boxed(a, value).get()[0], id }
+            }
+            .Err(e) => {
+                skip_or_fail(e.clone())?
+                if r.left == 0 { fail e.clone() }
+                out.slots[i] = Slot { found: true, good: false, value: .Null, id: 0 }
+            }
+        }
+    }
+    boxed(a, out).get()[0]
+}
+
+/// El diccionario de un padre, si lo es.
+priv fn FormReader.parent(mut r: FormReader, page: mem.Arena, raw: syntax.Obj) -> Option<syntax.Dict> from {} needs { Io } fails { error.Error } {
+    let got = try r.at(page, raw)
+    match got {
+        .Ok(value) => value.as_dict()
+        .Err(e) => {
+            skip_or_fail(e.clone())?
+            if r.left == 0 { fail e.clone() }
+            .None
+        }
+    }
+}
+
+/// Lo que dice un campo con lo que hereda. La cadena de cada padre se recorre una vez, sea lo larga que sea.
+fn FormReader.kin(mut r: FormReader, a: mem.Arena, dict: syntax.Dict) -> mem.Held<Kin> needs { Io } fails { error.Error } {
+    let own = r.level(a, dict, false)?
+    let .Some(first) = dict.get(b"Parent") else { return boxed(a, own) }
+    let page = context(r.held).a
+    let path: mem.List<(Option<syntax.ObjRef>, Kin)> = mem.List.new()
+    let climbed: std.Map<syntax.ObjRef, u64> = std.Map.new()
+    let end = boxed(page, Kin.none(false))
+    // Desde aquí, los padres dan vueltas.
+    let ring: u64 = std.u64.MAX
+    let next = boxed(page, first)
+    let climbing = true
+    while climbing {
+        climbing = false
+        let raw = next.get()[0]
+        let from: Option<syntax.ObjRef> = raw.as_ref()
+        let known: Option<u64> = if from is .Some(reference) { r.kin_refs.lookup(reference) } else { .None }
+        let before: Option<u64> = if from is .Some(reference) { climbed.lookup(reference) } else { .None }
+        if known is .Some(at) { end = boxed(page, r.kins.get(at)) }
+        else if before is .Some(at) { ring = at; end = boxed(page, Kin.none(true)) }
+        else if r.parent(page, raw)? is .Some(parent) {
+            if from is .Some(reference) { climbed.insert(reference, path.len()) }
+            path.push(page, (from, r.level(page, parent, from is .Some(_))?))
+            if parent.get(b"Parent") is .Some(above) { next = boxed(page, above); climbing = true }
+        }
+        // Un `null` escrito es no tener padre; una referencia a nada, haberlo perdido.
+        else if !(raw is .Null) { end = boxed(page, Kin.none(true)) }
+    }
+    let k = path.len()
+    while k > 0 {
+        k -= 1
+        let (from, level) = path.get(k)
+        // Los de una vuelta no heredan unos de otros: dependería de por cuál se entra.
+        end = if k >= ring { boxed(page, Kin { cut: true, ..level }) } else { merged(page, boxed(page, level), end) }
+        if from is .Some(reference) {
+            r.kins.push(page, end.get()[0])
+            r.kin_refs.insert(reference, r.kins.len() - 1)
+        }
+    }
+    merged(a, boxed(a, own), end)
+}
+
+/// Lo que se usa para dibujar un campo, y dentro de `/MK` y de `/BS`.
+priv fn is_look_key(key: [u8]) -> bool {
+    match key.len() {
+        1 => key == b"R" || key == b"W" || key == b"S" || key == b"D"
+        2 => key == b"MK" || key == b"BS" || key == b"BG" || key == b"BC" || key == b"CA" || key == b"AS"
+        4 => key == b"Rect"
+        6 => key == b"Border"
+        7 => key == b"Subtype"
+        _ => false
+    }
+}
+
+/// Un objeto con lo que se usa de él ya leído, sin referencias hasta `depth` niveles.
+priv fn FormReader.flat(mut r: FormReader, a: mem.Arena, raw: syntax.Obj, depth: u64) -> syntax.Obj from {} needs { Io } fails { error.Error } {
+    let own = a
+    if raw is .Ref(reference) {
+        if r.plain.lookup(reference) is .Some(at) { return r.known.get(at).value }
+        own = context(r.held).a
+    }
+    let value = r.at(own, raw)?
+    if depth > 0 { match value {
+        .Array(items) => {
+            let whole = true
+            for item in items { if !(item is .Int(_) || item is .Real(_)) { whole = false; break } }
+            if !whole {
+                r.spend(items.len() * VALUE_COST)?
+                let out: mem.List<syntax.Obj> = mem.List.new()
+                for item in items { out.push(own, r.flat(own, item, depth - 1)?) }
+                value = .Array(out.view(own))
+            }
+        }
+        .Dict(d) => {
+            r.spend(d.entries.len() * VALUE_COST)?
+            let out: mem.List<syntax.Entry> = mem.List.new()
+            for e in d.entries { if is_look_key(e.key) { out.push(own, syntax.Entry { key: own.hold(e.key).get(), value: r.flat(own, e.value, depth - 1)? }) } }
+            value = .Dict(syntax.Dict { entries: out.view(own) })
+        }
+        _ => {}
+    } }
+    if raw is .Ref(reference) {
+        r.known.push(own, Known { value, good: true })
+        r.plain.insert(reference, r.known.len() - 1)
+    }
+    value
+}
+
+/// El aspecto de un campo: su diccionario con solo lo que hace falta para dibujarlo, ya leído.
+fn FormReader.look(mut r: FormReader, a: mem.Arena, dict: syntax.Dict) -> syntax.Dict from {} needs { Io } fails { error.Error } {
+    let .Dict(out) = r.flat(a, .Dict(dict), 4)? else { fail .Invalid("aspecto de campo") }
+    out
+}

@@ -1,0 +1,322 @@
+/// Cuánto trabajo pide pintar una página, calculado antes de pintarla.
+///
+/// Es una cuenta sobre la escena: lo que ocupa en píxeles cada paso por lo que cuesta más o menos cada píxel, en ns de un hilo.
+/// No mira el reloj, así que no depende de la máquina, de su carga ni de los hilos: una página que no cabe se corta siempre en
+/// el mismo paso. Lo anterior se dibuja, lo demás no, y `Flate.is_cut` lo dice para que se avise.
+///
+/// Los pesos son de orden de magnitud. El tope deja un margen de más de diez veces sobre la página real que más pide, así
+/// que afinarlos no cambia qué páginas caben. Lo que la cuenta no ve (una malla, una función que falla y se repite) lo corta
+/// el tiempo de procesador de `watch.blood`, con error.
+namespace fastr
+
+/// Lo que se puede pintar en `TOLL_PIXELS` píxeles, en ns de un hilo. De 4.563 páginas a 1000 px, la que más pide suma
+/// 0,602 G: esto es algo más de diez veces eso. Una sintética de la arena, una costura larguísima, pide 0,9 G, siete veces menos.
+pub const TOLL_LIMIT: u64 = 6250000000
+priv const TOLL_PIXELS: u64 = 1048576
+
+/// Un paso, aunque no pinte nada.
+priv const STEP_COST: f64 = 50.0
+priv const POINT_COST: f64 = 75.0
+priv const GLYPH_COST: f64 = 150.0
+/// Por píxel, medidos con cincuenta piezas de página entera en un hilo: color liso; letras; imagen derecha y girada; sombreado de tipo 1
+/// y cada instrucción de su función; axial o radial y cada trozo de la suya; componer una capa; mezclar con otro modo que Normal.
+priv const FLAT_COST: f64 = 1.5
+priv const LETTER_COST: f64 = 6.0
+priv const IMAGE_COST: f64 = 20.0
+priv const TURNED_COST: f64 = 60.0
+priv const SHADE_COST: f64 = 25.0
+priv const CODE_COST: f64 = 1.5
+priv const GRADIENT_COST: f64 = 60.0
+priv const PIECE_COST: f64 = 0.55
+priv const LAYER_COST: f64 = 8.0
+priv const DENSE_COST: f64 = 90.0
+priv const BLEND_COST: f64 = 25.0
+
+/// Lo mismo en las páginas de más de `MIN_OPS` piezas lisas, que van por subpíxeles (`subpixel.blood`): tres cubiertas por píxel. Medido con el Mac cargado, 2,7 y 7,5; van con holgura para que corte la cuenta y no el reloj.
+priv const FLAT_FINE_COST: f64 = 5.0
+priv const LETTER_FINE_COST: f64 = 13.0
+
+/// Nodos anidados que se miran por dentro, los mismos que admite el dibujo.
+priv const INK_DEPTH: u64 = 300
+
+/// El tope de una imagen de `pixels`. Lo que ocupa cada pieza crece con la imagen, y el tope también.
+fn toll_limit(fl: inflate.Flate, pixels: u64) -> u64 needs { std.Unsafe } {
+    let per_page = fl.ink_limit(TOLL_LIMIT)
+    (per_page.to_f64() * (std.num.max(pixels, TOLL_PIXELS).to_f64() / TOLL_PIXELS.to_f64())).to_u64()
+}
+
+/// Los trozos de una función: cuantos más, más cambios de color hay que promediar en un píxel.
+priv fn pieces_of(f: function.Function, depth: u64) -> f64 {
+    if depth > INK_DEPTH { return 0.0 }
+    match f.kind {
+        .Array { funcs, .. } => {
+            let all = 0.0
+            for one in funcs { all += pieces_of(one, depth + 1) }
+            all
+        }
+        .GrayToRgb { inner } => pieces_of(inner[0], depth + 1)
+        .Converted { inner, .. } => pieces_of(inner[0], depth + 1)
+        .Extended(e) => match e[0] {
+            .Sampled(_) => 1.0
+            .Stitched(s) => {
+                let all = 0.0
+                for one in s.parts { all += pieces_of(one, depth + 1) }
+                all
+            }
+        }
+        _ => 1.0
+    }
+}
+
+/// Lo que ya se sabe de los nodos y sombreados de la escena.
+struct Tariff {
+    /// Por píxel de una pieza lisa y de unas letras.
+    flat: f64 = FLAT_COST
+    letter: f64 = LETTER_COST
+    /// Por píxel de cada sombreado.
+    shades: Vec<f64>
+    /// Por píxel de la caja de cada nodo; negativo mientras no se sabe.
+    inks: Vec<f64>
+}
+
+/// `batches`, las del plan: un cifrado se evalúa por celda y no por píxel, y lo que cueste solo lo sabe el reloj.
+fn Tariff.of(s: scene.Scene, batches: [ShadeFn]) -> Tariff {
+    let shades: Vec<f64> = Vec.with_capacity(s.shadings.len())
+    for i in 0..s.shadings.len() {
+        let one = s.shadings[i]
+        let by_cell = i < batches.len() && batches[i].cipher
+        shades.push(match one.kind {
+            .FunctionBased { function, .. } => SHADE_COST + (if by_cell { 0.0 } else { function[0].cost(0).to_f64() * CODE_COST })
+            .Axial { function, .. } => GRADIENT_COST + pieces_of(function[0], 0) * PIECE_COST
+            .Radial { function, .. } => GRADIENT_COST + pieces_of(function[0], 0) * PIECE_COST
+            .LatticeMesh { .. } => SHADE_COST
+        })
+    }
+    Tariff { shades, inks: std.Vec.filled(s.nodes.len(), -1.0) }
+}
+
+/// Lo que cuesta `op` por píxel que ocupa, sin sus máscaras.
+priv fn Tariff.per_pixel(t: Tariff, s: scene.Scene, op: scene.Op) -> f64 {
+    if op is .Glyphs { .. } && t.letter == 0.0 { return 0.0 }
+    let id = op_state(op)
+    let mixing = if id.index() < s.states.len() && s.states[id.index()].blend != .Normal { BLEND_COST } else { 0.0 }
+    mixing + match op {
+        .Shade { shading, .. } => if shading.index() < t.shades.len() { t.shades[shading.index()] } else { 0.0 }
+        .Image { to_node, .. } => {
+            let m = s.matrices[to_node.index()]
+            if (m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0) { IMAGE_COST } else { TURNED_COST }
+        }
+        .Child { .. } => LAYER_COST
+        .Glyphs { .. } => t.letter
+        _ => t.flat
+    }
+}
+
+/// Lo que cuesta `op` ocupe lo que ocupe.
+priv fn fixed_cost(s: scene.Scene, op: scene.Op) -> f64 {
+    match op {
+        .Fill { path, .. } => STEP_COST + (if s.paths.get(path) is .Some(d) { d.point_count().to_f64() * POINT_COST } else { 0.0 })
+        .Stroke { path, .. } => STEP_COST + (if s.paths.get(path) is .Some(d) { d.point_count().to_f64() * POINT_COST * 2.0 } else { 0.0 })
+        .Glyphs { run, .. } => {
+            let line = s.runs[run.index()]
+            STEP_COST + (if line.end > line.first { (line.end - line.first).to_f64() * GLYPH_COST } else { 0.0 })
+        }
+        _ => STEP_COST
+    }
+}
+
+/// La caja de `op` en el espacio de su nodo, si se sabe sin mirar las fuentes.
+priv fn local_box(s: scene.Scene, op: scene.Op) -> Option<geom.Rect> {
+    match op {
+        .Fill { path, to_node, .. } => if s.paths.get(path) is .Some(d) { if d.bbox() is .Some(r) { return .Some(r.transform_bbox(s.matrices[to_node.index()])) } }
+        .Stroke { path, to_node, .. } => if s.paths.get(path) is .Some(d) { if d.bbox() is .Some(r) { return .Some(r.transform_bbox(s.matrices[to_node.index()])) } }
+        .Image { to_node, .. } => return .Some(geom.Rect.new(0.0, 0.0, 1.0, 1.0).transform_bbox(s.matrices[to_node.index()]))
+        .Shade { shading, to_node, .. } => if shading.index() < s.shadings.len() { if s.shadings[shading.index()].bbox is .Some(r) { return .Some(r.transform_bbox(s.matrices[to_node.index()])) } }
+        .Child { node, to_node, .. } => if s.nodes[node.index()].bbox is .Some(r) { return .Some(r.transform_bbox(s.matrices[to_node.index()])) }
+        .Glyphs { .. } => {}
+    }
+    .None
+}
+
+/// Qué parte de `whole` ocupa `part`. Lo que no se sabe lo ocupa todo, menos el texto, que lo paga por letras.
+priv fn covered_share(whole: Option<geom.Rect>, part: Option<geom.Rect>) -> f64 {
+    let .Some(w) = whole else { return 1.0 }
+    let .Some(p) = part else { return 1.0 }
+    let area = w.width() * w.height()
+    let .Some(both) = w.intersect(p) else { return 0.0 }
+    let share = both.width() * both.height() / area
+    if share >= 0.0 && share <= 1.0 { share } else { 1.0 }
+}
+
+/// Lo que cuesta por píxel de `box` pintar una vez el nodo `id`.
+fn Tariff.ink(mut t: Tariff, s: scene.Scene, id: scene.NodeId, box: Option<geom.Rect>, depth: u64) -> f64 {
+    if id.index() >= s.nodes.len() || depth > INK_DEPTH { return 0.0 }
+    if t.inks[id.index()] >= 0.0 { return t.inks[id.index()] }
+    // Un ciclo ya lo ha rechazado `node_weights`.
+    let node = s.nodes[id.index()]
+    let whole = if box is .Some(_) { box } else { node.bbox }
+    let all = 0.0
+    for op in node.ops {
+        let each = t.per_pixel(s, op)
+        if op is .Child { node: inner, .. } { each += t.ink(s, inner, .None, depth + 1) }
+        if op_tiling(s, op) is .Some(inner) {
+            let tiling = s.tilings[inner.index()]
+            each += DENSE_COST + cells_deep(tiling) * t.ink(s, tiling.cell, .Some(tiling.bbox), depth + 1)
+        }
+        let state = op_state(op)
+        if state.index() < s.states.len() {
+            if s.states[state.index()].soft_mask is .Some(m) { each += LAYER_COST + t.ink(s, m.node, .None, depth + 1) }
+        }
+        all += each * covered_share(whole, local_box(s, op))
+    }
+    t.inks[id.index()] = all
+    all
+}
+
+priv fn area_of(r: raster.Region) -> f64 { if r.is_empty() { 0.0 } else { r.width().to_f64() * r.height().to_f64() } }
+
+priv fn joined_box(a: raster.Region, b: raster.Region) -> raster.Region {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    raster.Region { x0: imin(a.x0, b.x0), y0: imin(a.y0, b.y0), x1: imax(a.x1, b.x1), y1: imax(a.y1, b.y1) }
+}
+
+/// Un grupo abierto: lo que lleva pintado dentro.
+@derive(Copy) priv struct OpenGroup { id: u32, box: raster.Region }
+
+/// Cobra los pasos de `p`, en su orden, y devuelve sus cajas: vacías, que es no pintarse, desde el primero que no cabe. Lo ya
+/// cobrado en esta página cuenta: un atajo puede dibujarla en varias veces.
+pub fn toll_boxes(a: mem.Arena, p: Plan, s: scene.Scene, weights: [u64]) -> [raster.Region] from { p }
+    needs { std.Unsafe, mem.Mem, libm.Libm }
+{
+    let most = toll_limit(p.fl, p.width.to_u64() * p.height.to_u64()).to_f64()
+    let spent = p.fl.inked().to_f64()
+    let t = Tariff.of(s, p.batches)
+    if s.nodes.len() == 1 && p.steps.len() >= MIN_OPS {
+        t.flat = FLAT_FINE_COST
+        t.letter = LETTER_FINE_COST
+    }
+    let open: Vec<OpenGroup> = Vec.new()
+    // La máscara que ya está hecha: las piezas seguidas que la comparten la pagan una vez.
+    let made: Option<(u32, u32)> = .None
+    let paid: std.Map<u64, bool> = std.Map.new()
+    let at: u64 = 0
+    while at < p.steps.len() && spent <= most {
+        match p.steps[at] {
+            .Draw { op, ctx, .. } => {
+                let box = p.boxes[at]
+                spent += STEP_COST
+                if !box.is_empty() {
+                    let area = area_of(box)
+                    let each = area * t.per_pixel(s, op)
+                    // Solo si a cien muestras por píxel se notaría: saber cuántas son también cuesta.
+                    if op is .Shade { shading, to_node, .. } {
+                        if shading.index() < s.shadings.len() && each * MOST_SAMPLES * 50.0 > most { each *= shade_samples(p, s, shading, to_node, ctx, box) }
+                    }
+                    if op is .Image { image, to_node, .. } {
+                        let (more, once) = image_toll(s, image, s.matrices[to_node.index()].then(p.contexts[ctx.to_u64()].node_to_device), box.height().to_f64(), mut paid)
+                        each += area * more
+                        spent += once
+                    }
+                    spent += fixed_cost(s, op) + each
+                    if open.len() != 0 { open[open.len() - 1].box = joined_box(open[open.len() - 1].box, box) }
+                    if s.states[op_state(op).index()].soft_mask is .Some(m) {
+                        let same = if made is .Some(k) { k.0 == m.node.id && k.1 == ctx } else { false }
+                        spent += area * (LAYER_COST + (if same { 0.0 } else { t.ink(s, m.node, .None, 0) }))
+                        if !same { spent += weights[m.node.index()].to_f64() * GLYPH_COST }
+                        made = .Some((m.node.id, ctx))
+                    }
+                    if op_tiling(s, op) is .Some(id) {
+                        if p.nest.root(id) is .None { spent += t.cells(p, s, id, ctx, box, weights) }
+                    }
+                }
+            }
+            .GroupStart(id) => open.push(OpenGroup { id, box: raster.Region { x0: 0, y0: 0, x1: 0, y1: 0 } })
+            .PairSwap(_) => {}
+            .GroupEnd(id) => if open.try_pop() is .Some(done) {
+                let g = p.groups[id.to_u64()]
+                let area = area_of(done.box)
+                spent += STEP_COST + area * (LAYER_COST + (if g.blend == .Normal { 0.0 } else { BLEND_COST }))
+                if g.mask is .Some(m) {
+                    if s.states[m.state.index()].soft_mask is .Some(mask) { spent += area * (LAYER_COST + t.ink(s, mask.node, .None, 0)) + weights[mask.node.index()].to_f64() * GLYPH_COST }
+                }
+                if open.len() != 0 { open[open.len() - 1].box = joined_box(open[open.len() - 1].box, done.box) }
+            }
+        }
+        at += 1
+    }
+    p.fl.ink(spent.to_u64())
+    if spent <= most { return p.boxes }
+    // El paso que se ha pasado tampoco se pinta: podría ser él solo quien no cabe.
+    p.fl.cut()
+    let kept = p.boxes.to_vec()
+    for i in at - 1..kept.len() { kept[i] = raster.Region { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    a.keep(move kept)
+}
+
+/// Lo que cuestan las celdas de un mosaico que caen en `box`.
+priv fn Tariff.cells(mut t: Tariff, p: Plan, s: scene.Scene, id: scene.TilingId, ctx: u32, box: raster.Region, weights: [u64]) -> f64 {
+    let tiling = s.tilings[id.index()]
+    let device = p.contexts[ctx.to_u64()].node_to_device
+    let count = tiling_cell_count(s, device, id, box)
+    let ink = LAYER_COST + t.ink(s, tiling.cell, .Some(tiling.bbox), 0)
+    let pieces = weights[tiling.cell.index()].to_f64() * GLYPH_COST
+    if count > p.dense_over {
+        // Se promedia un periodo, que tiene su propio tope entre todos los de la página (`periods.blood`).
+        return area_of(box) * DENSE_COST
+    }
+    let one = tiling.bbox.transform_bbox(tiling.to_node.then(device))
+    let each = geom.min(one.width() * one.height(), area_of(box))
+    let area = if each >= 0.0 { count.to_f64() * each } else { area_of(box) }
+    area * ink + count.to_f64() * pieces
+}
+
+/// Si las cajas de una página plana, en `boxes`, caben en el tope. Sin apuntar nada: la que no cabe la corta el camino general.
+fn flat_fits(fl: inflate.Flate, view: surface.View, boxes: [[u16; 4]]) -> bool needs { std.Unsafe } {
+    let area: u64 = 0
+    for b in boxes {
+        if b[2] > b[0] && b[3] > b[1] { area += (b[2] - b[0]).to_u64() * (b[3] - b[1]).to_u64() }
+    }
+    area.to_f64() * LETTER_FINE_COST + boxes.len().to_f64() * STEP_COST <= toll_limit(fl, view.width.to_u64() * view.height.to_u64()).to_f64()
+}
+
+/// Por píxel de cada grupo repetido: si sale de una textura, y si no, cada una de sus piezas, evaluada en el punto.
+priv const TEXEL_COST: f64 = 20.0
+priv const POINT_PIECE_COST: f64 = 700.0
+/// La parte del tope que puede gastar un atajo. Pasada, no ataja: el camino general lo pinta por zonas.
+priv const DETOUR_SHARE: f64 = 0.2
+
+/// Lo que cuesta un píxel de cada nodo de `plan`; los hijos van antes que sus padres.
+priv fn point_costs(plan: memo.NodesPlan) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(plan.nodes.len())
+    for node in plan.nodes {
+        if node.texture is .Some(_) {
+            out.push(TEXEL_COST)
+            continue
+        }
+        let all = 0.0
+        for op in node.ops {
+            all += if op.kind is .Child { child, .. } { if child < out.len() { out[child] } else { POINT_PIECE_COST } } else { POINT_PIECE_COST }
+        }
+        out.push(all)
+    }
+    out
+}
+
+/// Cobra las piezas de la raíz de `plan` al atajo que las compone píxel a píxel. `false`, y nada cobrado, si no sale a cuenta.
+fn toll_nodes(r: Request, plan: memo.NodesPlan) -> bool needs { std.Unsafe } {
+    let costs = point_costs(plan)
+    let page = r.view.width.to_f64() * r.view.height.to_f64()
+    let paper = geom.Rect.new(0.0, 0.0, r.view.width.to_f64(), r.view.height.to_f64())
+    let asked = 0.0
+    for op in plan.root_ops {
+        asked += STEP_COST
+        if op.kind is .Child { child, placed, .. } {
+            let each = if child < costs.len() { costs[child] } else { POINT_PIECE_COST }
+            asked += page * covered_share(.Some(paper), .Some(placed.transform_bbox(r.view.page_to_pixel))) * each
+        } else { asked += page * TEXEL_COST }
+    }
+    if asked > toll_limit(r.t.fl, r.view.width.to_u64() * r.view.height.to_u64()).to_f64() * DETOUR_SHARE { return false }
+    r.t.fl.ink(r.t.fl.inked() + asked.to_u64())
+    true
+}

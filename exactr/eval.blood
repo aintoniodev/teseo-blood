@@ -70,6 +70,8 @@ pub fn Ctx.eval_node(
     if depth > MAX_DEPTH { fail .Invalid("la escena supera los 300 niveles de anidamiento") }
     let len = run.t.len()
     if len == 0 { return }
+    w.work += NODE
+    c.settle(mut w)?
     w.ensure_frame(depth)
     if node_id.index() >= c.scene.nodes.len() { fail .Invalid("nodo inexistente") }
     let node = c.scene.nodes[node_id.index()]
@@ -89,6 +91,7 @@ priv fn Ctx.eval_node_ops(
     if ops_len == 0 { return }
     let len = run.t.len()
     w.frames[depth].reset(len)
+    w.work += len * NODE_SAMPLE
     let plan = c.prepared.plans[node_id.index()]
     if plan.index is .Some(index) {
         w.query.truncate(0)
@@ -99,6 +102,7 @@ priv fn Ctx.eval_node_ops(
         }
         for op_index in plan.unbounded { w.frames[depth].candidates.push(op_index) }
         let count = sort_dedup(mut w.frames[depth].candidates)
+        w.scratch.looked += count
         if c.occlusion && ops_len > 1 {
             let remaining = len
             let k = count
@@ -106,31 +110,72 @@ priv fn Ctx.eval_node_ops(
                 k -= 1
                 let op_index = w.frames[depth].candidates[k]
                 let op = node.ops[op_index.to_u64()]
-                if !c.op_is_opaque(op) { continue }
-                let done = c.mark_opaque(mut w, depth, op, op_index, run, mut remaining)?
+                if !c.op_is_opaque(op) || c.blamed(node_id, op_index) { continue }
+                let done = c.hides(mut w, depth, node_id, op, op_index, run, mut remaining)?
                 if done || remaining == 0 { break }
             }
         }
         for k in 0..count {
             let op_index = w.frames[depth].candidates[k]
             let ctx = OpCtx { depth, canvas_depth, offset, op_index, run, in_cell }
-            c.eval_op(mut w, ctx, node.ops[op_index.to_u64()])?
+            c.eval_or_blame(mut w, ctx, node_id, node.ops[op_index.to_u64()])?
         }
     } else {
         if c.occlusion && ops_len > 1 {
             let remaining = len
             let k = ops_len
+            w.scratch.looked += ops_len
             while k > 0 {
                 k -= 1
                 let op = node.ops[k]
-                if !c.op_is_opaque(op) { continue }
-                let done = c.mark_opaque(mut w, depth, op, k.to_u32(), run, mut remaining)?
+                if !c.op_is_opaque(op) || c.blamed(node_id, k.to_u32()) { continue }
+                let done = c.hides(mut w, depth, node_id, op, k.to_u32(), run, mut remaining)?
                 if done || remaining == 0 { break }
             }
         }
         for k in 0..ops_len {
             let ctx = OpCtx { depth, canvas_depth, offset, op_index: k.to_u32(), run, in_cell }
-            c.eval_op(mut w, ctx, node.ops[k])?
+            c.eval_or_blame(mut w, ctx, node_id, node.ops[k])?
+        }
+    }
+}
+
+/// Si la operación está apuntada entre las que fallan.
+@inline
+priv fn Ctx.blamed(c: Ctx, node: scene.NodeId, op: u32) -> bool {
+    let .Some(b) = c.blame else { return false }
+    // Las de antes de esta vuelta: así lo que se hace en ella no depende de quién falló primero.
+    let at = b.number(node.index(), op.to_u64())
+    c.known[at / 64] >> (at % 64) & 1 != 0
+}
+
+/// Apunta el fallo `e` de una operación, o lo devuelve si aquí no se apuntan.
+@cold
+priv fn Ctx.note(c: Ctx, node: scene.NodeId, op: u32, move e: error.Error) needs { mem.Mem } fails { error.Error } {
+    let .Some(b) = c.blame else { fail e }
+    if c.strict || !is_blamed(e) { fail e }
+    if c.probing { return }
+    b.mark(node.index(), op.to_u64(), e)
+}
+
+@inline
+priv fn Ctx.eval_or_blame(c: Ctx, mut w: Worker, at: OpCtx, node: scene.NodeId, op: scene.Op) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    if c.blamed(node, at.op_index) { return }
+    w.work += ELEMENT
+    let done = try c.eval_op(mut w, at, op)
+    if done is .Err(e) { c.note(node, at.op_index, e.clone())? }
+}
+
+@inline
+priv fn Ctx.hides(
+    c: Ctx, mut w: Worker, depth: u64, node: scene.NodeId, op: scene.Op, op_index: u32, run: exact.Run, mut remaining: u64,
+) -> bool needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let done = try c.mark_opaque(mut w, depth, op, op_index, run, mut remaining)
+    match move done {
+        .Ok(all) => all
+        .Err(e) => {
+            c.note(node, op_index, move e)?
+            false
         }
     }
 }
@@ -191,13 +236,13 @@ priv fn Ctx.mark_opaque(
             if !c.fill_cover(mut w, depth, path, rule, c.scene.matrices[to_node.index()], run)? { return false }
             let clip = c.state(state)?.clip
             c.ensure_clip(mut w, depth, clip, run)?
-            mark_covered(mut w.frames[depth], op_index, mut remaining)
+            w.mark_covered(depth, op_index, mut remaining)
         }
         .Stroke { path, to_node, style, state, .. } => {
             if !c.stroke_cover(mut w, depth, path, style, c.scene.matrices[to_node.index()], run)? { return false }
             let clip = c.state(state)?.clip
             c.ensure_clip(mut w, depth, clip, run)?
-            mark_covered(mut w.frames[depth], op_index, mut remaining)
+            w.mark_covered(depth, op_index, mut remaining)
         }
         .Glyphs { run: run_id, state } => {
             let glyph_run = c.scene.runs[run_id.index()]
@@ -206,12 +251,18 @@ priv fn Ctx.mark_opaque(
                 let item = c.scene.glyphs[gi]
                 if !c.glyph_cover(mut w, depth, item.glyph, glyph_matrix(glyph_run.to_node, item.x), run)? { continue }
                 c.ensure_clip(mut w, depth, clip, run)?
-                if mark_covered(mut w.frames[depth], op_index, mut remaining) { return true }
+                if w.mark_covered(depth, op_index, mut remaining) { return true }
             }
             false
         }
         _ => false
     }
+}
+
+@inline
+priv fn Worker.mark_covered(mut w: Worker, depth: u64, op_index: u32, mut remaining: u64) -> bool {
+    w.work += covered_samples(w.frames[depth].cover.view_of())
+    mark_covered(mut w.frames[depth], op_index, mut remaining)
 }
 
 priv fn mark_covered(mut f: Frame, op_index: u32, mut remaining: u64) -> bool {
@@ -237,6 +288,7 @@ pub fn Ctx.fill_cover(
     let shapes = c.prepared.fill_shapes
     if path.index() >= shapes.len() { fail .Invalid("trazado no preparado") }
     let .Some(shape) = shapes[path.index()] else { fail .Invalid("trazado no preparado") }
+    w.work += QUERY
     shape.cover(run_obj, rule, mut w.scratch, mut w.frames[depth].cover)
     w.frames[depth].cover.len() != 0
 }
@@ -246,6 +298,7 @@ pub fn Ctx.stroke_cover(
 ) -> bool needs { mem.Mem, libm.Libm } fails { error.Error } {
     let .Some(inv) = to_node.invert() else { return false }
     let run_obj = run.transform(inv)
+    w.work += QUERY
     if c.prepared.stroke_map.get(stroke_key(path, style)) is .Some(at) {
         c.prepared.strokes[at].cover(run_obj, mut w.scratch, mut w.frames[depth].cover)
         return w.frames[depth].cover.len() != 0
@@ -283,6 +336,8 @@ pub fn Ctx.glyph_cover(
     let .Some(inv) = to_node.invert() else { return false }
     let run_obj = run.transform(inv)
     let .Some(at) = c.prepared.glyph_map.get(glyph.id.to_u64()) else { fail .Invalid("glifo no preparado") }
+    w.work += QUERY
+    c.settle(mut w)?
     c.prepared.glyphs[at].shape.cover(run_obj, .NonZero, mut w.scratch, mut w.frames[depth].cover)
     w.frames[depth].cover.len() != 0
 }
@@ -311,6 +366,8 @@ pub fn Ctx.ensure_clip(c: Ctx, mut w: Worker, depth: u64, clip_opt: Option<scene
             break
         }
         let run_c = run.transform(inv)
+        w.work += QUERY
+        c.settle(mut w)?
         if clip.path.index() >= shapes.len() { fail .Invalid("trazado de recorte no preparado") }
         let .Some(shape) = shapes[clip.path.index()] else { fail .Invalid("trazado de recorte no preparado") }
         shape.cover(run_c, clip.rule, mut w.scratch, mut w.frames[depth].clip_shape)
@@ -346,6 +403,7 @@ pub fn Ctx.compute_mask_values(
         return
     }
     let run_mask = run.transform(inv)
+    w.work += len * CANVAS_SAMPLE
     let group = c.scene.nodes[mask.node.index()].group
     w.ensure_canvases(canvas_depth + 1)
     w.canvases[canvas_depth + 1].init_isolated(len)
@@ -360,7 +418,8 @@ pub fn Ctx.compute_mask_values(
         if g.knockout { w.canvases[canvas_depth + 1].start_knockout() }
     }
     w.enter(depth, mask.to_node)
-    c.eval_node(mut w, depth + 1, canvas_depth + 1, 0, mask.node, run_mask, in_cell)?
+    let inside = Ctx { strict: true, ..c }
+    inside.eval_node(mut w, depth + 1, canvas_depth + 1, 0, mask.node, run_mask, in_cell)?
     w.frames[depth].mask_values.truncate(0)
     w.frames[depth].mask_values.reserve(len)
     for i in 0..len {

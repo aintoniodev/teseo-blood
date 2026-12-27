@@ -1,0 +1,137 @@
+/// Una página se dibuja aunque alguna de sus piezas no se pueda: se quita la pieza, se dibuja lo demás y se avisa.
+///
+/// Lo que pide demasiadas operaciones se sabe por los pesos, sin dibujar nada (`fitted`). Lo que falla al dibujar lo dice quien lo
+/// intenta (`exactr/blame.blood`): un dibujo marca todas las piezas que fallan y otro sale sin ellas, sean una o mil. No se mira el
+/// reloj ni se busca, así que una página pierde siempre las mismas piezas. Solo cuesta en las páginas que antes no salían. De un
+/// trap se ocupa `teseo/rescue.blood`, que salta operadores al construir.
+namespace fastr
+
+/// Grupos anidados en los que se busca lo que no cabe.
+priv const MOST_DEPTH: u64 = 64
+
+/// La página y lo que se ha quedado fuera.
+pub struct MostDrawn {
+    pub image: surface.Image
+    /// Piezas que no se pueden dibujar.
+    pub dropped: u64
+    /// Piezas que no se han intentado: con ellas la página pasa del tope de operaciones.
+    pub untried: u64
+    /// Por qué falla la primera de `dropped`.
+    pub why: str
+}
+
+/// Cómo se dibuja: por el camino rápido o punto a punto.
+pub enum Way { Fast, Exact(surface.Options) }
+
+/// `render`, o `exactr.render`, sin lo que no se pueda dibujar. Solo falla si no sale ni la página vacía.
+pub fn render_most(t: Tools, s: scene.Scene, view: surface.View, way: Way) -> MostDrawn needs { Render } fails { error.Error } {
+    let first = try draw_way(t, s, view, way)
+    match move first {
+        .Ok(image) => return MostDrawn { image, dropped: 0, untried: 0, why: "" }
+        // De un fichero que no se puede leer no se sabe nada; una escena mal hecha es un fallo nuestro. Sin memoria o sin tiempo,
+        // buscar gastaría otra vez lo mismo.
+        .Err(e) => if e is .Io(_) || inflate.is_exhausted(e) { fail e }
+    }
+    s.validate()?
+    let a = mem.Arena.open()
+    defer a.close()
+    let untried: u64 = 0
+    // El modo exacto no expande la escena: no tiene ese tope.
+    let left = if way is .Fast { without_plain_knockouts(a, fitted(a, s, view, mut untried)?) } else { s }
+    let blame = exactr.Blame.new(a, left)
+    let image = match way {
+        .Fast => draw_blaming(t, a, left, view, mut blame)?
+        .Exact(options) => exactr.render_blaming(t.pool, t.fl, left, view, options, blame)?
+    }
+    MostDrawn { image, dropped: blame.total() - blame.heavy(), untried: untried + blame.heavy(), why: blame.why() }
+}
+
+priv fn draw_way(t: Tools, s: scene.Scene, view: surface.View, way: Way) -> surface.Image needs { Render } fails { error.Error } {
+    match way {
+        .Fast => render(t, s, view)?
+        .Exact(options) => exactr.render(t.pool, t.fl, s, view, options)?
+    }
+}
+
+/// Como `render`: los grupos knockout que las bandas no saben componer van por el evaluador exacto.
+priv fn draw_blaming(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View, mut blame: exactr.Blame) -> surface.Image needs { Render } fails { error.Error } {
+    if !knockout_needed(s) || only_pairs(s) {
+        let drawn = try render_blaming(t, s, view, blame)
+        match move drawn {
+            .Ok(image) => return image
+            .Err(e) => {
+                let .Unsupported(why) = e else { fail e }
+                if why != "grupo knockout" { fail e }
+            }
+        }
+        blame = exactr.Blame.new(a, s)
+    }
+    render_points(t, s, view, .Some(blame))?
+}
+
+/// La escena con lo que cabe en `OP_BUDGET`, sin dibujar nada: primero sale la pieza que ella sola no cabe y luego, en el orden de la
+/// página, la que ya no cabe con las de antes. Lo quitado se suma a `untried`.
+fn fitted(a: mem.Arena, s: scene.Scene, view: surface.View, mut untried: u64) -> scene.Scene from {} needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let given = a.hold(a.one(s)).get()[0]
+    let nest = nido.Model.build_at(a, given, view.page_to_pixel)
+    let weights = node_weights(given, nest, false)?
+    if weights[given.root.index()] <= OP_BUDGET { return given }
+    let nodes = fit_nodes(a, given, nest, move weights, mut untried)
+    scene.Scene { nodes: nodes.get(), ..given }
+}
+
+priv fn fit_nodes(a: mem.Arena, s: scene.Scene, nest: nido.Model, move weights: Vec<u64>, mut untried: u64) -> mem.Held<scene.Node> needs { mem.Mem } {
+    let q = Fitting { s, nest, weights, nodes: s.nodes.to_vec(), dropped: 0 }
+    q.fit(a, s.root.index(), 0)
+    untried += q.dropped
+    a.hold(a.dup(q.nodes.view_of()))
+}
+
+priv struct Fitting {
+    s: scene.Scene
+    nest: nido.Model
+    /// El peso de cada nodo; baja al quitarle piezas.
+    weights: Vec<u64>
+    nodes: Vec<scene.Node>
+    dropped: u64
+}
+
+/// Lo que pesa una operación: ella y los nodos que se dibujan dentro.
+priv fn Fitting.weigh(q: Fitting, op: scene.Op) -> u64 {
+    let d = deps_of(q.s, q.nest, op)
+    let w: u64 = 1
+    if d.a is .Some(x) { w = w.saturating_add(q.weights[x.index()]) }
+    if d.b is .Some(x) { w = w.saturating_add(q.weights[x.index()]) }
+    w
+}
+
+/// Deja en el nodo `at`, que no cabe, lo que quepa. Cada nodo se recorta una vez: después ya cabe.
+priv fn Fitting.fit(mut q: Fitting, a: mem.Arena, at: u64, depth: u64) needs { mem.Mem } {
+    let ops = q.nodes[at].ops.to_vec()
+    let kept: Vec<scene.Op> = []
+    let total: u64 = 0
+    for op in ops {
+        let w = q.weigh(op)
+        // Un formulario se recorta por dentro si es la página entera o si lo que no cabe es una de sus piezas; si no, es él.
+        if w > OP_BUDGET && op is .Child { node, .. } && depth < MOST_DEPTH && q.weights[node.index()] > OP_BUDGET {
+            if ops.len() == 1 || q.holds_culprit(node.index()) {
+                q.fit(a, node.index(), depth + 1)
+                w = q.weigh(op)
+            }
+        }
+        if w > OP_BUDGET - total {
+            q.dropped += 1
+            continue
+        }
+        total += w
+        kept.push(op)
+    }
+    q.weights[at] = total
+    q.nodes[at] = scene.Node { ops: a.hold(a.keep(move kept)).get(), ..q.nodes[at] }
+}
+
+/// Si una sola operación del nodo ya pasa del tope.
+priv fn Fitting.holds_culprit(q: Fitting, at: u64) -> bool {
+    for op in q.nodes[at].ops { if q.weigh(op) > OP_BUDGET { return true } }
+    false
+}

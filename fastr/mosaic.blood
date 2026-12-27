@@ -1,0 +1,564 @@
+/// Imágenes partidas en tiras o teselas: varias piezas seguidas que se tocan o se pisan.
+///
+/// Un píxel que comparten dos piezas lo cubren a medias las dos, cada una en su parte. Compuestas una a una con `over`,
+/// como si cada parte fuera independiente, deja ver el fondo con peso `(1 - a)·(1 - b)` aunque entre las dos lo llenen.
+///
+/// Las piezas son opacas: donde dos se pisan solo se ve la de encima. Lo que se ve de cada una es su cuadro menos los de
+/// las que van después, y eso, quitando rectángulos a un rectángulo, son siempre rectángulos (`cut_piece`). Esos retales no
+/// se pisan y entre todos llenan justo la unión de las piezas, así que en un píxel sus áreas se suman:
+///
+///     alfa  = suma de áreas de `retal ∩ píxel`            (el área de la unión)
+///     color = suma de `área · color medio de la pieza en esa parte` / alfa
+///
+/// Es lo mismo que daría la imagen sin partir. Se suma primero y se compone una vez. Vale para rectángulos derechos y
+/// opacos; con alfa las piezas solo pueden tocarse, porque donde se pisan se ven las dos.
+///
+/// Lo que se ve de una pieza es su cuadro cortado por sus recortes rectangulares, y se mide de una vez: el producto de la
+/// cobertura del cuadro por la del recorte solo es el área común si uno de los dos es 1.
+///
+/// Ningún borde se mueve ni se ensancha. Si en ningún píxel hay dos piezas a medias, `over` ya es exacto (con `a` o `b`
+/// igual a 1 los huecos no se multiplican) y todo sigue por donde iba: una imagen suelta, o una foto con otras encima.
+namespace fastr
+
+/// Lo que pueden pisarse dos piezas y seguir contando como contiguas, en píxeles: las cuentas de quien parte la imagen
+/// redondean. Solo importa con alfa: dar esa franja a la de encima se aparta 1/64, cuatro niveles en el peor caso.
+priv const MOSAIC_SLACK: f64 = 0.015625
+/// Comparaciones por pieza, de media, antes de dejarlo y dibujar lo que quede como siempre: solo pone techo al trabajo. Con
+/// piezas parecidas son las que caen en un píxel, por cuatro: llega hasta unas cien por píxel.
+priv const MOSAIC_PAIRS: u64 = 512
+/// Celdas de la imagen por píxel como mucho: el tope del camino de siempre, que con más solo mira unas cuantas. Aquí se
+/// suman todas, y sin tope una imagen enorme puesta mil veces en un píxel las sumaría mil veces.
+priv const MOSAIC_CELLS: f64 = 4096.0
+/// Eslabones de recorte que se miran por pieza.
+priv const MOSAIC_LINKS: u64 = 32
+
+/// Los pasos `from..to` son piezas; la primera está en `tiles[first]`. `clip` es lo que comparten de recorte sin ser un
+/// rectángulo.
+@derive(Copy) pub struct Mosaic { pub from: u32, pub to: u32, pub first: u32, pub clip: u32, pub alpha: f32 }
+
+/// Lo que se ve de una pieza, en píxeles: los retales `from..to` de `Plan.scraps`; ninguno si está tapada. Sin `shared` no
+/// comparte píxeles a medias con nadie y se dibuja como siempre.
+@derive(Copy) pub struct Tile { pub from: u32, pub to: u32, pub shared: bool }
+
+@derive(Copy) pub struct Mosaics { pub runs: [Mosaic], pub tiles: [Tile], pub scraps: [[f64; 4]] }
+
+@derive(Copy) priv struct MosaicPiece { rect: [f64; 4], clip: u32, alpha: f32 }
+
+/// Un borde a una millonésima de un píxel entero es ese píxel.
+@inline priv fn settled(v: f64) -> f64 { if (v - v.round()).abs() < 1e-6 { v.round() } else { v } }
+
+priv fn is_hollow(r: [f64; 4]) -> bool { !(r[0] < r[2] && r[1] < r[3]) }
+
+/// La pieza del paso `at`; `.None` si no lo es: una imagen derecha y opaca, sin mezcla ni máscara.
+priv fn piece_at(p: Plan, s: scene.Scene, at: u64) -> Option<MosaicPiece> {
+    let .Draw { op, ctx, clip } = p.steps[at] else { return .None }
+    let .Image { image, to_node, state } = op else { return .None }
+    let context = p.contexts[ctx.to_u64()]
+    if context.in_cell || clip == CLIP_EMPTY || state.index() >= s.states.len() || image.index() >= s.images.len() || to_node.index() >= s.matrices.len() { return .None }
+    let own = s.states[state.index()]
+    if own.blend != .Normal || own.soft_mask is .Some(_) || !(own.fill_alpha > 0.0f32) { return .None }
+    let source = s.images[image.index()]
+    if source.width == 0 || source.height == 0 || !(source.data is .Rgb(_)) { return .None }
+    let m = s.matrices[to_node.index()].then(context.node_to_device)
+    if !matrix_axis_aligned(m) || m.invert() is .None { return .None }
+    let box = geom.Rect.new(0.0, 0.0, 1.0, 1.0).transform_bbox(m)
+    let rect: [f64; 4] = [box.x0(), box.y0(), box.x1(), box.y1()]
+    let turned = m.a == 0.0 && m.d == 0.0
+    let across = cells_per_pixel(if turned { source.height } else { source.width }, rect[2] - rect[0])
+    let down = cells_per_pixel(if turned { source.width } else { source.height }, rect[3] - rect[1])
+    if !(across * down <= MOSAIC_CELLS) { return .None }
+    let id = clip
+    let links: u64 = 0
+    while id != CLIP_NONE {
+        if id.to_u64() >= p.clip_links.len() || links == MOSAIC_LINKS { return .None }
+        links += 1
+        let link = p.clip_links[id.to_u64()]
+        let .Some(e) = device_edges(link.clip, s) else { break }
+        rect = [geom.max(rect[0], e[0]), geom.max(rect[1], e[1]), geom.min(rect[2], e[2]), geom.min(rect[3], e[3])]
+        id = link.parent
+    }
+    // Lo que cae fuera del lienzo no cambia nada, y así los índices caben.
+    let limits: [f64; 2] = [p.width.to_f64() + 2.0, p.height.to_f64() + 2.0]
+    for i in 0..4u64 {
+        if !rect[i].is_finite() { return .None }
+        rect[i] = settled(clamp64(rect[i], -2.0, limits[i & 1]))
+    }
+    .Some(MosaicPiece { rect, clip: id, alpha: own.fill_alpha })
+}
+
+/// Las piezas que hay en cada casilla de una cuadrícula, para no compararlas todas con todas.
+priv struct Shelf { x0: f64, y0: f64, wide: f64, high: f64, columns: u64, rows: u64, heads: Vec<u32>, next: Vec<u32>, which: Vec<u32> }
+
+priv const NO_PIECE: u32 = 4294967295
+
+@derive(Copy) priv struct ShelfSpan { c0: u64, c1: u64, r0: u64, r1: u64 }
+
+priv fn Shelf.new(pieces: [MosaicPiece]) -> Shelf {
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = -std.f64.INFINITY
+    let y1 = -std.f64.INFINITY
+    let wide = 0.0
+    let high = 0.0
+    let n = pieces.len().to_f64()
+    for q in pieces {
+        if is_hollow(q.rect) { continue }
+        x0 = geom.min(x0, q.rect[0].floor())
+        y0 = geom.min(y0, q.rect[1].floor())
+        x1 = geom.max(x1, q.rect[2].ceil())
+        y1 = geom.max(y1, q.rect[3].ceil())
+        wide += (q.rect[2] - q.rect[0]) / n
+        high += (q.rect[3] - q.rect[1]) / n
+    }
+    if !(x0 < x1) { x0 = 0.0; x1 = 1.0; y0 = 0.0; y1 = 1.0 }
+    // Dos piezas por casilla y eje; con piezas muy sueltas, casillas mayores, para que no haya más casillas que piezas.
+    // En píxeles enteros: cada píxel es de una sola casilla, y dos piezas que comparten uno coinciden en ella.
+    wide = geom.max((wide * 2.0).ceil(), 1.0)
+    high = geom.max((high * 2.0).ceil(), 1.0)
+    while ((x1 - x0) / wide + 1.0) * ((y1 - y0) / high + 1.0) > n * 4.0 + 16.0 {
+        wide *= 2.0
+        high *= 2.0
+    }
+    let columns = ((x1 - x0) / wide).to_u64() + 1
+    let rows = ((y1 - y0) / high).to_u64() + 1
+    Shelf { x0, y0, wide, high, columns, rows, heads: std.Vec.filled(columns * rows, NO_PIECE), next: Vec.new(), which: Vec.new() }
+}
+
+/// Las casillas de los píxeles que toca `r`.
+priv fn Shelf.span(g: Shelf, r: [f64; 4]) -> ShelfSpan {
+    let last_c = (g.columns - 1).to_f64()
+    let last_r = (g.rows - 1).to_f64()
+    ShelfSpan {
+        c0: clamp64((r[0].floor() - g.x0) / g.wide, 0.0, last_c).to_u64(), c1: clamp64((r[2].ceil() - 1.0 - g.x0) / g.wide, 0.0, last_c).to_u64()
+        r0: clamp64((r[1].floor() - g.y0) / g.high, 0.0, last_r).to_u64(), r1: clamp64((r[3].ceil() - 1.0 - g.y0) / g.high, 0.0, last_r).to_u64()
+    }
+}
+
+/// Apunta `r` y dice en cuántas casillas: es lo que cuesta.
+priv fn Shelf.put(mut g: Shelf, r: [f64; 4], id: u32) -> u64 {
+    let at = g.span(r)
+    for row in at.r0..at.r1 + 1 {
+        for column in at.c0..at.c1 + 1 {
+            let slot = row * g.columns + column
+            g.next.push(g.heads[slot])
+            g.which.push(id)
+            g.heads[slot] = (g.which.len() - 1).to_u32()
+        }
+    }
+    (at.r1 - at.r0 + 1) * (at.c1 - at.c0 + 1)
+}
+
+/// Las celdas de un eje de `cells` que caen en un píxel si la imagen ocupa `length`.
+priv fn cells_per_pixel(cells: u32, length: f64) -> f64 { geom.min(cells.to_f64(), cells.to_f64() / length + 1.0) }
+
+/// Si las dos tocan algún píxel común.
+priv fn share_pixel(a: [f64; 4], b: [f64; 4]) -> bool {
+    geom.max(a[0].floor(), b[0].floor()) < geom.min(a[2].ceil(), b[2].ceil()) && geom.max(a[1].floor(), b[1].floor()) < geom.min(a[3].ceil(), b[3].ceil())
+}
+
+/// Si se pisan más de `slack` en los dos ejes.
+priv fn pieces_cross(a: [f64; 4], b: [f64; 4], slack: f64) -> bool {
+    geom.min(a[2], b[2]) - geom.max(a[0], b[0]) > slack && geom.min(a[3], b[3]) - geom.max(a[1], b[1]) > slack
+}
+
+/// Si `r` llena a medias, por el eje `axis`, algún píxel de `from..to`.
+@inline
+priv fn frays(r: [f64; 4], axis: u64, from: f64, to: f64) -> bool {
+    let low = r[axis]
+    let high = r[axis + 2]
+    (low != low.floor() && low.floor() >= from && low.floor() < to) || (high != high.floor() && high.floor() >= from && high.floor() < to)
+}
+
+@inline priv fn frays_both(a: [f64; 4], b: [f64; 4], axis: u64, from: f64, to: f64) -> bool {
+    for v in [a[axis], a[axis + 2]] {
+        if v == v.floor() || v.floor() < from || v.floor() >= to { continue }
+        for w in [b[axis], b[axis + 2]] { if w != w.floor() && w.floor() == v.floor() { return true } }
+    }
+    false
+}
+
+/// Si en algún píxel las dos están a medias: solo ahí `over` no da la unión.
+priv fn both_partial(a: [f64; 4], b: [f64; 4]) -> bool {
+    let x0 = geom.max(a[0].floor(), b[0].floor())
+    let x1 = geom.min(a[2].ceil(), b[2].ceil())
+    let y0 = geom.max(a[1].floor(), b[1].floor())
+    let y1 = geom.min(a[3].ceil(), b[3].ceil())
+    if !(x0 < x1 && y0 < y1) { return false }
+    // Un píxel está a medias si lo está por su columna o por su fila.
+    if frays_both(a, b, 0, x0, x1) || frays_both(a, b, 1, y0, y1) { return true }
+    (frays(a, 0, x0, x1) && frays(b, 1, y0, y1)) || (frays(a, 1, y0, y1) && frays(b, 0, x0, x1))
+}
+
+/// Busca los tramos de piezas contiguas en los pasos del plan.
+pub fn find_mosaics(a: mem.Arena, p: Plan, s: scene.Scene) -> Mosaics from {} needs { mem.Mem } {
+    let runs: Vec<Mosaic> = Vec.new()
+    let tiles: Vec<Tile> = Vec.new()
+    let scraps: Vec<[f64; 4]> = Vec.new()
+    let at: u64 = 0
+    let next: u64 = 0
+    while at + 1 < p.steps.len() {
+        // Casi ninguna página las tiene: lo primero es ver dos imágenes seguidas.
+        if !is_image(p.steps[at]) || !is_image(p.steps[at + 1]) { at += 1; continue }
+        let .Some(first) = piece_at(p, s, at) else { at += 1; continue }
+        // Un tramo bajo un recorte común (`joined.blood`) empieza y acaba con el suyo.
+        while next < p.joined.len() && at >= p.joined[next].to.to_u64() { next += 1 }
+        let limit = p.steps.len()
+        if next < p.joined.len() { limit = if at < p.joined[next].from.to_u64() { p.joined[next].from.to_u64() } else { p.joined[next].to.to_u64() } }
+        let group: Vec<MosaicPiece> = Vec.new()
+        group.push(first)
+        let end = at + 1
+        while end < limit {
+            let .Some(q) = piece_at(p, s, end) else { break }
+            if q.clip != first.clip || q.alpha != first.alpha { break }
+            group.push(q)
+            end += 1
+        }
+        if group.len() > 1 { split_group(group.view_of(), at, mut runs, mut tiles, mut scraps) }
+        at = end
+    }
+    Mosaics { runs: a.keep(move runs), tiles: a.keep(move tiles), scraps: a.keep(move scraps) }
+}
+
+@inline priv fn is_image(step: Step) -> bool { if step is .Draw { op, .. } { op is .Image { .. } } else { false } }
+
+/// Un trozo visible de la pieza `piece`.
+@derive(Copy) priv struct Scrap { rect: [f64; 4], piece: u32 }
+
+/// Dibujar los retales cuesta según su contorno. Entre todos, tantas veces el de las piezas como mucho, y si no se deja: con
+/// tiras que pisan a la siguiente es de una a tres. Sin tope, mil puntos sobre una foto la parten en miles de franjas.
+priv const MOSAIC_SCRAPS: u64 = 8
+
+/// Los píxeles del contorno de `r`, a lo ancho y a lo alto.
+priv fn outline(r: [f64; 4]) -> u64 { if is_hollow(r) { 0 } else { (r[2].ceil() - r[0].floor() + r[3].ceil() - r[1].floor()).to_u64() } }
+
+/// Quita `over` al retal `at`: queda en cuatro como mucho, que no se pisan. El primero ocupa su sitio.
+priv fn cut_piece(mut scraps: Vec<Scrap>, at: u64, over: [f64; 4]) {
+    let own = scraps[at]
+    let r = own.rect
+    // El hueco, dentro del retal: arriba y abajo de lado a lado, y a los lados lo que queda en medio.
+    let x0 = geom.max(r[0], over[0])
+    let x1 = geom.min(r[2], over[2])
+    let y0 = geom.max(r[1], over[1])
+    let y1 = geom.min(r[3], over[3])
+    let kept = false
+    let sides: [[f64; 4]; 4] = [[r[0], r[1], r[2], y0], [r[0], y1, r[2], r[3]], [r[0], y0, x0, y1], [x1, y0, r[2], y1]]
+    for side in sides {
+        // Una millonésima de píxel es redondeo.
+        if !(side[2] - side[0] > 1e-6 && side[3] - side[1] > 1e-6) { continue }
+        if kept { scraps.push(Scrap { rect: side, piece: own.piece }) } else { scraps[at] = Scrap { rect: side, piece: own.piece } }
+        kept = true
+    }
+    if !kept { scraps[at] = Scrap { rect: [0.0; 4], piece: own.piece } }
+}
+
+/// La raíz del grupo de `i`, acortando el camino.
+priv fn root_of(mut parent: Vec<u32>, i: u64) -> u64 {
+    let at = i
+    while parent[at].to_u64() != at {
+        parent[at] = parent[parent[at].to_u64()]
+        at = parent[at].to_u64()
+    }
+    at
+}
+
+/// Corta a cada pieza lo que le tapan las de detrás y apunta los tramos en los que alguna comparte un píxel a medias con
+/// otra. El tramo acaba donde no se puede seguir: dos piezas con alfa que se pisan, o demasiado trabajo.
+priv fn split_group(group: [MosaicPiece], at: u64, mut runs: Vec<Mosaic>, mut tiles: Vec<Tile>, mut out: Vec<[f64; 4]>) {
+    let shelf = Shelf.new(group)
+    let n = group.len()
+    let scraps: Vec<Scrap> = Vec.with_capacity(n)
+    // Las piezas que tocan algún píxel común van juntas; en `hot`, los grupos en los que hace falta sumar.
+    let parent: Vec<u32> = Vec.with_capacity(n)
+    let hot: Vec<bool> = std.Vec.filled(n, false)
+    for i in 0..n { parent.push(i.to_u32()) }
+    let budget = n * MOSAIC_PAIRS
+    let border: u64 = 0
+    for q in group { border += outline(q.rect) * MOSAIC_SCRAPS }
+    let start: u64 = 0
+    let first: u64 = 0
+    let near: Vec<u32> = Vec.new()
+    for i in 0..n {
+        let r = group[i].rect
+        if is_hollow(r) { continue }
+        near.truncate(0)
+        let blocked = false
+        let span = shelf.span(r)
+        for row in span.r0..span.r1 + 1 {
+            for column in span.c0..span.c1 + 1 {
+                let slot = row * shelf.columns + column
+                let link = shelf.heads[slot]
+                let before = NO_PIECE
+                while link != NO_PIECE {
+                    let id = shelf.which[link.to_u64()]
+                    let follows = shelf.next[link.to_u64()]
+                    if budget == 0 || border == 0 {
+                        close_run(group, scraps.slice(first, scraps.len()), mut parent, hot.view_of(), at, start, i, mut runs, mut tiles, mut out)
+                        return
+                    }
+                    budget -= 1
+                    let other = scraps[id.to_u64()]
+                    // Lo ya tapado o de un tramo cerrado no vuelve a hacer falta: se saca de la lista.
+                    if other.piece.to_u64() < start || is_hollow(other.rect) {
+                        if before == NO_PIECE { shelf.heads[slot] = follows } else { shelf.next[before.to_u64()] = follows }
+                        link = follows
+                        continue
+                    }
+                    before = link
+                    link = follows
+                    if !share_pixel(r, other.rect) { continue }
+                    if group[i].alpha < 1.0f32 && pieces_cross(r, other.rect, MOSAIC_SLACK) { blocked = true }
+                    near.push(id)
+                }
+            }
+        }
+        if blocked {
+            close_run(group, scraps.slice(first, scraps.len()), mut parent, hot.view_of(), at, start, i, mut runs, mut tiles, mut out)
+            start = i
+            first = scraps.len()
+        } else {
+            for id in near.view_of() {
+                let k = id.to_u64()
+                let piece = scraps[k].piece.to_u64()
+                let a = root_of(mut parent, piece)
+                let b = root_of(mut parent, i)
+                let warm = hot[a] || hot[b] || both_partial(group[piece].rect, r)
+                parent[a] = b.to_u32()
+                hot[b] = warm
+                if !pieces_cross(r, scraps[k].rect, 0.0) { continue }
+                let fresh = scraps.len()
+                cut_piece(mut scraps, k, r)
+                border = border.saturating_sub(outline(scraps[k].rect))
+                for q in fresh..scraps.len() {
+                    border = border.saturating_sub(outline(scraps[q].rect))
+                    budget = budget.saturating_sub(shelf.put(scraps[q].rect, q.to_u32()))
+                }
+            }
+        }
+        scraps.push(Scrap { rect: r, piece: i.to_u32() })
+        budget = budget.saturating_sub(shelf.put(r, (scraps.len() - 1).to_u32()))
+    }
+    close_run(group, scraps.slice(first, scraps.len()), mut parent, hot.view_of(), at, start, n, mut runs, mut tiles, mut out)
+}
+
+/// Apunta el tramo `from..to` con sus retales, si hay algo que sumar.
+priv fn close_run(group: [MosaicPiece], scraps: [Scrap], mut parent: Vec<u32>, hot: [bool], at: u64, from: u64, to: u64, mut runs: Vec<Mosaic>, mut tiles: Vec<Tile>, mut out: Vec<[f64; 4]>) {
+    let any = false
+    for i in from..to { any = any || hot[root_of(mut parent, i)] }
+    if !any { return }
+    runs.push(Mosaic { from: (at + from).to_u32(), to: (at + to).to_u32(), first: tiles.len().to_u32(), clip: group[from].clip, alpha: group[from].alpha })
+    // Los retales, por piezas: se cuentan y luego cada uno va a su sitio.
+    let place: Vec<u32> = std.Vec.filled(to - from + 1, 0u32)
+    for q in scraps { if !is_hollow(q.rect) { place[q.piece.to_u64() - from + 1] += 1 } }
+    let base = out.len()
+    let total: u64 = 0
+    for i in 0..to - from {
+        let count = place[i + 1].to_u64()
+        let low = (base + total).to_u32()
+        tiles.push(Tile { from: low, to: low + count.to_u32(), shared: hot[root_of(mut parent, from + i)] })
+        place[i] = low
+        total += count
+    }
+    for _ in 0..total { out.push([0.0; 4]) }
+    for q in scraps {
+        if is_hollow(q.rect) { continue }
+        let k = q.piece.to_u64() - from
+        out[place[k].to_u64()] = q.rect
+        place[k] += 1
+    }
+}
+
+/// La parte de una celda de la imagen que cae en un píxel, o en una fila: de `first` a `last`, con peso `head` la primera,
+/// `middle` las de en medio y `tail` la última. Los pesos suman lo que la pieza cubre del píxel.
+@derive(Copy) pub struct Share { pub first: u32, pub last: u32, pub head: f32, pub middle: f32, pub tail: f32, pub cover: f32 }
+
+/// La suma de un tramo en la banda: color premultiplicado, en niveles, y alfa. Entre tramos está a cero. De cada fila, las
+/// columnas tocadas.
+pub struct Pool {
+    pub sums: Vec<f32>
+    pub from: Vec<u32>
+    pub to: Vec<u32>
+    pub columns: Vec<Share>
+    /// La fila `held` de la imagen ya repartida entre las columnas de la pieza: color por lo que cubre a lo ancho, y eso.
+    /// Varias filas de píxeles pueden caer en la misma.
+    pub line: Vec<f32>
+    pub held: Option<u32>
+    /// Hay un tramo abierto. Si al abrir otro sigue puesto, aquel falló a medias y dejó algo en `sums`.
+    pub open: bool
+}
+
+pub fn Pool.new() -> Pool { Pool { sums: Vec.new(), from: Vec.new(), to: Vec.new(), columns: Vec.new(), line: Vec.new(), held: .None, open: false } }
+
+/// El reparto del píxel `at` entre las `count` celdas de un eje. `scale` y `shift` llevan del dispositivo a la imagen, de 0
+/// a 1; `low` y `high` son los bordes de la pieza.
+@inline
+priv fn share_of(at: i32, low: f64, high: f64, scale: f64, shift: f64, count: u64) -> Share {
+    let from = geom.max(at.to_f64(), low)
+    let to = geom.min(at.to_f64() + 1.0, high)
+    let n = count.to_f64()
+    let cover = to - from
+    if !(cover > 0.0) { return Share { first: 0, last: 0, head: 0.0f32, middle: 0.0f32, tail: 0.0f32, cover: 0.0f32 } }
+    let a = clamp64((from * scale + shift) * n, 0.0, n)
+    let b = clamp64((to * scale + shift) * n, 0.0, n)
+    let u = geom.min(a, b)
+    let v = geom.max(a, b)
+    let first = geom.min(u.floor(), n - 1.0)
+    // Una celda que solo se roza por el redondeo no cuenta.
+    let last = geom.max(geom.min((v - 1e-9).ceil() - 1.0, n - 1.0), first)
+    let whole = v - u
+    if first == last || !(whole > 0.0) { return Share { first: first.to_u32(), last: first.to_u32(), head: cover.to_f32(), middle: 0.0f32, tail: 0.0f32, cover: cover.to_f32() } }
+    let unit = cover / whole
+    Share {
+        first: first.to_u32(), last: last.to_u32(), head: ((first + 1.0 - u) * unit).to_f32(), middle: unit.to_f32(), tail: ((v - last) * unit).to_f32()
+        cover: cover.to_f32()
+    }
+}
+
+@inline(always)
+priv fn Share.weight(c: Share, i: u32) -> f32 { if i == c.first { c.head } else if i == c.last { c.tail } else { c.middle } }
+
+/// Empieza un tramo.
+pub fn Band.open_mosaic(b: Band, mut st: BandState) needs { Draw } {
+    b.flush_batch(mut st)
+    st.multi_broken = true
+    let size = b.width * b.rows * 4
+    if st.pool.sums.len() < size || st.pool.open { st.pool.sums = std.Vec.filled(size, 0.0f32) }
+    st.pool.open = true
+    st.pool.from.truncate(0)
+    st.pool.to.truncate(0)
+    for _ in 0..b.rows {
+        st.pool.from.push(b.width.to_u32())
+        st.pool.to.push(0)
+    }
+}
+
+/// Dibuja lo que se ve de una pieza.
+pub fn Band.draw_tile(b: Band, mut st: BandState, run: Mosaic, tile: Tile, op: scene.Op, node_to_device: geom.Matrix) needs { Draw } fails { error.Error } {
+    for r in b.plan.scraps[tile.from.to_u64()..tile.to.to_u64()] { b.draw_scrap(mut st, run, r, op, node_to_device)? }
+}
+
+/// Dibuja un retal: los píxeles que cubre enteros, como siempre; los demás se suman.
+priv fn Band.draw_scrap(b: Band, mut st: BandState, run: Mosaic, r: [f64; 4], op: scene.Op, node_to_device: geom.Matrix) needs { Draw } fails { error.Error } {
+    let .Image { image: id, to_node, .. } = op else { return }
+    let whole = raster.Region { x0: r[0].floor().to_i32(), y0: r[1].floor().to_i32(), x1: r[2].ceil().to_i32(), y1: r[3].ceil().to_i32() }
+    let area = intersect(intersect(whole, b.area), b.top_rect(st))
+    if area.is_empty() { return }
+    let image = b.scene.images[id.index()]
+    let .Some(inv) = b.scene.matrices[to_node.index()].then(node_to_device).invert() else { return }
+    let d = image.decoded()?
+    let p = Picture { inv, rgb: d.rgb, width: image.width.to_u64(), height: image.height.to_u64(), alpha: .None }
+    if b.shrunk(id, p) is .Some(less) { p = Picture { inv, rgb: less.rgb.get(), width: less.width, height: less.height, alpha: less.mask() } }
+    let full = raster.Region { x0: r[0].ceil().to_i32(), y0: r[1].ceil().to_i32(), x1: r[2].floor().to_i32(), y1: r[3].floor().to_i32() }
+    let inner = intersect(full, area)
+    if !inner.is_empty() {
+        let clip = b.clip_mask_plan(mut st, run.clip)?
+        if !clip.is_empty() && clip.bounds(b.area) is .Some(bounds) {
+            let seen = intersect(inner, bounds)
+            if !seen.is_empty() {
+                let layer = st.pop_layer()
+                let ink = Ink { alpha: run.alpha, blend: .Normal, clip, mask: .None }
+                composite_image(b, mut layer, mut st.columns, p, seen, ink, st.bufs.view(clip.buf()), st.bufs.view(NO_BUF), !st.base_ready)
+                st.stack.push(move layer)
+            }
+        }
+        st.drop_clip(clip)
+    }
+    // Lo que falta: con la fila entera, solo los lados.
+    let turned = !(inv.b == 0.0 && inv.c == 0.0)
+    let across = if turned { p.height } else { p.width }
+    let down = if turned { p.width } else { p.height }
+    let step_x = if turned { p.width * 3 } else { 3 }
+    let step_y: u64 = if turned { 3 } else { p.width * 3 }
+    if p.rgb.len() < p.width * p.height * 3 { return }
+    st.pool.columns.truncate(0)
+    for x in area.x0..area.x1 {
+        st.pool.columns.push(if turned { share_of(x, r[0], r[2], -inv.b, 1.0 - inv.f, across) } else { share_of(x, r[0], r[2], inv.a, inv.e, across) })
+    }
+    let sides = !inner.is_empty()
+    for y in area.y0..area.y1 {
+        let line = if turned { share_of(y, r[1], r[3], inv.c, inv.e, down) } else { share_of(y, r[1], r[3], -inv.d, 1.0 - inv.f, down) }
+        let row = (y - b.top).to_u64()
+        let sparse = sides && y >= inner.y0 && y < inner.y1
+        // La fila guardada vale mientras se repartan las mismas columnas.
+        if sides && (y == inner.y0 || y == inner.y1) { st.pool.held = .None }
+        if y == area.y0 { st.pool.held = .None }
+        if sparse {
+            st.pool.add(p.rgb, step_x, step_y, line, row, b.width, area.x0, area.x0, inner.x0, inner.x1, area.x1)
+        } else {
+            st.pool.add(p.rgb, step_x, step_y, line, row, b.width, area.x0, area.x0, area.x1, area.x1, area.x1)
+        }
+    }
+}
+
+/// Reparte la fila `r` de la imagen entre las columnas `x0..x1` y `x2..x3`.
+@overflow(wrap)
+priv fn Pool.spread(mut q: Pool, rgb: [u8], step_x: u64, base: u64, left: i32, x0: i32, x1: i32, x2: i32, x3: i32) {
+    let columns = q.columns.view_of()
+    let size = columns.len() * 4
+    while q.line.len() < size { q.line.push(0.0f32) }
+    let out = q.line.slice_mut(0, size)
+    // Lo de en medio puede ser casi toda la fila, y esto se hace por cada fila de muestras: no se pasa por ello.
+    for side in 0..2u64 { for x in if side == 0 { x0 } else { x2 }..if side == 0 { x1 } else { x3 } {
+        let c = columns[(x - left).to_u64()]
+        let sum = std.simd.f32x4.splat(0.0f32)
+        for k in c.first..c.last + 1 {
+            let at = base + k.to_u64() * step_x
+            let tone = rgb[at..at + 3]
+            sum = sum + std.simd.f32x4.from_array([tone[0].to_f32(), tone[1].to_f32(), tone[2].to_f32(), 0.0f32]) * std.simd.f32x4.splat(c.weight(k))
+        }
+        let v = std.simd.f32x4.to_array(sum)
+        let to = (x - left).to_u64() * 4
+        out[to] = v[0]
+        out[to + 1] = v[1]
+        out[to + 2] = v[2]
+        out[to + 3] = c.cover
+    } }
+}
+
+/// Suma las columnas `x0..x1` y `x2..x3` de una fila. `left` es la de `columns[0]`.
+@overflow(wrap)
+priv fn Pool.add(mut q: Pool, rgb: [u8], step_x: u64, step_y: u64, line: Share, row: u64, width: u64, left: i32, x0: i32, x1: i32, x2: i32, x3: i32) {
+    if x0 >= x1 && x2 >= x3 { return }
+    q.from[row] = std.num.min(q.from[row], (if x0 < x1 { x0 } else { x2 }).to_u32())
+    q.to[row] = std.num.max(q.to[row], (if x2 < x3 { x3 } else { x1 }).to_u32())
+    for r in line.first..line.last + 1 {
+        if q.held != .Some(r) {
+            q.spread(rgb, step_x, r.to_u64() * step_y, left, x0, x1, x2, x3)
+            q.held = .Some(r)
+        }
+        let weight = std.simd.f32x4.splat(line.weight(r))
+        let given = q.line.view_of()
+        let out = q.sums.slice_mut(row * width * 4, (row + 1) * width * 4)
+        for side in 0..2u64 { for x in if side == 0 { x0 } else { x2 }..if side == 0 { x1 } else { x3 } {
+            let to = x.to_u64() * 4
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(out, to) + std.simd.f32x4.load_slice(given, (x - left).to_u64() * 4) * weight, mut out, to)
+        } }
+    }
+}
+
+/// Acaba el tramo: compone lo sumado una vez por píxel y lo deja a cero.
+pub fn Band.close_mosaic(b: Band, mut st: BandState, run: Mosaic) needs { Draw } fails { error.Error } {
+    let clip = b.clip_mask_plan(mut st, run.clip)?
+    let layer = st.pop_layer()
+    let cov = st.bufs.view(clip.buf())
+    for row in 0..b.rows {
+        let y = b.top + row.to_i32()
+        for x in st.pool.from[row]..st.pool.to[row] {
+            let at = (row * b.width + x.to_u64()) * 4
+            let total = st.pool.sums[at + 3]
+            if total <= 0.0f32 { continue }
+            let of = 255.0f32 * total
+            let color: [f32; 3] = [st.pool.sums[at] / of, st.pool.sums[at + 1] / of, st.pool.sums[at + 2] / of]
+            for k in 0..4u64 { st.pool.sums[at + k] = 0.0f32 }
+            // Las áreas suman 1 salvo el redondeo, que con cientos de retales por píxel llega a unas 2e-5.
+            let cover = if total > 0.9999f32 { 1.0f32 } else { total }
+            let alpha = cover * run.alpha * clip.alpha_at(cov, x.to_i32(), y, b.top, b.width)
+            if !(alpha > 0.0f32) || !layer.contains(x.to_i32(), y) { continue }
+            let index = layer.index_of(x.to_i32(), y)
+            layer.wake_index(index)
+            layer.composite_index(index, color, alpha, .Normal)
+        }
+    }
+    st.stack.push(move layer)
+    st.drop_clip(clip)
+    st.pool.open = false
+}

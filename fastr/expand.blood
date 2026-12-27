@@ -6,6 +6,8 @@ namespace fastr
 @derive(Copy, Eq, Hash) priv struct RectKey { head: u32, rect: [u64; 4], m: [u64; 6] }
 
 pub struct Expander {
+    /// Grupos ya dibujados: no se expanden.
+    pub painted: Option<[PaintedGroup]>
     pub steps: Vec<Step>
     pub contexts: Vec<Context>
     pub groups: Vec<GroupPlan>
@@ -13,15 +15,25 @@ pub struct Expander {
     pub tiling_steps: Vec<u32>
     pub stroke_steps: Vec<u32>
     pub drawn: u64
+    pub blame: Option<mem.Held<exactr.Blame>>
+    /// Con `blame`, la operación de la que sale cada paso.
+    pub origins: Vec<Origin>
+    priv origin: Origin
+    /// Operaciones miradas.
+    priv visits: u64
     priv context_ids: std.Map<ContextKey, u32>
     priv state_clips: std.Map<ClipKey, u32>
     priv rect_clips: std.Map<RectKey, u32>
+    /// El último recorte al que `join` quitó lo común, y en qué quedó.
+    pub loosened: Option<(u32, u32)>
 }
 
 pub fn Expander.new() -> Expander {
     Expander {
+        painted: .None, blame: .None, origins: Vec.new(), origin: Origin { node: 0, op: 0 }
         steps: Vec.new(), contexts: Vec.new(), groups: Vec.new(), links: Vec.new(), tiling_steps: Vec.new(), stroke_steps: Vec.new()
-        drawn: 0, context_ids: std.Map.new(), state_clips: std.Map.new(), rect_clips: std.Map.new()
+        drawn: 0, visits: 0, context_ids: std.Map.new(), state_clips: std.Map.new(), rect_clips: std.Map.new()
+        loosened: .None
     }
 }
 
@@ -35,7 +47,7 @@ priv fn Expander.intern_context(mut e: Expander, node_to_device: geom.Matrix, in
     id
 }
 
-priv fn Expander.add_link(mut e: Expander, s: scene.Scene, parent: u32, clip: ResolvedClip) -> u32 {
+pub fn Expander.add_link(mut e: Expander, s: scene.Scene, parent: u32, clip: ResolvedClip) -> u32 {
     if parent == CLIP_EMPTY { return CLIP_EMPTY }
     let found: Option<geom.Rect> = match clip.source {
         .Path(p) => if s.paths.get(p) is .Some(d) { d.bbox() } else { .None }
@@ -100,12 +112,16 @@ priv fn Expander.add_rect_clip(mut e: Expander, s: scene.Scene, head: u32, rect:
     id
 }
 
+/// Si ya no se expande nada más. Los grupos abiertos se cierran: lo de antes queda como estaba.
+@inline
+pub fn Expander.is_full(e: Expander) -> bool { e.steps.len() >= EXPANDED_STEPS || e.visits >= EXPANDED_VISITS }
+
 /// Lo que heredan las operaciones de un nodo.
 @derive(Copy) priv struct Place { ctx: u32, clips: u32, m: geom.Matrix, in_cell: bool, depth: u64, bounds: Option<geom.Rect> }
 
 pub fn Expander.expand_node(
     mut e: Expander, s: scene.Scene, id: scene.NodeId, m: geom.Matrix, base_clips: u32, in_cell: bool, depth: u64, apply_bbox: bool, outer: Option<geom.Rect>,
-) fails { error.Error } {
+) needs { mem.Mem } fails { error.Error } {
     if depth > MAX_DEPTH { fail .Invalid("la escena supera los 300 niveles de anidamiento") }
     if id.index() >= s.nodes.len() { fail .Invalid("nodo inexistente") }
     let node = s.nodes[id.index()]
@@ -120,16 +136,46 @@ pub fn Expander.expand_node(
     if node.group is .Some(g) { pair = g.knockout }
     let group = e.groups.len()
     for i in 0..node.ops.len() {
-        if pair && i == 1 { e.steps.push(.PairSwap((group - 1).to_u32())) }
-        e.expand_op(s, node.ops[i], place)?
+        // Una pareja empezada se acaba: sus dos mitades se componen juntas.
+        if e.is_full() && !(pair && i == 1) { break }
+        e.visits += 1
+        if pair && i == 1 { e.put(.PairSwap((group - 1).to_u32())) }
+        let .Some(held) = e.blame else {
+            e.expand_op(s, node.ops[i], place)?
+            continue
+        }
+        let b = held.get()[0]
+        if b.has(id.index(), i) { continue }
+        let (steps, groups) = (e.steps.len(), e.groups.len())
+        e.origin = Origin { node: id.id, op: i.to_u32() }
+        try { e.expand_op(s, node.ops[i], place)? } catch {
+            x => {
+                if !exactr.is_blamed(x) { fail x }
+                e.undo(steps, groups)
+                b.mark(id.index(), i, x)
+            }
+        }
     }
 }
 
-priv fn Expander.expand_op(mut e: Expander, s: scene.Scene, op: scene.Op, at: Place) fails { error.Error } {
+/// Quita lo que dejó a medias una operación que no se puede expandir.
+priv fn Expander.undo(mut e: Expander, steps: u64, groups: u64) {
+    e.steps.truncate(steps)
+    e.origins.truncate(steps)
+    e.groups.truncate(groups)
+    while e.tiling_steps.len() != 0 && e.tiling_steps[e.tiling_steps.len() - 1].to_u64() >= steps { let _ = e.tiling_steps.try_pop() }
+    while e.stroke_steps.len() != 0 && e.stroke_steps[e.stroke_steps.len() - 1].to_u64() >= steps { let _ = e.stroke_steps.try_pop() }
+}
+
+priv fn Expander.put(mut e: Expander, step: Step) {
+    e.steps.push(step)
+    if e.blame is .Some(_) { e.origins.push(e.origin) }
+}
+
+priv fn Expander.expand_op(mut e: Expander, s: scene.Scene, op: scene.Op, at: Place) needs { mem.Mem } fails { error.Error } {
     let sid = op_state(op)
     if sid.index() >= s.states.len() { fail .Invalid("estado inexistente") }
     let state = s.states[sid.index()]
-    if at.in_cell && state.blend != .Normal { fail .Unsupported("mezcla dentro de celda de patrón") }
     let .Child { node: child, to_node, .. } = op else { return e.leaf(s, op, state.clip, at)? }
     let to_mat = s.matrices[to_node.index()]
     if !invertible(to_mat) { return }
@@ -169,9 +215,17 @@ priv fn Expander.expand_op(mut e: Expander, s: scene.Scene, op: scene.Op, at: Pl
         depth: at.depth.to_u32()
         pair
     })
-    e.steps.push(.GroupStart(id))
-    e.expand_node(s, child, child_m, CLIP_NONE, at.in_cell, at.depth + 1, false, bounds)?
-    e.steps.push(.GroupEnd(id))
+    let origin = e.origin
+    e.put(.GroupStart(id))
+    if find_painted(e.painted, child) is .Some(_) {
+        let ctx = e.intern_context(child_m, at.in_cell, at.depth + 1, bounds)
+        e.put(.Draw { op, ctx, clip: CLIP_NONE })
+        e.drawn += 1
+    } else {
+        e.expand_node(s, child, child_m, CLIP_NONE, at.in_cell, at.depth + 1, false, bounds)?
+    }
+    e.origin = origin
+    e.put(.GroupEnd(id))
 }
 
 priv fn Expander.leaf(mut e: Expander, s: scene.Scene, op: scene.Op, state_clip: Option<scene.ClipId>, at: Place) fails { error.Error } {
@@ -189,7 +243,6 @@ priv fn Expander.leaf(mut e: Expander, s: scene.Scene, op: scene.Op, state_clip:
     let index = e.steps.len().to_u32()
     if op_tiling(s, op) is .Some(_) { e.tiling_steps.push(index) }
     if op is .Stroke { .. } { e.stroke_steps.push(index) }
-    e.steps.push(.Draw { op, ctx: at.ctx, clip })
+    e.put(.Draw { op, ctx: at.ctx, clip })
     e.drawn += 1
-    if e.drawn > OP_BUDGET { fail .Unsupported(BUDGET_MESSAGE.clone()) }
 }

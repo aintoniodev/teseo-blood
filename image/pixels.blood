@@ -50,14 +50,17 @@ priv fn header_size(c: Ctx, dict: syntax.Dict, input: Input) -> Option<(u32, u32
 pub fn decode_image(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64, target: Option<(u32, u32)>, weights: Option<Weights>) -> scene.ImageData from {} needs { Io } fails { error.Error } {
     if target is .Some(reduced) {
         if bits == 1 && weights is .None {
-            if bilevel(c, dict, input, size, reduced)? is .Some(rgb) { return .Rgb(c.store.keep(move rgb)) }
+            if bilevel(c, dict, input, size, reduced)? is .Some(rgb) { return .Rgb(rgb) }
         }
+        if spread_plane(c, dict, input, size, bits, target, weights, 3) is .Some(room) { return .Rgb(c.store.seal(room)) }
         let rgb = read_plane(c, dict, input, size, bits, 3, target, weights)?
         return .Rgb(c.store.keep(move rgb))
     }
     let pixels = size.0.to_u64() * size.1.to_u64()
     if pixels > jpeg.MAX_PIXELS { fail .Invalid("imagen demasiado grande") }
+    if spread_plane(c, dict, input, size, bits, .None, .None, 3) is .Some(room) { return .Rgb(c.store.seal(room)) }
     // Entera se llena ya donde se quedará.
+    c.d.flate().reserve(pixels * 3)?
     let room = c.store.room(pixels * 3)
     let read = try plane_rows(c, dict, input, size, bits, false, 3, PlaneSink.placed(room))
     if read is .Err(e) {
@@ -67,15 +70,27 @@ pub fn decode_image(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), b
     .Rgb(c.store.seal(room))
 }
 
+/// La imagen leída entre hilos y ya donde se quedará, con `channels` componentes por píxel. `.None` si hay que leerla como
+/// siempre: un error vuelve a salir allí, que es quien lo da.
+fn spread_plane(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bits: i64, target: Option<(u32, u32)>, weights: Option<Weights>, channels: u64) -> Option<Room> needs { Io } {
+    // Un tamaño que no se admite no llega a pedir memoria.
+    let most = if target is .Some(_) { MOST_SOURCE_PIXELS } else { jpeg.MAX_PIXELS }
+    if size.0 == 0 || size.1 == 0 || size.0.to_u64() * size.1.to_u64() > most { return .None }
+    let landing = Landing.open(c, size, target, weights, channels)
+    if (try spread_image(c, dict, input, bits, landing)) is .Ok(true) { return .Some(landing.room) }
+    landing.room.discard()
+    .None
+}
+
 priv fn is_gray_space(c: Ctx, dict: syntax.Dict) -> bool needs { Io } fails { error.Error } {
     color.Space.parse(c.d, c.a, values.required(c.d, c.a, dict, b"ColorSpace", "Image /ColorSpace")?)? is .Gray
 }
 
 /// La reducción de una imagen gris de 1 bit sin expandir sus muestras; `.None` si no es una.
-priv fn bilevel(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> needs { Io } fails { error.Error } {
+priv fn bilevel(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), target: (u32, u32)) -> Option<[u8]> from {} needs { Io } fails { error.Error } {
     if !is_gray_space(c, dict)? || is_dct(c, dict)? { return .None }
     if size.0.to_u64() * size.1.to_u64() > MOST_SOURCE_PIXELS { fail .Invalid("imagen demasiado grande") }
-    let converter = Converter.new(c, dict, .Gray, 1)?
+    let converter = Converter.new(c, dict, .Gray, 1, 0)?
     let levels = ((converter.convert([color.Space.Gray], [0u16])? >> 16).to_u8(), (converter.convert([color.Space.Gray], [1u16])? >> 16).to_u8())
     let reducer = BitReducer.new(size, target, levels, 3)
     let row_bytes = (size.0.to_u64() + 7) / 8
@@ -83,11 +98,10 @@ priv fn bilevel(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), targe
     let doc: document.Document = c.d
     let arena: mem.Arena = c.a
     let chain = filters.parse(arena, dict, { obj => doc.deref(arena, obj)? })?
-    if !stream_bits(chain, input.raw(c)?, row_bytes, height, mut reducer)? {
-        let data = packed_samples(c, dict, input, row_bytes, height)?
-        for y in 0..height { reducer.push(data[y * row_bytes..(y + 1) * row_bytes]) }
-    }
-    .Some(reducer.finish())
+    if stream_bits(chain, input.raw(c)?, row_bytes, height, mut reducer)? { return .Some(c.store.keep(reducer.finish())) }
+    let data = packed_samples(c, dict, input, row_bytes, height)?
+    let room = reduce_bits(c, data.view_of(), 0, size, target, levels, 3)
+    .Some(c.store.seal(room))
 }
 
 priv fn stream_bits(chain: [filters.Filter], raw: [u8], row_bytes: u64, height: u64, mut reducer: BitReducer) -> bool fails { error.Error } {
@@ -269,7 +283,7 @@ priv fn converted_rows(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32)
     let width = size.0
     let height = size.1
     let depth: u64 = if is_dct(c, dict)? { 8 } else { checked_bits(bits)? }
-    let converter = Converter.new(c, dict, space, depth.to_u32())?
+    let converter = Converter.new(c, dict, space, depth.to_u32(), told_pixels(c, dict))?
     let components = converter.count
     // Las filas convertidas, quedándose con `channels` componentes por píxel.
     let rows = Rows { keyed: false, converter: move converter, bounds: [], components, channels, line: [], samples: [], sink: move sink }
@@ -296,6 +310,7 @@ pub fn reduced_rows(c: Ctx, dict: syntax.Dict, input: Input, components: u64, wi
         let chain = filters.parse(arena, dict, { obj => doc.deref(arena, obj)? })?
         let raw = input.raw(c)?
         let row_bytes = (per_row * bits + 7) / 8
+        doc.flate().spend(row_bytes.saturating_mul(height))?
         let streamed = stream_rows(chain, raw, row_bytes, height, per_row, bits, mut rows)?
         if streamed { return }
     }
@@ -326,7 +341,7 @@ pub fn sample_rows(c: Ctx, dict: syntax.Dict, input: Input, components: u64, wid
 }
 
 /// Las muestras ya sin filtros, todas las que pide la imagen.
-priv fn packed_samples(c: Ctx, dict: syntax.Dict, input: Input, row_bytes: u64, height: u64) -> Vec<u8> needs { Io } fails { error.Error } {
+fn packed_samples(c: Ctx, dict: syntax.Dict, input: Input, row_bytes: u64, height: u64) -> Vec<u8> needs { Io } fails { error.Error } {
     let expected: u64 = 0
     try {
         expected = row_bytes.checked_mul(height)?
@@ -375,16 +390,26 @@ priv fn unpack_packed(row: [u8], bits: u32, mut samples: [u16]) {
     }
 }
 
+/// Lo que cuesta decodificar una muestra de JPEG frente a inflar un byte.
+const JPEG_WEIGHT: u64 = 4
+
 priv fn jpeg_rows(c: Ctx, dict: syntax.Dict, input: Input, components: u64, width: u64, height: u64, mut rows: Rows) needs { Io } fails { error.Error } {
     let coded = coded_data(c, dict, input)?
     let decoder = jpeg.Decoder.new(coded.data())?
     if decoder.width() != width || decoder.height() != height { fail .Invalid("el JPEG no mide lo que dice la imagen") }
     if decoder.components() != components { fail .Invalid("el JPEG no tiene las componentes de su ColorSpace") }
     let per_row = width * components
+    c.d.flate().spend(per_row.saturating_mul(height).saturating_mul(JPEG_WEIGHT))?
     let samples: Vec<u16> = Vec.filled(per_row, 0u16)
     let failure: Option<error.Error> = .None
     let transform = coded.transform
+    // RGB que se guarda tal cual: sin pasar por muestras de 16 bits.
+    let direct = !rows.keyed && rows.channels == 3 && components == 3 && rows.converter.mode == MODE_DIRECT
     decoder.decode(transform, { _, decoded =>
+        if direct {
+            rows.sink.push(decoded)
+            return
+        }
         unpack(decoded, 8, mut samples.slice_mut(0, per_row))
         if failure is .None {
             try { rows.row(samples.view_of())? } catch { e => failure = .Some(e) }
@@ -455,7 +480,7 @@ priv fn apply_prefix(c: Ctx, dict: syntax.Dict, raw: [u8], prefix: [syntax.Obj],
     let doc: document.Document = c.d
     let arena: mem.Arena = c.a
     let chain = filters.parse(arena, partial, { obj => doc.deref(arena, obj)? })?
-    filters.decode(chain, raw, cap)?
+    filters.decode_on(doc.flate(), chain, raw, cap)?
 }
 
 // De muestras enteras a RGB pasando por `/Decode` y el espacio de color.
@@ -465,9 +490,11 @@ priv const MODE_TABLE: u8 = 1
 priv const MODE_RGB: u8 = 2
 priv const MODE_CMYK: u8 = 3
 priv const MODE_CACHED: u8 = 4
+priv const MODE_PROFILE: u8 = 5
+priv const MODE_LUT: u8 = 6
 
 /// Un color ya convertido: `0x01RRGGBB`; 0 es un hueco.
-priv const SEEN: u32 = 0x1000000
+const SEEN: u32 = 0x1000000
 
 /// Las muestras de un píxel, cuatro por palabra.
 @derive(std.Eq, std.Hash, Copy) priv struct CacheKey { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64 }
@@ -486,11 +513,15 @@ pub struct Converter {
     priv remembered: u64
     /// Las imágenes CMYK de 8 bits, que son grandes, van por su cuenta: ninguno o uno.
     priv cmyk: Vec<color.CmykBytes>
+    /// Lo mismo con las de un perfil ICC de tres curvas.
+    priv profile: Vec<ProfileBytes>
+    /// Lo mismo con las de un perfil ICC de tablas.
+    priv lut: Vec<color.LutGrid>
     priv device_formula: bool
 }
 
 priv fn Converter.none() -> Converter {
-    Converter { space: .None, count: 1, low: [0.0; 32], high: [1.0; 32], max: 1.0, mode: MODE_DIRECT, table: [], cache: std.Map.new(), remembered: 0, cmyk: [], device_formula: false }
+    Converter { space: .None, count: 1, low: [0.0; 32], high: [1.0; 32], max: 1.0, mode: MODE_DIRECT, table: [], cache: std.Map.new(), remembered: 0, cmyk: [], profile: [], lut: [], device_formula: false }
 }
 
 priv fn number(c: Ctx, object: syntax.Obj) -> f64 needs { Io } fails { error.Error } {
@@ -500,7 +531,26 @@ priv fn number(c: Ctx, object: syntax.Obj) -> f64 needs { Io } fails { error.Err
     x
 }
 
-pub fn Converter.new(c: Ctx, dict: syntax.Dict, space: color.Space, bits: u32) -> Converter needs { Io } fails { error.Error } {
+/// Los píxeles que dice el diccionario; 0 si no lo dice bien. Es lo mismo se lea la imagen por donde se lea.
+priv fn told_pixels(c: Ctx, dict: syntax.Dict) -> u64 needs { Io } {
+    let out: u64 = 1
+    let names: [[u8]; 2] = [b"Width", b"Height"]
+    for name in names {
+        let .Ok(found) = try values.get_optional(c.d, c.a, dict, name) else { return 0 }
+        let .Some(v) = found else { return 0 }
+        let .Int(n) = v else { return 0 }
+        if n <= 0 { return 0 }
+        out = out.saturating_mul(n.to_u64())
+    }
+    out
+}
+
+/// Preparar la tabla intermedia de un perfil cuesta según sus puntos y los valores de una muestra, no según la imagen:
+/// solo compensa si no pasan de tantos por píxel. Sin ella cada color distinto se convierte exacto.
+priv const GRID_PER_PIXEL: u64 = 16
+
+/// El conversor de una imagen de `pixels` píxeles.
+pub fn Converter.new(c: Ctx, dict: syntax.Dict, space: color.Space, bits: u32, pixels: u64) -> Converter needs { Io } fails { error.Error } {
     let count = space.components()
     if count == 0 || count > color.MAX_COMPONENTS { fail .Invalid("componentes de imagen no válidas") }
     let low: [f64; 32] = [0.0; 32]
@@ -536,13 +586,30 @@ pub fn Converter.new(c: Ctx, dict: syntax.Dict, space: color.Space, bits: u32) -
     } else {
         MODE_CACHED
     }
+    let profile: Vec<ProfileBytes> = []
+    if mode == MODE_CACHED && bits == 8 && identity {
+        if profile_bytes(space) is .Some(tables) {
+            profile.push(move tables)
+            mode = MODE_PROFILE
+        }
+    }
+    let lut: Vec<color.LutGrid> = []
+    if mode == MODE_CACHED {
+        let room = pixels.saturating_mul(GRID_PER_PIXEL)
+        if space.lut() is .Some(l) && l.spread(1) + count * (1u64 << bits.to_u64()) <= room && l.spread(color.grid_parts(c.d, l)) <= room {
+            if color.LutGrid.new(l, color.grid_parts(c.d, l), 1u64 << bits.to_u64(), low[0..count], high[0..count]) is .Some(grid) {
+                lut.push(move grid)
+                mode = MODE_LUT
+            }
+        }
+    }
     let max = ((1u64 << bits.to_u64()) - 1).to_f64()
     let held: mem.Held<color.Space> = c.a.hold(c.a.one(space.clone()))
     let cmyk: Vec<color.CmykBytes> = []
     if mode == MODE_CMYK { cmyk.push(color.CmykBytes.new(low[0..count], high[0..count], c.device_formula)) }
     Converter {
         space: .Some(held), count, low, high, max, mode, table: move table, cache: std.Map.new(), remembered: 0,
-        cmyk: move cmyk, device_formula: c.device_formula,
+        cmyk: move cmyk, profile: move profile, lut: move lut, device_formula: c.device_formula,
     }
 }
 
@@ -554,6 +621,22 @@ priv fn byte(v: f32) -> u8 { (v * 255.0f32 + 0.5f32).to_u8() }
 @inline
 priv fn unit(sample: u16, low: f64, high: f64, max: f64) -> f32 {
     color.clamp(low + sample.to_f64() * (high - low) / max, 0.0, 1.0).to_f32()
+}
+
+/// El conversor de una imagen de `bits` bits.
+fn converter_for(c: Ctx, dict: syntax.Dict, bits: u32) -> Converter needs { Io } fails { error.Error } {
+    // El objeto va sin nombre: con un `let`, el espacio queda prestado de él.
+    Converter.new(c, dict, color.Space.parse(c.d, c.a, values.required(c.d, c.a, dict, b"ColorSpace", "Image /ColorSpace")?)?, bits, told_pixels(c, dict))?
+}
+
+/// Si las muestras de 8 bits son ya el RGB.
+fn Converter.is_plain_rgb(c: Converter) -> bool { c.mode == MODE_DIRECT && c.count == 3 }
+
+/// `write` con la respuesta en vez del error: `false` si no se puede convertir.
+fn Converter.fill(mut c: Converter, samples: [u16], mut out: [u8]) -> bool needs { libm.Libm, mem.Mem } {
+    let n = out.len()
+    if c.bytes_for(samples.len()) != n { return false }
+    (try c.write(samples, mut out[0..n])) is .Ok(_)
 }
 
 /// Los bytes que da una fila de `samples` muestras.
@@ -578,7 +661,13 @@ pub fn Converter.write_as(mut c: Converter, spaces: [color.Space], samples: [u16
         c.rgb_row(samples, mut out[0..bytes])
     } else if c.mode == MODE_CMYK {
         c.cmyk[0].row(samples, mut out[0..bytes])
+    } else if c.mode == MODE_PROFILE {
+        c.profile[0].row(samples, mut out[0..bytes])
+    } else if c.mode == MODE_LUT {
+        let .Some(l) = spaces[0].lut() else { fail .Unsupported("Image en un color sin tinta") }
+        c.lut[0].row(l, samples, mut out[0..bytes])
     } else if c.mode == MODE_TABLE {
+        if table_row(c.table, samples[0..pixels], mut out[0..bytes]) { return }
         for x in 0..pixels {
             let slot = samples[x].to_u64()
             let seen: u32 = if slot < c.table.len() { c.table[slot] } else { 0 }
@@ -645,6 +734,26 @@ priv fn narrow(samples: [u16], mut out: [u8]) {
 }
 
 @overflow(wrap)
+/// La fila entera de una tabla de hasta 8 bits con todo lo que pide ya calculado. `false` si falta algo: lo escrito no vale.
+@overflow(wrap)
+fn table_row(table: [u32], samples: [u16], mut out: [u8]) -> bool {
+    let n = samples.len()
+    if table.len() < 256 || out.len() < 3 * n { return false }
+    let known = table[0..256]
+    let seen = SEEN
+    let wide: u16 = 0
+    for x in 0..n {
+        let slot = samples[x]
+        wide |= slot
+        let color = known[(slot & 255).to_u64()]
+        seen &= color
+        out[3 * x] = (color >> 16).to_u8()
+        out[3 * x + 1] = (color >> 8).to_u8()
+        out[3 * x + 2] = color.to_u8()
+    }
+    seen != 0 && wide < 256
+}
+
 priv fn Converter.rgb_row(c: Converter, samples: [u16], mut out: [u8]) {
     let n = out.len() / 3 * 3
     let from = samples[0..n]

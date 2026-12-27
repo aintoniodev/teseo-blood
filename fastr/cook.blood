@@ -1,0 +1,899 @@
+/// Motas: las marcas diminutas de un bloque, calculadas por el hilo que lo lee.
+///
+/// En una página con millones de marcas de menos de un píxel, medir cajas, repartir operaciones y volver a leer cada trazado
+/// desde las bandas cuesta más que pintar. Aquí el hilo lector hace con cada operación la misma cuenta que haría la banda, y a
+/// la banda solo le deja, por píxel, los dieciséis alfas en punto fijo y el color: lo único que lee `blend_pixel`.
+///
+/// El dibujo es el mismo bit a bit porque:
+///
+/// - la cobertura sale de las mismas funciones, con los mismos argumentos y, donde la región de la banda entra en la cuenta
+///   (las ventanas de los rótulos), una vez por banda con la suya;
+/// - los lotes se llevan por banda y se cierran en los mismos sitios: al cambiar de color, antes de una rejilla pequeña y al
+///   final del bloque;
+/// - un píxel con los dieciséis alfas a cero se puede callar: `(c * 16384 + umbral) >> 14` es `c`, porque el umbral es menor
+///   que 16384.
+///
+/// Las operaciones llegan una a una según se leen (`add_*`, desde `directo/live.blood`) o de las tablas del bloque (`cook`).
+/// O se cocina el bloque entero o nada: con una sola operación de otra clase, el bloque va por el camino de siempre.
+namespace fastr
+
+/// Lo que se le hace a un píxel de la página: alfa de cada subcelda, de 0 a 16384, y el color en tres campos de 10 bits.
+@derive(Copy) pub struct Dab { pub pixel: u32, pub color: u32, pub alpha: [u16; 16] }
+
+/// Las motas de un bloque, en orden de pintado, y las de cada banda: `order[offsets[b]..offsets[b + 1]]`.
+pub struct Dabs { pub items: Vec<Dab>, pub offsets: Vec<u32>, pub order: Vec<u32>, priv bands: Vec<u16> }
+
+pub fn Dabs.new() -> Dabs { Dabs { items: [], offsets: [], order: [], bands: [] } }
+
+/// Vacías, con sitio para `n` motas.
+pub fn Dabs.sized(n: u64) -> Dabs { Dabs { items: Vec.with_capacity(n), offsets: [], order: Vec.with_capacity(n), bands: Vec.with_capacity(n) } }
+
+pub fn Dabs.clear(mut d: Dabs) {
+    d.items.clear()
+    d.offsets.clear()
+    d.order.clear()
+    d.bands.clear()
+}
+
+/// Pinta todas de `rgb`. Solo vale si todas eran del mismo color.
+pub fn Dabs.recolor(mut d: Dabs, rgb: [f32; 3]) {
+    let color = packed_color(cooked_color(.Rgb(rgb)))
+    for i in 0..d.items.len() { d.items[i].color = color }
+}
+
+/// Las mismas, prestadas a las bandas.
+///
+/// `head` son las de la figura que empezó en bloques anteriores, si la hay: van antes que las demás.
+@derive(Copy) pub struct DabView { pub head: [Dab], pub items: [Dab], pub offsets: [u32], pub order: [u32] }
+
+/// Lo que no cambia de un bloque a otro.
+@derive(Copy) pub struct Kitchen { pub glyphs: GlyphTables, pub view: surface.View, pub layout: Layout }
+
+/// Las tablas de un bloque.
+@derive(Copy) pub struct Raw {
+    pub ops: [scene.Op]
+    pub paths: scene.PathStore
+    pub matrices: [geom.Matrix]
+    pub paints: [scene.Paint]
+    pub runs: [scene.GlyphRun]
+    pub glyphs: [scene.RunGlyph]
+}
+
+/// Cobertura del lote abierto en un píxel, el siguiente del mismo lote y el siguiente de su casilla de `map` (0, ninguno; si no,
+/// su sitio más uno).
+@derive(Copy) struct Smear { cover: [f32; 16], pixel: u32, next: u32, link: u32 }
+
+/// El lote de una banda.
+@derive(Copy) struct Lot { open: bool, color: [f32; 3], first: u32 }
+
+/// Píxeles de página como mucho.
+priv const MAX_PIXELS: u64 = 4194304
+/// Manchas vivas como mucho: caben en el mapa y son 5 MB. Con más, el bloque va por el camino de siempre.
+priv const MAX_SPOTS: u64 = 65535
+/// Casillas del mapa de píxel a mancha, por los bits bajos del píxel. Vivas hay pocas a la vez, así que casi nunca se encadenan
+/// dos; uno denso de la página entera eran 2 MB por hilo.
+const CELLS: u64 = 65536
+/// Manchas para las que se pide sitio de una vez.
+priv const SOME_SPOTS: u64 = 4096
+/// Motas como mucho de un bloque: 20 MB. Con más, el bloque va por el camino de siempre.
+priv const MAX_DABS: u64 = 524288
+
+/// Los útiles de un hilo. Entre bloques queda limpia: el mapa a cero y sin manchas.
+pub struct Pan {
+    priv map: Vec<u16>
+    spots: Vec<Smear>
+    lots: Vec<Lot>
+    /// Lotes abiertos.
+    priv open: u64
+    priv window: Accumulator
+    /// Trozos del rótulo en curso.
+    priv pieces: Vec<LabelPiece>
+    /// Lo que se mira de los últimos glifos, por los ocho bits bajos de su número, y de quién es cada sitio. Se vacía con cada
+    /// bloque: las tablas pueden ser otras.
+    priv faces: Vec<Face>
+    priv owners: Vec<u32>
+    /// La última matriz con que se rellenó.
+    priv frame: Framed
+    /// El último rótulo, y dónde cae.
+    priv echo: Echo
+    priv pose: Pose
+    /// La parte lineal de la que salió `pose`, para no repetir sus raíces: en un nivel del plano es siempre la misma.
+    priv posed: [f64; 4]
+}
+
+pub fn Pan.new() -> Pan { Pan { map: [], spots: [], lots: [], open: 0, window: Accumulator.new(), pieces: [], faces: [], owners: [], frame: Framed { user: zero_matrix(), sound: false, m: zero_matrix(), m4: zero_matrix() }, echo: Echo.new(), pose: Pose { r: zero_matrix(), m4: zero_matrix(), straight: false, along: 0.0 }, posed: [0.0; 4] } }
+
+priv fn zero_matrix() -> geom.Matrix { geom.Matrix.scale(0.0, 0.0) }
+
+/// Lo que `run_box` y `label_pieces` miran de un glifo: su caja, si la tiene, y la de su área con ella; cero si no pinta.
+/// Las cajas van con los lados mayores cambiados de signo, `[x0, -x1, y0, -y1]`: así juntar dos cajas es quedarse con el
+/// menor de cada carril.
+@derive(Copy) priv struct Face { boxed: bool, box: [f64; 4], ink: [f64; 4], area: f64 }
+
+@inline(always)
+priv fn lows(r: geom.Rect) -> [f64; 4] { [r.x0(), -r.x1(), r.y0(), -r.y1()] }
+
+/// El menor de cada carril. Un NaN de `b` no cuenta, y entre dos ceros da cualquiera: aquí su signo no llega a ninguna cuenta.
+@inline(always)
+priv fn least2(a: simd<f64, 2>, b: simd<f64, 2>) -> simd<f64, 2> { std.simd.f64x2.select(b < a, b, a) }
+
+/// El trozo de esa caja.
+@inline
+priv fn piece_of(across: simd<f64, 2>, down: simd<f64, 2>, area: f64) -> LabelPiece {
+    let x = std.simd.f64x2.to_array(across)
+    let y = std.simd.f64x2.to_array(down)
+    LabelPiece { min_x: x[0], max_x: -x[1], min_y: y[0], max_y: -y[1], area_em: area }
+}
+
+priv fn Face.of(t: GlyphTables, g: scene.GlyphId) -> Face {
+    let f = Face { boxed: false, box: [0.0; 4], ink: [0.0; 4], area: 0.0 }
+    if t.bbox(g) is .Some(r) {
+        f.boxed = true
+        f.box = lows(r)
+    }
+    if t.area(g) is .Some(at) {
+        f.ink = lows(t.areas[at].bbox)
+        f.area = t.areas[at].area_em.to_f64()
+    }
+    f
+}
+
+/// Apunta un glifo en su sitio de `faces`.
+@inline(never)
+priv fn Pan.learn_face(mut p: Pan, t: GlyphTables, g: scene.GlyphId, at: u64) {
+    p.faces[at] = Face.of(t, g)
+    p.owners[at] = g.id + 1
+}
+
+/// Lo medido de un rótulo hasta un glifo: la caja de la serie, en `across` y `down`, y la del trozo en curso con su área, como
+/// en `Face`.
+@derive(Copy) struct Reach { boxed: bool, across: simd<f64, 2>, down: simd<f64, 2>, wide: simd<f64, 2>, tall: simd<f64, 2>, area: f64 }
+
+@inline(always)
+fn Reach.new() -> Reach {
+    let nothing = std.simd.f64x2.splat(std.f64.INFINITY)
+    Reach { boxed: false, across: nothing, down: nothing, wide: nothing, tall: nothing, area: 0.0 }
+}
+
+/// Añade el glifo de `f` en `x`. `gap` es el hueco, en em, desde el que empieza otro trozo; los acabados van a `out`.
+@inline(always) @overflow(wrap)
+fn Reach.add(mut m: Reach, f: [Face], x: f64, gap: f64, mut out: Vec<LabelPiece>) {
+    let shift = std.simd.f64x2.from_array([x, -x])
+    if f[0].boxed {
+        m.boxed = true
+        m.across = least2(m.across, std.simd.f64x2.from_array([f[0].box[0], f[0].box[1]]) + shift)
+        m.down = least2(m.down, std.simd.f64x2.from_array([f[0].box[2], f[0].box[3]]))
+    }
+    if f[0].area <= 0.0 { return }
+    let ink = std.simd.f64x2.from_array([f[0].ink[0], f[0].ink[1]]) + shift
+    // Lo que separa la caja del glifo de la del trozo, por la derecha y por la izquierda: `x0 - max_x` y `min_x - x1`.
+    let edges = std.simd.f64x2.to_array(ink)
+    let ends = std.simd.f64x2.to_array(m.wide)
+    if edges[0] + ends[1] > gap || ends[0] + edges[1] > gap {
+        let piece = piece_of(m.wide, m.tall, m.area)
+        if !piece.is_empty() { out.push(piece) }
+        if m.area > 0.0 {
+            let nothing = std.simd.f64x2.splat(std.f64.INFINITY)
+            m.wide = nothing
+            m.tall = nothing
+            m.area = 0.0
+        }
+    }
+    m.area += f[0].area
+    m.wide = least2(m.wide, ink)
+    m.tall = least2(m.tall, std.simd.f64x2.from_array([f[0].ink[2], f[0].ink[3]]))
+}
+
+/// Acaba el último trozo y da la caja de la serie, si algún glifo la tiene.
+@inline(always)
+fn Reach.end(m: Reach, mut out: Vec<LabelPiece>) -> Option<geom.Rect> {
+    let piece = piece_of(m.wide, m.tall, m.area)
+    if !piece.is_empty() { out.push(piece) }
+    let x = std.simd.f64x2.to_array(m.across)
+    let y = std.simd.f64x2.to_array(m.down)
+    if m.boxed { .Some(geom.Rect.new(x[0], y[0], -x[1], -y[1])) } else { .None }
+}
+
+/// El sitio de un glifo en `faces`, ya apuntado.
+@inline(always)
+fn Pan.face_at(mut p: Pan, t: GlyphTables, g: scene.GlyphId) -> u64 {
+    let at = (g.id & 255).to_u64()
+    if p.owners[at] != g.id + 1 { p.learn_face(t, g, at) }
+    at
+}
+
+/// `run_box`, y de paso `label_pieces`, que quedan en `out`: los dos miran los mismos glifos en el mismo orden.
+fn Pan.measure_label(mut p: Pan, t: GlyphTables, items: [scene.RunGlyph], px_per_em: f64, mut out: Vec<LabelPiece>) -> Option<geom.Rect> {
+    let gap = LABEL_GAP_PX / px_per_em
+    let m = Reach.new()
+    for item in items {
+        let at = p.face_at(t, item.glyph)
+        m.add(p.faces.view_of()[at..at + 1], item.x.to_f64(), gap, mut out)
+    }
+    m.end(mut out)
+}
+
+/// La matriz de la última operación, ya compuesta, con lo que sale de ella.
+@derive(Copy) struct Framed { user: geom.Matrix, sound: bool, m: geom.Matrix, m4: geom.Matrix }
+
+fn Framed.of(k: Kitchen, user: geom.Matrix) -> Framed {
+    let m = user.then(k.view.page_to_pixel)
+    Framed { user, sound: invertible(user), m, m4: m.then(geom.Matrix.scale(4.0, 4.0)) }
+}
+
+/// Cocina un bloque en `out`, que llega vacío. `false` si algo no es una mota: entonces `out` no vale.
+pub fn Pan.cook(mut p: Pan, k: Kitchen, s: Raw, mut out: Dabs) -> bool needs { libm.Libm } {
+    if !p.begin(k) { return false }
+    if !p.cook_all(k, s, mut out) {
+        p.wipe()
+        return false
+    }
+    p.finish(k, mut out)
+}
+
+/// Empieza un bloque: las operaciones se le dan luego en orden, y al acabar se llama a `finish`, o a `wipe` si se abandona.
+pub fn Pan.begin(mut p: Pan, k: Kitchen) -> bool {
+    let pixels = k.view.width.to_u64() * k.view.height.to_u64()
+    if pixels > MAX_PIXELS || k.layout.count > 65535 { return false }
+    if p.map.len() == 0 {
+        p.map = std.Vec.filled(CELLS, 0u16)
+        p.spots = Vec.with_capacity(SOME_SPOTS)
+    }
+    if p.faces.len() == 0 { p.faces = std.Vec.filled(256, Face { boxed: false, box: [0.0; 4], ink: [0.0; 4], area: 0.0 }) }
+    p.owners.clear()
+    for _ in 0..256u64 { p.owners.push(0) }
+    p.lots.clear()
+    for _ in 0..k.layout.count { p.lots.push(Lot { open: false, color: [0.0f32; 3], first: 0 }) }
+    p.open = 0
+    p.echo.forget()
+    // Ninguna matriz que se pueda invertir es cero.
+    p.posed = [0.0; 4]
+    p.frame = Framed.of(k, geom.Matrix.identity())
+    true
+}
+
+/// Compone lo que quede abierto y reparte las motas por bandas. `false` si el bloque no cabe: entonces `out` no vale.
+pub fn Pan.finish(mut p: Pan, k: Kitchen, mut out: Dabs) -> bool {
+    if p.spots.len() > MAX_SPOTS {
+        p.wipe()
+        return false
+    }
+    for band in 0..k.layout.count { p.close_lot(band, mut out) }
+    p.spots.clear()
+    sort_dabs(mut out, k.layout.count)
+    true
+}
+
+/// Antes de cada operación: `false` si el bloque ya no cabe.
+@inline
+fn Pan.ready(mut p: Pan, out: Dabs) -> bool {
+    if out.items.len() > MAX_DABS || p.spots.len() > MAX_SPOTS { return false }
+    // Sin lotes abiertos nadie mira las manchas viejas.
+    if p.open == 0 { p.spots.clear() }
+    true
+}
+
+/// La matriz `user` ya compuesta: casi siempre es la misma que la última vez.
+@inline
+priv fn Pan.framed(mut p: Pan, k: Kitchen, user: geom.Matrix) -> Framed {
+    if !same_matrix(p.frame.user, user) { p.frame = Framed.of(k, user) }
+    p.frame
+}
+
+/// Cocina un relleno. `false` si no es una mota.
+pub fn Pan.add_fill(mut p: Pan, k: Kitchen, data: scene.PathRef, rule: scene.FillRule, user: geom.Matrix, rgb: [f32; 3], mut out: Dabs) -> bool {
+    if rule != .NonZero || !p.ready(out) { return false }
+    let f = p.framed(k, user)
+    f.sound && p.cook_fill(k, data, f, cooked_color(.Rgb(rgb)), mut out)
+}
+
+/// `add_fill` de un polígono de 3 a 16 vértices, si va solo en su rejilla. `false`, sin haber hecho nada, si no es así.
+@inline
+pub fn Pan.add_corners(mut p: Pan, k: Kitchen, corners: [geom.Point], user: geom.Matrix, rgb: [f32; 3], mut out: Dabs) -> bool {
+    if !p.ready(out) { return false }
+    let f = p.framed(k, user)
+    if !f.sound { return false }
+    let .Some(grid) = corner_grid(corners, f.m4) else { return false }
+    p.lay_grid(k, corners, f, grid, cooked_color(.Rgb(rgb)), mut out)
+    true
+}
+
+/// Cocina una serie de glifos. `false` si no es un rótulo muy diminuto.
+pub fn Pan.add_glyphs(mut p: Pan, k: Kitchen, items: [scene.RunGlyph], to_node: geom.Matrix, rgb: [f32; 3], mut out: Dabs) -> bool needs { libm.Libm } {
+    p.ready(out) && invertible(to_node) && p.cook_label(k, to_node, items, cooked_color(.Rgb(rgb)), mut out)
+}
+
+/// Cocina sola la figura que un bloque continúa, ya entera, y añade sus motas a `out`. Es la primera del bloque, así que no
+/// hay ningún lote abierto; `false` si no va por la rejilla pequeña, que tampoco lo deja: entonces nada del bloque vale.
+pub fn Kitchen.cook_head(k: Kitchen, path: scene.PathRef, rule: scene.FillRule, user: geom.Matrix, paint: scene.Paint, mut out: Vec<Dab>) -> bool {
+    if rule != .NonZero || !invertible(user) || k.layout.count > 65535 { return false }
+    let .Some(grid) = line_grid(path, user.then(k.view.page_to_pixel).then(geom.Matrix.scale(4.0, 4.0))) else { return false }
+    let dabs = Dabs.new()
+    put_grid(k, grid, cooked_color(paint), mut dabs)
+    for d in dabs.items.view_of() { out.push(d) }
+    true
+}
+
+/// Deja el mapa a cero tras un bloque a medias.
+pub fn Pan.wipe(mut p: Pan) {
+    for s in p.spots.view_of() { p.map[bin_of(s.pixel.to_u64())] = 0 }
+    p.spots.clear()
+}
+
+priv fn Pan.cook_all(mut p: Pan, k: Kitchen, s: Raw, mut out: Dabs) -> bool needs { libm.Libm } {
+    for op in s.ops {
+        if !p.ready(out) { return false }
+        match op {
+            .Fill { path, to_node, rule, paint, .. } => {
+                if rule != .NonZero || paint.index() >= s.paints.len() || to_node.index() >= s.matrices.len() { return false }
+                let frame = p.framed(k, s.matrices[to_node.index()])
+                let .Some(data) = s.paths.get(path) else { return false }
+                if !frame.sound || !p.cook_fill(k, data, frame, cooked_color(s.paints[paint.index()]), mut out) { return false }
+            }
+            .Glyphs { run, .. } => {
+                if run.index() >= s.runs.len() { return false }
+                let line = s.runs[run.index()]
+                if line.paint.index() >= s.paints.len() || line.end.to_u64() > s.glyphs.len() || line.first >= line.end || !invertible(line.to_node) { return false }
+                if !p.cook_label(k, line.to_node, s.glyphs[line.first.to_u64()..line.end.to_u64()], cooked_color(s.paints[line.paint.index()]), mut out) { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// `sub_paint_color` de una pintura suelta.
+fn cooked_color(paint: scene.Paint) -> [f32; 3] {
+    match paint {
+        .Rgb(c) => [unit32(c[0]), unit32(c[1]), unit32(c[2])]
+        .Tiling(_) => [0.0f32; 3]
+        .Mark => [0.75f32, 0.75, 0.75]
+    }
+}
+
+/// `fixed_color` en tres campos de 10 bits: cada uno llega como mucho a 1023.
+@inline
+priv fn packed_color(c: [f32; 3]) -> u32 {
+    let f = fixed_color(c)
+    f[0] | (f[1] << 10) | (f[2] << 20)
+}
+
+/// Apunta la mota de un píxel, si deja algo. El alfa es el de `blend_pixel`.
+@inline @overflow(wrap)
+priv fn put_dab(mut out: Dabs, band: u64, pixel: u64, color: u32, cover: [f32; 16]) {
+    let alpha: [u16; 16] = [0u16; 16]
+    let any: u32 = 0
+    for i in 0..16u64 {
+        let a = clipped_whole(cover[i] * 16384.0f32, 16384.0f32)
+        any = any | a
+        alpha[i] = a.to_u16()
+    }
+    if any == 0 { return }
+    out.items.push(Dab { pixel: pixel.to_u32(), color, alpha })
+    out.bands.push(band.to_u16())
+}
+
+/// Compone el lote de una banda, si está abierto (`flush_batch`).
+fn Pan.close_lot(mut p: Pan, band: u64, mut out: Dabs) {
+    if !p.lots[band].open { return }
+    p.lots[band].open = false
+    p.open -= 1
+    let color = packed_color(p.lots[band].color)
+    let at = p.lots[band].first
+    p.lots[band].first = 0
+    while at != 0 {
+        let s = p.spots[at.to_u64() - 1]
+        p.unlink(at, s)
+        put_dab(mut out, band, s.pixel.to_u64(), color, s.cover)
+        at = s.next
+    }
+}
+
+/// `ensure_batch_color` de una banda.
+@inline
+fn Pan.open_lot(mut p: Pan, band: u64, color: [f32; 3], mut out: Dabs) {
+    let lot = p.lots[band]
+    if lot.open && lot.color[0] == color[0] && lot.color[1] == color[1] && lot.color[2] == color[2] { return }
+    p.close_lot(band, mut out)
+    p.lots[band] = Lot { open: true, color, first: 0 }
+    p.open += 1
+}
+
+/// El sitio en `spots` de la mancha de un píxel de la página, que es de la banda `band` y tiene el lote abierto. Con el mapa
+/// lleno las manchas de más no se apuntan, y `cook_all` abandona el bloque.
+@inline
+fn Pan.spot(mut p: Pan, band: u64, pixel: u64) -> u64 {
+    let cell = bin_of(pixel)
+    let first = p.map[cell].to_u32()
+    let known = first
+    while known != 0 {
+        let i = known.to_u64() - 1
+        if p.spots[i].pixel == pixel.to_u32() { return i }
+        known = p.spots[i].link
+    }
+    let at = p.spots.len()
+    p.spots.push(Smear { cover: [0.0f32; 16], pixel: pixel.to_u32(), next: p.lots[band].first, link: first })
+    p.lots[band].first = (at + 1).to_u32()
+    if at < MAX_SPOTS { p.map[cell] = (at + 1).to_u16() }
+    at
+}
+
+@inline
+priv fn bin_of(pixel: u64) -> u64 { pixel & (CELLS - 1) }
+
+/// Quita del mapa la mancha `s`, que está en el sitio `at` menos uno. Las que no cupieron no están.
+@inline
+priv fn Pan.unlink(mut p: Pan, at: u32, s: Smear) {
+    let cell = bin_of(s.pixel.to_u64())
+    let known = p.map[cell].to_u32()
+    if known == at { p.map[cell] = s.link.to_u16(); return }
+    while known != 0 {
+        let i = known.to_u64() - 1
+        known = p.spots[i].link
+        if known == at { p.spots[i].link = s.link; return }
+    }
+}
+
+/// Las bandas que toca una caja (`rows_of` de `flujo`).
+@derive(Copy) priv struct Stretch { first: u64, end: u64 }
+
+priv fn stretch_of(b: raster.Region, at: Layout) -> Stretch {
+    let none = Stretch { first: 0, end: 0 }
+    if b.is_empty() { return none }
+    let first = std.num.max(b.y0, 0).to_u64() / at.height
+    let last = std.num.min((std.num.max(b.y1, 1).to_u64() - 1) / at.height, at.count - 1)
+    if first > last { none } else { Stretch { first, end: last + 1 } }
+}
+
+/// La región de una banda, como `SubWorker.band_region`.
+fn cooked_region(k: Kitchen, band: u64) -> raster.Region {
+    let top = band * k.layout.height
+    raster.Region { x0: 0, y0: top.to_i32(), x1: k.view.width.to_i32(), y1: std.num.min(top + k.layout.height, k.view.height.to_u64()).to_i32() }
+}
+
+/// `draw_fill` de lo que cabe en una rejilla.
+priv fn Pan.cook_fill(mut p: Pan, k: Kitchen, data: scene.PathRef, f: Framed, color: [f32; 3], mut out: Dabs) -> bool {
+    if line_grid(data, f.m4) is .Some(grid) {
+        p.lay_grid(k, data.points, f, grid, color, mut out)
+        return true
+    }
+    let hint = loose_box(data.bbox(), f.m, k.view)
+    let rows = stretch_of(hint, k.layout)
+    for band in rows.first..rows.end {
+        let area = intersect(cooked_region(k, band), hint)
+        if area.width() > 4 || area.height() > 4 { return false }
+    }
+    let .Some(grid) = polygon_subgrid(data, f.m4, .NonZero) else { return false }
+    for band in rows.first..rows.end {
+        if intersect(cooked_region(k, band), hint).is_empty() { continue }
+        p.open_lot(band, color, mut out)
+        p.spread_subgrid(k, band, grid)
+    }
+    true
+}
+
+/// Las motas de la rejilla de una figura de puntos `points`. Cada banda que toca su caja compone antes su lote, aunque la rejilla
+/// no le deje nada.
+@inline
+priv fn Pan.lay_grid(mut p: Pan, k: Kitchen, points: [geom.Point], f: Framed, grid: SmallGrid, color: [f32; 3], mut out: Dabs) {
+    if p.open != 0 {
+        let box = scene.PathRef { verbs: [], points }.bbox()
+        let rows = stretch_of(loose_box(box, f.m, k.view), k.layout)
+        for band in rows.first..rows.end { p.close_lot(band, mut out) }
+    }
+    put_grid(k, grid, color, mut out)
+}
+
+/// `polygon_small_grid` para lo corriente, un `m`, unos cuantos `l` y quizá un `h`: sin recorrer el trazado pieza a pieza.
+priv fn line_grid(path: scene.PathRef, m: geom.Matrix) -> Option<SmallGrid> {
+    let n = path.points.len()
+    let verbs = path.verbs
+    let closed = verbs.len() == n + 1 && verbs[n] == scene.VERB_CLOSE
+    if n < 3 || n > 16 || !(closed || verbs.len() == n) || verbs[0] != scene.VERB_MOVE { return polygon_small_grid(path, m, .NonZero) }
+    for i in 1..n { if verbs[i] != scene.VERB_LINE { return polygon_small_grid(path, m, .NonZero) } }
+    corner_grid(path.points, m)
+}
+
+/// La rejilla pequeña del polígono de 3 a 16 vértices, llevados por `m`.
+fn corner_grid(corners: [geom.Point], m: geom.Matrix) -> Option<SmallGrid> {
+    let n = corners.len()
+    let row_x = std.simd.f64x2.from_array([m.a, m.b])
+    let row_y = std.simd.f64x2.from_array([m.c, m.d])
+    let shift = std.simd.f64x2.from_array([m.e, m.f])
+    let spots: [simd<f64, 2>; 16] = [shift; 16]
+    let least = std.simd.f64x2.splat(std.f64.INFINITY)
+    let most = -least
+    // Cero, o NaN si alguno no es finito.
+    let sound = std.simd.f64x2.splat(0.0)
+    for i in 0..n {
+        let q = row_x * std.simd.f64x2.splat(corners[i].x) + row_y * std.simd.f64x2.splat(corners[i].y) + shift
+        spots[i] = q
+        least = std.simd.f64x2.min(least, q)
+        most = std.simd.f64x2.max(most, q)
+        sound = sound + (q - q)
+    }
+    if !(sound == std.simd.f64x2.splat(0.0)).all() { return .None }
+    let low = std.simd.f64x2.to_array(least)
+    let high = std.simd.f64x2.to_array(most)
+    let .Some(b) = grid_box(low[0], low[1], high[0], high[1], 4) else { return .None }
+    let origin = std.simd.f64x2.from_array([b.ox.to_f64(), b.oy.to_f64()])
+    let ax: [f32; 21] = [0.0f32; 21]
+    let ay: [f32; 21] = [0.0f32; 21]
+    for i in 0..n {
+        let q = std.simd.f64x2.to_array(spots[i] - origin)
+        ax[i + 1] = q[0].to_f32()
+        ay[i + 1] = q[1].to_f32()
+    }
+    ax[0] = ax[n]
+    ay[0] = ay[n]
+    for i in n + 1..n + 4 {
+        ax[i] = ax[n]
+        ay[i] = ay[n]
+    }
+    let cells = edge_cells(ax, ay, n, b.height.to_u64())
+    if !finish_small(mut cells) { return .None }
+    .Some(SmallGrid { ox: b.ox, oy: b.oy, width: b.width.to_u64(), height: b.height.to_u64(), cells })
+}
+
+/// `add_small_edge` de los `n` lados de una línea cerrada, de cuatro en cuatro lados, uno por carril. Los puntos son finitos y están
+/// en la rejilla, que tiene `height` filas; detrás del último van repetidos, que son lados sin alto. Lo que un lado no toca suma
+/// ceros, que no cambian nada: las sumas empiezan en +0 y no pueden llegar a -0. Cada celda suma los lados en su orden.
+@inline @overflow(wrap)
+fn edge_cells(xs: [f32; 21], ys: [f32; 21], n: u64, height: u64) -> [f32; 16] {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let half_one = std.simd.f32x4.splat(0.5f32)
+    // Cada una lleva las cuatro columnas de su fila.
+    let rows: [simd<f32, 4>; 4] = [zero; 4]
+    let i: u64 = 0
+    while i < n {
+        let from_x = std.simd.f32x4.from_array([xs[i], xs[i + 1], xs[i + 2], xs[i + 3]])
+        let from_y = std.simd.f32x4.from_array([ys[i], ys[i + 1], ys[i + 2], ys[i + 3]])
+        let to_x = std.simd.f32x4.from_array([xs[i + 1], xs[i + 2], xs[i + 3], xs[i + 4]])
+        let to_y = std.simd.f32x4.from_array([ys[i + 1], ys[i + 2], ys[i + 3], ys[i + 4]])
+        i += 4
+        let down = to_y < from_y
+        let ymin = std.simd.f32x4.min(from_y, to_y)
+        let ymax = std.simd.f32x4.max(from_y, to_y)
+        // De un lado sin alto sale cualquier cosa, y no toca ninguna fila.
+        let slope = (to_x - from_x) / (to_y - from_y)
+        let top = zero
+        for row in 0..height & 7 {
+            let ya = std.simd.f32x4.max(ymin, top)
+            top = top + one
+            let yb = std.simd.f32x4.min(ymax, top)
+            let touched = yb > ya
+            let xa = std.simd.f32x4.select(touched, from_x + (ya - from_y) * slope, zero)
+            let xb = std.simd.f32x4.select(touched, from_x + (yb - from_y) * slope, zero)
+            let lo = std.simd.f32x4.min(xa, xb)
+            let span = std.simd.f32x4.max(xa, xb) - lo
+            let half = std.simd.f32x4.select(span > zero, half_one / span, zero)
+            let tall = yb - ya
+            let dy = std.simd.f32x4.select(touched, std.simd.f32x4.select(down, tall, -tall), zero)
+            // Lo que queda a la izquierda del borde derecho de cada columna, menos lo de la anterior.
+            let parts: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+            let left = zero
+            let edge = one
+            for c in 0..4u64 {
+                let x = edge - lo
+                let d = std.simd.f32x4.min(std.simd.f32x4.max(x, zero), span)
+                let right = dy * (d * d * half + std.simd.f32x4.max(x - span, zero))
+                parts[c] = std.simd.f32x4.to_array(right - left)
+                left = right
+                edge = edge + one
+            }
+            let sum = rows[row & 3]
+            for e in 0..4u64 { sum = sum + std.simd.f32x4.from_array([parts[0][e], parts[1][e], parts[2][e], parts[3][e]]) }
+            rows[row & 3] = sum
+        }
+    }
+    let out: [f32; 16] = [0.0f32; 16]
+    for row in 0..4u64 {
+        let four = std.simd.f32x4.to_array(rows[row])
+        for c in 0..4u64 { out[row * 4 + c] = four[c] }
+    }
+    out
+}
+
+/// `draw_small_grid`: la caja de la operación contiene la figura salvo el redondeo, así que en las bandas que la caja no toca
+/// lo que haya son alfas a cero.
+@overflow(wrap)
+priv fn put_grid(k: Kitchen, grid: SmallGrid, color: [f32; 3], mut out: Dabs) {
+    let fixed = packed_color(color)
+    let sx = (grid.ox & 3i32).to_u64()
+    let sy = (grid.oy & 3i32).to_u64()
+    let px0 = grid.ox >> 2i32
+    let py0 = grid.oy >> 2i32
+    let placed: [f32; 64] = [0.0f32; 64]
+    for row in 0..4u64 {
+        for col in 0..4u64 { placed[(sy + row) * 8 + sx + col] = grid.cells[row * 4 + col] }
+    }
+    let width = k.view.width.to_i32()
+    let height = k.view.height.to_i32()
+    let down: u64 = if sy + grid.height > 4 { 2 } else { 1 }
+    let right: u64 = if sx + grid.width > 4 { 2 } else { 1 }
+    for dy in 0..down {
+        let py = py0 + dy.to_i32()
+        if py < 0 || py >= height { continue }
+        for dx in 0..right {
+            let px = px0 + dx.to_i32()
+            if px < 0 || px >= width { continue }
+            let cells: [f32; 16] = [0.0f32; 16]
+            for i in 0..16u64 { cells[i] = placed[(dy * 4 + (i >> 2)) * 8 + dx * 4 + (i & 3)] }
+            put_dab(mut out, py.to_u64() / k.layout.height, py.to_u64() * width.to_u64() + px.to_u64(), fixed, cells)
+        }
+    }
+}
+
+/// `add_batch_ready` en una banda.
+@inline
+priv fn Pan.add_one(mut p: Pan, k: Kitchen, band: u64, px: i32, py: i32, sub: u64, alpha: f32) {
+    if alpha <= 0.0f32 { return }
+    let at = p.spot(band, py.to_u64() * k.view.width.to_u64() + px.to_u64())
+    p.spots[at].cover[sub] += unit32(alpha)
+}
+
+/// `draw_subgrid`.
+priv fn Pan.spread_subgrid(mut p: Pan, k: Kitchen, band: u64, grid: SubGrid) {
+    let zone = cooked_region(k, band)
+    for row in 0..grid.height {
+        let sy = grid.oy + row.to_i32()
+        let py = sy >> 2i32
+        if py < zone.y0 || py >= zone.y1 { continue }
+        for col in 0..grid.width {
+            let cov = grid.cells[row * 8 + col]
+            if cov <= 0.0f32 { continue }
+            let sx = grid.ox + col.to_i32()
+            let px = sx >> 2i32
+            if px < 0 || px >= zone.x1 { continue }
+            p.add_one(k, band, px, py, ((sy & 3i32) * 4 + (sx & 3i32)).to_u64(), cov)
+        }
+    }
+}
+
+/// Dónde cae un rótulo: su matriz a píxeles y, si no va alineado, a subceldas, y los píxeles por em de su línea.
+@derive(Copy) struct Pose { r: geom.Matrix, m4: geom.Matrix, straight: bool, along: f64 }
+
+/// La de una serie. `.None` si no es un rótulo muy diminuto.
+@inline
+priv fn pose_of(k: Kitchen, to_node: geom.Matrix) -> Option<Pose> needs { libm.Libm } {
+    if !k.glyphs.has_areas { return .None }
+    let r = to_node.then(k.view.page_to_pixel)
+    let straight = r.b == 0.0 && r.c == 0.0
+    let along = if straight { r.a.abs() } else { em_scale(r) }
+    let em = geom.max(along, if straight { r.d.abs() } else { libm.Libm.hypot(r.c, r.d) })
+    if em > 0.0 && em < SUB_LABEL_MAX { .Some(Pose { r, m4: to_subpixels(r), straight, along }) } else { .None }
+}
+
+/// Pone en `pose` la de una serie con esa matriz. `false` si no se puede invertir o no es un rótulo muy diminuto. Con la misma parte
+/// lineal que la última solo cambia dónde cae: las cuentas de `then` para `e` y `f`.
+@inline
+fn Pan.settle_pose(mut p: Pan, k: Kitchen, m: geom.Matrix) -> bool needs { libm.Libm } {
+    let old = p.posed
+    if old[0] == m.a && old[1] == m.b && old[2] == m.c && old[3] == m.d {
+        let n = k.view.page_to_pixel
+        p.pose.r.e = m.e * n.a + m.f * n.c + n.e
+        p.pose.r.f = m.e * n.b + m.f * n.d + n.f
+        p.pose.m4.e = p.pose.r.e * 4.0
+        p.pose.m4.f = p.pose.r.f * 4.0
+        return true
+    }
+    if !invertible(m) { return false }
+    let .Some(at) = pose_of(k, m) else { return false }
+    p.pose = at
+    p.posed = [m.a, m.b, m.c, m.d]
+    true
+}
+
+/// `draw_glyphs` de un rótulo muy diminuto, alineado o girado.
+priv fn Pan.cook_label(mut p: Pan, k: Kitchen, to_node: geom.Matrix, items: [scene.RunGlyph], color: [f32; 3], mut out: Dabs) -> bool needs { libm.Libm } {
+    let .Some(at) = pose_of(k, to_node) else { return false }
+    let pieces = std.mem.replace(mut p.pieces, [])
+    pieces.clear()
+    let box = p.measure_label(k.glyphs, items, at.along, mut pieces)
+    p.place_label(k, at, box, pieces, color, mut out)
+    p.pieces = move pieces
+    true
+}
+
+/// `loose_box` con las dos coordenadas a la vez. Entre finitos, el orden de los mínimos no cambia nada.
+@inline
+priv fn quick_box(r: Option<geom.Rect>, m: geom.Matrix, v: surface.View) -> raster.Region {
+    let .Some(box) = r else { return loose_box(r, m, v) }
+    let across = std.simd.f64x2.from_array([m.a, m.b])
+    let down = std.simd.f64x2.from_array([m.c, m.d])
+    let shift = std.simd.f64x2.from_array([m.e, m.f])
+    let left = across * std.simd.f64x2.splat(box.x0())
+    let right = across * std.simd.f64x2.splat(box.x1())
+    let top = down * std.simd.f64x2.splat(box.y0())
+    let bottom = down * std.simd.f64x2.splat(box.y1())
+    let a = left + top + shift
+    let b = right + top + shift
+    let c = right + bottom + shift
+    let d = left + bottom + shift
+    let low = std.simd.f64x2.min(std.simd.f64x2.min(a, b), std.simd.f64x2.min(c, d))
+    let high = std.simd.f64x2.max(std.simd.f64x2.max(a, b), std.simd.f64x2.max(c, d))
+    // Cero, o NaN si algo no es finito o la caja no tiene ancho o alto: que lo mire la general.
+    if !(high > low).all() || !((a - a) + (b - b) + (c - c) + (d - d) == std.simd.f64x2.splat(0.0)).all() { return loose_box(r, m, v) }
+    let from = std.simd.f64x2.to_array(low)
+    let to = std.simd.f64x2.to_array(high)
+    let w = v.width.to_f64()
+    let h = v.height.to_f64()
+    raster.Region {
+        x0: geom.least(geom.most(from[0].floor(), 0.0), w).to_i32(), y0: geom.least(geom.most(from[1].floor(), 0.0), h).to_i32()
+        x1: geom.least(geom.most(to[0].ceil(), 0.0), w).to_i32(), y1: geom.least(geom.most(to[1].ceil(), 0.0), h).to_i32()
+    }
+}
+
+/// Reparte la tinta de los trozos de un rótulo, de caja `box`.
+fn Pan.place_label(mut p: Pan, k: Kitchen, at: Pose, box: Option<geom.Rect>, pieces: Vec<LabelPiece>, color: [f32; 3], mut out: Dabs) {
+    let hint = quick_box(box, at.r, k.view)
+    let rows = stretch_of(hint, k.layout)
+    for band in rows.first..rows.end {
+        let area = intersect(cooked_region(k, band), hint)
+        if area.is_empty() { continue }
+        p.open_lot(band, color, mut out)
+        for piece in pieces.view_of() { if at.straight { p.add_straight(k, band, piece, at.r, area) } else { p.add_tilted(k, band, at.m4, piece) } }
+    }
+}
+
+/// `draw_label_piece`.
+priv fn Pan.add_straight(mut p: Pan, k: Kitchen, band: u64, piece: LabelPiece, r: geom.Matrix, area: raster.Region) {
+    let bx0 = r.a * piece.min_x + r.e
+    let bx1 = r.a * piece.max_x + r.e
+    let dxl = if bx0 <= bx1 { bx0 } else { bx1 }
+    let dxr = if bx0 <= bx1 { bx1 } else { bx0 }
+    let by0 = r.d * piece.min_y + r.f
+    let by1 = r.d * piece.max_y + r.f
+    let dyt = if by0 <= by1 { by0 } else { by1 }
+    let dyb = if by0 <= by1 { by1 } else { by0 }
+    let px0 = std.num.max(dxl.floor().to_i64(), area.x0.to_i64()).to_i32()
+    let px1 = std.num.min(dxr.ceil().to_i64().wrapping_sub(1), area.x1.to_i64() - 1).to_i32()
+    let py0 = std.num.max(dyt.floor().to_i64(), area.y0.to_i64()).to_i32()
+    let py1 = std.num.min(dyb.ceil().to_i64().wrapping_sub(1), area.y1.to_i64() - 1).to_i32()
+    let density = piece.area_em / ((piece.max_x - piece.min_x) * (piece.max_y - piece.min_y))
+    for py in py0..py1 + 1 {
+        for px in px0..px1 + 1 { p.add_box(k, band, px, py, dxl, dxr, dyt, dyb, density) }
+    }
+}
+
+/// `composite_rect`, con el lote ya abierto.
+priv fn Pan.add_box(mut p: Pan, k: Kitchen, band: u64, px: i32, py: i32, x0: f64, x1: f64, y0: f64, y1: f64, density: f64) {
+    let pxf = px.to_f64()
+    let pyf = py.to_f64()
+    if x1 <= pxf || x0 >= pxf + 1.0 || y1 <= pyf || y0 >= pyf + 1.0 || density <= 0.0 { return }
+    let ox: [f64; 4] = [0.0; 4]
+    let oy: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        let ax = pxf + i.to_f64() * 0.25
+        ox[i] = geom.max(geom.min(x1, ax + 0.25) - geom.max(x0, ax), 0.0)
+        let ay = pyf + i.to_f64() * 0.25
+        oy[i] = geom.max(geom.min(y1, ay + 0.25) - geom.max(y0, ay), 0.0)
+    }
+    let at = p.spot(band, py.to_u64() * k.view.width.to_u64() + px.to_u64())
+    let cover = p.spots[at].cover
+    for j in 0..4u64 {
+        if oy[j] <= 0.0 { continue }
+        for i in 0..4u64 { if ox[i] > 0.0 { cover[j * 4 + i] += unit64(ox[i] * oy[j] * density * 16.0).to_f32() } }
+    }
+    p.spots[at].cover = cover
+}
+
+/// `draw_tilted_piece`.
+priv fn Pan.add_tilted(mut p: Pan, k: Kitchen, band: u64, m4: geom.Matrix, piece: LabelPiece) {
+    let quad = framed_quad(m4, piece.min_x, piece.min_y, piece.max_x, piece.max_y)
+    let density = (piece.area_em / ((piece.max_x - piece.min_x) * (piece.max_y - piece.min_y))).to_f32()
+    let zone = cooked_region(k, band)
+    if p.add_mote(k, band, zone, quad, density) || p.add_small_quad(k, band, zone, quad, density) { return }
+    let w = std.mem.replace(mut p.window, Accumulator.new())
+    if w.open(quad[0..4], zone) {
+        w.add(quad[0..4], 1.0)
+        p.take_window(k, band, w, density)
+    }
+    p.window = w
+}
+
+/// `add_speck`.
+@inline
+priv fn Pan.add_mote(mut p: Pan, k: Kitchen, band: u64, zone: raster.Region, q: [geom.Point; 4], density: f32) -> bool {
+    let origin = q[0]
+    let x = 0.0
+    let y = 0.0
+    for i in 0..4u64 {
+        if !((q[i].x - origin.x).abs() <= SPECK_SIZE && (q[i].y - origin.y).abs() <= SPECK_SIZE) { return false }
+        x += q[i].x
+        y += q[i].y
+    }
+    x = x / 4.0
+    y = y / 4.0
+    let area = signed_area(q[0..4]).abs() * 0.5 * density.to_f64()
+    if x.is_finite() && y.is_finite() && area.is_finite() {
+        let sx = x.floor().to_i32()
+        let sy = y.floor().to_i32()
+        let px = sx >> 2i32
+        let py = sy >> 2i32
+        if px >= zone.x0 && px < zone.x1 && py >= zone.y0 && py < zone.y1 { p.add_one(k, band, px, py, ((sy & 3i32) * 4 + (sx & 3i32)).to_u64(), area.to_f32()) }
+    }
+    true
+}
+
+/// `emit_window`.
+@overflow(wrap)
+fn Pan.take_window(mut p: Pan, k: Kitchen, band: u64, acc: Accumulator, density: f32) {
+    let stride = acc.width + 1
+    let px0 = (acc.ox / 4).to_u64()
+    let py0 = (acc.oy / 4).to_u64()
+    let delta = acc.delta.view_of()
+    for row in 0..acc.height / 4 {
+        let lines = delta[row * stride * 4..(row + 1) * stride * 4]
+        let running: [f32; 4] = [0.0f32; 4]
+        for column in 0..acc.width / 4 {
+            if quiet_pixel(lines, stride, column * 4, running) { continue }
+            let cells = unpack_pixel(lines, stride, column * 4, mut running, density)
+            let inked = false
+            for i in 0..16u64 { inked = inked || cells[i] > 0.0f32 }
+            if !inked { continue }
+            // `add_batch_cells`.
+            let at = p.spot(band, (py0 + row) * k.view.width.to_u64() + px0 + column)
+            let cover = p.spots[at].cover
+            for i in 0..16u64 {
+                let a = cells[i]
+                cover[i] += if a > 0.0f32 { if a > 1.0f32 { 1.0f32 } else { a } } else { 0.0f32 }
+            }
+            p.spots[at].cover = cover
+        }
+    }
+}
+
+/// Reparte las motas por bandas, en su orden.
+@overflow(wrap)
+priv fn sort_dabs(mut d: Dabs, count: u64) {
+    let ends: Vec<u32> = std.Vec.filled(count + 1, 0u32)
+    for b in d.bands.view_of() { ends[b.to_u64() + 1] += 1 }
+    for b in 0..count { ends[b + 1] += ends[b] }
+    d.offsets.clear()
+    d.offsets.append_copy(ends)
+    let n = d.items.len()
+    d.order.clear()
+    while d.order.len() < n { d.order.push(0) }
+    for i in 0..n {
+        let b = d.bands[i].to_u64()
+        d.order[ends[b].to_u64()] = i.to_u32()
+        ends[b] += 1
+    }
+}
+
+/// `blend_pixel` con los alfas ya hechos.
+@inline @overflow(wrap)
+priv fn blend_dab(cells: [u32; 16], d: Dab) -> [u32; 16] {
+    let out: [u32; 16] = [0u32; 16]
+    let red = d.color & 1023
+    let green = (d.color >> 10) & 1023
+    let blue = d.color >> 20
+    for i in 0..16u64 {
+        let a = d.alpha[i].to_u32()
+        let inv = SUB_ONE - a
+        let cell = cells[i]
+        let t = DITHER_FIXED[i]
+        let r = ((cell & 1023) * inv + a * red + t[0]) >> 14
+        let g = (((cell >> 10) & 1023) * inv + a * green + t[1]) >> 14
+        let b = (((cell >> 20) & 1023) * inv + a * blue + t[2]) >> 14
+        out[i] = r | (g << 10) | (b << 20)
+    }
+    out
+}
+
+/// Pinta las motas de una banda; `base` es el primer píxel de la página que es suyo.
+pub fn SubBand.paint_dabs(mut s: SubBand, head: [Dab], items: [Dab], order: [u32], base: u64) {
+    let n = s.pix.len()
+    let pix = s.pix.slice_mut(0, n)
+    for d in head {
+        let at = d.pixel.to_u64()
+        if at >= base && at - base < n { pix[at - base] = blend_dab(pix[at - base], d) }
+    }
+    for raw in order {
+        let d = items[raw.to_u64()]
+        let at = d.pixel.to_u64() - base
+        pix[at] = blend_dab(pix[at], d)
+    }
+}

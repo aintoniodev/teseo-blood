@@ -1,5 +1,5 @@
 /// Anotaciones de la página (ISO 32000, 12.5): se dibuja su apariencia normal (`/AP /N`) por encima del contenido. Sin
-/// apariencia no se dibuja nada. Portado de `src/content/annotations.rs` y `annotations/rewind.rs`.
+/// `/AP`, la figura que describe su diccionario (`figures.blood`), si la tiene. Portado de `src/content/annotations.rs` y `annotations/rewind.rs`.
 ///
 /// A diferencia del contenido de la página, una anotación que no se sabe dibujar (`Unsupported`) o está mal formada se
 /// salta ella sola: la página sale con el resto, y de la que falla no queda nada en la escena.
@@ -9,6 +9,9 @@ namespace builder
 
 /// Entradas de `/Annots` que se examinan; las siguientes no se miran.
 priv const MAX_ANNOTATIONS: u64 = 65536
+
+/// Lo que se limpia de la arena de una anotación para la siguiente; con más, sale mejor pedir otra.
+priv const SCRATCH_KEPT: u64 = 65536
 
 priv const FLAG_INVISIBLE: i64 = 1
 priv const FLAG_HIDDEN: i64 = 2
@@ -35,6 +38,10 @@ priv fn is_standard_subtype(name: [u8]) -> bool {
     placement: geom.Matrix
     /// `/BM` de la anotación (PDF 2.0).
     blend: scene.Blend
+    alpha: f32
+    /// El contenido hecho aquí, o vacío si es el de `form`, y la fuente con que escribe.
+    made: [u8]
+    font: Option<FieldFont>
 }
 
 /// Lo que de un Form hace falta para colocarlo.
@@ -45,7 +52,16 @@ priv struct Reader {
     layers: mem.List<gstate.OptionalContent>
     /// Cada apariencia se mira una vez, aunque se repita o se rechace.
     forms: std.Map<syntax.ObjRef, Option<FormBox>>
+    /// Bytes de las figuras hechas aquí.
+    figures: u64
+    /// El formulario del documento, que se lee cuando un campo lo pide, y lo leído que comparten las anotaciones.
+    form: Form
+    /// Las que ya han salido en la lista.
+    seen: std.Map<syntax.ObjRef, bool>
 }
+
+/// Lo que hay que pintar, y a cuántas anotaciones les falta algo que no cupo o que no se puede enseñar.
+priv struct ToDraw { all: Vec<Appearance>, lost: u32 }
 
 priv fn Reader.hidden(mut r: Reader, c: Context, object: syntax.Obj) -> bool needs { Io } {
     if r.layers.len() == 0 { r.layers.push(c.a, gstate.OptionalContent.load(c.d, c.a)) }
@@ -78,11 +94,11 @@ priv fn Reader.read_form(mut r: Reader, c: Context, form: syntax.ObjRef) -> Opti
 }
 
 /// Lo que no se sabe leer o dibujar se salta; un fallo de lectura, no.
-priv fn skip_or_fail(move e: error.Error) fails { error.Error } { if e is .Io(_) { fail e } }
+fn skip_or_fail(move e: error.Error) fails { error.Error } { if e is .Io(_) { fail e } }
 
 /// Las apariencias que se ven en pantalla, en el orden de `/Annots`. No ejecuta ningún contenido.
-priv fn drawable(c: Context, page: pages.PageInfo) -> Vec<Appearance> needs { Io } fails { error.Error } {
-    let found: Vec<Appearance> = []
+priv fn drawable(c: Context, page: pages.PageInfo) -> ToDraw needs { Io } fails { error.Error } {
+    let found = ToDraw { all: [], lost: 0 }
     let .Some(raw) = page.annots else { return found }
     let list: mem.List<[syntax.Obj]> = mem.List.new()
     let got = try c.d.deref(c.a, raw)
@@ -92,42 +108,80 @@ priv fn drawable(c: Context, page: pages.PageInfo) -> Vec<Appearance> needs { Io
     }
     if list.len() == 0 { return found }
     let items = list.get(0)
-    let reader = Reader { layers: mem.List.new(), forms: std.Map.new() }
+    let reader = Reader { layers: mem.List.new(), forms: std.Map.new(), figures: 0, form: Form.new(c, std.num.min(items.len(), MAX_ANNOTATIONS)), seen: std.Map.new() }
+    // Lo que se lee para saber si una anotación se dibuja no hace falta después: se tira con ella.
+    let scratch = mem.Arena.open_shards(1)
+    defer scratch.close()
     for i in 0..std.num.min(items.len(), MAX_ANNOTATIONS) {
-        let got = try appearance(c, page, mut reader, items[i])
+        if !scratch.renew(SCRATCH_KEPT) {
+            scratch.close()
+            scratch = mem.Arena.open_shards(1)
+        }
+        let got = try appearance(c, scratch, page, mut reader, items[i], i)
         match got {
-            .Ok(.Some(one)) => found.push(one)
+            .Ok(.Some(one)) => found.all.push(one)
             .Ok(.None) => {}
             .Err(e) => skip_or_fail(e.clone())?
         }
+        reader.form.read.settle()
     }
+    found.lost = reader.form.read.lost
     found
 }
 
-/// La apariencia de una anotación; `.None` si no hay que dibujarla.
-priv fn appearance(c: Context, page: pages.PageInfo, mut reader: Reader, item: syntax.Obj) -> Option<Appearance> needs { Io } fails { error.Error } {
-    let .Dict(dict) = c.d.deref(c.a, item)? else { return .None }
-    let .Some(flags) = visible_flags(c, dict)? else { return .None }
-    if dict.get(b"OC") is .Some(oc) { if reader.hidden(c, oc) { return .None } }
-    let .Some(form) = normal_appearance(c, dict)? else { return .None }
-    let .Some(shape) = reader.form_box(c, form)? else { return .None }
-    let .Some(raw) = values.get_optional(c.d, c.a, dict, b"Rect")? else { return .None }
+/// La apariencia de una anotación; `.None` si no hay que dibujarla. En la arena de `page_c` queda solo lo que dura más que ella.
+priv fn appearance(page_c: Context, scratch: mem.Arena, page: pages.PageInfo, mut reader: Reader, item: syntax.Obj, at: u64) -> Option<Appearance> needs { Io } fails { error.Error } {
+    let c = Context { a: scratch, ..page_c }
+    // La que se repite en la lista se paga como cualquier otra cosa compartida.
+    let again = item is .Ref(r) && reader.seen.lookup(r) is .Some(_)
+    if item is .Ref(r) && !again { reader.seen.insert(r, true) }
+    let .Dict(dict) = (if again { reader.form.read.at(c.a, item)? } else { c.d.deref(c.a, item)? }) else { return .None }
+    let .Some(flags) = visible_flags(mut reader.form.read, c, dict)? else { return .None }
+    if dict.get(b"OC") is .Some(oc) { if reader.hidden(page_c, oc) { return .None } }
+    if reader.form.read.get(c.a, dict, b"AP")? is .None || is_widget(dict) && reader.lacks_look(c, dict)? {
+        reader.form.load()
+        let .Some(made) = figure(page_c, scratch, dict, mut reader.figures, mut reader.form)? else { return .None }
+        // Un nombre para las cachés que ningún objeto del fichero tiene: la generación 65535 es de los libres (7.5.4).
+        let form = syntax.ObjRef { num: at.to_u32(), gen: 65535 }
+        return .Some(Appearance { form, placement: geom.Matrix.identity(), blend: made.blend, alpha: made.alpha, made: made.content, font: made.font })
+    }
+    let .Some(form) = normal_appearance(mut reader.form.read, c, dict)? else { return .None }
+    let .Some(shape) = reader.form_box(page_c, form)? else { return .None }
+    let .Some(raw) = reader.form.read.get(c.a, dict, b"Rect")? else { return .None }
     let numbers = values.parse_number_array(c.d, c.a, raw, "Rect")?
     let rect = values.parse_rect_array(numbers.view_of(), "Rect")?
     let .Some(placement) = fit_box(shape, rect) else { return .None }
     if flags & FLAG_NO_ROTATE != 0 { placement = placement.then(keep_upright(page.rotate, geom.Point.new(rect.x0(), rect.y1()))) }
-    let blend = blend_mode(c, dict)?
-    .Some(Appearance { form, placement, blend })
+    let blend = blend_mode(mut reader.form.read, c, dict)?
+    .Some(Appearance { form, placement, blend, alpha: 1.0f32, made: [], font: .None })
+}
+
+/// Si un campo con `/AP` está como si no la tuviera: no hay en ella ninguna apariencia normal o, cuando el documento pide que se
+/// hagan de nuevo (`/NeedAppearances`, 12.7.2), la que hay está en blanco. Una casilla sin apariencia para su estado sí la tiene:
+/// es que en ese estado no se ve nada.
+priv fn Reader.lacks_look(mut r: Reader, c: Context, dict: syntax.Dict) -> bool needs { Io } fails { error.Error } {
+    let .Some(.Dict(ap)) = r.form.read.get(c.a, dict, b"AP")? else { return true }
+    let .Some(raw) = ap.get(b"N") else { return true }
+    match r.form.read.at(c.a, raw)? {
+        .Stream(_) => {
+            r.form.load()
+            if !r.form.renew { return false }
+            let .Ref(look) = raw else { return false }
+            r.form.is_blank_look(look)?
+        }
+        .Dict(states) => r.form.has_no_states(raw, states)?
+        _ => true
+    }
 }
 
 /// `/F` de una anotación que se ve en pantalla (12.5.3); `.None` si no se ve.
-priv fn visible_flags(c: Context, dict: syntax.Dict) -> Option<i64> needs { Io } fails { error.Error } {
-    let .Some(raw) = values.get_optional(c.d, c.a, dict, b"Subtype")? else { return .None }
+priv fn visible_flags(mut read: FormReader, c: Context, dict: syntax.Dict) -> Option<i64> needs { Io } fails { error.Error } {
+    let .Some(raw) = read.get(c.a, dict, b"Subtype")? else { return .None }
     let .Name(subtype) = raw else { return .None }
     // La ventana emergente la enseña el visor al abrir su anotación.
     if subtype == b"Popup" { return .None }
     let flags: i64 = 0
-    if values.get_optional(c.d, c.a, dict, b"F")? is .Some(value) {
+    if read.get(c.a, dict, b"F")? is .Some(value) {
         let .Int(n) = value else { return .None }
         flags = n
     }
@@ -138,14 +192,14 @@ priv fn visible_flags(c: Context, dict: syntax.Dict) -> Option<i64> needs { Io }
 }
 
 /// El Form de `/AP /N`: directo, o el estado que elige `/AS`.
-priv fn normal_appearance(c: Context, dict: syntax.Dict) -> Option<syntax.ObjRef> needs { Io } fails { error.Error } {
-    let .Some(raw_ap) = values.get_optional(c.d, c.a, dict, b"AP")? else { return .None }
+priv fn normal_appearance(mut read: FormReader, c: Context, dict: syntax.Dict) -> Option<syntax.ObjRef> needs { Io } fails { error.Error } {
+    let .Some(raw_ap) = read.get(c.a, dict, b"AP")? else { return .None }
     let .Dict(ap) = raw_ap else { return .None }
     let .Some(raw) = ap.get(b"N") else { return .None }
-    match c.d.deref(c.a, raw)? {
+    match read.at(c.a, raw)? {
         .Stream(_) => raw.as_ref()
         .Dict(states) => {
-            let .Some(state) = values.get_optional(c.d, c.a, dict, b"AS")? else { return .None }
+            let .Some(state) = read.get(c.a, dict, b"AS")? else { return .None }
             let .Name(name) = state else { return .None }
             let .Some(chosen) = states.get(name) else { return .None }
             chosen.as_ref()
@@ -188,10 +242,11 @@ priv fn keep_upright(rotate: pages.Rotate, corner: geom.Point) -> geom.Matrix {
     geom.Matrix.translate(-corner.x, -corner.y).then(geom.Matrix.new(cos, sin, -sin, cos, 0.0, 0.0)).then(geom.Matrix.translate(corner.x, corner.y))
 }
 
-priv fn blend_mode(c: Context, dict: syntax.Dict) -> scene.Blend needs { Io } fails { error.Error } {
-    let .Some(mode) = values.get_optional(c.d, c.a, dict, b"BM")? else { return .Normal }
+/// Un modo desconocido es `Normal`, como en el contenido.
+priv fn blend_mode(mut read: FormReader, c: Context, dict: syntax.Dict) -> scene.Blend needs { Io } fails { error.Error } {
+    let .Some(mode) = read.get(c.a, dict, b"BM")? else { return .Normal }
     if mode is .Name(name) { if gstate.parse_blend_name(name) is .Some(blend) { return blend } }
-    fail .Unsupported("anotación con /BM desconocido")
+    .Normal
 }
 
 /// Si al dibujar la página hay que poner alguna anotación: las rutas que no construyen la escena renuncian entonces.
@@ -206,10 +261,12 @@ pub fn adds_ink(c: Context, page: pages.PageInfo) -> bool needs { Io } fails { e
 /// Pinta las anotaciones de la página encima de la escena de su contenido.
 fn Builder.append_annotations(mut b: Builder, page: pages.PageInfo) needs { Io } fails { error.Error } {
     let found = drawable(context(b.held), page)?
-    if found.len() == 0 { return }
-    let ops: Vec<scene.Op> = Vec.with_capacity(found.len())
+    // Lo que no se ha podido leer se avisa, quede o no algo que pintar.
+    b.scene.skipped = std.u32.saturating_add(b.scene.skipped, found.lost)
+    if found.all.len() == 0 { return }
+    let ops: Vec<scene.Op> = Vec.with_capacity(found.all.len())
     b.start_annotations(page)
-    b.paint_annotations(page, found.view_of(), mut ops)?
+    b.paint_annotations(page, found.all.view_of(), mut ops)?
     if ops.len() == 0 { return }
     isolate_page_group(mut b.scene, context(b.held).a)
     let root = b.scene.root.index()
@@ -233,7 +290,7 @@ priv fn Builder.paint_annotations(mut b: Builder, page: pages.PageInfo, found: [
         if nodes.lookup(one.form) is .Some(known) { node = known }
         else {
             let mark = Mark.of(b.scene)
-            let before = b.skips.count
+            let before = b.skips.tally()
             let got = try form_node(mut b, one)
             match got {
                 .Ok(built) => { node = built }
@@ -241,7 +298,7 @@ priv fn Builder.paint_annotations(mut b: Builder, page: pages.PageInfo, found: [
             }
             if node is .None {
                 // Lo omitido antes de esta cuenta aunque se empiece de cero.
-                b.scene.skipped = std.u32.saturating_add(b.scene.skipped, before)
+                before.tell(mut b.scene)
                 mark.rewind(mut b.scene)
                 b.start_annotations(page)
             }
@@ -249,12 +306,24 @@ priv fn Builder.paint_annotations(mut b: Builder, page: pages.PageInfo, found: [
         }
         if node is .Some(id) { ops.push(annotation_child(mut b, id, one)) }
     }
-    b.scene.skipped = std.u32.saturating_add(b.scene.skipped, b.skips.count)
+    b.skips.tally().tell(mut b.scene)
+}
+
+/// Una figura como si fuera un Form sin caja ni más recursos que la fuente con que escribe.
+priv fn made_form(a: mem.Arena, one: Appearance) -> FormDef from {one} needs { mem.Mem } {
+    let stream = syntax.Stream { id: one.form, dict: syntax.Dict { entries: a.keep([]) }, start: 0, end: 0 }
+    let resources: pdffonts.FormResources = .Inherit
+    if one.font is .Some(font) {
+        let fonts = syntax.Dict { entries: a.keep([syntax.Entry { key: b"F", value: font.object() }]) }
+        resources = .Own { scope: .Owner(one.form), dict: syntax.Dict { entries: a.keep([syntax.Entry { key: b"Font", value: .Dict(fonts) }]) } }
+    }
+    FormDef { object: one.form, stream, bbox: .None, matrix: geom.Matrix.identity(), group: .None, resources, made: one.made }
 }
 
 /// El nodo del Form; `.None` si no tiene ninguna operación.
 priv fn form_node(mut b: Builder, one: Appearance) -> Option<scene.NodeId> needs { Io } fails { error.Error } {
-    let def = b.form_list.get(b.form_at(one.form)?)
+    if one.font is .Some(font) && font.name() is .Some(name) { b.name_font(name, font.raw())? }
+    let def = if one.made.len() > 0 { made_form(context(b.held).a, one) } else { b.form_list.get(b.form_at(one.form)?) }
     let node = b.build_form_node(def, .Page, gstate.GraphicsState.new(context(b.held).a), one.placement, 1)?
     if b.scene.nodes[node.index()].ops.len() == 0 { .None } else { .Some(node) }
 }
@@ -263,7 +332,7 @@ priv fn form_node(mut b: Builder, one: Appearance) -> Option<scene.NodeId> needs
 /// aislado (12.5.5).
 priv fn annotation_child(mut b: Builder, form: scene.NodeId, one: Appearance) -> scene.Op needs { mem.Mem } {
     let node = form
-    if one.blend != .Normal && b.scene.nodes[form.index()].group is .None {
+    if (one.blend != .Normal || one.alpha != 1.0f32) && b.scene.nodes[form.index()].group is .None {
         let to_node = b.intern_matrix(geom.Matrix.identity())
         let state = b.intern_state(scene.State.new())
         node = b.scene.add_node(scene.NodeBuf {
@@ -273,7 +342,7 @@ priv fn annotation_child(mut b: Builder, form: scene.NodeId, one: Appearance) ->
         })
     }
     let to_node = b.intern_matrix(one.placement)
-    .Child { node, to_node, state: b.intern_state(scene.State { blend: one.blend, ..scene.State.new() }) }
+    .Child { node, to_node, state: b.intern_state(scene.State { blend: one.blend, fill_alpha: one.alpha, stroke_alpha: one.alpha, ..scene.State.new() }) }
 }
 
 /// El grupo de la página compone su contenido, no las anotaciones: pasa a un nodo hijo para que ellas queden fuera.

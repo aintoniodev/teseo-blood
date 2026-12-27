@@ -1,0 +1,504 @@
+/// El camino rápido de un JPEG con un solo barrido entrelazado: los datos se copian sin su relleno, cada código se
+/// resuelve con su valor en una sola tabla y las filas de MCU se reparten.
+///
+/// Lo que da es lo mismo que `Decoder.decode`, y nunca un error: ante cualquier cosa rara dice que no puede y quien
+/// llama usa el camino de siempre, que sabe qué error toca.
+///
+/// Con intervalos de reinicio, cada uno se empieza sin saber nada de los demás. Sin ellos se adivina: varios hilos
+/// recorren los datos desde puntos al azar, que en unos pocos MCU caen en el sitio bueno porque los códigos de Huffman se
+/// sincronizan solos (`Fast.skim`). Adivinar mal no estropea nada: cada tramo de filas tiene que acabar en el bit y con
+/// los predictores con los que empieza el siguiente, y el primero empieza donde de verdad empieza el barrido.
+namespace jpeg
+
+priv const QUICK_BITS: u64 = 10
+priv const QUICK: u64 = 1024
+// Lo que ocupa una tabla: las entradas rápidas, `limit`, `offset`, cuántos símbolos hay y los símbolos.
+priv const T_LIMIT: u64 = 1024
+priv const T_OFFSET: u64 = 1041
+priv const T_COUNT: u64 = 1058
+priv const T_SYMBOLS: u64 = 1059
+priv const TABLE: u64 = 1315
+/// Las ocho tablas de Huffman y detrás las cuatro de cuantización.
+priv const QUANTS: u64 = 10520
+priv const FLAT: u64 = 10776
+
+/// En una entrada: bits que gasta (0 a 5), si ya lleva el valor (6), el símbolo (8 a 15) y el valor (16 a 31).
+priv const WHOLE: u32 = 64
+
+/// Ceros detrás de los datos: más de lo que puede gastar un MCU, que se comprueba al acabarlo.
+priv const TAIL: u64 = 24576
+
+/// Bloques de un MCU como mucho: cuatro componentes de cuatro por cuatro.
+priv const MOST_BLOCKS: u64 = 64
+
+/// Lo que comparten los hilos, por partes que se guardan donde vivan lo que ellos.
+pub struct Loose {
+    pub clean: Vec<u8>
+    pub starts: Vec<u64>
+    pub flat: Vec<u32>
+    pub shape: Shape
+}
+
+@derive(Copy) pub struct Shape {
+    priv frame: Frame
+    priv scan: ScanHeader
+    priv convert: bool
+    priv restart: u64
+    /// Componente del barrido de cada bloque del MCU.
+    priv parts: [u8; 64]
+    priv blocks: u64
+}
+
+@derive(Copy) pub struct Fast {
+    pub clean: [u8]
+    /// Dónde empieza cada intervalo en `clean`, y al final dónde acaba el último.
+    pub starts: [u64]
+    pub flat: [u32]
+    pub shape: Shape
+}
+
+/// El estado al empezar un MCU: el bit y los predictores (o lo que han sumado desde donde se empezó a mirar).
+@derive(Copy) pub struct Mark { pub bit: u64, pub sums: [i32; 4] }
+
+/// Quita el relleno de lo que mide `data` desde `from`. Con `many`, sigue tras los marcadores de reinicio.
+@overflow(wrap)
+priv fn unstuff(data: [u8], from: u64, many: bool, mut starts: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() - from + TAIL)
+    starts.push(0)
+    let done = from
+    let pos = from
+    let n = data.len()
+    loop {
+        // Ocho a ocho hasta el siguiente FF.
+        while pos + 8 <= n {
+            let word = std.bytes.load_u64_le(data, pos)
+            let inverse = ~word
+            if (inverse - 0x0101010101010101) & word & 0x8080808080808080 != 0 { break }
+            pos += 8
+        }
+        while pos < n && data[pos] != 0xFF { pos += 1 }
+        if pos >= n { out.push_bytes(data[done..n]); break }
+        if pos + 1 < n && data[pos + 1] == 0 {
+            out.push_bytes(data[done..pos + 1])
+            pos += 2
+            done = pos
+            continue
+        }
+        // Un marcador, o basura delante de uno: el lector en serie se para aquí.
+        out.push_bytes(data[done..pos])
+        if !many { break }
+        let .Some((marker, at)) = find_marker(data, pos) else { break }
+        if marker < 0xD0 || marker > 0xD7 { break }
+        starts.push(out.len())
+        pos = at + 2
+        done = pos
+    }
+    starts.push(out.len())
+    out.resize_u8(out.len() + TAIL, 0u8)
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn extended(value: u32, size: u32) -> i32 {
+    let one: u32 = 1
+    if value < (one << (size - 1)) { value.to_i32() - (one << size).to_i32() + 1 } else { value.to_i32() }
+}
+
+/// Aplana una tabla en `out[base..]`.
+@overflow(wrap)
+priv fn flatten(table: Huffman, mut out: Vec<u32>, base: u64, dc: bool) {
+    for p in 0..QUICK {
+        let found = table.fast[p >> 1].to_u32()
+        let length = found >> 8
+        let symbol = found & 255
+        if found == 0 {
+            if p.to_u32() >= table.limit[10] { continue }
+            let index = table.offset[10] + p.to_i32()
+            if index < 0 || index.to_u64() >= table.symbols.len() { continue }
+            length = 10
+            symbol = table.symbols[index.to_u64()].to_u32()
+        }
+        let size = symbol & 15
+        let used = length + size
+        let entry = length | (symbol << 8)
+        if dc && symbol == 0 {
+            entry = length | WHOLE
+        } else if size != 0 && used <= 10 && !(dc && symbol > 15) {
+            let one: u32 = 1
+            let value = (p.to_u32() >> (10 - used)) & ((one << size) - 1)
+            entry = used | WHOLE | (symbol << 8) | (extended(value, size).to_u32() << 16)
+        }
+        out[base + p] = entry
+    }
+    for i in 0..17 {
+        out[base + T_LIMIT + i] = table.limit[i]
+        out[base + T_OFFSET + i] = table.offset[i].to_u32()
+    }
+    let count = std.num.min(table.symbols.len(), 256)
+    out[base + T_COUNT] = count.to_u32()
+    for i in 0..count { out[base + T_SYMBOLS + i] = table.symbols[i].to_u32() }
+}
+
+/// Lo que hace falta para el camino rápido, o `.None` si este JPEG no va por él.
+pub fn Decoder.loosen(d: Decoder, transform: Option<bool>) -> Option<Loose> {
+    if d.progressive { return .None }
+    let blocks: u64 = 0
+    for i in 0..d.frame.count { blocks += d.frame.components[i].wide * d.frame.components[i].high }
+    if blocks > d.data.len() * 4 { return .None }
+    let .Ok(scan) = try parse_scan(d.frame, d.data, d.pos) else { return .None }
+    if scan.n != d.frame.count { return .None }
+    let parts: [u8; 64] = [0; 64]
+    let each: u64 = 0
+    for p in 0..scan.n {
+        let part = scan.parts[p]
+        let c = d.frame.components[part.index]
+        if !(d.tables.huff[part.dc].present && d.tables.huff[4 + part.ac].present && d.tables.has_quant[c.quant]) { return .None }
+        for _i in 0..c.h * c.v {
+            parts[each] = p.to_u8()
+            each += 1
+        }
+    }
+    let flat: Vec<u32> = Vec.filled(FLAT, 0u32)
+    for t in 0..8 { if d.tables.huff[t].present { flatten(d.tables.huff[t], mut flat, t * TABLE, t < 4) } }
+    for q in 0..4 { for i in 0..64 { flat[QUANTS + q * 64 + i] = d.tables.quant[q][i].to_u32() } }
+    let restart = d.tables.restart
+    let starts: Vec<u64> = []
+    let clean = unstuff(d.data, scan.start, restart != 0, mut starts)
+    let shape = Shape { frame: d.frame, scan, convert: uses_transform(d, transform), restart, parts, blocks: each }
+    if restart != 0 && (starts.len() - 1) * restart < shape.mcus() { return .None }
+    .Some(Loose { clean: move clean, starts: move starts, flat: move flat, shape })
+}
+
+pub fn Shape.mcus(s: Shape) -> u64 { s.frame.mcus_wide * s.frame.mcus_high }
+
+/// Filas de MCU.
+pub fn Shape.rows(s: Shape) -> u64 { s.frame.mcus_high }
+
+/// Filas de píxeles de una de MCU.
+pub fn Shape.tall(s: Shape) -> u64 { s.frame.v_max * 8 }
+
+/// Si hay que adivinar dónde empiezan las filas para repartirlas.
+pub fn Shape.needs_marks(s: Shape) -> bool { s.restart == 0 }
+
+/// Cuántas filas de MCU conviene no separar: las de un intervalo que sea de filas enteras.
+pub fn Shape.together(s: Shape) -> u64 {
+    if s.restart != 0 && s.restart % s.frame.mcus_wide == 0 { s.restart / s.frame.mcus_wide } else { 1 }
+}
+
+/// Los bits del barrido, sin relleno.
+pub fn Fast.bits(f: Fast) -> u64 { f.starts[f.starts.len() - 1] * 8 }
+
+/// Lector de los datos ya sin relleno: `bits` bits de `buf`, desde el más alto, y `pos`, el byte siguiente.
+@derive(Copy) priv struct Swift { pos: u64, buf: u64, bits: u64 }
+
+@inline(always) @overflow(wrap)
+priv fn Swift.refill(mut s: Swift, clean: [u8]) {
+    // Lo que cae de más en `buf` son los mismos bits que se volverán a poner.
+    s.buf |= std.bytes.load_u64_be(clean, s.pos) >> s.bits
+    s.pos += (63 - s.bits) >> 3
+    s.bits |= 56
+}
+
+@inline(always) @overflow(wrap)
+priv fn Swift.drop(mut s: Swift, count: u64) {
+    s.buf = s.buf << count
+    s.bits -= count
+}
+
+@overflow(wrap)
+priv fn Swift.at(clean: [u8], bit: u64) -> Swift {
+    let s = Swift { pos: bit >> 3, buf: 0, bits: 0 }
+    s.refill(clean)
+    s.drop(bit & 7)
+    s
+}
+
+@inline(always) @overflow(wrap)
+priv fn Swift.bit(s: Swift) -> u64 { s.pos * 8 - s.bits }
+
+/// Un código de más de diez bits, como una entrada sin valor; 0 si no existe.
+@inline(never) @overflow(wrap)
+priv fn long_entry(table: [u32], buf: u64) -> u32 {
+    for length in 11..17 {
+        let code = (buf >> (64 - length)).to_u32()
+        if code < table[T_LIMIT + length] {
+            let index = table[T_OFFSET + length] + code
+            if index >= table[T_COUNT] { return 0 }
+            return length.to_u32() | (table[T_SYMBOLS + (index & 255).to_u64()] << 8)
+        }
+    }
+    0
+}
+
+/// La diferencia de DC. `.None` si los datos están rotos.
+@inline(always) @overflow(wrap)
+priv fn Swift.difference(mut s: Swift, clean: [u8], table: [u32], mut broken: bool) -> i32 {
+    s.refill(clean)
+    let e = table[s.buf >> 54]
+    if e & WHOLE != 0 {
+        s.drop((e & 63).to_u64())
+        return e.to_i32() >> 16
+    }
+    if e == 0 { e = long_entry(table, s.buf) }
+    let size = (e >> 8) & 255
+    if e == 0 || size > 15 { broken = true; return 0 }
+    s.drop((e & 63).to_u64())
+    if size == 0 { return 0 }
+    let value = (s.buf >> (64 - size.to_u64())).to_u32()
+    s.drop(size.to_u64())
+    extended(value, size)
+}
+
+/// Los coeficientes de AC de un bloque, descuantizados. Devuelve cuáles no son cero, por su posición natural.
+@inline(always) @overflow(wrap)
+priv fn Swift.coefficients(mut s: Swift, clean: [u8], table: [u32], quant: [u32], mut block: [i32; 64], mut broken: bool) -> u64 {
+    let used: u64 = 0
+    let k: u64 = 1
+    let r = s
+    while k < 64 {
+        r.refill(clean)
+        let e = table[r.buf >> 54]
+        let value: i32 = 0
+        if e & WHOLE != 0 {
+            r.drop((e & 63).to_u64())
+            k += ((e >> 12) & 15).to_u64()
+            value = e.to_i32() >> 16
+        } else {
+            if e == 0 {
+                e = long_entry(table, r.buf)
+                if e == 0 { broken = true; break }
+            }
+            r.drop((e & 63).to_u64())
+            let size = (e >> 8) & 15
+            let run = ((e >> 12) & 15).to_u64()
+            if size == 0 {
+                if run != 15 { break }
+                k += 16
+                continue
+            }
+            k += run
+            value = extended((r.buf >> (64 - size.to_u64())).to_u32(), size)
+            r.drop(size.to_u64())
+        }
+        if k >= 64 { broken = true; break }
+        let position = ZIGZAG[k].to_u64() & 63
+        let scaled = value * quant[k].to_i32()
+        block[position] = scaled
+        if scaled != 0 { used |= (1u64 << position) }
+        k += 1
+    }
+    s = r
+    used
+}
+
+/// Salta los coeficientes de AC de un bloque.
+@inline(always) @overflow(wrap)
+priv fn Swift.pass(mut s: Swift, clean: [u8], table: [u32], mut broken: bool) {
+    let k: u64 = 1
+    let r = s
+    while k < 64 {
+        r.refill(clean)
+        let e = table[r.buf >> 54]
+        if e & WHOLE != 0 {
+            r.drop((e & 63).to_u64())
+        } else {
+            if e == 0 {
+                e = long_entry(table, r.buf)
+                if e == 0 { broken = true; break }
+            }
+            let size = (e >> 8) & 15
+            r.drop(((e & 63) + size).to_u64())
+            if size == 0 {
+                if (e >> 12) & 15 != 15 { break }
+                k += 16
+                continue
+            }
+        }
+        k += ((e >> 12) & 15).to_u64() + 1
+        if k > 64 { broken = true; break }
+    }
+    s = r
+}
+
+/// Salta un MCU sumando sus diferencias en `sums`. `false` si los datos están rotos.
+@inline(always) @overflow(wrap)
+priv fn Fast.pass_mcu(f: Fast, mut s: Swift, mut sums: [i32; 4]) -> bool {
+    let broken = false
+    let shape = f.shape
+    for b in 0..shape.blocks {
+        let p = (shape.parts[b & 63] & 3).to_u64()
+        let part = shape.scan.parts[p]
+        let dc = part.dc * TABLE
+        let ac = (4 + part.ac) * TABLE
+        sums[p] += s.difference(f.clean, f.flat[dc..dc + TABLE], mut broken)
+        s.pass(f.clean, f.flat[ac..ac + TABLE], mut broken)
+        if broken { return false }
+    }
+    true
+}
+
+/// Intentos fallidos como mucho de cada hilo.
+priv const MOST_MISSES: u64 = 4096
+
+/// Mira los datos desde el bit `from` como si allí empezara un MCU, hasta pasar de `to`, y apunta dónde empieza cada uno.
+/// Donde no tienen sentido, vuelve a empezar un bit más allá y olvida lo apuntado.
+@overflow(wrap)
+pub fn Fast.skim(f: Fast, from: u64, to: u64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let end = std.num.min(to, f.bits())
+    let sums: [i32; 4] = [0; 4]
+    let s = Swift.at(f.clean, from)
+    let bit = from
+    let misses: u64 = 0
+    while bit < end {
+        out.push(Mark { bit, sums })
+        if f.pass_mcu(mut s, mut sums) {
+            bit = s.bit()
+        } else {
+            // El relleno del último byte no es un MCU: lo apuntado vale.
+            if bit + 8 > f.bits() { return out }
+            // Un solo intento por byte: con datos rotos esto no puede costar un paso por bit.
+            bit = (bit | 7) + 1
+            s = Swift.at(f.clean, bit)
+            sums = [0; 4]
+            out.clear()
+            misses += 1
+            // Esto no es un JPEG sano: que lo lea entero quien sabe qué error tiene.
+            if misses == MOST_MISSES { return out }
+        }
+    }
+    out.push(Mark { bit, sums })
+    out
+}
+
+@derive(Copy) pub struct Skimmed { pub marks: [Mark] }
+
+/// Junta lo que han visto los hilos, que empezaron cada uno en `from[i]`, en el estado al empezar cada una de las filas
+/// `0, step, 2·step…` de MCU. `.None` si dos seguidos no llegan a coincidir.
+@overflow(wrap)
+pub fn Fast.stitch(f: Fast, seen: [Skimmed], from: [u64], step: u64) -> Option<Vec<Mark>> {
+    let out: Vec<Mark> = []
+    let wide = f.shape.frame.mcus_wide
+    let total = f.shape.mcus()
+    let wanted: u64 = 0
+    // Primer apunte bueno del hilo, qué MCU es y lo que sumaba allí de verdad.
+    let first: u64 = 0
+    let index: u64 = 0
+    let base: [i32; 4] = [0; 4]
+    for c in 0..seen.len() {
+        let marks = seen[c].marks
+        // Hasta dónde vale este hilo: el primer apunte que también tiene el siguiente.
+        let last = marks.len()
+        let next: u64 = 0
+        if c + 1 < seen.len() {
+            let after = seen[c + 1].marks
+            let i = first
+            while i < marks.len() && marks[i].bit < from[c + 1] { i += 1 }
+            while i < marks.len() && next < after.len() && marks[i].bit != after[next].bit {
+                if marks[i].bit < after[next].bit { i += 1 } else { next += 1 }
+            }
+            if i >= marks.len() || next >= after.len() { return .None }
+            last = i
+        }
+        if first >= marks.len() { return .None }
+        let zero = marks[first].sums
+        while wanted < total && wanted - index < last - first {
+            let m = marks[first + (wanted - index)]
+            for k in 0..4 { m.sums[k] = base[k] + m.sums[k] - zero[k] }
+            out.push(m)
+            wanted += step * wide
+        }
+        if wanted >= total { return .Some(move out) }
+        if c + 1 < seen.len() {
+            for k in 0..4 { base[k] = base[k] + marks[last].sums[k] - zero[k] }
+            index += last - first
+            first = next
+        }
+    }
+    .None
+}
+
+/// Decodifica las filas de MCU `from..to` y entrega sus filas de píxeles, como `Decoder.decode`. `start` es el estado al
+/// empezar y `next` el que tiene que haber al acabar, si se conocen; con intervalos no hacen falta. `false` si no ha
+/// podido: lo entregado no vale.
+@overflow(wrap)
+pub fn Fast.draw(f: Fast, from: u64, to: u64, start: Option<Mark>, next: Option<Mark>, sink: (u64, [u8]) -> ()) -> bool {
+    let shape = f.shape
+    let frame = shape.frame
+    let wide = frame.mcus_wide
+    let state = start ?? Mark { bit: 0, sums: [0; 4] }
+    let end = f.bits()
+    let segment: u64 = 0
+    // MCU que faltan para el siguiente reinicio.
+    let left: u64 = 0xffffffffffffffff
+    let s = Swift.at(f.clean, state.bit)
+    let sums = state.sums
+    if shape.restart != 0 {
+        let first = from * wide
+        segment = first / shape.restart
+        let skip = first % shape.restart
+        s = Swift.at(f.clean, f.starts[segment] * 8)
+        end = f.starts[segment + 1] * 8
+        sums = [0; 4]
+        for _i in 0..skip {
+            if !f.pass_mcu(mut s, mut sums) || s.bit() > end { return false }
+            if !in_range(sums) { return false }
+        }
+        left = shape.restart - skip
+    }
+    let planes = make_planes(frame, true)
+    let row: Vec<u8> = Vec.filled(frame.width * frame.count, 0u8)
+    let broken = false
+    let zero: [i32; 64] = [0; 64]
+    for mcu_row in from..to {
+        for mcu_col in 0..wide {
+            if left == 0 {
+                segment += 1
+                if segment + 1 >= f.starts.len() { return false }
+                s = Swift.at(f.clean, f.starts[segment] * 8)
+                end = f.starts[segment + 1] * 8
+                sums = [0; 4]
+                left = shape.restart
+            }
+            left -= 1
+            for p in 0..shape.scan.n {
+                let part = shape.scan.parts[p]
+                let c = frame.components[part.index]
+                let dc = part.dc * TABLE
+                let ac = (4 + part.ac) * TABLE
+                let q = QUANTS + c.quant * 64
+                for by in 0..c.v {
+                    for bx in 0..c.h {
+                        let block = zero
+                        let sum = sums[p] + s.difference(f.clean, f.flat[dc..dc + TABLE], mut broken)
+                        // El de siempre recorta aquí el predictor.
+                        if sum < -32768 || sum > 32767 { return false }
+                        sums[p] = sum
+                        block[0] = sum * f.flat[q].to_i32()
+                        let used = s.coefficients(f.clean, f.flat[ac..ac + TABLE], f.flat[q..q + 64], mut block, mut broken)
+                        if broken { return false }
+                        idct_into(block, used, mut planes[part.index], (mcu_col * c.h + bx) * 8, by * 8)
+                    }
+                }
+            }
+            if s.bit() > end { return false }
+        }
+        let top = mcu_row * frame.v_max * 8
+        let bottom = std.num.min(frame.height, top + frame.v_max * 8)
+        for y in top..bottom {
+            join_row(frame, planes, y, shape.convert, mut row)
+            sink(y, row)
+        }
+    }
+    if next is .Some(want) {
+        if s.bit() != want.bit { return false }
+        for k in 0..4 { if sums[k] != want.sums[k] { return false } }
+    }
+    true
+}
+
+@inline(always)
+priv fn in_range(sums: [i32; 4]) -> bool {
+    for k in 0..4 { if sums[k] < -32768 || sums[k] > 32767 { return false } }
+    true
+}

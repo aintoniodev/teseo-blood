@@ -12,7 +12,9 @@
 /// límite, el trozo para en la siguiente frontera de bloque y su continuación la decodifica el mismo hilo
 /// especulativamente, en paralelo con las demás cadenas de segmentos.
 ///
-/// Archivos: `marker` (salida con marcas), `search` (comienzos de bloque), `chunk` (un trozo), `chain` (el estado y sus
+/// Donde las marcas no mueren, el trozo no se escribe: se traduce a fichas y sus copias se hacen al encadenarlo (`tokens`).
+///
+/// Archivos: `marker` (salida con marcas), `tokens` (trozos en fichas), `search` (comienzos de bloque), `chunk` (un trozo), `chain` (el estado y sus
 /// reglas), `worker` (los hilos y la entrega), `api` (lo que se llama desde fuera) y `ordered` (lectura en orden).
 ///
 /// **Uso.** La raíz abre un `Engine` con el pool del proceso y reparte su `Flate`, que son bits corrientes:
@@ -32,8 +34,17 @@ pub shareable extern service Sys {
     fn copy(to: u64, from: [u8]) -> u64 = "memcpy";
     fn address(@ptr s: [u8], from: u64, len: u64) -> u64 = "memmove";
     fn thread_self() -> u64 = "pthread_self";
+    // `budget.blood`: `process_usage` y `heap_usage` solo existen en macOS y solo se nombran ahí, y las tres últimas solo se usan en Linux.
+    fn process_usage(pid: i32, flavor: i32, mut out: [u64]) -> i32 = "proc_pid_rusage";
+    fn process_id() -> i32 = "getpid";
+    fn heap_usage(zone: u64, mut out: [u64]) = "malloc_zone_statistics";
+    fn open_file(@ptr path: [u8], flags: i32) -> i32 = "open";
+    fn read_file(fd: i32, mut out: [u8]) -> i64 = "read";
+    fn close_file(fd: i32) -> i32 = "close";
     @c_symbol("inflate_worker") fn worker() -> std.ffi.CFn<fn(u64) -> u64>;
     @c_symbol("inflate_body") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("inflate_unit") fn unit() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("inflate_step") fn step() -> std.ffi.CFn<fn(u64) -> u64>;
 }
 
 /// Lo que escribe en `needs` quien infla. Una raíz provee
@@ -43,8 +54,12 @@ pub bundle Io = { Sys, par.Threads, par.Indirect, source.Sys, std.Unsafe }
 /// Memoria que conservan los grupos de búferes reutilizables entre llamadas para que las arenas del asignador no
 /// acumulen reservas nuevas en cada flujo.
 priv const U16_POOL_BUDGET: u64 = 314572800
-priv const U8_POOL_BUDGET: u64 = 16777216
-priv const POOL_ITEMS: u64 = 16
+/// Todos los que caben en vuelo de una malla. Los que se sueltan y se vuelven a pedir los retiene además `malloc`: con 16
+/// guardados eran 50 MB más en la memoria máxima.
+priv const U8_POOL_BUDGET: u64 = 33554432
+/// Las fichas de unos cinco trozos: con más no va más deprisa y la memoria máxima sube.
+priv const LIST_POOL_BUDGET: u64 = 4194304
+priv const POOL_ITEMS: u64 = 64
 /// Tablas sueltas que se guardan: una por hilo que infle a la vez, unos 90 KiB cada una.
 priv const TABLE_ITEMS: u64 = 64
 
@@ -55,6 +70,8 @@ priv const TABLE_ITEMS: u64 = 64
 struct Pools {
     wide: std.sync.Mutex<Vec<Vec<u8>>>
     bytes: std.sync.Mutex<Vec<Vec<u8>>>
+    /// Las fichas (`tokens.blood`). Aparte porque se devuelven vacías, y agrandar uno vacío para otra cosa lo pone a cero.
+    lists: std.sync.Mutex<Vec<Vec<u8>>>
     tables: std.sync.Mutex<Vec<Vec<flate.DecodeTables>>>
     readers: std.sync.Mutex<Vec<Open>>
 }
@@ -90,7 +107,7 @@ pub fn Engine.open(pool: par.Pool) -> Engine needs { Io } {
     let head = Sys.calloc(1, 16)
     assert head != 0
     let pools: Vec<Pools> = Vec.new_linear()
-    pools.push_linear(Pools { wide: std.sync.Mutex.new([]), bytes: std.sync.Mutex.new([]), tables: std.sync.Mutex.new([]), readers: std.sync.Mutex.new([]) })
+    pools.push_linear(Pools { wide: std.sync.Mutex.new([]), bytes: std.sync.Mutex.new([]), lists: std.sync.Mutex.new([]), tables: std.sync.Mutex.new([]), readers: std.sync.Mutex.new([]) })
     std.ffi.MutPtr.from_raw<[Pools]>(head).write(pools[0..1].clone())
     Engine { pools, head, pool }
 }
@@ -103,9 +120,10 @@ pub fn Engine.close(move e: Engine) needs { Io } {
     let Engine { pools, head, .. } = move e
     Sys.free(head)
     for p in move pools {
-        let Pools { wide, bytes, tables, readers } = move p
+        let Pools { wide, bytes, lists, tables, readers } = move p
         let _ = std.sync.Mutex.into_inner(move wide)
         let _ = std.sync.Mutex.into_inner(move bytes)
+        let _ = std.sync.Mutex.into_inner(move lists)
         let _ = std.sync.Mutex.into_inner(move tables)
         let _ = std.sync.Mutex.into_inner(move readers)
     }
@@ -114,11 +132,12 @@ pub fn Engine.close(move e: Engine) needs { Io } {
 pub fn Flate.none() -> Flate { Flate { head: 0, pool: .None, file: 0 } }
 
 /// El mismo acceso, sabiendo que los flujos son trozos de `src`: de los de 32 MiB o más lee con `pread` solo el tramo
-/// que va a decodificar, y sus páginas mapeadas no quedan residentes. `src` tiene que vivir tanto como este valor.
+/// que va a decodificar, y sus páginas mapeadas no quedan residentes. Desde aquí tiene presupuesto (`budget.blood`). `src` tiene que vivir tanto como este valor.
 pub fn Flate.over(fl: Flate, src: [source.Source]) -> Flate needs { Sys, std.Unsafe } {
-    let at = Sys.calloc(1, 16)
+    let at = Sys.calloc(1, LEDGER_AT + LEDGER_BYTES)
     if at == 0 { return fl }
     std.ffi.MutPtr.from_raw<[source.Source]>(at).write(src.clone())
+    open_ledger(at + LEDGER_AT, src[0].len())
     Flate { file: at, ..fl }
 }
 
@@ -131,6 +150,9 @@ fn Flate.source(fl: Flate) -> [source.Source] from {} needs { std.Unsafe } { std
 pub fn Flate.pool(fl: Flate) -> Option<par.Pool> { if fl.head == 0 { .None } else { fl.pool } }
 
 /// Los hilos entre los que reparte, contando el que llama.
+/// El mismo acceso, con un solo hilo: para repetir lo que con varios no cupo.
+pub fn Flate.alone(fl: Flate) -> Flate { Flate { pool: if fl.pool is .Some(p) { .Some(p.alone()) } else { .None }, ..fl } }
+
 pub fn Flate.threads(fl: Flate) -> u64 { if fl.pool is .Some(p) && fl.head != 0 { p.threads() } else { 1 } }
 
 @inline
@@ -153,6 +175,13 @@ priv fn store_buffer(mut v: Vec<Vec<u8>>, mut slot: Vec<Vec<u8>>, budget: u64) {
 
 fn Flate.take_wide(fl: Flate) -> Vec<u8> needs { std.Unsafe } { if fl.head == 0 { [] } else { pop_buffer(fl.pools()[0].wide) } }
 fn Flate.take_bytes(fl: Flate) -> Vec<u8> needs { std.Unsafe } { if fl.head == 0 { [] } else { pop_buffer(fl.pools()[0].bytes) } }
+fn Flate.take_list(fl: Flate) -> Vec<u8> needs { std.Unsafe } { if fl.head == 0 { [] } else { pop_buffer(fl.pools()[0].lists) } }
+fn Flate.give_list(fl: Flate, move b: Vec<u8>) needs { std.Unsafe } {
+    if fl.head == 0 { return }
+    b.clear()
+    let p = fl.pools()
+    push_buffer(p[0].lists, move b, LIST_POOL_BUDGET)
+}
 fn Flate.give_wide(fl: Flate, move b: Vec<u8>) needs { std.Unsafe } {
     if fl.head == 0 { return }
     let p = fl.pools()
@@ -203,6 +232,7 @@ priv fn stop_readers(m: std.sync.Mutex<Vec<Open>>, thread: Option<u64>) needs { 
             let j = job_at(o.job)
             j.flags[STOP].store(1, .Release)
             j.sig.notify()
+            if j.board is .Some(b) { b.retire(par.INFLATE) }
             loop {
                 let seen = j.sig.epoch()
                 if j.flags[RUNNING].load(.Acquire) == 0 { break }
@@ -254,6 +284,7 @@ pub fn Flate.clear_pools(fl: Flate) needs { std.Unsafe } {
     if fl.head == 0 { return }
     drop_buffers(fl.pools()[0].wide)
     drop_buffers(fl.pools()[0].bytes)
+    drop_buffers(fl.pools()[0].lists)
 }
 
 /// Cuánto guardan los grupos: bytes y búferes de `u16`, y bytes y búferes de bytes.
@@ -272,12 +303,19 @@ priv fn weigh(v: Vec<Vec<u8>>) -> (u64, u64) {
 
 /// Como `flate.inflate_limited`, en serie y con las tablas de este acceso: así miles de flujos pequeños no pagan unas
 /// nuevas cada uno.
-pub fn Flate.serial(fl: Flate, input: [u8], size_hint: Option<u64>, limit: u64) -> Vec<u8> needs { std.Unsafe } fails { error.Error } {
+pub fn Flate.serial(fl: Flate, input: [u8], size_hint: Option<u64>, limit: u64) -> Vec<u8> needs { Sys, std.Unsafe } fails { error.Error } {
     let tables = fl.take_tables()
-    let out = try flate.inflate_limited_with(mut tables[0], input, size_hint, limit)
+    let out = try flate.inflate_looking(mut tables[0], input, size_hint, limit) {
+        fl.still()?
+        fl.check()?
+    }
     fl.give_tables(move tables)
     match move out {
-        .Ok(v) => v
+        .Ok(v) => {
+            // Al pasar del tope se para en cualquier sitio: se paga lo mismo.
+            fl.spend(std.num.min<u64>(v.len(), std.u64.saturating_add(limit, 1)))?
+            v
+        }
         .Err(e) => { fail e }
     }
 }

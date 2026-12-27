@@ -1,3 +1,45 @@
+# PDF reales: las 9 páginas que faltaban
+
+Aquí Blood se aparta de Rust a propósito. Ningún arreglo mira el nombre, el tamaño ni el contenido de un fichero concreto.
+
+| Páginas | Causa | Cambio | Ficheros |
+|---|---|---|---|
+| `bug1050040`, `bug1802506`, `issue2840`, `issue4934`, `issue5244` | Fuente sin incrustar (o con el programa dañado, `bug1050040`) que el sistema tiene con ese nombre; Teseo ponía otra | Se usa la instalada que se llama igual; lo que no tenga sale de la incluida. Helvetica, Times y Courier siguen con las incluidas | `pdffonts/named.blood` (nuevo), `pdffonts/{system,standard,load,fallback,pdf_font}`, `font/standard` |
+| `postscript_type4_many_outputs` | CMYK interpolado en línea recta entre 16 colores; el cian real pierde todo el rojo al 75 % | Malla medida de 5 pasos por tinta, con el mismo método (mediana de PDFium, Poppler y PDFKit) | `function/cmyk` |
+| `PDFBOX-4352-0` | Al rescatar la xref, un `/Encrypt` que no es un diccionario impedía abrir | El rescate sigue sin descifrar; lo que no se entienda queda en blanco | `document/recover` |
+| `PDFBOX-4352-0`, `issue22487` | Un contenido que no se descodifica daba error de página | Página en blanco y aviso, como ya se hacía con una imagen rota. Los topes de tamaño siguen siendo error | `builder/{page,lenient}` |
+| `jbig2_file_header` | Se toleraba la cabecera de fichero JBIG2, que ISO 32000-1 (7.4.7) no permite | La imagen no se pinta | `jbig2/segments` |
+| `issue22487` | Teseo lee `BrotliDecode`; los cuatro jueces, no | Filtro desconocido | `filters/filters` |
+
+## Decisión que conviene revisar: Brotli
+
+Teseo dibujaba bien `issue22487`; lo que mandan los jueces es una página en blanco. Es una capacidad que se apaga para
+coincidir con ellos. El descodificador sigue entero y probado: `BROTLI = true` en `filters/filters.blood` lo devuelve y
+cuesta esa página. Con él apagado, `issue22486` sale en blanco y `Brotli-Prototype-FileA` no se abre; ninguna de las dos se juzga.
+Algo parecido, aunque con la norma a favor, pasa con `jbig2_file_header`: MuPDF y el Teseo de antes la dibujan.
+
+## Comprobaciones
+
+- Con los jueces guardados de este Mac (793 de las 815 páginas tienen trío): de 786 bien a 792. Ninguna acertada se pierde.
+- Aquí no hay trío para `bug1802506`, `issue2840` ni `issue5244`, porque PDFKit dibuja otra cosa que en la arena. Contra
+  los jueces oficiales, uno a uno: 0,0 frente a Poppler en las tres, y frente a PDFium en `issue2840` e `issue5244`.
+- `distancia.py` contra Rust, antes → ahora: conformidad 68 iguales → 68; monstruos 8 iguales y `fractal` distinto → igual;
+  reales 1103 iguales → 1040. Entre los dos binarios cambian 69 páginas: 38 por fuentes, 25 por CMYK, 1 por las dos y 5
+  por lo demás. Lista completa, con la distancia al juez antes y después, en `/tmp/teseo-blood/w/nreales.atribuye.txt`.
+- Cada prueba nueva falla con el código viejo (comprobado en copias).
+- `builder` tiene 3 pruebas que fallan igual en la copia de partida: `dash run edges`, `dash runs build the same scene` y
+  `clip before path then text and next run`.
+
+## Pendiente
+
+- **`issue3458`** (juzgada, Rust la acierta) falla en Blood ya en la copia de partida: «patrón de mosaico en grupo
+  knockout» (`exactr/knockout.blood:77`). Sin eso, Blood se queda en 814 como mucho. Es de la pieza de composición.
+- Las imágenes CMYK tardan un 17-25 % más (mínimos con la máquina cargada: 101 → 126 ms y 40 → 46 ms), y la primera
+  fuente sin incrustar que no sea estándar añade menos de 1 ms por mirar las carpetas.
+- Las cinco páginas de fuentes dependen de que el sistema las tenga: en macOS, sí; en un Linux sin ellas, sale la incluida.
+
+---
+
 # Base para alcanzar el Rust nuevo (`f649d0fc` → `3e96b466`)
 
 ## Aviso: esta copia se ha rehecho
@@ -190,3 +232,22 @@ Ficheros compartidos que habrá que unir a tres bandas:
 
 `trazos` es la mayor; si hace falta, se parte en puntos y densidad (`dots`, `density`, unas 1050) y trazos finos y
 cobertura (`subpixel`, `coverage`, `stroke`, el resto).
+
+---
+
+# PDF de internet mal dibujados: perfiles ICC y costuras de mosaico (25-12-2026)
+
+Aquí Blood se aparta de Rust a propósito; ningún arreglo mira el fichero.
+
+| Causa | Cambio | Ficheros |
+|---|---|---|
+| Un `ICCBased` RGB o gris se tomaba siempre por sRGB | Se aplica el perfil si es de curvas y matriz y se aparta de sRGB (más de 2,5 niveles en RGB, 10 en gris). Los de tablas, abajo | `color/icc.blood`, `color/color`, `function/space`, `image/profile.blood`, `image/pixels` |
+| Celdas de mosaico que se tocan, con los bordes a medio píxel: quedaba una rejilla del color de debajo | Si el contenido llena la celda, cada una se ajusta a píxeles enteros. Las que tienen aire alrededor no cambian | `fastr/tiling_snap.blood`, `fastr/tiling` |
+| Los perfiles ICC con tablas (todos los CMYK de imprenta) no se aplicaban | Se aplica `A2B` (`lut8`, `lut16`, `lutAToB`) para 1, 3 y 4 componentes, según `ri`, `/RI` o `/Intent`, con compensación del punto negro (ISO 18619) y, en el absoluto, el papel. En imágenes se interpola en el espacio del perfil, con el error medido (`LUT_ERROR`). Un perfil roto, como antes | `function/lut.blood`, `color/icc_lut.blood`, `color/icc`, `function/space`, `image/pixels`; el perfil se lee una vez por documento: `Document.shelved` |
+| `/DefaultGray`, `/DefaultRGB` y `/DefaultCMYK` se ignoraban | Se reescribe el espacio antes de leerlo, esté donde esté: operadores, imágenes, degradados, `Indexed`, `Separation` y `DeviceN` | `color/defaults.blood`, `builder/defaults.blood` |
+| Una imagen partida en tiras o teselas dejaba ver el fondo en los píxeles que comparten dos piezas | De cada pieza opaca cuenta lo que no tapan las que van después; esos retales no se pisan, así que sus coberturas se suman y se componen una vez: es la de la unión. Con alfa, solo si se tocan sin pisarse. Ningún borde se mueve; una imagen suelta sigue por donde iba, y también una con más de 4096 celdas por píxel | `fastr/mosaic.blood`, `fastr/plan`, `fastr/band` |
+| El `/BC` de una máscara no miraba los `/Default*` de su grupo, y un `ri` tras `Q` o dentro de un formulario no cambiaba el color heredado | El fondo se lee como lo que pinta el grupo; con qué componentes se puso el color va en el estado gráfico | `gstate/soft_mask`, `gstate/state`, `builder/defaults`, `builder/parallel` |
+| Un PDF de 17 KB con perfiles ICC de ceros pedía más de 1 GB, y una curva de millones de puntos se recorría en cada degradado | De un perfil se lee su cabecera y luego solo hasta donde acaban las etiquetas que se usan, con 4 MB de tope (el mayor de 1250 reales ocupa 2,1); nunca depende de lo que ocupa comprimido, y si pasa del tope se avisa. Lo leído se suelta: quedan sus tablas, de tamaño acotado (una rejilla mayor se remuestrea), y dos perfiles iguales comparten las suyas; la forma de las curvas se mira una vez, hasta 65.536 puntos. La tabla intermedia solo se hace si la imagen tiene píxeles que la paguen | `color/icc.blood`, `color/icc_lut.blood`, `function/lut.blood`, `function/cuts`, `image/pixels`, `document/document` |
+| Un `ICCBased` de tres componentes cuyos datos son `Lab` se leía como RGB: fondo rojo en vez de gris | Es un `Lab` con el blanco D50 del perfil; `L*` va de 0 a 100 y `a*`, `b*`, de −128 a 127 (ISO 32000-1, tabla 67) o lo que diga `/Range` | `color/icc.blood`, `color/color.blood` |
+| Un JPEG de dos componentes (`DeviceN` de dos tintas) no se dibujaba | Se decodifica como los demás, sin transformación de color, que solo existe para tres y cuatro | `jpeg/jpeg.blood` |
+| `/Separation /All` se pintaba siempre en gris neutro | Usa su espacio alternativo, como cualquier otra tinta y como hacen MuPDF, PDFium, Poppler y PDFKit. La norma (8.6.6.4) habla de aplicar el tinte a todas las tintas del dispositivo y no dice qué hacer en una pantalla. Si el alternativo no se puede leer, gris neutro | `color/color.blood` |

@@ -24,16 +24,20 @@ pub struct Tail {
     pub bytes: Vec<u8>
     /// Estado gráfico donde empieza, sin la fuente. Vive en la arena de la página.
     pub state: mem.Held<gstate.GraphicsState>
+    /// Los de los `q` que siguen abiertos.
+    pub saved: mem.Held<gstate.GraphicsState>
     /// Si hay fuente vigente, y el nombre del recurso con que se leyó.
     pub has_font: bool
     pub font: Vec<u8>
 }
 
-/// Cómo acabó, el final que quede por dibujar (ninguno o uno) y cuántos bloques hubo que repetir.
+/// Cómo acabó, el final que quede por dibujar (ninguno, uno, o dos si por medio se quita el recorte: `clip_end`) y cuántos bloques hubo que repetir.
 pub struct Outcome {
     pub end: DirectEnd
     pub tail: Vec<Tail>
     pub redone: u64
+    /// El primer final sigue dentro del recorte con que se empezó, si lo había. El segundo, nunca.
+    pub inside: bool
 }
 
 /// La entrega en marcha.
@@ -48,33 +52,97 @@ struct Delivery {
     delivered: u64
     tail_after: u64
     redone: u64
+    /// Si los bloques acaban dentro de un `q` y se cortan: entonces no se cocinan según se leen.
+    cutting: bool
+    /// Bytes por saltar de lo que ya pintó otro.
+    skip: u64
+    /// Si se empezó detrás de un principio: entonces se deja un final aunque se lleve poco, que el otro camino es mucho peor.
+    started: bool
+    /// Lo de `Start.floor`, hasta que un `Q` quita el recorte; y si ya lo quitó.
+    floor: u64
+    floored: bool
+    /// `Exec.base`.
+    base: u64
 }
 
 fn Delivery.new(tail_after: u64) -> Delivery {
-    Delivery { session: Session.new(), carry: [], tail: [], delivered: 0, tail_after, redone: 0 }
+    Delivery { session: Session.new(), carry: [], tail: [], delivered: 0, tail_after, redone: 0, cutting: false, skip: 0, started: false, floor: 0, floored: false, base: 0 }
+}
+
+fn Delivery.starting(tail_after: u64, start: Option<Start>) -> Delivery {
+    let d = Delivery.new(tail_after)
+    if start is .Some(s) {
+        d.session.begin(s)
+        d.skip = s.skip
+        d.started = true
+        d.floor = s.floor
+        d.base = s.saved.len()
+    }
+    d
 }
 
 /// Lo que comparten los pasos de una lectura.
 @derive(Copy) struct Desk { r: Res, shelf: Shelf }
 
-/// Interpreta `data` en tablas del depósito y deja el resultado en `out`, si se pudo. Sin sesión, supone el estado inicial,
-/// con la matriz que dejó el último bloque aceptado.
+/// Interpreta `data` y deja el resultado en `out`, si se pudo. Sin sesión, supone el estado inicial, con la matriz que dejó el
+/// último bloque aceptado.
 fn guess_block(k: Desk, data: [u8], mut out: Vec<Exec>) needs { builder.Io } {
-    let e = Exec.new(k.shelf.take(), k.r.hinted_ctm())
     let safe: Option<Safe> = .None
-    finish_block(k, move e, data, false, mut safe, mut out)
+    if can_cook(k) && !finish_block(k, k.fresh_guess(data), true, data, false, mut safe, mut out) { return }
+    let _ = finish_block(k, k.fresh_guess(data), false, data, false, mut safe, mut out)
 }
 
-priv fn finish_block(k: Desk, move fresh: Exec, data: [u8], inherited: bool, mut safe: Option<Safe>, mut out: Vec<Exec>) needs { builder.Io } {
+priv fn Desk.fresh_guess(k: Desk, data: [u8]) -> Exec { Exec.new(k.shelf.take(data.len()), k.r.hinted_ctm()) }
+
+/// Si merece la pena intentar cocinar el bloque siguiente.
+priv fn can_cook(k: Desk) -> bool { !(k.r.kitchen is .None) && k.r.worth_cooking() }
+
+/// Cocina un bloque interpretado con el estado real, ya con sus tablas.
+priv fn cook_block(k: Desk, mut e: Exec) needs { libm.Libm, mem.Mem } {
+    let .Some(held) = k.r.kitchen else { return }
+    let count = e.sheet.ops.len()
+    if count == 0 { return }
+    // La figura que venía de antes se deja para cuando se sepa entera (`settle`).
+    let skip: u64 = if e.path.prior == NO_ID { 0 } else { 1 }
+    if skip == 1 && !fills_path(e.sheet.ops[0], e.path.prior) { return }
+    let pan = k.shelf.take_pan()
+    let dabs = k.shelf.take_dabs(count)
+    let ok = pan.cook(held.get()[0], fastr.Raw {
+        ops: e.sheet.ops.view_of()[skip..count], paths: scene.PathStore { verbs: e.sheet.path.verbs.view_of(), points: e.sheet.path.points.view_of(), spans: e.sheet.spans.view_of() }
+        matrices: e.sheet.matrices.view_of(), paints: e.sheet.paints.view_of(), runs: e.sheet.runs.view_of(), glyphs: e.sheet.glyphs.view_of()
+    }, mut dabs)
+    k.shelf.give_pan(move pan)
+    k.r.cooked(ok)
+    if ok { e.cooked.push(move dabs) } else { k.shelf.give_dabs([move dabs]) }
+}
+
+/// Si es el relleno del trazado `path`.
+priv fn fills_path(op: scene.Op, path: u32) -> bool {
+    match op {
+        .Fill { path: own, .. } => own.id == path
+        _ => false
+    }
+}
+
+/// Lee el bloque con `fresh`, cocinándolo según se lee si `live`. `true` si hay que leerlo otra vez sin cocinar.
+priv fn finish_block(k: Desk, move fresh: Exec, live: bool, data: [u8], inherited: bool, mut safe: Option<Safe>, mut out: Vec<Exec>) -> bool needs { builder.Io } {
     let e = move fresh
+    if live && !e.go_live(k) {
+        discard(k, move e)
+        return true
+    }
+    safe = .None
     let ok = true
     e.run(k.r, data, inherited, mut safe) catch { _ => ok = false }
-    if ok { out.push(move e) } else { discard(k, move e) }
+    let again = !e.end_live(k, ok)
+    if ok && !again { out.push(move e) } else { discard(k, move e) }
+    again
 }
 
 fn discard(k: Desk, move e: Exec) {
-    let Exec { sheet, .. } = move e
+    let Exec { sheet, cooked, .. } = move e
     k.shelf.give(move sheet)
+    k.shelf.give_dabs(move cooked)
 }
 
 priv fn discard_all(k: Desk, mut guessed: Vec<Exec>) { if guessed.try_pop() is .Some(e) { discard(k, move e) } }
@@ -83,6 +151,13 @@ priv fn discard_all(k: Desk, mut guessed: Vec<Exec>) { if guessed.try_pop() is .
 /// ninguno si no se pudo. Si el bloque da algo que dibujar, queda en `made`; y en `d.session.open`, el trazado abierto tras él.
 /// `measured` es lo preparado al interpretarlo, si se hizo: solo vale si se acepta lo supuesto.
 fn Delivery.block(mut d: Delivery, k: Desk, block: [u8], tried: bool, mut guessed: Vec<Exec>, mut measured: Vec<fastr.Measured>, mut made: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
+    if d.skip != 0 {
+        discard_all(k, mut guessed)
+        let n = std.num.min(d.skip, block.len())
+        d.skip -= n
+        if n == block.len() { return .Completed }
+        return d.exact(k, block[n..], false, true, mut made)
+    }
     if d.tail.len() != 0 {
         discard_all(k, mut guessed)
         if d.tail[0].len().saturating_add(block.len()) > MAX_TAIL { return .Unsupported }
@@ -94,21 +169,24 @@ fn Delivery.block(mut d: Delivery, k: Desk, block: [u8], tried: bool, mut guesse
         let joined = std.mem.replace(mut d.carry, [])
         joined.push_bytes(block)
         d.redone += 1
-        return d.exact(k, joined, false, mut made)
+        return d.exact(k, joined, false, true, mut made)
     }
+    let cook = true
     if tried {
         if guessed.len() != 0 {
-            if d.session.matches(guessed[0]) {
+            let fit = if d.session.matches(guessed[0]) { settle(k, d.session, mut guessed[0]) } else { Settled.Color }
+            if fit == .Yes {
                 d.delivered += block.len()
                 let end = d.accept(k, mut guessed, false, mut made)
                 if end == .Completed && made.len() != 0 { std.mem.swap(mut made[0].measured, mut measured) }
                 return end
             }
             discard_all(k, mut guessed)
+            cook = fit != .Head
         }
         d.redone += 1
     }
-    d.exact(k, block, false, mut made)
+    d.exact(k, block, false, cook, mut made)
 }
 
 /// Acaba el recorrido: entrega lo retenido.
@@ -116,7 +194,7 @@ fn Delivery.finish(mut d: Delivery, k: Desk, mut made: Vec<Chunk>) -> DirectEnd 
     let carry = std.mem.replace(mut d.carry, [])
     if carry.len() == 0 { return .Completed }
     d.redone += 1
-    d.exact(k, carry, true, mut made)
+    d.exact(k, carry, true, true, mut made)
 }
 
 /// El final, si lo hay, tras `finish`.
@@ -125,42 +203,102 @@ fn Delivery.take_tail(mut d: Delivery, k: Desk) -> Vec<Tail> needs { mem.Mem } {
     if d.tail.try_pop() is .Some(bytes) {
         let state = hold_graphics(d.session.state, d.session.dashes, k.r.c.a)
         let id = d.session.state.font
-        tail.push(Tail { bytes, state, has_font: id != NO_FONT, font: if id == NO_FONT { [] } else { k.r.font_name(id) } })
+        // Solo quedan abiertos los de antes de empezar, que no llevan fuente.
+        let saved: Vec<gstate.GraphicsState> = []
+        for i in 0..d.session.saved.len() {
+            let one = hold_graphics(d.session.saved[i], d.session.dashes, k.r.c.a).get()[0]
+            saved.push(move one)
+        }
+        let all = k.r.c.a.keep(move saved)
+        // Desde el `Q` que quita el recorte, otro final: su estado es el que guardó el `q` de ese nivel.
+        let rest: Vec<Tail> = []
+        if !d.floored && d.floor != 0 {
+            match clip_end(bytes, all.len(), d.floor) {
+                .Inside => {}
+                .Unknown => return []
+                .At(at) => {
+                    rest.push(Tail {
+                        bytes: std.slice.to_vec(bytes[at..]), state: k.r.c.a.hold(k.r.c.a.one(all[d.floor - 1]))
+                        saved: k.r.c.a.hold(all[..d.floor - 1]), has_font: false, font: []
+                    })
+                    bytes.truncate(at)
+                }
+            }
+        }
+        tail.push(Tail { bytes, state, saved: k.r.c.a.hold(all), has_font: id != NO_FONT, font: if id == NO_FONT { [] } else { k.r.font_name(id) } })
+        if rest.try_pop() is .Some(second) { tail.push(move second) }
     }
     tail
 }
 
-/// Interpreta con el estado real; `safe` recibe el último punto de corte.
-priv fn Delivery.run(d: Delivery, k: Desk, block: [u8], mut safe: Option<Safe>, mut out: Vec<Exec>) needs { builder.Io } {
-    let e = Exec.new(k.shelf.take(), geom.Matrix.identity())
-    e.start_from(d.session.state, d.session.saved, d.session.dashes)
-    finish_block(k, move e, block, d.session.open.open, mut safe, mut out)
+/// Interpreta con el estado real; `safe` recibe el último punto de corte. Con `cook`, intenta cocinarlo según se lee.
+priv fn Delivery.run(d: Delivery, k: Desk, block: [u8], cook: bool, mut safe: Option<Safe>, mut out: Vec<Exec>) needs { builder.Io } {
+    let open = d.session.open.open
+    if cook && !d.cutting && can_cook(k) {
+        if !finish_block(k, d.fresh(k, block), true, block, open, mut safe, mut out) {
+            if out.len() == 0 || settle(k, d.session, mut out[0]) == .Yes { return }
+            discard_all(k, mut out)
+        }
+        let _ = finish_block(k, d.fresh(k, block), false, block, open, mut safe, mut out)
+        // No vuelve a probarse.
+        if out.len() != 0 { out[0].live_done = true }
+        return
+    }
+    let _ = finish_block(k, d.fresh(k, block), false, block, open, mut safe, mut out)
 }
 
-priv fn Delivery.exact(mut d: Delivery, k: Desk, block: [u8], last: bool, mut made: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
+priv fn Delivery.fresh(d: Delivery, k: Desk, block: [u8]) -> Exec {
+    let e = Exec.new(k.shelf.take(block.len()), geom.Matrix.identity())
+    e.start_from(d.session.state, d.session.saved, d.session.dashes)
+    e.floor = d.floor
+    e.base = d.base
+    e
+}
+
+priv fn Delivery.exact(mut d: Delivery, k: Desk, block: [u8], last: bool, cook: bool, mut made: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
     let safe: Option<Safe> = .None
     let out: Vec<Exec> = []
-    d.run(k, block, mut safe, mut out)
+    d.run(k, block, cook, mut safe, mut out)
     if out.len() != 0 {
         if safe is .Some(cut) {
-            if !last && out[0].saved.len() != 0 && block.len() - cut.offset <= MAX_CARRY {
+            if !last && out[0].saved.len() != out[0].base && block.len() - cut.offset <= MAX_CARRY {
                 d.carry = std.slice.to_vec(block[cut.offset..])
                 if cut.offset == 0 {
                     discard_all(k, mut out)
                     return .Completed
                 }
+                if out[0].cooked_ops != 0 {
+                    // Lo ya cocinado no se puede cortar. Los bloques siguientes, que acabarán igual, se cocinan ya leídos.
+                    d.cutting = true
+                    discard_all(k, mut out)
+                    d.run(k, block, false, mut safe, mut out)
+                    if out.len() == 0 { return .Unsupported }
+                    // El sitio es el mismo, pero ahora las operaciones de antes sí están en las tablas.
+                    let .Some(again) = safe else { return .Unsupported }
+                    cut = again
+                } else { k.shelf.give_dabs(std.mem.replace(mut out[0].cooked, [])) }
                 out[0].truncate(cut)
                 d.delivered += cut.offset
                 return d.accept(k, mut out, true, mut made)
             }
         }
         d.delivered += block.len()
-        return d.accept(k, mut out, true, mut made)
+        let floored = out[0].floored
+        let end = d.accept(k, mut out, true, mut made)
+        // El recorte acaba justo aquí: lo que venga ya es el final.
+        if floored { d.end_clip([]) }
+        return end
     }
     let .Some(cut) = safe else { return .Unsupported }
-    if block.len() - cut.offset > MAX_TAIL || d.delivered + cut.offset < d.tail_after { return .Unsupported }
-    d.tail.push(std.slice.to_vec(block[cut.offset..]))
+    if block.len() - cut.offset > MAX_TAIL || (!d.started && d.delivered + cut.offset < d.tail_after) { return .Unsupported }
+    if cut.floored { d.end_clip(std.slice.to_vec(block[cut.offset..])) } else { d.tail.push(std.slice.to_vec(block[cut.offset..])) }
     d.prefix(k, block[..cut.offset], mut made)
+}
+
+/// Lo que sigue al recorte es el final. El `floor` se queda, que el trozo anterior aún se lee otra vez.
+priv fn Delivery.end_clip(mut d: Delivery, move rest: Vec<u8>) {
+    d.floored = true
+    d.tail.push(rest)
 }
 
 /// Entrega el trozo anterior a un punto de corte.
@@ -169,15 +307,21 @@ priv fn Delivery.prefix(mut d: Delivery, k: Desk, block: [u8], mut made: Vec<Chu
     let safe: Option<Safe> = .None
     let out: Vec<Exec> = []
     d.redone += 1
-    d.run(k, block, mut safe, mut out)
+    d.run(k, block, true, mut safe, mut out)
     if out.len() == 0 { return .Unsupported }
     d.accept(k, mut out, true, mut made)
 }
 
-priv fn Delivery.accept(mut d: Delivery, k: Desk, mut out: Vec<Exec>, exact: bool, mut made: Vec<Chunk>) -> DirectEnd {
+priv fn Delivery.accept(mut d: Delivery, k: Desk, mut out: Vec<Exec>, exact: bool, mut made: Vec<Chunk>) -> DirectEnd needs { libm.Libm, mem.Mem } {
+    if exact && d.cutting && out.len() != 0 && !out[0].live_done && can_cook(k) {
+        cook_block(k, mut out[0])
+        if settle(k, d.session, mut out[0]) != .Yes { k.shelf.give_dabs(std.mem.replace(mut out[0].cooked, [])) }
+    }
     let .Some(e) = out.try_pop() else { return .Unsupported }
+    if exact { d.base = e.base }
     if !accept_into(mut d.session, move e, exact, mut made) { return .Unsupported }
     k.r.hint_ctm(d.session.state.ctm)
+    k.r.hint_fill(d.session.state.fill_color)
     .Completed
 }
 

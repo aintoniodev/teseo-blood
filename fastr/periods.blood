@@ -1,0 +1,169 @@
+/// Los periodos de los mosaicos densos de la página (`tiling_dense.blood`): cuáles hacen falta, a qué tamaño y cuánto cuestan. Se
+/// sabe todo al preparar el plan, así que lo que no cabe se rechaza sin dibujar nada y no depende de los hilos.
+namespace fastr
+
+/// Operaciones que se gastan como mucho en dibujar periodos, entre todos los de la página. Cada uno lo dibuja un solo hilo
+/// mientras los demás esperan, a cerca de un microsegundo por operación: medio segundo. Un mosaico denso de verdad es una trama
+/// de pocas marcas, y aun con las 64 × 64 celdas de `DENSE_LAYERS` caben más de cien por celda.
+priv const PERIOD_WORK: u64 = 524288
+/// Las muestras que se dibujan por lo que cuesta una operación.
+priv const SAMPLES_PER_OP: u64 = 64
+/// Muestras que suman como mucho los periodos de la página: 256 MB de tablas de sumas.
+priv const PERIOD_ROOM: u64 = 8388608
+
+pub const PERIOD_MESSAGE: str = "el mosaico pide demasiadas operaciones por celda"
+
+/// Muestras de un periodo por eje.
+@derive(Copy, Eq) struct PeriodSize { columns: u64, rows: u64 }
+
+/// Del patrón a las muestras de su periodo.
+fn PeriodSize.to_samples(z: PeriodSize, t: scene.Tiling) -> geom.Matrix {
+    geom.Matrix.new(z.columns.to_f64() / t.x_step.abs(), 0.0, 0.0, z.rows.to_f64() / t.y_step.abs(), 0.0, 0.0)
+}
+
+/// Lo que sale de dibujar un periodo: su integral, nada si no tiene celdas, o el texto del fallo.
+@derive(Copy) struct PeriodMade { sums: Option<PeriodSums>, why: Option<mem.Held<u8>> }
+
+@derive(Copy) struct Period { id: scene.TilingId, size: PeriodSize, sums: mem.Once<PeriodMade> }
+
+/// Los periodos de dentro de máscaras y celdas no se conocen hasta pintarlas: se guardan los primeros que salen, con estas
+/// muestras cada uno, y los demás se dibujan cada vez.
+priv const LATE_PERIODS: u64 = 64
+priv const LATE_SAMPLES: u64 = 131072
+
+/// Los de la página, en una tabla de huecos: se busca en cada relleno de cada banda.
+@derive(Copy) pub struct Periods {
+    priv all: [Period]
+    priv slots: [u32]
+    priv most: u64
+    /// El peso de cada nodo con todas sus celdas.
+    priv weights: [u64]
+    /// Los que salen al pintar: la clave de cada uno, o 0, y su periodo.
+    priv late: [Atomic<u64>]
+    priv late_sums: [mem.Once<PeriodMade>]
+}
+
+pub fn Periods.none(a: mem.Arena) -> Periods from {} needs { mem.Mem } {
+    Periods { all: a.keep([]), slots: a.keep([]), most: PERIOD_ROOM, weights: a.keep([]), late: a.zeroed<Atomic<u64>>(0), late_sums: a.keep([]) }
+}
+
+/// El periodo de un relleno que no estaba en el plan, si queda sitio para compartirlo. Falla si él solo no cabe en
+/// `PERIOD_WORK`: es el mismo tope para cualquiera, así que no depende de quién llegue antes.
+fn Periods.unforeseen(p: Periods, s: scene.Scene, id: scene.TilingId, z: PeriodSize) -> Option<mem.Once<PeriodMade>> fails { error.Error } {
+    if p.weights.len() != 0 && period_work(s.tilings[id.index()], p.weights) > PERIOD_WORK { fail .Unsupported(PERIOD_MESSAGE.clone()) }
+    let key = id.index() * 16777216 + z.columns * 4096 + z.rows
+    for i in 0..p.late.len() {
+        let seen = p.late[i].load(.Acquire)
+        if seen == 0 {
+            let (now, won) = p.late[i].compare_exchange(0, key, .AcqRel, .Acquire)
+            seen = if won { key } else { now }
+        }
+        if seen == key { return .Some(p.late_sums[i]) }
+    }
+    .None
+}
+
+/// Cuántos periodos distintos se dibujan.
+fn Periods.count(p: Periods) -> u64 { p.all.len() }
+
+/// Las celdas que se dibujan en un periodo, en cada eje.
+fn period_spans(t: scene.Tiling) -> (CellSpan, CellSpan) fails { error.Error } {
+    let (wide, tall) = (t.x_step.abs(), t.y_step.abs())
+    let xs = cells_over_interval(0.0, wide, t.bbox.x0(), t.bbox.x1(), t.x_step)?.inner(0.0, wide, t.bbox.x0(), t.bbox.x1(), t.x_step)
+    let ys = cells_over_interval(0.0, tall, t.bbox.y0(), t.bbox.y1(), t.y_step)?.inner(0.0, tall, t.bbox.y0(), t.bbox.y1(), t.y_step)
+    (xs.thinned(DENSE_LAYERS), ys.thinned(DENSE_LAYERS))
+}
+
+/// Cuántas celdas se dibujan para un periodo; las de un mosaico mal hecho no se dibujan.
+fn period_cells(t: scene.Tiling) -> u64 {
+    if t.x_step == 0.0 || t.y_step == 0.0 { return 0 }
+    let .Ok((xs, ys)) = try period_spans(t) else { return 0 }
+    product((xs.count() + xs.every.to_u64() - 1) / xs.every.to_u64(), (ys.count() + ys.every.to_u64() - 1) / ys.every.to_u64())
+}
+
+/// Lo que cuesta dibujar un periodo de `t`, en operaciones: celdas por peso. `weights` son los de `node_weights` con todas las
+/// celdas de dentro.
+pub fn period_work(t: scene.Tiling, weights: [u64]) -> u64 { product(period_cells(t), weights[t.cell.index()]) }
+
+/// El tamaño del periodo cuando el patrón se pinta con `to_device`: el doble de sus píxeles, mientras quepan entre todos.
+fn Periods.size(p: Periods, t: scene.Tiling, to_device: geom.Matrix) -> PeriodSize { size_within(p.most, t, to_device) }
+
+fn Periods.late_size(p: Periods, t: scene.Tiling, to_device: geom.Matrix) -> PeriodSize { size_within(LATE_SAMPLES, t, to_device) }
+
+priv fn size_within(most: u64, t: scene.Tiling, to_device: geom.Matrix) -> PeriodSize {
+    let columns = dense_samples((to_device.a.abs() + to_device.b.abs()) * t.x_step.abs())
+    let rows = dense_samples((to_device.c.abs() + to_device.d.abs()) * t.y_step.abs())
+    let over = columns * rows / most.to_f64()
+    if over > 1.0 {
+        // Se quita del eje más largo antes que del corto.
+        let root = most.to_f64().sqrt()
+        if columns <= root { rows = (most.to_f64() / columns).floor() }
+        else if rows <= root { columns = (most.to_f64() / rows).floor() }
+        else {
+            columns = root.floor()
+            rows = root.floor()
+        }
+    }
+    PeriodSize { columns: columns.to_u64(), rows: rows.to_u64() }
+}
+
+@overflow(wrap)
+priv fn slot_of(id: scene.TilingId, z: PeriodSize, room: u64) -> u64 {
+    let h = (id.index() * 16777216 + z.columns * 4096 + z.rows) * 0x9E3779B97F4A7C15
+    (h >> 32) & (room - 1)
+}
+
+/// El hueco de ese periodo, o el primero libre donde iría.
+priv fn probe(all: [Period], slots: [u32], id: scene.TilingId, z: PeriodSize) -> u64 {
+    let at = slot_of(id, z, slots.len())
+    while slots[at] != 0 {
+        let one = all[slots[at].to_u64() - 1]
+        if one.id.index() == id.index() && one.size == z { return at }
+        at = (at + 1) & (slots.len() - 1)
+    }
+    at
+}
+
+fn Periods.find(p: Periods, id: scene.TilingId, z: PeriodSize) -> Option<Period> {
+    if p.slots.len() == 0 { return .None }
+    let at = probe(p.all, p.slots, id, z)
+    if p.slots[at] == 0 { return .None }
+    .Some(p.all[p.slots[at].to_u64() - 1])
+}
+
+/// Los periodos de los rellenos con más de `limit` celdas. Los que no caben en `PERIOD_WORK`, por orden de dibujo, son un error, o
+/// quedan marcados si el plan apunta lo que no se puede dibujar.
+fn Periods.of(a: mem.Arena, s: scene.Scene, p: Plan, costs: [TilingCost], limit: u64, weights: [u64]) -> Periods from {} needs { mem.Mem } fails { error.Error } {
+    let dense: u64 = 0
+    for one in costs { if one.cells > limit { dense += 1 } }
+    let shared: Vec<mem.Once<PeriodMade>> = []
+    for _ in 0..LATE_PERIODS { shared.push(a.once()) }
+    let room = Periods {
+        most: std.num.max(PERIOD_ROOM / std.num.max(dense, 1), 256), weights: a.dup(weights), late: a.zeroed<Atomic<u64>>(LATE_PERIODS)
+        late_sums: a.keep(move shared), ..Periods.none(a)
+    }
+    if dense == 0 { return room }
+    let size: u64 = 4
+    while size < dense * 2 { size *= 2 }
+    let slots: Vec<u32> = std.Vec.filled(size, 0u32)
+    let all: Vec<Period> = []
+    let spent: u64 = 0
+    for one in costs {
+        if one.cells <= limit { continue }
+        let tiling = s.tilings[one.id.index()]
+        let z = room.size(tiling, tiling.to_node.then(one.device))
+        let at = probe(all.view_of(), slots.view_of(), one.id, z)
+        if slots[at] != 0 { continue }
+        let work = period_work(tiling, weights).saturating_add(z.columns * z.rows / SAMPLES_PER_OP)
+        if work > PERIOD_WORK - spent {
+            let .Some(b) = p.blame else { fail .Unsupported(PERIOD_MESSAGE.clone()) }
+            let from = p.origins[one.step.to_u64()]
+            b.skip(from.node.to_u64(), from.op.to_u64())
+            continue
+        }
+        spent += work
+        all.push(Period { id: one.id, size: z, sums: a.once() })
+        slots[at] = all.len().to_u32()
+    }
+    Periods { all: a.keep(move all), slots: a.keep(move slots), ..room }
+}

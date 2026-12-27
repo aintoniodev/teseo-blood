@@ -1,0 +1,421 @@
+/// Bloques de casi todo literales, leídos por cuatro sitios a la vez.
+///
+/// Un código de Huffman se lee en serie: hasta no saber cuánto ocupa un símbolo no se sabe dónde empieza el siguiente, y
+/// el procesador pasa casi todo el tiempo esperando esa cadena. Aquí un bloque se lee con cuatro cursores, `CURSORS`,
+/// repartidos por él. El primero empieza donde toca; los demás, en un bit cualquiera, y al cabo de unas decenas de
+/// símbolos suelen caer en los mismos comienzos que la lectura buena: un código de Huffman se sincroniza solo.
+///
+/// **Por qué es exacto.** Con las mismas tablas, lo que se lee desde un bit depende solo de ese bit. Cada cursor tira lo que
+/// leyó hasta su arranque, `start`, y lo suyo solo vale si el anterior, que ya vale, llega justo a ese bit. Si se lo salta,
+/// se tira lo suyo y lo de los siguientes, y se sigue desde donde acabó el último bueno. Nada depende de la suerte: solo la
+/// velocidad.
+///
+/// Una copia puede leer de lo que aún no se ha escrito, así que cada cursor apunta las suyas (`marks`), deja el hueco y
+/// quien junta los tramos las hace en orden. Todo lo raro (fin de bloque, código no válido, sin sitio) para al cursor en el
+/// comienzo de ese símbolo, y desde ahí sigue el bucle de siempre, que da el mismo resultado o el mismo error.
+namespace flate
+
+pub const CURSORS: u64 = 4
+/// Lo que puede dar un cursor en una ronda, más la holgura de la última escritura.
+pub const LANE_STRIDE: u64 = 16384
+priv const LANE_ROOM: u64 = 15600
+/// Copias que puede apuntar un cursor en una ronda.
+pub const LANE_MARKS: u64 = 2048
+/// Bits que lee un cursor antes de su arranque: unos cien símbolos.
+priv const WARM_BITS: u64 = 768
+/// Tramo de un cursor, en bits: por debajo, sincronizarse cuesta más de lo que ahorra; por encima, no cabe la salida.
+priv const LEAST_SEGMENT: u64 = 2400
+priv const MOST_SEGMENT: u64 = 48000
+/// Lo que se lee de más por vuelta, como mucho: cinco literales de la tabla y un símbolo raro.
+priv const STRIDE_BITS: u64 = 110
+/// Peso de los literales, sobre 32768, desde el que un bloque va por aquí.
+pub const LITERAL_WEIGHT: u64 = 26214
+
+/// Un literal en `DecodeTables.lit`: sus bits, el byte y un uno para contarlo. Lo que no es un literal corto vale cero: no
+/// gasta ni escribe, así que leer cinco seguidos se queda parado en él sin preguntar.
+priv const LIT_COUNT: u32 = 0x0100_0000
+
+/// Memoria de los cuatro cursores.
+pub struct LaneRoom {
+    /// Lo que escribe cada uno, en `LANE_STRIDE` bytes; el hueco de una copia lleva cualquier cosa.
+    pub bytes: [u8; 65536]
+    /// Las copias de cada uno, en orden: `(sitio << 32) | (longitud << 16) | distancia`.
+    pub marks: [u64; 8192]
+    pub made: [u64; 4]
+    pub marked: [u64; 4]
+    /// Bit por el que va cada uno.
+    priv at: [u64; 4]
+    /// Si paró en un símbolo raro.
+    priv odd: [bool; 4]
+}
+
+fn LaneRoom.new() -> LaneRoom {
+    LaneRoom { bytes: [0u8; 65536], marks: [0u64; 8192], made: [0u64; 4], marked: [0u64; 4], at: [0u64; 4], odd: [false; 4] }
+}
+
+/// La tabla de literales sale de la de literales y longitudes.
+@overflow(wrap)
+fn fill_literals(litlen: [u32; 2048], mut lit: [u32; 2048]) {
+    for i in 0..2048u64 {
+        let e = litlen[i]
+        lit[i] = if e & SPECIAL == 0 { LIT_COUNT | (e & 0xFFFF) } else { 0 }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn word_at(input: [u8], bit: u64) -> u64 { std.bytes.load_u64_le(input, bit >> 3) >> (bit & 7) }
+
+/// El símbolo del bit `at`, que no es un literal corto: apunta una copia o escribe un literal largo. Verdadero si es raro.
+@inline(always) @overflow(wrap)
+priv fn odd_symbol(t: DecodeTables, input: [u8], mut r: LaneRoom, k: u64, mut at: u64, mut made: u64, mut marked: u64) -> bool {
+    let w = word_at(input, at)
+    let e = t.litlen[w & 2047]
+    if e & SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((w >> 11) & 15)) & 8191] }
+    if e & (INVALID | EOB) != 0 { return true }
+    let total = (e & 255).to_u64()
+    if e & LENGTH == 0 {
+        r.bytes[(k * LANE_STRIDE + made) & 65535] = (e >> 8).to_u8()
+        made += 1
+        at += total
+        return false
+    }
+    if marked >= LANE_MARKS { return true }
+    let extra = ((e >> 17) & 15).to_u64()
+    let length = ((e >> 8) & 0x1FF).to_u64() + ((w >> ((total - extra) & 63)) & ((1u64 << extra) - 1))
+    // La longitud gasta 20 bits como mucho y la distancia, 28: quedan 57 al leer.
+    let rest = w >> (total & 63)
+    let d = t.dist[rest & 255]
+    if d & SUBTABLE != 0 { d = t.dist_sub[((d >> 8).to_u64() + ((rest >> 8) & 127)) & 4095] }
+    if d & INVALID != 0 { return true }
+    let dtotal = (d & 255).to_u64()
+    let dextra = ((d >> 23) & 15).to_u64()
+    let dist = ((d >> 8) & 0x7FFF).to_u64() + ((rest >> ((dtotal - dextra) & 63)) & ((1u64 << dextra) - 1))
+    r.marks[(k * LANE_MARKS + marked) & 8191] = (made << 32) | (length << 16) | dist
+    marked += 1
+    made += length
+    at += total + dtotal
+    false
+}
+
+/// Lleva un cursor, símbolo a símbolo, hasta `stop` o más allá. `last` es el último bit desde el que se puede leer.
+@overflow(wrap)
+priv fn walk(t: DecodeTables, input: [u8], mut r: LaneRoom, k: u64, stop: u64, last: u64) {
+    let at = r.at[k]
+    let made = r.made[k]
+    let marked = r.marked[k]
+    while at < stop && !r.odd[k] {
+        if at > last || made >= LANE_ROOM {
+            r.odd[k] = true
+            break
+        }
+        let e = t.lit[word_at(input, at) & 2047]
+        if e != 0 {
+            r.bytes[(k * LANE_STRIDE + made) & 65535] = (e >> 8).to_u8()
+            made += 1
+            at += (e & 255).to_u64()
+            continue
+        }
+        if odd_symbol(t, input, mut r, k, mut at, mut made, mut marked) { r.odd[k] = true }
+    }
+    r.at[k] = at
+    r.made[k] = made
+    r.marked[k] = marked
+}
+
+/// Hasta cinco literales de un cursor.
+@derive(Copy) priv struct Five { word: u64, bytes: u64, sum: u32, last: u32 }
+
+@inline(always) @overflow(wrap)
+priv fn five_start(input: [u8], at: u64) -> Five { Five { word: word_at(input, at), bytes: 0, sum: 0, last: 0 } }
+
+@inline(always) @overflow(wrap)
+priv fn five_next(t: DecodeTables, f: Five, shift: u64) -> Five {
+    let e = t.lit[f.word & 2047]
+    Five { word: f.word >> (e & 63).to_u64(), bytes: f.bytes | ((e & 0xFF00).to_u64() << shift) , sum: f.sum + e, last: e }
+}
+
+/// Lleva los cuatro cursores a la vez hasta que uno pasa de su tope o se queda sin sitio, o hasta que quedan menos
+/// de dos que sirvan. No sirven los de `idle`, un bit por cursor, ni los parados en un símbolo raro, que no estorban: su
+/// entrada de `lit` es cero y no avanzan. Da los que no sirven.
+@inline(never) @overflow(wrap)
+priv fn race(t: DecodeTables, input: [u8], mut r: LaneRoom, stop: [u64; 4], idle: u32) -> u32 {
+    let p0 = r.at[0]
+    let p1 = r.at[1]
+    let p2 = r.at[2]
+    let p3 = r.at[3]
+    let o0 = r.made[0]
+    let o1 = r.made[1]
+    let o2 = r.made[2]
+    let o3 = r.made[3]
+    let m0 = r.marked[0]
+    let m1 = r.marked[1]
+    let m2 = r.marked[2]
+    let m3 = r.marked[3]
+    let odd = idle
+    // El último bit y la última salida desde los que se da otra vuelta: al pasarse, la resta sale negativa.
+    let e0 = stop[0] - 1
+    let e1 = stop[1] - 1
+    let e2 = stop[2] - 1
+    let e3 = stop[3] - 1
+    let full = LANE_ROOM - 1
+    // Un uno en la posición de cada grupo de cuatro bits que tiene dos o menos puestos.
+    while (0x177Fu32 >> (odd & 15)) & 1 != 0 {
+        let spare = (e0 - p0) | (e1 - p1) | (e2 - p2) | (e3 - p3) | (full - o0) | (full - o1) | (full - o2) | (full - o3)
+        if spare >> 63 != 0 { break }
+        let a = five_start(input, p0)
+        let b = five_start(input, p1)
+        let c = five_start(input, p2)
+        let d = five_start(input, p3)
+        // El byte va en los bits 8 a 15 de la entrada: el primero se baja al final.
+        a = five_next(t, a, 0)
+        b = five_next(t, b, 0)
+        c = five_next(t, c, 0)
+        d = five_next(t, d, 0)
+        a = five_next(t, a, 8)
+        b = five_next(t, b, 8)
+        c = five_next(t, c, 8)
+        d = five_next(t, d, 8)
+        a = five_next(t, a, 16)
+        b = five_next(t, b, 16)
+        c = five_next(t, c, 16)
+        d = five_next(t, d, 16)
+        a = five_next(t, a, 24)
+        b = five_next(t, b, 24)
+        c = five_next(t, c, 24)
+        d = five_next(t, d, 24)
+        a = five_next(t, a, 32)
+        b = five_next(t, b, 32)
+        c = five_next(t, c, 32)
+        d = five_next(t, d, 32)
+        std.bytes.store_u64_le_slice(mut r.bytes[..], o0 & 16383, a.bytes >> 8)
+        std.bytes.store_u64_le_slice(mut r.bytes[..], LANE_STRIDE + (o1 & 16383), b.bytes >> 8)
+        std.bytes.store_u64_le_slice(mut r.bytes[..], 2 * LANE_STRIDE + (o2 & 16383), c.bytes >> 8)
+        std.bytes.store_u64_le_slice(mut r.bytes[..], 3 * LANE_STRIDE + (o3 & 16383), d.bytes >> 8)
+        p0 += (a.sum & 255).to_u64()
+        p1 += (b.sum & 255).to_u64()
+        p2 += (c.sum & 255).to_u64()
+        p3 += (d.sum & 255).to_u64()
+        o0 += (a.sum >> 24).to_u64()
+        o1 += (b.sum >> 24).to_u64()
+        o2 += (c.sum >> 24).to_u64()
+        o3 += (d.sum >> 24).to_u64()
+        if a.last == 0 { if odd_symbol(t, input, mut r, 0, mut p0, mut o0, mut m0) { odd |= 1 } }
+        if b.last == 0 { if odd_symbol(t, input, mut r, 1, mut p1, mut o1, mut m1) { odd |= 2 } }
+        if c.last == 0 { if odd_symbol(t, input, mut r, 2, mut p2, mut o2, mut m2) { odd |= 4 } }
+        if d.last == 0 { if odd_symbol(t, input, mut r, 3, mut p3, mut o3, mut m3) { odd |= 8 } }
+    }
+    r.at = [p0, p1, p2, p3]
+    r.made = [o0, o1, o2, o3]
+    r.marked = [m0, m1, m2, m3]
+    odd
+}
+
+/// Lleva cada cursor cerca de su meta, sin llegar: lo que falta lo hace `walk`. El que acaba antes sigue dando vueltas en
+/// balde, desde donde empezó y escribiendo detrás de lo suyo, mientras queden otros dos: ir solo cuesta casi lo mismo que
+/// ir con tres más. `edge` es el último bit desde el que se puede dar una vuelta.
+@overflow(wrap)
+priv fn race_all(t: DecodeTables, input: [u8], mut r: LaneRoom, goal: [u64; 4], edge: u64) {
+    let begin = r.at
+    let at = r.at
+    let made = r.made
+    let marked = r.marked
+    let stop: [u64; 4] = [0; 4]
+    for k in 0..4u64 { stop[k] = std.num.max(std.num.min(goal[k].saturating_sub(STRIDE_BITS), edge), 1) }
+    let idle: u32 = 0
+    let full = false
+    while !full && idle.popcount() < 3 {
+        let halted = race(t, input, mut r, stop, idle)
+        for k in 0..4u64 {
+            let bit = 1u32 << k.to_u32()
+            if idle & bit == 0 {
+                at[k] = r.at[k]
+                made[k] = r.made[k]
+                marked[k] = r.marked[k]
+                if halted & bit != 0 { idle |= bit }
+                if r.at[k] < stop[k] && r.made[k] < LANE_ROOM { continue }
+                idle |= bit
+                stop[k] = edge
+                // Sin sitio detrás de lo suyo no puede dar ni una vuelta y pararía siempre a los demás: sigue `walk`.
+                if made[k] >= LANE_ROOM || begin[k] >= edge { full = true }
+            } else if r.at[k] < stop[k] && r.made[k] < LANE_ROOM { continue }
+            r.at[k] = begin[k]
+            r.made[k] = made[k]
+            r.marked[k] = marked[k]
+        }
+    }
+    r.at = at
+    r.made = made
+    r.marked = marked
+}
+
+/// Una ronda desde el bit `from`: cuántos cursores valen, con lo suyo en `r`, y en `end`, el bit por el que se sigue. Cero
+/// si aquí no compensa.
+@overflow(wrap)
+priv fn lane_round(t: DecodeTables, input: [u8], from: u64, ahead: u64, mut r: LaneRoom, mut end: u64) -> u64 {
+    if input.len() < 1024 || input.len() > HUGE_INPUT { return 0 }
+    let last = (input.len() - 8) * 8
+    if from + 4 * STRIDE_BITS >= last { return 0 }
+    let segment = std.num.min(std.num.min(ahead, last - from) / CURSORS, MOST_SEGMENT)
+    if segment < LEAST_SEGMENT { return 0 }
+    // El tope de cada uno en la vuelta rápida, para no salirse de la entrada.
+    let edge = last - STRIDE_BITS
+    r.at = [from, from + segment, from + 2 * segment, from + 3 * segment]
+    r.made = [0; 4]
+    r.marked = [0; 4]
+    r.odd = [false; 4]
+    let warm: [u64; 4] = [std.num.min(from + segment, edge); 4]
+    for k in 1..4u64 { warm[k] = std.num.min(r.at[k] + WARM_BITS, edge) }
+    race_all(t, input, mut r, warm, edge)
+    let goal: [u64; 4] = [0; 4]
+    for k in 1..4u64 {
+        // Un símbolo raro antes de sincronizarse no dice nada, pero sin él no hay arranque.
+        walk(t, input, mut r, k, warm[k], last)
+        goal[k - 1] = r.at[k]
+        r.made[k] = 0
+        r.marked[k] = 0
+    }
+    goal[3] = std.num.min(from + 4 * segment, edge)
+    race_all(t, input, mut r, goal, edge)
+    let good: u64 = 0
+    while good < CURSORS {
+        walk(t, input, mut r, good, goal[good], last)
+        end = r.at[good]
+        good += 1
+        // El siguiente vale si este ha llegado justo a su arranque.
+        if good == CURSORS || r.odd[good - 1] || end != goal[good - 1] { break }
+    }
+    good
+}
+
+/// Mayor entrada que se acepta: por debajo, sus bits caben de sobra en 64.
+priv const HUGE_INPUT: u64 = 0x0100_0000_0000_0000
+
+/// Cuánto se espera que quede de bloque, en bits: los de un mismo flujo suelen medir parecido.
+@overflow(wrap)
+priv fn expected_rest(seen: u64, previous: u64) -> u64 {
+    if previous > seen + 8192 { return previous - seen + 1536 }
+    if seen == 0 { return 49152 }
+    std.num.max(seen / 8, CURSORS * LEAST_SEGMENT)
+}
+
+/// Otra ronda en el bloque de `t`, desde donde va `bits`: cuántos cursores valen. El lector queda donde estaba: lo lleva
+/// `lanes_done` si quien llama se queda con lo leído.
+@overflow(wrap)
+pub fn lanes_round(t: DecodeTables, bits: BitReader, room: u64, mut r: LaneRoom, mut end: u64) -> u64 {
+    // Con la ventana recién movida puede haber cargados bits de antes de su comienzo.
+    if !t.literal || bits.pos * 8 < bits.bitcount { return 0 }
+    // Un literal gasta unos siete bits: no se lee más de lo que cabe.
+    let ahead = std.num.min(expected_rest(t.seen, t.previous), std.num.min(room, HUGE_INPUT) * 7)
+    lane_round(t, bits.input, bits.bit_position(), ahead, mut r, mut end)
+}
+
+/// Como `lanes_round`, con el primer cursor solo: lo que haya hasta lo primero raro. Da uno, aunque no avance.
+@overflow(wrap)
+pub fn lanes_solo(t: DecodeTables, bits: BitReader, mut r: LaneRoom, mut end: u64) -> u64 {
+    let len = bits.input.len()
+    if !t.literal || len < 8 || len > HUGE_INPUT || bits.pos * 8 < bits.bitcount { return 0 }
+    r.at[0] = bits.bit_position()
+    r.made[0] = 0
+    r.marked[0] = 0
+    r.odd[0] = false
+    walk(t, bits.input, mut r, 0, len * 8, (len - 8) * 8)
+    end = r.at[0]
+    1
+}
+
+/// Gasta el fin de bloque si es lo que sigue. Si faltan bits, no lo es.
+@overflow(wrap)
+pub fn lanes_eob(t: DecodeTables, mut bits: BitReader) -> bool {
+    let at = bits.bit_position()
+    if (at >> 3) + 8 > bits.input.len() { return false }
+    let w = word_at(bits.input, at)
+    let e = t.litlen[w & 2047]
+    if e & SUBTABLE != 0 { e = t.litlen_sub[((e >> 8).to_u64() + ((w >> 11) & 15)) & 8191] }
+    if e & INVALID != 0 || e & EOB == 0 { return false }
+    bits.ensure_bits((e & 255).to_u64()) catch { _ => return false }
+    bits.consume((e & 255).to_u64())
+    true
+}
+
+/// Pone el lector en el bit `end`.
+@overflow(wrap)
+pub fn lanes_done(mut t: DecodeTables, mut bits: BitReader, end: u64) {
+    t.seen += end - bits.bit_position()
+    let odd = end & 7
+    bits.pos = end >> 3
+    bits.bitbuf = 0
+    bits.bitcount = 0
+    if odd != 0 {
+        bits.bitbuf = (bits.input[bits.pos] >> odd.to_u8()).to_u64()
+        bits.bitcount = 8 - odd
+        bits.pos += 1
+    }
+}
+
+/// Hace una copia sin escribir ni un byte de más: detrás ya hay literales.
+@inline(always) @overflow(wrap)
+pub fn copy_exact(mut buf: [u8], at: u64, dist: u64, length: u64) {
+    if length <= 8 && dist >= length && at + 8 <= buf.len() {
+        let mask = std.u64.MAX >> (64 - length * 8)
+        let old = std.bytes.load_u64_le(buf, at)
+        let new = std.bytes.load_u64_le(buf, at - dist)
+        std.bytes.store_u64_le_slice(mut buf, at, (old & ~mask) | (new & mask))
+        return
+    }
+    for i in at..at + length { buf[i] = buf[i - dist] }
+}
+
+/// Junta en `buf[at..]` lo de los `good` primeros cursores; quien llama ha mirado que cabe.
+@overflow(wrap)
+priv fn join_lanes(r: LaneRoom, good: u64, mut buf: [u8], mut out: u64) fails { error.Error } {
+    let at = out
+    for k in 0..good {
+        let n = r.made[k]
+        let _ = std.slice.copy_from(mut buf[at..at + n], r.bytes[k * LANE_STRIDE..k * LANE_STRIDE + n])
+        for m in r.marks[k * LANE_MARKS..k * LANE_MARKS + r.marked[k]] {
+            let to = at + (m >> 32)
+            let dist = m & 0xFFFF
+            if dist > to { too_far()? }
+            copy_exact(mut buf, to, dist, (m >> 16) & 0xFFFF)
+        }
+        at += n
+    }
+    out = at
+}
+
+/// La memoria de los cursores: sale mientras se usa, porque el compilador no presta dos campos a la vez.
+pub fn DecodeTables.take_room(mut t: DecodeTables) -> Vec<LaneRoom> {
+    let room = std.mem.replace(mut t.room, [])
+    if room.len() == 0 {
+        // Uno justo: al crecer solo, pide sitio para cuatro.
+        room = Vec.with_capacity(1)
+        room.push(LaneRoom.new())
+    }
+    room
+}
+
+/// Todo lo que se pueda del bloque con cuatro cursores. Deja el lector y `out` en un comienzo de símbolo.
+pub fn decode_lanes(mut t: DecodeTables, mut bits: BitReader, mut buf: [u8], mut out: u64) fails { error.Error } {
+    let room = t.take_room()
+    let done = try fill_lanes(mut t, mut room[0], mut bits, mut buf, mut out)
+    t.room = move room
+    match move done {
+        .Ok(_) => {}
+        .Err(e) => { fail e }
+    }
+}
+
+priv fn fill_lanes(mut t: DecodeTables, mut r: LaneRoom, mut bits: BitReader, mut buf: [u8], mut out: u64) fails { error.Error } {
+    loop {
+        let room = buf.len().saturating_sub(out + HUFFMAN_SLACK)
+        let end: u64 = 0
+        let good = lanes_round(t, bits, room, mut r, mut end)
+        if good == 0 { return }
+        let total: u64 = 0
+        for k in 0..good { total += r.made[k] }
+        // Con copias largas da más de lo previsto: lo hace el bucle de siempre.
+        if total == 0 || total > room { return }
+        join_lanes(r, good, mut buf, mut out)?
+        lanes_done(mut t, mut bits, end)
+    }
+}

@@ -1,0 +1,125 @@
+/// Una cadena enorme de recortes dentro de una página normal: algo pintado antes, un recorte cualquiera puesto y más cosas
+/// encima. Es `fastr/veil.blood` para un contenido que no llega a escena.
+///
+/// El contenido se parte en tres: el principio (hasta 64 KB), la cadena, que `shrinkstream` lee y dibuja en flujo sin el recorte
+/// que tiene por encima, y lo que sigue. La cadena no deja rastro: acaba en un `Q` que devuelve el estado de antes de ella. Así que
+/// el principio y el final, puestos uno detrás del otro, son un contenido corriente con el mismo dibujo que en la página, y su
+/// escena la hace `builder`. En medio va una marca, un relleno con el estado que había: dice dónde se separan y qué
+/// matriz, recorte y color heredaba la cadena.
+namespace flujo
+
+/// La marca: un cuadrado de lado uno. Sin color propio: usa el vigente.
+priv const MARK: [u8] = b"\n0 0 1 1 re f\n"
+
+/// Lo que hay al empezar la cadena.
+@derive(Copy) priv struct Entry { ops: u64, clip: scene.ClipId, to_page: geom.Matrix, color: [f32; 3] }
+
+priv fn is_mark(s: scene.Scene, path: scene.PathId) -> bool {
+    let .Some(d) = s.paths.get(path) else { return false }
+    d.points.len() == 4 && d.points[0].x == 0.0 && d.points[0].y == 0.0 && d.points[2].x == 1.0 && d.points[2].y == 1.0
+}
+
+/// La marca es `ops[at]`, su estado no tiene nada especial y lo anterior es un relleno de su color bajo su mismo recorte.
+priv fn entry_at(s: scene.Scene, at: u64, view: surface.View) -> Option<Entry> {
+    let ops = s.nodes[s.root.index()].ops
+    if at == 0 || at >= ops.len() { return .None }
+    let .Fill { path, to_node, paint, state, .. } = ops[at] else { return .None }
+    if !is_mark(s, path) || state.index() >= s.states.len() || paint.index() >= s.paints.len() || to_node.index() >= s.matrices.len() { return .None }
+    let st = s.states[state.index()]
+    if st.blend != .Normal || st.fill_alpha < 1.0f32 || st.soft_mask is .Some(_) { return .None }
+    let .Some((clip, color)) = fastr.veil_paper(s, ops[at - 1], view) else { return .None }
+    let .Some(own) = st.clip else { return .None }
+    if own.id != clip.id { return .None }
+    .Some(Entry { ops: at, clip, to_page: s.matrices[to_node.index()], color })
+}
+
+/// La escena de `text`, que es un contenido entero de la página.
+priv fn scene_of(c: builder.Context, page: pages.PageInfo, move text: Vec<u8>, v: surface.View) -> mem.Held<scene.Scene> needs { Render } fails { error.Error } {
+    let bytes: Vec<Vec<u8>> = [move text]
+    builder.build_tail_scene(c, page, bytes.view_of(), [], gstate.GraphicsState.new(c.a), .None, view.View { width: v.width, height: v.height, page_to_pixel: v.page_to_pixel })?
+}
+
+/// Sitios del principio donde puede empezar la cadena: detrás de cada relleno y de cada `Q`.
+priv fn is_seam(text: [u8], at: u64) -> bool {
+    if at < 2 || at >= text.len() || !blank(text[at]) { return false }
+    let c = text[at - 1]
+    if (c == 'f' || c == 'F' || c == 'Q') && blank(text[at - 2]) { return true }
+    at > 2 && c == '*' && text[at - 2] == 'f' && blank(text[at - 3])
+}
+
+@inline priv fn blank(b: u8) -> bool { b == 32 || b == 10 || b == 13 || b == 9 || b == 12 || b == 0 }
+
+/// Sitios que se prueban como mucho.
+priv const MOST_SEAMS: u64 = 512
+
+/// Las reglas de la cadena que empieza donde `e`.
+priv fn rules_of(page: pages.PageInfo, view: surface.View, e: Entry) -> shrink.Rules {
+    shrink.Rules {
+        view: surface.View { page_to_pixel: e.to_page.then(view.page_to_pixel), ..view }
+        plain_spaces: page.resources.get(b"ColorSpace") is .None, inside: .Some(e.color)
+    }
+}
+
+/// `.None` si la página no es así. Todo lo que no vale se sabe antes de inflar, salvo lo que haya en medio de la cadena.
+fn render_veiled(c: builder.Context, page: pages.PageInfo, raws: [[u8]], view: surface.View, kit: Kit) -> Option<surface.Image> needs { Render } {
+    if view.width == 0 || view.height == 0 || view.page_to_pixel.invert() is .None { return .None }
+    if page.group is .Some(g) { if g.knockout { return .None } }
+    let .Some(prefix) = builder.content_prefix(raws) else { return .None }
+    let text = prefix.view_of()
+    let plain = shrink.Rules { view, plain_spaces: page.resources.get(b"ColorSpace") is .None }
+    // La cadena desde el primer byte es la página entera: no hay capas.
+    if shrinkstream.tastes_right(plain, text) { return .None }
+    let own = mem.Arena.open()
+    defer own.close()
+    let inner = builder.Context { a: own, ..c }
+    let tried: u64 = 0
+    for at in 2..text.len() {
+        if text.len() - at < shrinkstream.TASTE_BYTES || tried == MOST_SEAMS { return .None }
+        if !is_seam(text, at) { continue }
+        tried += 1
+        // La matriz y el color aún no se saben: solo se mira si lo parece.
+        if !shrinkstream.reads_as_chain(text[at..]) { continue }
+        let drawn = try layered(inner, page, raws, view, kit, text[..at])
+        match move drawn {
+            .Ok(image) => if image is .Some(_) { return image }
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+/// Las tres capas, con la cadena detrás de `before`.
+priv fn layered(c: builder.Context, page: pages.PageInfo, raws: [[u8]], view: surface.View, kit: Kit, before: [u8]) -> Option<surface.Image>
+    needs { Render } fails { error.Error }
+{
+    let opening = before.to_vec()
+    opening.push_bytes(MARK)
+    let first = scene_of(c, page, opening.clone(), view)?
+    let s = first.get()[0]
+    let count = s.nodes[s.root.index()].ops.len()
+    if count == 0 { return .None }
+    let .Some(entry) = entry_at(s, count - 1, view) else { return .None }
+    let rules = rules_of(page, view, entry)
+    let .Some(prefix) = builder.content_prefix(raws) else { return .None }
+    if !shrinkstream.tastes_right(rules, prefix.view_of()[before.len()..]) { return .None }
+    let .Some(within) = shrinkstream.chained_within(c, raws, rules, before.len()) else { return .None }
+    let shrinkstream.Within { image, rest } = move within
+    opening.push_bytes(rest.view_of())
+    let all = scene_of(c, page, move opening, view)?
+    let whole = all.get()[0]
+    whole.validate()?
+    let .Some(again) = entry_at(whole, entry.ops, view) else { return .None }
+    let tools = fastr.Tools { pool: c.pool, fl: c.d.flate(), builtin: if kit.tables is .Some(t) { t.builtin } else { .None }, gpu: kit.gpu }
+    let given = fastr.Request { t: tools, a: c.a, scene: whole, view }
+    let r = fastr.Request { scene: fastr.materialize(given)?, ..given }
+    let ops = r.scene.nodes[r.scene.root.index()].ops
+    // Sin el relleno que tapa, que ya es el papel de la capa: con él, el borde del recorte contaría dos veces.
+    let under = ops[..again.ops - 1]
+    let over = ops[again.ops + 1..]
+    if over.len() != 0 && !fastr.paints_over(r.scene, under, over, view) { return .None }
+    let below = fastr.paint_ops(r, under, .None)?
+    let layer = image
+    fastr.show_through(r, again.clip, mut layer, below)?
+    if over.len() == 0 { return .Some(move layer) }
+    .Some(fastr.paint_ops(r, over, .Some(move layer))?)
+}

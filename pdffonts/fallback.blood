@@ -1,5 +1,6 @@
 /// CIDFont sin programa que leer (sin incrustar o dañado): cada código se pasa a carácter y se dibuja con la fuente
-/// incluida o, si no lo tiene, con una del sistema, ajustado a la anchura que dice el PDF. Sin ninguna, queda el hueco.
+/// incluida o, si no lo tiene, con una del sistema. Sin ninguna, queda el hueco. La anchura que dice el PDF separa las letras,
+/// pero no las deforma: es lo que hacen los lectores maduros con estas fuentes.
 /// Portado de `src/fonts/fallback.rs`.
 namespace pdffonts
 
@@ -58,6 +59,9 @@ priv fn character(shared: Shared, unicode: u32, width: f64, bold: bool, italic: 
     pub japan1: bool
     /// El programa incrustado elige el glifo por CID cuando se conoce.
     pub by_cid: bool
+    /// La fuente no está incrustada, pero sí instalada, y sus CID son los glifos de esa: valen para un código del que no
+    /// se sabe el carácter.
+    pub by_glyph: bool
 }
 
 pub fn Characters.known(c: Characters) -> bool { c.to_unicode is .Some(_) || c.identity || c.japan1 }
@@ -144,13 +148,13 @@ pub fn Characters.embedded(c: Characters, code: u32, predefined: Option<u32>) ->
 }
 
 /// Contorno de un texto en `width` em: la ligadura si la fuente incluida la tiene y, si no, las letras seguidas y
-/// repartidas en la anchura.
+/// repartidas en la anchura si no caben en ella.
 priv fn word(shared: Shared, text: [u8], width: f64, bold: bool, italic: bool) -> scene.PathData needs { pdffonts.Io } {
     let units: Vec<u32> = Vec.new()
     letters(text, mut units)
-    if units.len() == 1 { return character(shared, units[0], width, bold, italic) }
+    if units.len() == 1 { return character(shared, units[0], 0.0, bold, italic) }
     if ligature(text) is .Some(l) {
-        if included(shared, l) is .Some(found) { return fit(move found, width, bold, italic) }
+        if included(shared, l) is .Some(found) { return fit(move found, 0.0, bold, italic) }
     }
     let glyphs: Vec<Drawn> = []
     for i in 0..units.len() {
@@ -162,7 +166,7 @@ priv fn word(shared: Shared, text: [u8], width: f64, bold: bool, italic: bool) -
     }
     let natural: f64 = 0.0
     for i in 0..glyphs.len() { natural += glyphs[i].advance }
-    let scale = if natural > 0.0 && width > 0.0 { squeeze(width / natural) } else { 1.0 }
+    let scale = if natural > 0.0 && width > 0.0 { std.num.min<f64>(squeeze(width / natural), 1.0) } else { 1.0 }
     let out = empty_path()
     let at: f64 = 0.0
     for i in 0..glyphs.len() {
@@ -178,8 +182,38 @@ priv fn word(shared: Shared, text: [u8], width: f64, bold: bool, italic: bool) -
     out
 }
 
-/// Una pareja de texto y anchura ya vista.
-@derive(Copy) priv struct Seen { text: mem.Held<u8>, len: u64, width: f64 }
+/// La mitad de la altura de un carácter en columna: su cuadro va de 0,88 a -0,12 em (`DW2`, ISO 32000-1, 9.7.4.3).
+priv const COLUMN_MIDDLE: f64 = 0.38
+/// Lo que sube y se aparta una coma o un punto, del rincón de abajo a la izquierda al de arriba a la derecha.
+priv const STOP_SHIFT: f64 = 0.6
+
+/// Los signos que en columna se escriben tumbados: rayas, puntos suspensivos, el alargamiento del katakana y los paréntesis.
+priv fn lies_down(u: u32) -> bool {
+    u == 0x2014 || u == 0x2015 || u == 0x2025 || u == 0x2026 || u >= 0x3008 && u <= 0x3011 || u >= 0x3014 && u <= 0x301c || u == 0x30fc
+        || u == 0xff08 || u == 0xff09 || u == 0xff3b || u == 0xff3d || u == 0xff5b || u == 0xff5d || u == 0xff5e
+}
+
+/// Da a un carácter en una columna de `width` em la forma que pide un CMap vertical, que la fuente sustituta no sabe.
+priv fn stand(mut path: scene.PathData, unicode: u32, width: f64) {
+    let stop = unicode == 0x3001 || unicode == 0x3002 || unicode == 0xff0c || unicode == 0xff0e
+    if !stop && !lies_down(unicode) { return }
+    let middle = width / 2.0
+    // Los puntos suspensivos descansan en la línea de base: en columna van al centro.
+    let axis = COLUMN_MIDDLE
+    if (unicode == 0x2025 || unicode == 0x2026) && path.points.len() > 0 {
+        let low = path.points[0].y
+        let high = low
+        for p in path.points { low = low.min(p.y); high = high.max(p.y) }
+        axis = (low + high) / 2.0
+    }
+    for i in 0..path.points.len() {
+        let p = path.points[i]
+        path.points[i] = if stop { geom.Point.new(p.x + STOP_SHIFT, p.y + STOP_SHIFT) } else { geom.Point.new(middle + p.y - axis, COLUMN_MIDDLE + middle - p.x) }
+    }
+}
+
+/// Una pareja de texto y anchura ya vista. Sin texto, `own` es el glifo de la fuente del sistema; si no, `NO_GLYPH`.
+@derive(Copy) priv struct Seen { text: mem.Held<u8>, len: u64, width: f64, own: u32 }
 
 /// Programa de una CIDFont sustituida: sus glifos se numeran según se piden. Un cerrojo protege el alta, así que dos
 /// hilos ven la misma numeración; el orden entre hilos es el de llegada, como con el `Mutex` de Rust.
@@ -194,13 +228,17 @@ priv fn word(shared: Shared, text: [u8], width: f64, bold: bool, italic: bool) -
     priv seed: u64
     priv bold: bool
     priv italic: bool
+    /// Escribe en columnas con un CMap de caracteres: los signos toman su forma vertical (`stand`).
+    priv columns: bool
+    /// La fuente del sistema que se llama como la que falta, si está.
+    priv named: [Program]
 }
 
-fn Fallback.new(a: mem.Arena, bold: bool, italic: bool) -> Fallback from {} needs { mem.Mem } {
+fn Fallback.new(a: mem.Arena, bold: bool, italic: bool, columns: bool, named: [Program]) -> Fallback from {} needs { mem.Mem } {
     let count: [Atomic<u64>] = a.zeroed(1)
     // La dirección cambia en cada ejecución: un PDF no puede preparar choques.
     let seed = mem.address(a, count)
-    Fallback { a, lock: a.lock(), count, glyphs: Sparse.new(a, 256), index: Sparse.new(a, 512), seed, bold, italic }
+    Fallback { a, lock: a.lock(), count, glyphs: Sparse.new(a, 256), index: Sparse.new(a, 512), seed, bold, italic, columns, named: a.hold(named).get() }
 }
 
 @overflow(wrap)
@@ -211,20 +249,25 @@ priv fn hash(seed: u64, text: [u8], bits: u64) -> u64 {
 }
 
 /// El número del glifo de un texto y una anchura, nuevo si no se había pedido.
-pub fn Fallback.glyph(f: Fallback, text: [u8], width: f64) -> Option<u32> needs { mem.Mem } {
+pub fn Fallback.glyph(f: Fallback, text: [u8], width: f64) -> Option<u32> needs { mem.Mem } { f.number(text, NO_GLYPH, width) }
+
+/// Lo mismo para el glifo `own` de la fuente del sistema que se llama como la que falta.
+fn Fallback.own_glyph(f: Fallback, own: u32, width: f64) -> Option<u32> needs { mem.Mem } { f.number(b"", own, width) }
+
+priv fn Fallback.number(f: Fallback, text: [u8], own: u32, width: f64) -> Option<u32> needs { mem.Mem } {
     f.lock.acquire()
     defer f.lock.release()
     let bits = width.to_bits()
-    let at = hash(f.seed, text, bits) % INDEX
+    let at = hash(f.seed ^ mix(own.to_u64()), text, bits) % INDEX
     loop {
         let .Some(gid) = f.index.get(at) else { break }
-        if f.glyphs.get(gid.to_u64()) is .Some(seen) && seen.width.to_bits() == bits && seen.len == text.len() && seen.text.get() == text { return .Some(gid) }
+        if f.glyphs.get(gid.to_u64()) is .Some(seen) && seen.width.to_bits() == bits && seen.own == own && seen.len == text.len() && seen.text.get() == text { return .Some(gid) }
         at = (at + 1) % INDEX
     }
     let next = f.count[0].load(.Acquire)
     if next >= MAX_GLYPHS { return .None }
     let gid = next.to_u32()
-    f.glyphs.put(f.a, next, Seen { text: f.a.hold(f.a.dup(text)), len: text.len(), width })
+    f.glyphs.put(f.a, next, Seen { text: f.a.hold(f.a.dup(text)), len: text.len(), width, own })
     f.index.put(f.a, at, gid)
     f.count[0].store(next + 1, .Release)
     .Some(gid)
@@ -257,5 +300,24 @@ pub fn Fallback.advance(f: Fallback, gid: u64) -> f64 needs { mem.Mem } {
 
 fn Fallback.outline(f: Fallback, shared: Shared, gid: u64) -> scene.PathData needs { pdffonts.Io } fails { error.Error } {
     let .Some(seen) = f.entry(gid) else { fail .Invalid("glifo sustituto desconocido") }
-    word(shared, seen.text.get(), seen.width, f.bold, f.italic)
+    if seen.own != NO_GLYPH {
+        // Un glifo que la instalada no tiene deja el hueco.
+        if drawn(shared, f.named[0], seen.own.to_u64()) is .Some(found) { return fit(move found, 0.0, false, false) }
+        return empty_path()
+    }
+    let text = seen.text.get()
+    let units: Vec<u32> = Vec.new()
+    letters(text, mut units)
+    let one: Option<u32> = if units.len() == 1 { .Some(units[0]) } else { ligature(text) }
+    if one is .Some(unicode) {
+        // La de verdad ya trae su negrita y su cursiva.
+        if named_character(shared, f.named, unicode) is .Some(found) {
+            let path = fit(move found, 0.0, false, false)
+            if f.columns { stand(mut path, unicode, seen.width) }
+            return path
+        }
+    }
+    let path = word(shared, text, seen.width, f.bold, f.italic)
+    if f.columns && units.len() == 1 { stand(mut path, units[0], seen.width) }
+    path
 }

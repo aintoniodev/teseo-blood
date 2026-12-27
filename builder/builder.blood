@@ -15,6 +15,8 @@ priv const NO_ID: u32 = 0xffffffff
 /// Lo que se va montando de una página. Lo que hay en listas `mem.List` son datos de la arena que se leen sin prestar el
 /// constructor.
 struct Builder {
+    /// Operadores ejecutados, para mirar la memoria cada `LOOK_EVERY`.
+    steps: u64
     held: mem.Held<Context>
     scene: Tables
     loader: mem.Held<pdffonts.Loader>
@@ -69,15 +71,22 @@ struct Builder {
     /// Se está construyendo el grupo de una máscara de luminosidad: CMYK se convierte con la fórmula de dispositivo. En
     /// Rust es una variable del hilo (`cmyk::device_formula`).
     device_formula: bool = false
+    /// Con qué se cambian los espacios de color de cada ámbito y propósito; el 0 no cambia nada.
+    remaps: mem.List<color.Remap>
+    remap_ids: std.Map<RemapKey, u32>
+    /// El de lo que se está leyendo: lo pone cada operador que nombra un recurso.
+    variant: u32 = 0
     /// La escala de página de lo que se construye.
     room: PageRoom
     /// Lo que se ha saltado.
     skips: Skips
+    /// Si hay `Context.salvage`, a mano para el bucle.
+    salvages: bool
     /// Lo que ya falló, con el sitio de su error en `errors`.
     failed: Index<FailedKey>
     errors: Vec<error.Error>
     /// Nodos a los que les falta algo, y cuánto.
-    torn_nodes: std.Map<u64, u32>
+    torn_nodes: std.Map<u64, Tally>
     /// Máscaras que no se pueden usar: el sitio de su error, si lo hubo.
     broken_masks: std.Map<syntax.ObjRef, u32>
 }
@@ -86,6 +95,7 @@ struct Builder {
 fn Builder.new(c: Context) -> Builder needs { mem.Mem } {
     let a = c.a
     Builder {
+        steps: 0
         held: a.hold(a.one(c))
         scene: Tables.new()
         loader: boxed(a, pdffonts.Loader.new(a, c.d, c.fonts.pdf))
@@ -119,6 +129,8 @@ fn Builder.new(c: Context) -> Builder needs { mem.Mem } {
         annotation_bytes: .None
         live_content: 0
         meshes: gstate.MeshBudget.new()
+        remaps: mem.List.new()
+        remap_ids: std.Map.new()
         room: PageRoom.new()
         text: OutlineText.new()
         saved: mem.List.new()
@@ -126,6 +138,7 @@ fn Builder.new(c: Context) -> Builder needs { mem.Mem } {
         read_shadings: ReadShadings.new()
         read_patterns: ReadPatterns.new()
         skips: Skips.new()
+        salvages: c.salvages()
         failed: Index.new()
         errors: []
         torn_nodes: std.Map.new()
@@ -163,6 +176,9 @@ fn Builder.reset(mut b: Builder) needs { pdffonts.Io } {
     b.extgstates = mem.List.new()
     b.patterns = mem.List.new()
     b.spaces = mem.List.new()
+    b.remaps = mem.List.new()
+    b.remap_ids = std.Map.new()
+    b.variant = 0
     b.xobjects = mem.List.new()
     b.shading_refs = std.Map.new()
     b.image_refs = std.Map.new()
@@ -228,14 +244,20 @@ priv fn Builder.name_formula(b: Builder, category: Category) -> bool {
     b.device_formula && (category == .Shading || category == .Pattern)
 }
 
+/// Y los espacios, además, por lo que se les cambia.
+priv fn Builder.name_variant(b: Builder, category: Category) -> u32 {
+    if category == .Shading || category == .Pattern || category == .ColorSpace || category == .DefaultSpace { b.variant } else { 0 }
+}
+
 priv fn Builder.known(b: Builder, scope: values.ResourceScopeId, category: Category, name: [u8]) -> Option<u32> needs { mem.Mem } {
-    b.names.lookup(NameKey { scope, category, name, formula: b.name_formula(category) })
+    b.names.lookup(NameKey { scope, category, name, formula: b.name_formula(category), variant: b.name_variant(category) })
 }
 
 priv fn Builder.remember(mut b: Builder, scope: values.ResourceScopeId, category: Category, name: [u8], at: u64) needs { mem.Mem } {
     let a = context(b.held).a
     let formula = b.name_formula(category)
-    b.names.insert(a, NameKey { scope, category, name: a.dup(name), formula }, at.to_u32())
+    let variant = b.name_variant(category)
+    b.names.insert(a, NameKey { scope, category, name: a.dup(name), formula, variant }, at.to_u32())
 }
 
 fn Builder.intern_matrix(mut b: Builder, matrix: geom.Matrix) -> scene.MatrixId {
@@ -304,10 +326,33 @@ fn Builder.get_font(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -
 
 priv fn Builder.named_font(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -> gstate.FontDefId needs { Io } fails { error.Error } {
     if b.known(scope, .Font, name) is .Some(id) { return gstate.FontDefId { id } }
-    let raw = named(b.held, b.scope_dicts, b.scope_at(scope), b"Font", name, "de fuente")?
+    let raw = font_entry(b.held, b.scope_dicts, b.scope_at(scope), name)?
+    if raw is .Null {
+        b.skips.add(1)
+        raw = absent_font(b.held)
+    }
     let id = if raw is .Ref(r) { b.get_font_ref(r)? } else { b.read_font(raw)? }
     b.remember(scope, .Font, name, id.id.to_u64())
     id
+}
+
+/// La fuente `name` sin resolver; `.Null` si no está.
+priv fn font_entry(held: mem.Held<Context>, dicts: mem.List<syntax.Dict>, at: u64, name: [u8]) -> syntax.Obj from {} needs { document.Io } fails { error.Error } {
+    if category_dict(held, dicts, at, b"Font")? is .Some(dict) {
+        if dict.get(name) is .Some(raw) { return raw }
+    }
+    .Null
+}
+
+/// La de un nombre que no está en los recursos: el texto se dibuja con Helvetica, como hacen los demás lectores, y cuenta
+/// como algo que falta.
+priv fn absent_font(held: mem.Held<Context>) -> syntax.Obj from {} needs { mem.Mem } {
+    let a = context(held).a
+    let entries: Vec<syntax.Entry> = [
+        syntax.Entry { key: b"Type", value: .Name(b"Font") }, syntax.Entry { key: b"Subtype", value: .Name(b"Type1") },
+        syntax.Entry { key: b"BaseFont", value: .Name(b"Helvetica") }, syntax.Entry { key: b"Encoding", value: .Name(b"WinAnsiEncoding") },
+    ]
+    .Dict(syntax.Dict { entries: a.keep(move entries) })
 }
 
 fn Builder.get_font_ref(mut b: Builder, reference: syntax.ObjRef) -> gstate.FontDefId needs { Io } fails { error.Error } {
@@ -317,6 +362,12 @@ fn Builder.get_font_ref(mut b: Builder, reference: syntax.ObjRef) -> gstate.Font
     let id = match move read { .Ok(found) => found, .Err(e) => fail b.note_failed(.Object(reference), move e) }
     b.font_refs.insert(reference, id)
     id
+}
+
+/// La fuente de `raw` con el nombre `reference`, que no es de ningún objeto: se lee una vez aunque la usen muchos campos.
+fn Builder.name_font(mut b: Builder, reference: syntax.ObjRef, raw: syntax.Obj) needs { Io } fails { error.Error } {
+    if b.font_refs.lookup(reference) is .Some(_) { return }
+    b.font_refs.insert(reference, b.read_font(raw)?)
 }
 
 /// Las `read_*` toman el contexto como parámetro y dan un `mem.Held`: así lo leído no queda prestado de un local de quien lo guarda.
@@ -384,10 +435,24 @@ priv fn Builder.named_colorspace(mut b: Builder, scope: values.ResourceScopeId, 
         if dict.get(name) is .Some(raw) { own.push(c.a, raw) }
     }
     if own.len() == 1 {
-        b.spaces.push(c.a, held_space(c.d, c.a, own.get(0))?.get()[0])
+        b.spaces.push(c.a, held_space(c.d, c.a, b.changed_space(own.get(0)))?.get()[0])
+        b.note_profile(own.get(0))
     }
+    else if b.variant != 0 && !(name == b"Pattern") { b.spaces.push(c.a, held_space(c.d, c.a, b.changed_space(.Name(c.a.dup(name))))?.get()[0]) }
     else { b.spaces.push(c.a, parse_color_space_name(name)?) }
     b.remember(scope, .ColorSpace, name, at)
+    at
+}
+
+/// El espacio que sustituye al de dispositivo `name`, por su nombre de siempre.
+fn Builder.default_space(mut b: Builder, scope: values.ResourceScopeId, name: [u8]) -> u64 needs { document.Io } fails { error.Error } {
+    if b.known(scope, .DefaultSpace, name) is .Some(at) { return at.to_u64() }
+    let c = context(b.held)
+    let at = b.spaces.len()
+    let raw = boxed(c.a, b.changed_space(.Name(c.a.dup(name))))
+    b.spaces.push(c.a, held_space(c.d, c.a, raw.get()[0])?.get()[0])
+    b.note_profile(raw.get()[0])
+    b.remember(scope, .DefaultSpace, name, at)
     at
 }
 
@@ -407,13 +472,13 @@ priv fn Builder.named_shading(mut b: Builder, scope: values.ResourceScopeId, nam
 
 fn Builder.get_shading_from_obj(mut b: Builder, raw: syntax.Obj) -> scene.ShadingId needs { document.Io, libm.Libm } fails { error.Error } {
     let formula = b.device_formula && b.formula_matters(raw)
-    if raw is .Ref(r) { if b.shading_refs.lookup(FormulaRef { object: r, formula }) is .Some(id) { return id } }
+    if raw is .Ref(r) { if b.shading_refs.lookup(FormulaRef { object: r, formula, variant: b.variant.to_u64() }) is .Some(id) { return id } }
     let c = context(b.held)
     // Lo anticipado se convirtió con los colores de la página.
-    let early: Option<u64> = if raw is .Ref(r) { if formula { .None } else { b.read_shadings.at.lookup(r) } } else { .None }
-    let read = b.meshes.take(c.d, c.a, boxed(c.a, raw).get()[0], read_shading(early, b.read_shadings.all), b.device_formula)?
+    let early: Option<u64> = if raw is .Ref(r) { if formula || b.variant != 0 { .None } else { b.read_shadings.at.lookup(r) } } else { .None }
+    let read = b.meshes.take(c.d, c.a, b.changed_object(raw).get()[0], read_shading(early, b.read_shadings.all), b.device_formula)?
     let id = b.scene.add_shading(c.a, read)
-    if raw is .Ref(r) { b.shading_refs.insert(FormulaRef { object: r, formula }, id) }
+    if raw is .Ref(r) { b.shading_refs.insert(FormulaRef { object: r, formula, variant: b.variant.to_u64() }, id) }
     id
 }
 
@@ -454,15 +519,20 @@ priv fn Builder.read_form(mut b: Builder, reference: syntax.ObjRef) -> u64 needs
     at
 }
 
-priv fn read_image(c: image.Ctx, reference: syntax.ObjRef, mut eager: Option<u64>) -> mem.Held<scene.ImageSource> needs { Io } fails { error.Error } {
+priv fn read_image(c: image.Ctx, reference: syntax.ObjRef, remap: mem.List<color.Remap>, mut eager: Option<u64>) -> mem.Held<scene.ImageSource> needs { Io } fails { error.Error } {
     let .Stream(stream) = c.d.resolve(c.a, reference)? else { fail .Invalid("XObject Image no es un flujo") }
-    boxed(c.a, image_placeholder(c, reference, stream[0], mut eager)?)
+    // Con `/Intent` no hace falta que cambie nada más.
+    let own = boxed(c.a, if remap.len() == 0 { color.Remap.plain(c.a) } else { remap.get(0) })
+    let as_is = remap.len() == 0 && stream[0].dict.get(b"Intent") is .None
+    let dict = if as_is { boxed(c.a, stream[0].dict) } else { boxed(c.a, own.get()[0].dict(c.d, c.a, stream[0].dict)) }
+    let used = boxed(c.a, syntax.Stream { id: stream[0].id, dict: dict.get()[0], start: stream[0].start, end: stream[0].end })
+    boxed(c.a, image_placeholder(c, reference, used.get()[0], own.get()[0].mark(), mut eager)?)
 }
 
 /// Lo que lee una imagen ahora, en el modo de CMYK de ahora.
 fn Builder.get_image_id(mut b: Builder, reference: syntax.ObjRef) -> scene.ImageId needs { Io } fails { error.Error } {
     let formula = b.device_formula && b.formula_matters(.Ref(reference))
-    let key = FormulaRef { object: reference, formula }
+    let key = FormulaRef { object: reference, formula, variant: b.variant.to_u64() }
     if b.image_refs.lookup(key) is .Some(known) {
         let .Some(id) = known else { fail .Missing("XObject Image roto") }
         return id
@@ -482,7 +552,8 @@ fn Builder.get_image_id(mut b: Builder, reference: syntax.ObjRef) -> scene.Image
 
 priv fn Builder.load_image(mut b: Builder, reference: syntax.ObjRef) -> scene.ImageId needs { Io } fails { error.Error } {
     let images = image.Ctx { device_formula: b.device_formula, ..context(b.held).images() }
-    let source = read_image(images, reference, mut b.annotation_bytes)?
+    let source = read_image(images, reference, b.remap_now(), mut b.annotation_bytes)?
+    b.note_image_profile(reference)
     b.scene.add_image(context(b.held).a, source.get()[0])
 }
 
@@ -599,8 +670,8 @@ fn Builder.build_form_node(mut b: Builder, def: FormDef, caller_scope: values.Re
     let id = b.scene.add_node(scene.NodeBuf { bbox: def.bbox, group: def.group, ops: [] })
     let exec = Exec.new(scope, initial, depth)
     let boxes = b.room.boxed
-    let before = b.skips.count
-    let done = try b.run_node(id, def.object, def.stream, .None, mut exec)
+    let before = b.skips.tally()
+    let done = try b.run_node(id, def.object, def.stream, if def.made.len() > 0 { .Some(def.made.to_vec()) } else { .None }, mut exec)
     b.room.mark(boxes, id.id.to_u64())
     b.room.leave(outer)
     b.built_node(id, before)
@@ -622,11 +693,17 @@ priv fn Builder.run_stream(mut b: Builder, object: syntax.ObjRef, stream: syntax
     let bytes = match move ready { .Some(found) => found, .None => b.load_once(object, stream)? }
     b.note_partial(stream)
     let len = bytes.len()
+    // Cada vez que se ejecuta, aunque los bytes ya estuvieran leídos.
+    context(b.held).d.flate().spend(LEAST_RUN + len.saturating_mul(inflate.CONTENT_WEIGHT))?
     let chunks: Vec<Vec<u8>> = [move bytes]
     let done = try b.execute(mut exec, chunks.view_of())
     b.live_content = std.u64.saturating_sub(b.live_content, len)
     done?
 }
+
+/// Lo que cuesta ejecutar un contenido vacío, en el trabajo de `inflate.Flate.spend`: sin esto, los formularios que se llaman unos a
+/// otros saldrían gratis.
+priv const LEAST_RUN: u64 = 4096
 
 /// Un flujo que no se descomprime se intenta una sola vez.
 priv fn Builder.load_once(mut b: Builder, object: syntax.ObjRef, stream: syntax.Stream) -> Vec<u8> needs { document.Io } fails { error.Error } {
@@ -671,7 +748,7 @@ fn Builder.build_pattern_cell(mut b: Builder, def: gstate.PatternDefId, chosen: 
     let (stream, held) = (boxed(a, header.stream), boxed(a, initial))
     // La celda se repite a la escala del patrón: sin cajas dentro.
     let outer = b.room.unknown()
-    let before = b.skips.count
+    let before = b.skips.tally()
     let done = try b.run_cell(id, header.object, stream, info[0].scope, held, depth)
     b.room.leave(outer)
     b.built_node(id, before)

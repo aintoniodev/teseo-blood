@@ -17,16 +17,25 @@ pub const MARKER_BASE: u64 = 256
 /// Capacidad de cada búfer de salida en `u16`, 16 MiB de direcciones: por encima de lo que produce un trozo salvo con
 /// expansiones enormes. Solo ocupa lo que se llega a escribir, y un búfer que crece a saltos deja en el asignador de
 /// macOS cada bloque soltado (cientos de megas).
-priv const WIDE_BYTES: u64 = 16777216
+const WIDE_BYTES: u64 = 16777216
 
 /// Sitio que deja quien decodifica en el búfer antes de cada tanda: un símbolo escribe como mucho 258 valores y se pasa
 /// en menos de 16.
 priv const ROOM: u64 = 8192
 /// Holgura de cada símbolo.
-priv const SLACK: u64 = 300
+const SLACK: u64 = 300
 
 @cold
 fn bad(what: str) fails { error.Error } { fail .Invalid(what.clone()) }
+
+/// Lo más que da un trozo sin acabar un bloque. Un bloque no tiene fin obligado y 24 MB pueden dar 25 GB, que ningún tope mirado
+/// entre bloque y bloque vería. Quien se pasa falla con `OVERSIZE` y el flujo sigue en serie, por tramos.
+const BLOCK_MOST: u64 = 67108864
+priv const OVERSIZE: str = "flate: bloque demasiado grande para un trozo"
+@inline
+fn check_block(made: u64) fails { error.Error } { if made > BLOCK_MOST { bad(OVERSIZE)? } }
+/// Si el fallo es de `check_block`: el flujo puede estar bien.
+fn is_oversize(e: error.Error) -> bool { match e { .Invalid(text) => text == OVERSIZE, _ => false } }
 
 /// Salida de un trozo. Primero `wide[start..len]`, en `u16` con posibles marcas (delante puede ir la historia heredada
 /// del trozo anterior, y `wide` puede conservar una longitud inicializada mayor); después `tail`, ya en bytes. Reúne
@@ -34,17 +43,23 @@ fn bad(what: str) fails { error.Error } { fail .Invalid(what.clone()) }
 ///
 /// Los primeros `skip` bytes de `tail` son historia con la que se decodificó y no salida: Rust los quita moviendo el
 /// trozo entero.
-pub struct Body { pub wide: Vec<u8>, pub start: u64, pub len: u64, pub tail: Vec<u8>, pub skip: u64 }
+///
+/// `holes` son los bytes de `tail` que faltan por saber (`sparse.blood`); entonces no hay `wide`.
+///
+/// `tokens` son las fichas que harán `made` bytes (`tokens.blood`); entonces no hay nada más, y la cadena las cambia por sus
+/// bytes antes de aceptar el trozo.
+pub struct Body { pub wide: Vec<u8>, pub start: u64, pub len: u64, pub tail: Vec<u8>, pub skip: u64, pub holes: Vec<u64>, pub tokens: Option<flate.Tokens> = .None, pub made: u64 = 0 }
 
-pub fn Body.empty() -> Body { Body { wide: [], start: 0, len: 0, tail: [], skip: 0 } }
+pub fn Body.empty() -> Body { Body { wide: [], start: 0, len: 0, tail: [], skip: 0, holes: [] } }
 /// Lo que ya está en bytes.
 pub fn Body.bytes(b: Body) -> [u8] from { b } { b.tail[b.skip..b.tail.len()] }
 /// Lo que está en `u16`.
 pub fn Body.values(b: Body) -> [u8] from { b } { b.wide[b.start * 2..b.len * 2] }
-pub fn Body.size(b: Body) -> u64 { b.len - b.start + b.tail.len() - b.skip }
-/// Bytes que ocupa.
-pub fn Body.memory(b: Body) -> u64 { b.len * 2 + b.tail.len() - b.skip }
-pub fn Body.needs_window(b: Body) -> bool { b.len > b.start }
+pub fn Body.size(b: Body) -> u64 { b.len - b.start + b.tail.len() - b.skip + b.made }
+/// Bytes que ocupa. Las fichas cuentan algo más que los `u16` a los que sustituyen: es lo que frena a los trozos que se
+/// adelantan, y con menos había más a medias a la vez y subía la memoria máxima.
+pub fn Body.memory(b: Body) -> u64 { b.len * 2 + b.tail.len() - b.skip + b.holes.len() * 8 + b.made * 5 / 2 }
+pub fn Body.needs_window(b: Body) -> bool { b.len > b.start || b.holes.len() != 0 }
 
 @inline(always) @overflow(wrap)
 fn value(v: [u8], i: u64) -> u64 { std.bytes.load_u16_le(v, i * 2).to_u64() }
@@ -63,6 +78,9 @@ pub fn Wide.new(move v: Vec<u8>, estimate: u64) -> Wide {
     if buf.len() < initial * 2 { buf.resize_u8(initial * 2, 0) }
     Wide { v: move buf, len: 0, step: std.num.max<u64>(initial / 4, 16384) }
 }
+
+/// Con el búfer sin tocar: antes de escribir en él hay que prepararlo.
+fn Wide.idle(move v: Vec<u8>) -> Wide { Wide { v, len: 0, step: 16384 } }
 
 /// Empieza con los 32 KiB de historia en `u16` de un trozo anterior: las copias leen de ella y ya no hacen falta marcas
 /// nuevas.
@@ -118,8 +136,10 @@ fn write_match(mut buf: [u8], start: u64, dist: u64, length: u64) {
     if start < dist { copy_markers(mut buf, start, dist, length) } else { copy_values(mut buf, start * 2, dist * 2, length * 2) }
 }
 
-/// Escribe un literal (`dist == 0`) o copia 16 valores sin solape, siempre todos: lo que pasa de la longitud cae en la
-/// holgura y lo pisa el símbolo siguiente. `span` va del origen a 32 bytes tras el destino y `dist` está en bytes.
+/// Escribe un literal (`dist == 0`) o copia 32 valores sin solape, siempre todos: lo que pasa de la longitud cae en la
+/// holgura y lo pisa el símbolo siguiente. `span` va del origen a 64 bytes tras el destino y `dist` está en bytes.
+///
+/// Se lee todo antes de escribir, así que basta con que `dist` llegue a la longitud.
 @inline(always) @overflow(wrap)
 fn copy_short_or_literal(mut span: [u8], dist: u64, literals: u64) {
     if span.len() < dist + 32 { return }
@@ -187,7 +207,8 @@ fn marker_batch(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: fl
             bitbuf >>= total
             bitcount -= total
             entry = t.combined[bitbuf & 4095]
-            // Literales y copias cortas sin solape son casi todo y van juntos.
+            // Literales y copias de hasta 32 sin solape son casi todo y van juntos: la tabla ya dice cuáles
+            // (`COMBINED_LIT_SHIFT`). Con un tope menor, una de cada seis copias fallaba el salto.
             if dist > len {
                 copy_markers(mut buf, len, dist, length)
             } else if dist - 1 >= literals && length <= 16 {
@@ -242,6 +263,7 @@ fn marker_fallback(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits:
 fn marker_combined(t: flate.DecodeTables, mut w: Wide, mut bits: flate.BitReader) -> bool fails { error.Error } {
     let eob = false
     loop {
+        check_block(w.len)?
         w.ensure(ROOM)
         let size = w.v.len()
         let len = w.len
@@ -433,15 +455,52 @@ fn marker_mixed(t: flate.DecodeTables, mut buf: [u8], mut out: u64, mut bits: fl
     end
 }
 
+/// Los bloques de literales, con cuatro cursores (`flate/lanes.blood`), hasta donde se pueda.
+priv fn marker_lanes(mut t: flate.DecodeTables, mut w: Wide, mut bits: flate.BitReader) {
+    let rooms = t.take_room()
+    loop {
+        let end: u64 = 0
+        let good = flate.lanes_round(t, bits, WIDE_BYTES, mut rooms[0], mut end)
+        if good == 0 { break }
+        let total: u64 = 0
+        for k in 0..good { total += rooms[0].made[k] }
+        if total == 0 { break }
+        w.ensure(total + SLACK)
+        let size = w.v.len()
+        for k in 0..good {
+            join_wide(rooms[0], k, mut w.v.slice_mut(0, size), w.len)
+            w.len += rooms[0].made[k]
+        }
+        flate.lanes_done(mut t, mut bits, end)
+    }
+    t.room = move rooms
+}
+
+/// Lo del cursor `k`, en `u16` desde el valor `at`: los literales y, en orden, las copias en sus huecos, sin pasarse.
+@overflow(wrap)
+priv fn join_wide(r: flate.LaneRoom, k: u64, mut buf: [u8], at: u64) {
+    let from = k * flate.LANE_STRIDE
+    widen(mut buf, at, r.bytes[from..from + r.made[k]])
+    for m in r.marks[k * flate.LANE_MARKS..k * flate.LANE_MARKS + r.marked[k]] {
+        let start = at + (m >> 32)
+        let dist = m & 0xFFFF
+        for i in start..start + ((m >> 16) & 0xFFFF) {
+            set_value(mut buf, i, if i >= dist { value(buf, i - dist) } else { MARKER_BASE + HISTORY - dist + i })
+        }
+    }
+}
+
 /// Decodifica en `u16` hasta el fin del bloque.
 @overflow(wrap)
-pub fn decode_marker_huffman(mut bits: flate.BitReader, t: flate.DecodeTables, mut w: Wide) fails { error.Error } {
+pub fn decode_marker_huffman(mut bits: flate.BitReader, mut t: flate.DecodeTables, mut w: Wide) fails { error.Error } {
+    if t.literal { marker_lanes(mut t, mut w, mut bits) }
     if bits.input.len() >= 8 {
         if t.use_combined {
             if marker_combined(t, mut w, mut bits)? { return }
         } else if t.mixed {
             loop {
-                w.ensure(ROOM)
+                check_block(w.len)?
+        w.ensure(ROOM)
                 let size = w.v.len()
                 let len = w.len
                 let eob = false
@@ -454,7 +513,8 @@ pub fn decode_marker_huffman(mut bits: flate.BitReader, t: flate.DecodeTables, m
             }
         } else {
             loop {
-                w.ensure(ROOM)
+                check_block(w.len)?
+        w.ensure(ROOM)
                 let size = w.v.len()
                 let len = w.len
                 let eob = false
@@ -502,8 +562,26 @@ pub fn decode_marker_huffman(mut bits: flate.BitReader, t: flate.DecodeTables, m
 /// Un bloque guardado, valor a valor.
 @overflow(wrap)
 fn widen(mut buf: [u8], at: u64, bytes: [u8]) {
-    for i in 0..bytes.len() { set_value(mut buf, at + i, bytes[i].to_u64()) }
+    let n = bytes.len()
+    let i: u64 = 0
+    let low = std.simd.u8x16.from_array(WIDEN_LOW)
+    let high = std.simd.u8x16.from_array(WIDEN_HIGH)
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load(bytes, i)
+        let to = (at + i) * 2
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, low), mut buf, to)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, high), mut buf, to + 16)
+        i += 16
+    }
+    while i < n {
+        set_value(mut buf, at + i, bytes[i].to_u64())
+        i += 1
+    }
 }
+
+/// Cada byte de una mitad seguido de un cero: 255 da cero.
+priv const WIDEN_LOW: [u8; 16] = [0, 255, 1, 255, 2, 255, 3, 255, 4, 255, 5, 255, 6, 255, 7, 255]
+priv const WIDEN_HIGH: [u8; 16] = [8, 255, 9, 255, 10, 255, 11, 255, 12, 255, 13, 255, 14, 255, 15, 255]
 
 /// Si los últimos 32 KiB de la salida ya no tienen marcas.
 @overflow(wrap)
@@ -571,47 +649,44 @@ fn narrow(mut dest: [u8], values: [u8]) {
     }
 }
 
-/// Bytes bajos y altos de los ocho `u16` de un vector, en su mitad de abajo o en la de arriba; 255 da cero.
-priv const LOW_FIRST: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255]
-priv const LOW_LAST: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14]
-priv const HIGH_FIRST: [u8; 16] = [1, 3, 5, 7, 9, 11, 13, 15, 255, 255, 255, 255, 255, 255, 255, 255]
-priv const HIGH_LAST: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 1, 3, 5, 7, 9, 11, 13, 15]
+/// Los ocho valores de dos palabras, cada uno por la tabla, en una.
+@inline(always) @overflow(wrap)
+fn lookup8(table: [u8], lo: u64, hi: u64) -> u64 {
+    table[lo & 0xFFFF].to_u64()
+        | (table[(lo >> 16) & 0xFFFF].to_u64() << 8)
+        | (table[(lo >> 32) & 0xFFFF].to_u64() << 16)
+        | (table[lo >> 48].to_u64() << 24)
+        | (table[hi & 0xFFFF].to_u64() << 32)
+        | (table[(hi >> 16) & 0xFFFF].to_u64() << 40)
+        | (table[(hi >> 32) & 0xFFFF].to_u64() << 48)
+        | (table[hi >> 48].to_u64() << 56)
+}
 
-/// Sustituye las marcas de `values` usando la ventana completa. De 16 en 16: los bytes bajos, que ya son la salida de los
-/// literales, se escriben juntos, y después se corrige cada marca. En texto con muchas copias hay pocas marcas, pero
-/// repartidas por casi todos los grupos.
+/// Sustituye las marcas de `values` usando la ventana completa. De 32 en 32: sin marcas se estrechan juntos y con alguna
+/// pasan todos por la tabla, que deja igual los literales. Buscar cuáles son marcas hace menos instrucciones, pero su
+/// número cambia de un grupo a otro y cada salto fallado cuesta más que las consultas que ahorra.
 @inline(never) @overflow(wrap)
 fn resolve(lut: [u8], values: [u8], mut dest: [u8]) {
     let n = dest.len()
     if lut.len() != LUT_BYTES || values.len() != n * 2 { return }
     let table = lut[0..LUT_BYTES]
-    let low0 = std.simd.u8x16.from_array(LOW_FIRST)
-    let low1 = std.simd.u8x16.from_array(LOW_LAST)
-    let high0 = std.simd.u8x16.from_array(HIGH_FIRST)
-    let high1 = std.simd.u8x16.from_array(HIGH_LAST)
     let i: u64 = 0
-    while i + 16 <= n {
-        let v = values[i * 2..i * 2 + 32]
-        let a = std.simd.u8x16.load(v, 0)
-        let b = std.simd.u8x16.load(v, 16)
-        std.simd.u8x16.store(std.simd.u8x16.swizzle(a, low0) | std.simd.u8x16.swizzle(b, low1), mut dest, i)
-        let high = std.simd.u8x16.swizzle(a, high0) | std.simd.u8x16.swizzle(b, high1)
-        let marks = (high != std.simd.u8x16.splat(0)).bitmask()
-        if marks != 0 {
-            // Las dos primeras, sin preguntar si hay segunda: pasar un literal por la tabla lo deja igual.
-            let k = marks.trailing_zeros().to_u64() & 15
-            dest[i + k] = table[value(v, k)]
-            marks &= marks - 1
-            let k2 = marks.trailing_zeros().to_u64() & 15
-            dest[i + k2] = table[value(v, k2)]
-            marks &= marks.wrapping_sub(1)
-            while marks != 0 {
-                let k3 = marks.trailing_zeros().to_u64() & 15
-                dest[i + k3] = table[value(v, k3)]
-                marks &= marks - 1
+    while i + 32 <= n {
+        let v = values[i * 2..i * 2 + 64]
+        let any: u64 = 0
+        for k in 0..8u64 { any |= std.bytes.load_u64_le(v, k * 8) }
+        if any & 0xFF00_FF00_FF00_FF00 == 0 {
+            for k in 0..4u64 {
+                let lo = narrow4(std.bytes.load_u64_le(v, k * 16))
+                std.bytes.store_u64_le_slice(mut dest, i + k * 8, lo | (narrow4(std.bytes.load_u64_le(v, k * 16 + 8)) << 32))
+            }
+        } else {
+            for k in 0..4u64 {
+                let x = lookup8(table, std.bytes.load_u64_le(v, k * 16), std.bytes.load_u64_le(v, k * 16 + 8))
+                std.bytes.store_u64_le_slice(mut dest, i + k * 8, x)
             }
         }
-        i += 16
+        i += 32
     }
     while i < n {
         dest[i] = table[value(values, i)]
@@ -654,6 +729,7 @@ pub fn advance_window(mut window: Vec<u8>, body: Body, marks: [u8], mut lut: Vec
         update_window(mut window, bytes.view_of())
     }
     update_window(mut window, body.bytes())
+    if body.holes.len() != 0 { patch_window(mut window, body, marks)? }
 }
 
 /// Últimos 32 KiB de `w` como historia de la continuación, en `u16`. Si hay menos, delante van las marcas de la ventana

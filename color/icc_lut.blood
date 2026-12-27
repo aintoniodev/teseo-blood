@@ -1,0 +1,362 @@
+/// Lectura de los perfiles ICC con tablas (`A2B0`, `A2B1` y `A2B2`; ICC.1:2010, 9.2 y 10.10 a 10.12) de 1, 3 y 4 componentes.
+/// Lo leído y su cuenta están en `function/lut.blood`.
+///
+/// Cada propósito usa su tabla y, si falta, la perceptual (ICC.1:2010, 8.10.2). En todos menos en el absoluto el punto negro
+/// del perfil va al negro de sRGB (ISO 18619): es lo que hacen MuPDF y Poppler, y con el absoluto el papel se ve.
+///
+/// Los datos son de desconocidos: todo desplazamiento y toda cuenta se comprueban contra lo que hay, y el perfil que no
+/// cuadre no se aplica.
+namespace color
+
+@derive(Copy, Eq) priv struct Span { from: u64, size: u64 }
+
+priv fn span_of(b: [u8], name: [u8], least: u64) -> Option<Span> {
+    let count = std.num.min(be32(b, 128), 256)
+    for i in 0..count {
+        let at = 132 + i * 12
+        if at + 12 > b.len() { return .None }
+        if b[at..at + 4] != name { continue }
+        let from = be32(b, at + 4)
+        let size = be32(b, at + 8)
+        if from > b.len() || size > b.len() - from || size < least { return .None }
+        return .Some(Span { from, size })
+    }
+    .None
+}
+
+/// Una curva y dónde acaba.
+@derive(Copy) priv struct ReadCurve { curve: LutCurve, end: u64 }
+
+/// La curva `curv` o `para` que empieza en `at`, antes de `limit`.
+priv fn read_curve(t: [u8], at: u64, limit: u64) -> Option<ReadCurve> {
+    if at > limit || limit - at < 12 { return .None }
+    let c = LutCurve.plain()
+    if t[at..at + 4] == b"curv" {
+        let n = be32(t, at + 8)
+        if n > (limit - at - 12) / 2 { return .None }
+        if n == 1 {
+            c.kind = 3
+            c.params[0] = be16(t, at + 12).to_f64() / 256.0
+        } else if n > 1 {
+            c.kind = 2
+            c.from = at + 12
+            c.count = n
+        }
+        return .Some(ReadCurve { curve: c, end: at + 12 + n * 2 })
+    }
+    if t[at..at + 4] != b"para" { return .None }
+    let kind = be16(t, at + 8)
+    if kind > 4 { return .None }
+    let sizes: [u64; 5] = [1, 3, 4, 5, 7]
+    let end = at + 12 + sizes[kind] * 4
+    if end > limit { return .None }
+    c.kind = 3 + kind.to_u8()
+    for i in 0..sizes[kind] { c.params[i] = fixed(t, at + 12 + i * 4) }
+    .Some(ReadCurve { curve: c, end })
+}
+
+/// `count` curvas seguidas desde `start + offset`, cada una alineada a cuatro bytes de `start`. Sin desplazamiento no hay.
+priv fn read_curves(t: [u8], start: u64, offset: u64, limit: u64, count: u64) -> Option<[LutCurve; 4]> {
+    let out: [LutCurve; 4] = [LutCurve.plain(); 4]
+    if offset == 0 { return .Some(out) }
+    let at = start + offset
+    for i in 0..count {
+        let .Some(found) = read_curve(t, at, limit) else { return .None }
+        out[i] = found.curve
+        at = start + (found.end - start + 3) / 4 * 4
+    }
+    .Some(out)
+}
+
+/// `count` curvas de `points` muestras de `wide` bytes, seguidas desde `at`.
+priv fn sampled_curves(at: u64, count: u64, points: u64, wide: u64) -> [LutCurve; 4] {
+    let out: [LutCurve; 4] = [LutCurve.plain(); 4]
+    for i in 0..count { out[i] = LutCurve { kind: wide.to_u8(), from: at + i * points * wide, count: points, params: [0.0; 7] } }
+    out
+}
+
+/// Los valores de una tabla de `grid` puntos y `outputs` salidas; `.None` si no caben en `most` o si una entrada no llega a
+/// dos puntos: con uno no hay nada que interpolar (ICC.1:2010, 10.12.3).
+priv fn grid_size(grid: [u64; 4], inputs: u64, outputs: u64, most: u64) -> Option<u64> {
+    let total = outputs
+    for i in 0..inputs {
+        if grid[i] < 2 { return .None }
+        total = total.saturating_mul(grid[i])
+        if total > most { return .None }
+    }
+    .Some(total)
+}
+
+priv const NOTHING: [f64; 12] = [0.0; 12]
+
+/// La tabla de la etiqueta `name`, de `inputs` a `outputs` componentes. `lab` es si lo que no es tinta va en L*a*b*. Todo se
+/// mide desde el principio de la etiqueta, que es lo único que hace falta guardar (`kept_lut`).
+priv fn read_lut(profile: [u8], name: [u8], inputs: u64, outputs: u64, lab: bool) -> Option<Lut> from { profile } {
+    let .Some(place) = span_of(profile, name, 32) else { return .None }
+    let b = profile[place.from..place.from + place.size]
+    let from: u64 = 0
+    let size = place.size
+    let limit = size
+    if b[8].to_u64() != inputs || b[9].to_u64() != outputs { return .None }
+    let none: [LutCurve; 4] = [LutCurve.plain(); 4]
+    let out = Lut {
+        id: 0, inputs, outputs, bytes: b, first: none, grid: [1; 4], nodes: 0, wide: 1, middle: none, matrix: .None, last: none
+        lab, lab16: false, to_linear: NOTHING, even: false
+    }
+    let kind = b[from..from + 4]
+    if kind == b"mft1" || kind == b"mft2" {
+        let wide: u64 = if kind == b"mft1" { 1 } else { 2 }
+        let at: u64 = if wide == 1 { 48 } else { 52 }
+        if size < at { return .None }
+        let before = if wide == 1 { 256 } else { be16(b, from + 48) }
+        let after = if wide == 1 { 256 } else { be16(b, from + 50) }
+        if before < 2 || after < 2 { return .None }
+        for i in 0..inputs { out.grid[i] = b[from + 10].to_u64() }
+        let .Some(values) = grid_size(out.grid, inputs, outputs, size) else { return .None }
+        let table = at + before * inputs * wide
+        let tail = table + values * wide
+        if tail + after * outputs * wide > size { return .None }
+        out.wide = wide
+        out.nodes = from + table
+        out.first = sampled_curves(from + at, inputs, before, wide)
+        out.last = sampled_curves(from + tail, outputs, after, wide)
+        out.lab16 = lab && wide == 2
+        return .Some(out)
+    }
+    if kind != b"mAB " || outputs != 3 { return .None }
+    let table = be32(b, from + 24)
+    if table != 0 {
+        if table > size || size - table < 20 { return .None }
+        for i in 0..inputs { out.grid[i] = b[from + table + i].to_u64() }
+        out.wide = b[from + table + 16].to_u64()
+        if out.wide != 1 && out.wide != 2 { return .None }
+        let .Some(values) = grid_size(out.grid, inputs, outputs, size) else { return .None }
+        if values * out.wide > size - table - 20 { return .None }
+        out.nodes = from + table + 20
+        let .Some(first) = read_curves(b, from, be32(b, from + 28), limit, inputs) else { return .None }
+        out.first = first
+    } else if inputs != outputs { return .None }
+    let square = be32(b, from + 16)
+    if square != 0 {
+        if square > size || size - square < 48 { return .None }
+        let m: [f64; 12] = [0.0; 12]
+        for i in 0..12u64 { m[i] = fixed(b, from + square + i * 4) }
+        out.matrix = .Some(m)
+        let .Some(middle) = read_curves(b, from, be32(b, from + 20), limit, outputs) else { return .None }
+        out.middle = middle
+    }
+    let .Some(last) = read_curves(b, from, be32(b, from + 12), limit, outputs) else { return .None }
+    out.last = last
+    .Some(out)
+}
+
+/// Lo que ocupa como mucho una tabla guardada: la mayor de 1250 perfiles de documentos reales, de 17 puntos por tinta, tres
+/// salidas y 16 bits, entra justa. Una mayor se pasa a la rejilla más fina que quepa, sin mirar cuánto comprimía el perfil.
+const KEPT_TABLE: u64 = 501126
+/// Puntos de una curva guardada: los de una de `lut16Type` como mucho (ICC.1:2010, 10.10).
+const KEPT_POINTS: u64 = 4096
+
+priv fn push_sample(mut out: Vec<u8>, v: f64) {
+    let n = (v * 65535.0 + 0.5).to_u64()
+    out.push((n >> 8).to_u8())
+    out.push((n & 255).to_u8())
+}
+
+/// La curva `c` con sus muestras al final de `out`.
+priv fn packed_curve(c: LutCurve, bytes: [u8], mut out: Vec<u8>) -> LutCurve {
+    if c.kind != 1 && c.kind != 2 { return c }
+    let own = c
+    own.from = out.len()
+    if c.count <= KEPT_POINTS {
+        out.push_bytes(bytes[c.from..c.from + c.count * c.kind.to_u64()])
+        return own
+    }
+    own.kind = 2
+    own.count = KEPT_POINTS
+    for i in 0..KEPT_POINTS { push_sample(mut out, c.at(bytes, i.to_f64() / (KEPT_POINTS - 1).to_f64())) }
+    own
+}
+
+/// El mismo `l` con solo lo que usa, seguido, en `a`: ocupa menos de 600 KB diga lo que diga la etiqueta.
+priv fn packed(a: mem.Arena, l: Lut) -> Lut from {} needs { mem.Mem } {
+    let bytes: Vec<u8> = Vec.new()
+    let first = l.first
+    let middle = l.middle
+    let last = l.last
+    for i in 0..4u64 {
+        first[i] = packed_curve(l.first[i], l.bytes, mut bytes)
+        middle[i] = packed_curve(l.middle[i], l.bytes, mut bytes)
+        last[i] = packed_curve(l.last[i], l.bytes, mut bytes)
+    }
+    let grid = l.grid
+    let nodes: u64 = 0
+    let wide = l.wide
+    if l.nodes != 0 {
+        // El 0 dice que no hay tabla.
+        if bytes.len() == 0 { bytes.push(0) }
+        nodes = bytes.len()
+        let size = l.outputs * wide
+        for i in 0..l.inputs { size *= l.grid[i] }
+        if size <= KEPT_TABLE { bytes.push_bytes(l.bytes[l.nodes..l.nodes + size]) } else {
+            let points: u64 = 2
+            let fits = true
+            while fits {
+                let next = l.outputs * 2
+                for _i in 0..l.inputs { next *= points + 1 }
+                fits = next <= KEPT_TABLE
+                if fits { points += 1 }
+            }
+            let total: u64 = 1
+            for i in 0..l.inputs { grid[i] = points; total *= points }
+            wide = 2
+            for n in 0..total {
+                let v: [f64; 4] = [0.0; 4]
+                let rest = n
+                for j in 0..l.inputs { v[l.inputs - 1 - j] = (rest % points).to_f64() / (points - 1).to_f64(); rest = rest / points }
+                let given = l.table(v)
+                for k in 0..l.outputs { push_sample(mut bytes, given[k]) }
+            }
+        }
+    }
+    let own = Lut {
+        id: l.id, inputs: l.inputs, outputs: l.outputs, bytes: a.hold(a.keep(move bytes)).get(), first, grid, nodes, wide, middle, matrix: l.matrix, last
+        lab: l.lab, lab16: l.lab16, to_linear: l.to_linear, even: false
+    }
+    own.even = own.hides_nothing()
+    own
+}
+
+/// `read_lut` guardada en `a`: del resto del perfil no queda nada.
+priv fn kept_lut(a: mem.Arena, profile: [u8], name: [u8], inputs: u64, lab: bool) -> Option<Lut> from {} needs { mem.Mem } {
+    let .Some(l) = read_lut(profile, name, inputs, 3, lab) else { return .None }
+    .Some(packed(a, l))
+}
+
+/// La claridad de `v`, lo que da el perfil, como punto negro: sin color y de 50 como mucho.
+priv fn darkness(l: Lut, v: [f64; 4]) -> f64 {
+    let y = l.xyz(v)[1]
+    let half = 0.18418651851244416
+    if y > 0.0 { if y < half { y } else { half } } else { 0.0 }
+}
+
+/// La luz del punto negro de `l`, la tabla de `intent`: la perceptual de la versión 4 lo tiene fijado (ICC.1:2010, 6.3.4.3);
+/// el colorimétrico de una imprenta es el que da el negro perceptual impreso; los demás, el de toda la tinta. Sin tabla
+/// propia para ese propósito no se sabe cuál es su negro y no se mueve: así lo hace también lcms2, el motor de los demás.
+priv fn black_of(b: [u8], l: Lut, intent: u8) -> f64 {
+    if b[8] >= 4 && (intent == 1 || intent == 2) { return 0.0034731 }
+    let own: [u8] = if intent == 0 { b"A2B1" } else if intent == 1 { b"A2B0" } else { b"A2B2" }
+    if span_of(b, own, 0) is .None { return 0.0 }
+    if intent == 0 && l.inputs == 4 && b[12..16] == b"prtr" && l.lab {
+        if read_lut(b, b"B2A0", 3, 4, true) is .Some(back) {
+            let zero = 128.0 / 255.0 * (if back.lab16 { 65280.0 / 65535.0 } else { 1.0 })
+            return darkness(l, l.connection(back.connection([0.0, zero, zero, 0.0])))
+        }
+    }
+    let ink = if l.inputs == 4 { 1.0 } else { 0.0 }
+    darkness(l, l.connection([ink; 4]))
+}
+
+/// La cuenta de XYZ con blanco D50 al RGB lineal de sRGB: `scale` en cada eje y, del resto, el negro `black` a cero.
+priv fn to_linear(scale: [f64; 3], black: f64) -> [f64; 12] {
+    let out: [f64; 12] = [0.0; 12]
+    let axes: [[f64; 3]; 3] = [xyz_to_srgb_linear(D50, 1.0, 0.0, 0.0), xyz_to_srgb_linear(D50, 0.0, 1.0, 0.0), xyz_to_srgb_linear(D50, 0.0, 0.0, 1.0)]
+    let grow = 1.0 / (1.0 - black)
+    for i in 0..3u64 {
+        for k in 0..3u64 {
+            out[3 * i + k] = axes[k][i] * scale[k] * grow
+            out[9 + i] -= axes[k][i] * D50[k] * black * grow
+        }
+    }
+    out
+}
+
+/// El papel de la etiqueta `wtpt` frente a D50; el de una pantalla de la versión 2 es el suyo, no el de lo que enseña.
+priv fn paper_scale(b: [u8]) -> [f64; 3] {
+    if b[8] < 4 && b[12..16] == b"mntr" { return [1.0; 3] }
+    let .Some(where_) = span_of(b, b"wtpt", 20) else { return [1.0; 3] }
+    let out: [f64; 3] = [1.0; 3]
+    for i in 0..3u64 {
+        let v = fixed(b, where_.from + 8 + i * 4) / D50[i]
+        if !(v > 0.0 && v < 4.0) { return [1.0; 3] }
+        out[i] = v
+    }
+    out
+}
+
+/// Un número que distingue un perfil de otro.
+@overflow(wrap)
+fn digest(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let whole = b.len() / 8
+    for i in 0..whole { h = (h ^ (be32(b, i * 8) << 32 | be32(b, i * 8 + 4))) * 0x100000001b3; h ^= h >> 29 }
+    for i in whole * 8..b.len() { h = (h ^ b[i].to_u64()) * 0x100000001b3 }
+    h
+}
+
+/// Si el perfil trae tablas, que mandan sobre las curvas y la matriz (ICC.1:2010, 8.10.2).
+fn has_tables(b: [u8]) -> bool {
+    b.len() >= 132 && b[36..40] == b"acsp" && (!(span_of(b, b"A2B0", 0) is .None) || !(span_of(b, b"A2B1", 0) is .None))
+}
+
+/// El espacio de un perfil con tablas de `count` componentes, que viva lo que `a`; `b`, no. `.None` si no se entiende.
+fn read_table_profile(a: mem.Arena, b: [u8], count: u64) -> Option<Space> from {} needs { mem.Mem } {
+    if !has_tables(b) { return .None }
+    let space: [u8] = if count == 1 { b"GRAY" } else if count == 3 { b"RGB " } else if count == 4 { b"CMYK" } else { return .None }
+    if b[16..20] != space { return .None }
+    let lab = b[20..24] == b"Lab "
+    if !lab && b[20..24] != b"XYZ " { return .None }
+    let kind = b[12..16]
+    if kind != b"scnr" && kind != b"mntr" && kind != b"prtr" && kind != b"spac" { return .None }
+    // Muchos perfiles dan la misma tabla a varios propósitos.
+    let perceptual = kept_lut(a, b, b"A2B0", count, lab)
+    let relative = if span_of(b, b"A2B1", 32) == span_of(b, b"A2B0", 32) { perceptual } else { kept_lut(a, b, b"A2B1", count, lab) }
+    let saturated = if span_of(b, b"A2B2", 32) == span_of(b, b"A2B0", 32) { perceptual } else if span_of(b, b"A2B2", 32) == span_of(b, b"A2B1", 32) { relative } else {
+        kept_lut(a, b, b"A2B2", count, lab)
+    }
+    let .Some(spare) = if perceptual is .Some(_) { perceptual } else { relative } else { return .None }
+    let own = digest(b)
+    let luts: mem.List<Lut> = mem.List.new()
+    for i in 0..INTENTS {
+        let l = if i == 1 { spare } else if i == 2 { saturated ?? spare } else { relative ?? spare }
+        let intent = i.to_u8()
+        l.to_linear = if intent == 3 { to_linear(paper_scale(b), 0.0) } else { to_linear([1.0; 3], black_of(b, l, intent)) }
+        for v in l.to_linear { if !v.is_finite() { return .None } }
+        l.id = own ^ i
+        luts.push(a, l)
+    }
+    let near = if count == 1 { NEAR_GRAY } else { NEAR_RGB }
+    if count != 4 && like_device(luts.view(a), near) { return .Some(if count == 1 { .Gray } else { .Rgb }) }
+    .Some(.Calibrated(a.one(Calibrated.Table { luts: luts.view(a), intent: 0 })))
+}
+
+/// En cuántas partes se divide cada celda de la tabla intermedia de `l` (`Lut.fitting`): solo se mide si una imagen la
+/// pide, y una vez por documento.
+pub fn grid_parts(d: document.Document, l: Lut) -> u64 needs { mem.Mem, std.Unsafe } {
+    // El bit de arriba separa estas claves de las de los perfiles. El 60 va a cero: una clave toda de unos no vale (`Shared`).
+    let key = l.id & ~(1u64 << 60) | 1u64 << 63
+    if d.shelved(key) is .Some(parts) { return parts }
+    d.shelf_lock.acquire()
+    defer d.shelf_lock.release()
+    if d.shelved(key) is .Some(parts) { return parts }
+    let parts = l.fitting()
+    d.shelve(key, parts)
+    parts
+}
+
+/// Si ninguno de los propósitos se aparta del espacio de dispositivo más de `near` niveles: no hay nada que convertir.
+priv fn like_device(luts: [Lut], near: f64) -> bool {
+    let count = luts[0].inputs
+    let steps: u64 = if count == 1 { 17 } else { 5 }
+    let total = if count == 1 { steps } else { steps * steps * steps }
+    for l in luts {
+        for i in 0..total {
+            let c: [f64; 4] = [0.0; 4]
+            c[0] = (i % steps).to_f64() / (steps - 1).to_f64()
+            c[1] = if count == 1 { c[0] } else { (i / steps % steps).to_f64() / (steps - 1).to_f64() }
+            c[2] = if count == 1 { c[0] } else { (i / steps / steps).to_f64() / (steps - 1).to_f64() }
+            let rgb = l.rgb(c)
+            for k in 0..3u64 { if !((rgb[k].to_f64() - c[k]).abs() * 255.0 <= near) { return false } }
+        }
+    }
+    true
+}

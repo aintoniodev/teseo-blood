@@ -33,6 +33,8 @@ namespace directo
 pub shareable extern service Jobs {
     @c_symbol("directo_worker") fn worker() -> std.ffi.CFn<fn(u64) -> u64>;
     @c_symbol("directo_body") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("directo_unit") fn unit() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("directo_step") fn step() -> std.ffi.CFn<fn(u64) -> u64>;
 }
 
 pub bundle Io = { builder.Io, Jobs }
@@ -53,11 +55,20 @@ pub bundle Io = { builder.Io, Jobs }
     pub measure: Option<fastr.Measurer> = .None
     /// Retrasos y fallos para las pruebas.
     pub delays: builder.Delays
+    /// Con qué cocinar los bloques de marcas diminutas (`fastr.Pan`); sin ella no se cocina ninguno.
+    pub kitchen: Option<mem.Held<fastr.Kitchen>> = .None
+    /// Leer con molde los registros repetidos (`Mold`). El resultado es el mismo; las pruebas lo quitan.
+    pub molds: bool = true
+    /// De quién son los hilos que leen e inflan; sin él, la lectura pone los suyos.
+    pub board: Option<par.Board> = .None
+    /// Dónde se empieza, si el principio lo pinta otro. En la arena: por valor, sus tramos atan a quien arma la fuente.
+    pub start: Option<mem.Held<Start>> = .None
 }
 
 @derive(Copy) priv struct DirectCtx {
     desk: Desk
     source: DirectSource
+    board: par.Board
     pipe: builder.Pipe
     /// El resultado de cada bloque, en su hueco.
     out: [std.sync.Mutex<Vec<Tried>>]
@@ -76,7 +87,7 @@ struct Tried {
 priv fn work_block(x: DirectCtx, index: u64, mut block: Vec<Vec<u8>>) needs { builder.Io } {
     let t = Tried { made: [], block: [], measured: [] }
     guess_block(x.desk, block[0], mut t.made)
-    if x.source.measure is .Some(m) { if t.made.len() != 0 { measure_block(m, t.made[0], mut t.measured) } }
+    if x.source.measure is .Some(m) { if t.made.len() != 0 && t.made[0].cooked.len() == 0 { measure_block(m, t.made[0], mut t.measured) } }
     std.mem.swap(mut t.block, mut block)
     let slot: Vec<Tried> = [move t]
     x.out[x.pipe.slot_of(index)].with { mut v => if slot.try_pop() is .Some(one) { v.push(one) } }
@@ -112,15 +123,36 @@ priv fn push_block(x: DirectCtx, mut slot: Vec<Vec<u8>>) -> bool needs { builder
 
 priv fn delay(us: u64) needs { par.Threads } { if us != 0 { let _ = par.Threads.usleep(us.to_u32()) } }
 
-/// Hilo intérprete: toma bloques hasta que no quedan.
-priv fn interpret(x: DirectCtx, lag: u64) needs { builder.Io } {
-    loop {
-        let taken: Vec<Vec<u8>> = []
-        let .Some(index) = x.pipe.pop_block(mut taken) else { return }
-        delay(lag)
-        assert x.source.delays.fault != .Interpreter
-        work_block(x, index, mut taken)
+/// Un bloque, si hay alguno que tomar.
+priv fn interpret_one(x: DirectCtx) -> bool needs { builder.Io } {
+    if x.pipe.aborted() { return false }
+    let taken: Vec<Vec<u8>> = []
+    let got = x.pipe.poll(mut taken)
+    if !got.found { return false }
+    if got.more { x.board.tell() }
+    if got.index % 2 == 0 { delay(x.source.delays.interpreter) }
+    assert x.source.delays.fault != .Interpreter
+    work_block(x, got.index, mut taken)
+    true
+}
+
+/// La etapa de leer de un tablón. Un trap se contiene como en `worker_entry`.
+@c_fn("directo_unit") pub fn unit_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { par.Threads, par.Indirect, mem.Sys, Jobs } {
+        let done = par.Indirect.call(Jobs.step().raw(), arg)
+        if done != 0 { return done }
+        par.offered<mem.Held<DirectCtx>>(arg).get()[0].pipe.fail()
+    } }
+    par.IDLE
+}
+
+@c_fn("directo_step") pub fn step_entry(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, builder.Jobs } {
+            return if interpret_one(par.offered<mem.Held<DirectCtx>>(arg).get()[0]) { par.BUSY } else { par.IDLE }
+        }
     }
+    par.IDLE
 }
 
 /// Llama al cuerpo por su dirección: en una biblioteca, un trap lo hace volver con 0, y aquí se aborta la tubería para que
@@ -135,14 +167,13 @@ priv fn interpret(x: DirectCtx, lag: u64) needs { builder.Io } {
     1
 }
 
-/// El hilo 0 infla, corta y avisa del final o del fallo; los demás interpretan.
+/// El hilo que corta los bloques y avisa del final o del fallo.
 @c_fn("directo_body") pub fn body_entry(arg: u64) -> u64 {
     provide { std.Unsafe } {
         provide { mem.Sys, source.Sys, document.Heap, inflate.Sys, par.Threads, par.Indirect, libm.Libm, std.tasks.PoolTasks, std.sys.Host, builder.Jobs } {
             let t = par.Task.of(arg)
             let x = t.context<mem.Held<DirectCtx>>().get()[0]
-            if t.index != 0 { interpret(x, if t.index == 1 { x.source.delays.interpreter } else { 0 }) }
-            else if produce(x, t.worker) && !x.pipe.aborted() { x.pipe.finish() }
+            if produce(x, t.worker) && !x.pipe.aborted() { x.pipe.finish() }
             else { x.pipe.fail() }
         }
     }
@@ -169,6 +200,12 @@ priv fn drain(x: DirectCtx, mut f: builder.BlockFeed, mut slot: Vec<Vec<u8>>) ->
     true
 }
 
+/// Bytes inflados por delante de quien corta los bloques, contando lo que se está inflando.
+priv const INFLATED_AHEAD: u64 = 16777216
+/// Bloques por delante del último que se aceptó, contando los que se leen a la vez. Cada uno son 2 MB de tablas, y con menos
+/// los hilos se duermen a menudo.
+priv const MAX_AHEAD: u64 = 14
+
 /// Un flujo grande entero, inflado en paralelo.
 priv fn pump_big(x: DirectCtx, c: builder.Context, raw: [u8], mut f: builder.BlockFeed, mut slot: Vec<Vec<u8>>) -> bool needs { builder.Io } {
     let lent: Vec<builder.BlockCuts> = []
@@ -179,7 +216,7 @@ priv fn pump_big(x: DirectCtx, c: builder.Context, raw: [u8], mut f: builder.Blo
 }
 
 priv fn pump_cuts(x: DirectCtx, c: builder.Context, raw: [u8], mut cuts: builder.BlockCuts, mut slot: Vec<Vec<u8>>) -> bool needs { builder.Io } {
-    let r = c.d.flate().ordered(raw)
+    let r = c.d.flate().ordered_on(x.board, raw, INFLATED_AHEAD)
     let state: u8 = 1
     while state == 1 {
         state = cuts.step(mut r)
@@ -192,28 +229,38 @@ priv fn pump_cuts(x: DirectCtx, c: builder.Context, raw: [u8], mut cuts: builder
 /// Bits que se ven igual desde cualquier hilo: quien llama responde de que duren.
 fn lasting<T: ?Discard>(a: mem.Arena, xs: [T]) -> [T] from {} needs { mem.Mem } { a.hold(xs).get() }
 
-/// Una lectura en marcha. Hay que acabarla con `close`.
-pub linear struct DirectReader {
-    priv x: mem.Held<DirectCtx>
+/// Por dónde va quien acepta los bloques. Pasa de mano en mano: quien la tiene es el único que acepta.
+pub struct Turn {
     priv d: Delivery
-    priv cell: Vec<std.sync.Mutex<Vec<builder.PipeState>>>
-    priv out: Vec<std.sync.Mutex<Vec<Tried>>>
-    priv abort: Vec<std.sync.Atomic<u64>>
-    /// Los hilos, si los hay.
-    priv running: Vec<par.Region<mem.Held<DirectCtx>>>
-    /// El que infla si no hay hilos: ninguno o uno; y el bloque que está usando.
-    priv feed: Vec<builder.BlockFeed>
-    priv block: Vec<Vec<u8>>
     /// El bloque siguiente.
     priv expected: u64
-    /// Si falló el que infla, sin hilos.
-    priv stuck: bool
     /// Si acabó, y cómo.
     priv over: bool
     priv end: DirectEnd
 }
 
-/// Recorre el contenido con `interpreters` hilos de intérprete, y uno más que infla. Los bloques se piden en orden con
+/// La lectura como la ven los hilos que aceptan. Vale hasta `DirectReader.close`.
+@derive(Copy) pub struct Intake { priv x: mem.Held<DirectCtx> }
+
+/// Una lectura en marcha. Hay que acabarla con `close`.
+pub linear struct DirectReader {
+    priv x: mem.Held<DirectCtx>
+    priv turn: Turn
+    priv cell: Vec<std.sync.Mutex<Vec<builder.PipeState>>>
+    priv out: Vec<std.sync.Mutex<Vec<Tried>>>
+    priv abort: Vec<std.sync.Atomic<u64>>
+    /// El hilo que infla y corta, si no lo hace quien llama.
+    priv running: Vec<par.Region<mem.Held<DirectCtx>>>
+    /// Los que leen, si no los puso quien llama: ninguno o uno.
+    priv crew: Vec<par.Team>
+    /// El que infla si no hay hilos: ninguno o uno; y el bloque que está usando.
+    priv feed: Vec<builder.BlockFeed>
+    priv block: Vec<Vec<u8>>
+    /// Si falló el que infla, sin hilos.
+    priv stuck: bool
+}
+
+/// Recorre el contenido con los hilos de `source.board` o, sin él, con `interpreters`, y uno más que corta. Los bloques se piden en orden con
 /// `next`, que comprueba y repite en el hilo que llama.
 pub fn stream_direct(source: DirectSource, interpreters: u64, shelf: Shelf) -> DirectReader from {} needs { Io } {
     open_reader(source, std.num.max(interpreters, 1), shelf)
@@ -225,7 +272,7 @@ pub fn stream_direct_serial(source: DirectSource, shelf: Shelf) -> DirectReader 
 
 priv fn open_reader(source: DirectSource, interpreters: u64, shelf: Shelf) -> DirectReader from {} needs { Io } {
     let c = source.c
-    let limits = builder.PipeLimits { target_block: source.block, ..builder.STREAM_LIMITS }
+    let limits = builder.PipeLimits { target_block: source.block, max_ahead: MAX_AHEAD, ..builder.STREAM_LIMITS }
     let cell: Vec<std.sync.Mutex<Vec<builder.PipeState>>> = Vec.new_linear()
     let states: Vec<builder.PipeState> = [builder.PipeState.new(limits)]
     cell.push_linear(std.sync.Mutex.new(move states))
@@ -235,58 +282,111 @@ priv fn open_reader(source: DirectSource, interpreters: u64, shelf: Shelf) -> Di
         out.push_linear(std.sync.Mutex.new(move none))
     }
     let abort = std.Vec.zeroed_atomic_u64(1)
-    let pipe = builder.Pipe { cell: lasting(c.a, cell.view_of()), abort: lasting(c.a, abort.view_of()), work: c.pool.signal(), space: c.pool.signal(), results: c.pool.signal(), limits }
-    let res = Res.open(c, source.page, source.fonts)
+    let board = source.board ?? c.pool.board()
+    let pipe = builder.Pipe { cell: lasting(c.a, cell.view_of()), abort: lasting(c.a, abort.view_of()), work: board.signal(), space: c.pool.signal(), results: c.pool.signal(), limits }
+    let res = Res.open(c, source.page, source.fonts, source.kitchen, source.molds)
     let x = c.a.hold(c.a.one(DirectCtx {
-        desk: Desk { r: res.get()[0], shelf: shelf.kept_in(c.a) }, source, pipe, out: lasting(c.a, out.view_of())
+        desk: Desk { r: res.get()[0], shelf: shelf.kept_in(c.a) }, source, board, pipe, out: lasting(c.a, out.view_of())
     }))
+    let start: Option<Start> = if source.start is .Some(s) { .Some(s.get()[0]) } else { .None }
+    if start is .Some(s) { res.get()[0].hint_ctm(s.state.ctm) }
     let running: Vec<par.Region<mem.Held<DirectCtx>>> = Vec.new_linear()
     let feed: Vec<builder.BlockFeed> = []
-    if interpreters != 0 { running.push_linear(c.pool.start(interpreters + 1, .Run, Jobs.worker(), x)) }
-    else { feed = [builder.BlockFeed.open(source.block, false)] }
+    let crew: Vec<par.Team> = Vec.new_linear()
+    if interpreters != 0 {
+        board.offer(par.READ, Jobs.unit(), x)
+        if source.board is .None { crew.push_linear(board.crew(interpreters)) }
+        running.push_linear(c.pool.start(1, .Run, Jobs.worker(), x))
+    } else { feed = [builder.BlockFeed.open(source.block, false)] }
     DirectReader {
-        x, d: Delivery.new(source.tail_after), cell: move cell, out: move out, abort: move abort, running: move running, feed: move feed
-        block: [], expected: 0, stuck: false, over: false, end: .Stopped
+        x, turn: Turn { d: Delivery.starting(source.tail_after, start), ..Turn.new(0) }, cell: move cell, out: move out, abort: move abort, running: move running, crew: move crew, feed: move feed
+        block: [], stuck: false
     }
 }
+
+/// Al principio; con un turno así, `close` da la lectura por parada.
+pub fn Turn.new(tail_after: u64) -> Turn { Turn { d: Delivery.new(tail_after), expected: 0, over: false, end: .Stopped } }
 
 /// Deja en `slot` el bloque siguiente ya aceptado, y en `open` el trazado que queda abierto tras él. `false` si no hay más:
 /// lo que pasó lo dice `close`. `open` se pasa siempre el mismo, y lo que se le quite no vuelve.
 pub fn DirectReader.next(mut r: DirectReader, mut slot: Vec<Chunk>, mut open: builder.OpenPath) -> bool needs { Io } {
-    if r.over { return false }
+    if r.turn.over { return false }
     let x = r.x.get()[0]
-    std.mem.swap(mut r.d.session.open, mut open)
-    while !r.over && slot.len() == 0 {
-        let end = if r.feed.len() == 0 { r.step_threaded(x, mut slot) } else { r.step_serial(x, mut slot) }
-        if end != .Completed {
-            r.over = true
-            r.end = end
+    if r.feed.len() == 0 {
+        while !r.turn.over && slot.len() == 0 {
+            await_next(x)
+            r.turn.poll(Intake { x: r.x }, mut slot, mut open)
         }
+        return slot.len() != 0
     }
-    std.mem.swap(mut r.d.session.open, mut open)
+    std.mem.swap(mut r.turn.d.session.open, mut open)
+    while !r.turn.over && slot.len() == 0 {
+        let end = r.step_serial(r.x, mut slot)
+        r.turn.stop_unless(end)
+    }
+    std.mem.swap(mut r.turn.d.session.open, mut open)
     slot.len() != 0
 }
 
-/// No quedan bloques: entrega lo retenido.
-priv fn DirectReader.wind_up(mut r: DirectReader, x: DirectCtx, mut slot: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
-    r.over = true
-    r.end = .Completed
-    r.d.finish(x.desk, mut slot)
+/// Los hilos aceptan los bloques ellos mismos: el turno que da pasa entre ellos y vuelve con `take_back` antes de `close`.
+/// Quien llama no puede usar `next`.
+pub fn DirectReader.hand_out(mut r: DirectReader) -> Turn { std.mem.replace(mut r.turn, Turn.new(0)) }
+pub fn DirectReader.intake(r: DirectReader) -> Intake { Intake { x: r.x } }
+pub fn DirectReader.take_back(mut r: DirectReader, move t: Turn) { r.turn = move t }
+
+/// Si `Turn.poll` tendría algo que hacer: está el bloque que toca, no hay más o se abortó.
+pub fn Intake.ready(i: Intake) -> bool needs { mem.Mem } { i.x.get()[0].pipe.next_ready() }
+/// Para la lectura: acaba en `Stopped`.
+pub fn Intake.fail(i: Intake) needs { par.Threads, mem.Mem } { i.x.get()[0].pipe.fail() }
+/// Si ya no hay más bloques: `poll` no hará nada.
+pub fn Turn.over(t: Turn) -> bool { t.over }
+
+/// Acepta el bloque que toca, si ya está, sin esperar. Deja en `slot` lo que haya que dibujar de él, ninguno o uno.
+pub fn Turn.poll(mut t: Turn, i: Intake, mut slot: Vec<Chunk>, mut open: builder.OpenPath) needs { Io } {
+    if t.over { return }
+    let x = i.x.get()[0]
+    let found = x.pipe.check_next(t.expected)
+    if found == .Later { return }
+    std.mem.swap(mut t.d.session.open, mut open)
+    let end = match found {
+        .Result => t.take(x, mut slot)
+        .Done => t.wind_up(x, mut slot)
+        _ => DirectEnd.Stopped
+    }
+    t.stop_unless(end)
+    std.mem.swap(mut t.d.session.open, mut open)
 }
 
-priv fn DirectReader.step_threaded(mut r: DirectReader, x: DirectCtx, mut slot: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
-    // El anterior ya está del todo consumido.
-    if r.expected != 0 { x.pipe.mark_consumed(r.expected) }
-    match x.pipe.take_next(r.expected) {
-        .Result => {}
-        .Done => return r.wind_up(x, mut slot)
-        _ => return .Stopped
-    }
+priv fn Turn.stop_unless(mut t: Turn, end: DirectEnd) {
+    if end == .Completed { return }
+    t.over = true
+    t.end = end
+}
+
+/// No quedan bloques: entrega lo retenido.
+priv fn Turn.wind_up(mut t: Turn, x: DirectCtx, mut slot: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
+    t.over = true
+    t.end = .Completed
+    t.d.finish(x.desk, mut slot)
+}
+
+priv fn Turn.take(mut t: Turn, x: DirectCtx, mut slot: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
     let got: Vec<Tried> = []
-    x.out[x.pipe.slot_of(r.expected)].with { mut v => if v.try_pop() is .Some(one) { got.push(one) } }
-    r.expected += 1
+    x.out[x.pipe.slot_of(t.expected)].with { mut v => if v.try_pop() is .Some(one) { got.push(one) } }
+    t.expected += 1
     let .Some(found) = got.try_pop() else { return .Stopped }
-    take_result(x, mut r.d, move found, mut slot)
+    let end = take_result(x, mut t.d, move found, mut slot)
+    x.pipe.mark_consumed(t.expected)
+    end
+}
+
+/// Espera el bloque que toca ayudando mientras tanto: así quien acepta no tiene que despertar para seguir.
+priv fn await_next(x: DirectCtx) needs { builder.Io } {
+    loop {
+        let seen = x.pipe.results.epoch()
+        if x.pipe.next_ready() { return }
+        if !x.board.help() { x.pipe.results.wait(seen, 0) }
+    }
 }
 
 priv fn take_result(x: DirectCtx, mut d: Delivery, move t: Tried, mut slot: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
@@ -299,15 +399,17 @@ priv fn take_result(x: DirectCtx, mut d: Delivery, move t: Tried, mut slot: Vec<
     end
 }
 
-priv fn DirectReader.step_serial(mut r: DirectReader, x: DirectCtx, mut slot: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
+priv fn DirectReader.step_serial(mut r: DirectReader, held: mem.Held<DirectCtx>, mut slot: Vec<Chunk>) -> DirectEnd needs { builder.Io } {
+    // Por su sitio en la arena: así lo que guarda el lector no queda atado a quien llama.
+    let x = held.get()[0]
     while !r.feed[0].pull(mut r.block) {
         if r.stuck { return .Stopped }
-        if !r.feed[0].more() { return r.wind_up(x, mut slot) }
+        if !r.feed[0].more() { return r.turn.wind_up(x, mut slot) }
         // Lo cortado antes de un fallo también se entrega.
         r.stuck = !r.feed[0].step(x.source.c, x.source.raws)
     }
     let text = std.mem.replace(mut r.block, [])
-    let end = serial_block(x, mut r.d, text.view_of(), mut slot)
+    let end = serial_block(x, mut r.turn.d, text.view_of(), mut slot)
     r.block = move text
     end
 }
@@ -322,12 +424,18 @@ priv fn serial_block(x: DirectCtx, mut d: Delivery, text: [Vec<u8>], mut slot: V
 /// medias (`Stopped`).
 pub fn DirectReader.close(move r: DirectReader) -> Outcome needs { Io } {
     // Por su nombre: lo que cae en `..` se libera aquí mismo, y los hilos aún miran `abort`.
-    let DirectReader { x, d, cell, out, abort, running, over, end, .. } = move r
+    let DirectReader { x, turn, cell, out, abort, running, crew, .. } = move r
+    let Turn { d, over, end, .. } = move turn
     let shared = x.get()[0]
     let how: DirectEnd = if over { end } else { .Stopped }
     if how != .Completed { shared.pipe.fail() }
     for g in move running { g.join() }
-    shared.pipe.close()
+    shared.board.retire(par.READ)
+    for t in move crew { t.dismiss() }
+    shared.pipe.space.close()
+    shared.pipe.results.close()
+    // El de `work` es el del tablón.
+    if shared.source.board is .None { shared.board.close() }
     for m in move out {
         let left = std.sync.Mutex.into_inner(move m)
         if left.try_pop() is .Some(t) { drop_tried(shared.desk, move t) }
@@ -336,9 +444,13 @@ pub fn DirectReader.close(move r: DirectReader) -> Outcome needs { Io } {
     let flag = abort.view_of()
     let _ = flag[0].load(.Relaxed)
     let last = move d
+    let inside = !last.floored
+    let pending = last.tail.len() != 0
     let tail: Vec<Tail> = if how == .Completed { last.take_tail(shared.desk) } else { [] }
     shared.desk.r.page.close()
-    Outcome { end: how, tail, redone: last.redone }
+    // Un final que no se supo partir.
+    if pending && tail.len() == 0 && how == .Completed { how = .Unsupported }
+    Outcome { end: how, tail, redone: last.redone, inside }
 }
 
 /// Nombre del recurso con el que se leyó la fuente `id`; vacío si no hay tantas. Es para los comparadores.

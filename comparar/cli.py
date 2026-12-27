@@ -313,7 +313,7 @@ def memory():
             for count in (25, 200):
                 out = os.path.join(tmp, f"mem-{side}")
                 os.makedirs(out, exist_ok=True)
-                cmd = ["/usr/bin/time", "-l", os.path.join(folder, "teseo")] + extra + [path, "300", "o"] + [str(i + 1) for i in range(count)]
+                cmd = ["/usr/bin/time" if sys.platform == "darwin" else "/tmp/teseo-blood/bin/mide", "-l", os.path.join(folder, "teseo")] + extra + [path, "300", "o"] + [str(i + 1) for i in range(count)]
                 r = subprocess.run(cmd, cwd=out, capture_output=True, timeout=600)
                 peaks[side, count] = int(re.search(rb"(\d+)\s+maximum resident set size", r.stderr).group(1))
                 if r.returncode or r.stdout.count(b'"paso":"pagina"') != count or b'"error"' in r.stdout:

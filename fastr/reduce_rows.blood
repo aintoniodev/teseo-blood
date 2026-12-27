@@ -1,0 +1,189 @@
+/// La reducción de `reduce` cuando llegan varias filas enteras juntas.
+///
+/// Al reducir mucho, casi todas las filas de la imagen caen enteras en una sola fila del resultado y con el mismo peso.
+/// Sumarlas antes en vertical, byte a byte en 16 bits, deja una sola suma con pesos por cada grupo en vez de una por fila.
+/// Los pesos son enteros, así que `peso * (Σ filas Σ columnas)` y `peso * (Σ columnas Σ filas)` son el mismo número.
+namespace fastr
+
+/// Filas que se suman juntas como mucho: 256 veces 255 aún cabe en 16 bits.
+priv const TOGETHER: u64 = 256
+/// Con menos filas que estas no compensa.
+priv const WORTH: u64 = 3
+
+/// Recoge `rows` filas enteras, desde el byte `pos` de la imagen. En `bytes` van separadas por un byte que sobra, el de su
+/// filtro. Devuelve cuántas se sumaron juntas.
+fn Reduction.feed_rows(r: Reduction, pos: u64, bytes: [u8], rows: u64) -> u64 {
+    let width = r.src_w * 3
+    let stride = width + 1
+    let first = pos / width
+    assert pos % width == 0 && bytes.len() == rows * stride - 1
+    if r.is_narrow() {
+        r.feed_narrow(first, rows, bytes, 1)
+        return 0
+    }
+    let joined: u64 = 0
+    let y: u64 = 0
+    while y < rows {
+        let n: u64 = 1
+        if first + y < r.src_h {
+            let h = r.hits[first + y]
+            while y + n < rows && first + y + n < r.src_h && n < TOGETHER && h.count == 1 && same_hit(h, r.hits[first + y + n]) { n += 1 }
+            if n >= WORTH {
+                r.feed_together(h, bytes[y * stride..(y + n) * stride - 1], n)
+                joined += n
+                y += n
+                continue
+            }
+        }
+        for k in y..y + n { r.feed_full_pixels((first + k) * r.src_w, r.src_w, bytes[k * stride..k * stride + width]) }
+        y += n
+    }
+    joined
+}
+
+/// Si cada fila de la imagen tiene menos columnas que el resultado. Repartirla de una en una costaría filas por columnas del
+/// resultado, que no es ni lo que trae la imagen ni lo que se pinta: una columna de cuatro millones de filas ocupa 12 KB.
+fn Reduction.is_narrow(r: Reduction) -> bool { r.src_w < std.u64.saturating_sub(r.active_end, r.active_start) }
+
+/// `rows` filas enteras de una imagen estrecha desde la fila `first`, con `gap` bytes entre una y otra. Las que caen en la misma
+/// fila del resultado se suman antes, ya con su peso, en las columnas de la imagen, y se reparten una vez: por cada fila del
+/// resultado y no por cada una de la imagen. La que cae en varias va sola, y esas no son más que las del resultado.
+fn Reduction.feed_narrow(r: Reduction, first: u64, rows: u64, bytes: [u8], gap: u64) {
+    let width = r.src_w * 3
+    let sums: Vec<u64> = std.Vec.filled(width, 0u64)
+    let scratch: Vec<u64> = std.Vec.filled((r.active_end - r.active_start) * 3, 0u64)
+    let open: Option<u64> = .None
+    for y in 0..rows {
+        if first + y >= r.src_h { break }
+        let h = r.hits[first + y]
+        if h.count == 0 { continue }
+        let row = bytes[y * (width + gap)..y * (width + gap) + width]
+        if h.count == 1 {
+            if open is .Some(slab) && slab != h.start { r.spread_narrow(mut sums, mut scratch, slab) }
+            open = .Some(h.start)
+            add_weighted_row(mut sums.slice_mut(0, width), row, h.first.to_u64())
+            continue
+        }
+        if open is .Some(slab) { r.spread_narrow(mut sums, mut scratch, slab) }
+        open = .None
+        accumulate_run(mut scratch.slice_mut(0, scratch.len()), row, 0, r.hot[r.active_start..r.active_end])
+        for k in 0..h.count { r.flush_range(h.start + k, hit_weight(h, k).to_u64(), scratch, r.active_start) }
+        std.slice.fill(mut scratch.slice_mut(0, scratch.len()), 0u64)
+    }
+    if open is .Some(slab) { r.spread_narrow(mut sums, mut scratch, slab) }
+}
+
+@overflow(wrap)
+priv fn add_weighted_row(mut sums: [u64], row: [u8], weight: u64) {
+    let n = std.num.min(sums.len(), row.len())
+    let row = row[0..n]
+    for i in 0..n { sums[i] += row[i].to_u64() * weight }
+}
+
+/// Reparte `sums` entre las columnas del resultado, lo suma en la fila `slab` y deja las dos a cero.
+priv fn Reduction.spread_narrow(r: Reduction, mut sums: Vec<u64>, mut scratch: Vec<u64>, slab: u64) {
+    accumulate_wide(mut scratch.slice_mut(0, scratch.len()), sums, r.hot[r.active_start..r.active_end])
+    r.flush_range(slab, 1, scratch, r.active_start)
+    std.slice.fill(mut scratch.slice_mut(0, scratch.len()), 0u64)
+    std.slice.fill(mut sums.slice_mut(0, sums.len()), 0u64)
+}
+
+priv fn same_hit(a: Hits, b: Hits) -> bool { b.count == 1 && a.start == b.start && a.first == b.first }
+
+priv fn Reduction.feed_together(r: Reduction, h: Hits, bytes: [u8], n: u64) {
+    let start = r.active_start
+    let end = r.active_end
+    if start >= end { return }
+    let width = r.src_w * 3
+    let column: Vec<u16> = std.Vec.filled(width, 0u16)
+    add_rows(mut column.slice_mut(0, width), bytes, n)
+    let scratch: Vec<u64> = std.Vec.filled((end - start) * 3, 0u64)
+    accumulate_columns(mut scratch.slice_mut(0, (end - start) * 3), column, r.hot[start..end])
+    r.flush_range(h.start, h.first.to_u64(), scratch, start)
+}
+
+/// Suma en `out` las `n` filas de `bytes`, separadas por un byte. Dos bytes seguidos van en un carril de 16 bits: con `t`
+/// la suma de los carriles y `odd` la de sus mitades altas, la de las bajas es `t - 256 * odd`, que cabe en 16 bits.
+@inline(never) @overflow(wrap)
+fn add_rows(mut out: [u16], bytes: [u8], n: u64) {
+    let width = out.len()
+    let stride = width + 1
+    let eight = std.simd.u16x16.splat(8)
+    let at: u64 = 0
+    while at + 32 <= width {
+        let t = std.simd.u16x16.splat(0)
+        let odd = std.simd.u16x16.splat(0)
+        let from = at
+        for _ in 0..n {
+            let v = std.simd.u16x16.load(bytes, from)
+            t = t + v
+            odd = odd + (v >> eight)
+            from += stride
+        }
+        let low = std.simd.u16x16.to_array(t - (odd << eight))
+        let high = std.simd.u16x16.to_array(odd)
+        let span = [0u16; 32]
+        for i in 0..16u64 {
+            span[2 * i] = low[i]
+            span[2 * i + 1] = high[i]
+        }
+        let _ = std.slice.copy_from(mut out[at..at + 32], span)
+        at += 32
+    }
+    while at < width {
+        let s: u16 = 0
+        for k in 0..n { s += bytes[k * stride + at].to_u16() }
+        out[at] = s
+        at += 1
+    }
+}
+
+/// `accumulate_run` sobre columnas ya sumadas.
+@overflow(wrap)
+priv fn accumulate_columns(mut slots: [u64], columns: [u16], ranges: [HotRange]) {
+    let n = ranges.len()
+    assert slots.len() >= n * 3
+    for j in 0..n {
+        let range = ranges[j]
+        let count = range.count.to_u64()
+        let off = range.start.to_u64() * 3
+        let run = columns[off..off + count * 3]
+        let w = range.first.to_u64()
+        let v = [run[0].to_u64() * w, run[1].to_u64() * w, run[2].to_u64() * w]
+        if count > 1 {
+            let end = (count - 1) * 3
+            let last = range.last.to_u64()
+            for c in 0..3u64 { v[c] += run[end + c].to_u64() * last }
+            let s = [0u64; 3]
+            let at: u64 = 3
+            while at < end {
+                let p = run[at..at + 3]
+                s[0] += p[0].to_u64()
+                s[1] += p[1].to_u64()
+                s[2] += p[2].to_u64()
+                at += 3
+            }
+            let mid = range.mid.to_u64()
+            for c in 0..3u64 { v[c] += s[c] * mid }
+        }
+        for c in 0..3u64 { slots[j * 3 + c] += v[c] }
+    }
+}
+
+/// Lo mismo sobre columnas ya sumadas con el peso de su fila. Un rango tiene aquí pocas: la imagen es más estrecha que el
+/// resultado.
+@overflow(wrap)
+priv fn accumulate_wide(mut slots: [u64], columns: [u64], ranges: [HotRange]) {
+    let n = ranges.len()
+    assert slots.len() >= n * 3
+    for j in 0..n {
+        let range = ranges[j]
+        let count = range.count.to_u64()
+        let off = range.start.to_u64() * 3
+        let run = columns[off..off + count * 3]
+        for k in 0..count {
+            let w = (if k == 0 { range.first } else if k + 1 == count { range.last } else { range.mid }).to_u64()
+            for c in 0..3u64 { slots[j * 3 + c] += run[k * 3 + c] * w }
+        }
+    }
+}

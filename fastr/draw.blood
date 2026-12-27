@@ -11,6 +11,8 @@ namespace fastr
     pub depth: u64
     pub hint: Option<raster.Region>
     pub stroke_fast: Option<RectStroke>
+    /// El paso del plan, si es uno.
+    pub step: Option<u32> = .None
 }
 
 priv fn clip_is_full(c: ClipInput) -> bool {
@@ -65,27 +67,33 @@ pub fn BandState.drop_setup(mut st: BandState, s: Setup) {
 }
 
 pub fn Band.draw_op(b: Band, mut st: BandState, op: scene.Op, ctx: DrawCtx) needs { Draw } fails { error.Error } {
+    st.watch.step()?
     match op {
         .Fill { path, to_node, rule, paint, state } => b.draw_fill(mut st, path, to_node, rule, paint, state, ctx)?
         .Stroke { path, to_node, style, paint, state } => b.draw_stroke(mut st, path, to_node, style, paint, state, ctx)?
         .Shade { shading, to_node, state } => {
             b.flush_batch(mut st)
+            b.wake_step(mut st, ctx)
+            st.watch.paint(b.width * b.rows)?
             b.draw_shade(mut st, shading, to_node, state, ctx)?
         }
         .Image { image, to_node, state } => {
             b.flush_batch(mut st)
+            st.watch.paint(b.width * b.rows)?
             b.draw_image(mut st, image, to_node, state, ctx)?
         }
         .Glyphs { run, state } => b.draw_glyphs(mut st, run, state, ctx)?
-        .Child { .. } => {}
+        .Child { node, .. } => {
+            b.wake_step(mut st, ctx)
+            b.draw_painted(mut st, node)
+        }
     }
 }
 
-/// El estado de una operación, que en una celda de patrón no puede mezclar.
-priv fn Band.op_state_of(b: Band, id: scene.StateId, ctx: DrawCtx) -> scene.State fails { error.Error } {
-    let state = b.state(id)?
-    if ctx.in_cell && state.blend != .Normal { fail .Unsupported("mezcla dentro de celda de patrón") }
-    state
+/// Prepara la capa de arriba para un paso que puede tocar toda su caja.
+priv fn Band.wake_step(b: Band, mut st: BandState, ctx: DrawCtx) {
+    let depth = st.stack.len()
+    if depth != 0 { st.stack[depth - 1].wake_area(ctx.hint ?? b.area) }
 }
 
 /// Falso si la pintura es un mosaico cuya matriz no se puede invertir: no pinta nada.
@@ -102,7 +110,10 @@ pub fn Band.paint_coverage(b: Band, mut st: BandState, paint: scene.Paint, s: Se
     let ink = Ink { alpha, blend: mode, clip: s.clip, mask: s.mask }
     match paint {
         .Rgb(color) => b.composite_coverage(mut st, cov, s.area, color, ink)
-        .Tiling(id) => b.paint_tiling_coverage(mut st, id, cov, s.area, ink, ctx.node_to_device, ctx.depth)?
+        .Tiling(id) => {
+            b.wake_step(mut st, DrawCtx { hint: .Some(s.area), ..ctx })
+            b.paint_tiling_coverage(mut st, id, cov, s.area, ink, ctx.node_to_device, ctx.depth, ctx.hint)?
+        }
         .Mark => { fail .Invalid("marca sin resolver") }
     }
     st.give_coverage(move cov)
@@ -112,7 +123,7 @@ priv fn Band.draw_fill(
     b: Band, mut st: BandState, path: scene.PathId, to_node: scene.MatrixId, rule: scene.FillRule, paint_id: scene.PaintId
     state_id: scene.StateId, ctx: DrawCtx,
 ) needs { Draw } fails { error.Error } {
-    let state = b.op_state_of(state_id, ctx)?
+    let state = b.state(state_id)?
     if state.fill_alpha <= 0.0f32 { return }
     let paint = b.scene.paints[paint_id.index()]
     let to_mat = b.scene.matrices[to_node.index()]
@@ -131,7 +142,10 @@ priv fn Band.draw_fill(
     let .Some(s) = b.setup(mut st, state, ctx, shows)? else { return }
     let .Some(data) = b.scene.paths.get(path) else { fail .Invalid("trazado inexistente") }
     let placed = to_mat.then(ctx.node_to_device)
-    if b.plan.swift { st.fill_loose(data, placed, rule, s.area) } else { st.fill_coverage(data, placed, rule, s.area) }
+    if b.plan.swift { st.fill_loose(data, placed, rule, s.area) } else {
+        let plain = if ctx.step is .Some(step) { b.plan.letters.plain(mut st.proofs, step, data) } else { false }
+        st.fill_coverage(scene.PathRef { plain, ..data }, placed, rule, s.area)
+    }
     if !st.coverage.is_empty() { b.paint_coverage(mut st, paint, s, state.fill_alpha, state.blend, ctx)? }
     st.drop_setup(s)
 }
@@ -167,7 +181,7 @@ priv fn Band.draw_tiny_fill(
     }
     let .Some(cells) = polygon_coverage(data, m, rule, area) else { return false }
     b.flush_batch(mut st)
-    st.ensure_base(b.width * b.plan.band_height)
+    if st.noting { st.ensure_base(b.width * b.plan.band_height) }
     for row in 0..h {
         let line = ((area.y0 - b.top).to_u64() + row) * b.width + area.x0.to_u64()
         for col in 0..w {
@@ -185,7 +199,7 @@ priv fn Band.draw_stroke(
     b: Band, mut st: BandState, path: scene.PathId, to_node: scene.MatrixId, style_id: scene.StrokeId, paint_id: scene.PaintId
     state_id: scene.StateId, ctx: DrawCtx,
 ) needs { Draw } fails { error.Error } {
-    let state = b.op_state_of(state_id, ctx)?
+    let state = b.state(state_id)?
     if state.stroke_alpha <= 0.0f32 { return }
     let paint = b.scene.paints[paint_id.index()]
     if ctx.stroke_fast is .Some(fast) {
@@ -204,8 +218,16 @@ priv fn Band.draw_stroke(
     let .Some(data) = b.scene.paths.get(path) else { fail .Invalid("trazado inexistente") }
     if style_id.index() >= b.scene.strokes.len() { fail .Invalid("estilo de trazo inexistente") }
         let m = to_mat.then(ctx.node_to_device)
+        // El trazo no llega a las filas que se piden.
+        if ctx.clips is .Plan(_) && ctx.hint is .Some(hint) {
+            if imax(hint.y1, 0).to_u32() <= b.wanted.from || imax(hint.y0, 0).to_u32() >= b.wanted.to {
+                st.drop_setup(s)
+                return
+            }
+        }
+        st.stroker.fine = b.plan.swift
         let tone = st.stroker.stroke(data, b.scene.strokes[style_id.index()], m, s.area, mut st.lines)?
-        if b.plan.swift { st.rasterize_loose(false, s.area) } else { st.rasterize_stroke(data, m, s.area) }
+        if b.plan.swift { st.rasterize_loose(false, s.area) } else { st.rasterize_stroke(data, m, s.area, if ctx.clips is .Plan(_) { b.wanted } else { raster.RowSpan.all() }) }
     if !st.coverage.is_empty() { b.paint_coverage(mut st, paint, s, state.stroke_alpha * tone.alpha, state.blend, ctx)? }
     st.drop_setup(s)
 }
@@ -214,15 +236,19 @@ priv fn Band.draw_stroke(
 pub fn Band.composite_coverage(b: Band, mut st: BandState, cov: raster.Coverage, area: raster.Region, color: [f32; 3], ink: Ink) {
     if cov.is_empty() || ink.alpha <= 0.0f32 { return }
     let layer = st.pop_layer()
-    if ink.blend == .Normal && ink.mask is .None && !layer.track_own && !(ink.clip is .Mask { .. }) {
+    if layer.wake_spans(cov, area, color, ink, !st.base_ready) {
+        // Era papel y ya está puesto.
+    } else if ink.blend == .Normal && ink.mask is .None && !layer.track_own && !(ink.clip is .Mask { .. }) {
         normal_spans(mut layer.rgba, layer.rect, cov, area, unit_rgb(color), ink.alpha, ink.clip)
+    } else if takes_masked_spans(ink) {
+        masked_spans(mut layer, cov, area, color, ink, st.bufs.view(ink.clip.buf()), b.top, b.width)
     } else {
         composite_spans(b, mut layer, cov, area, color, ink, st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf()))
     }
     st.stack.push(move layer)
 }
 
-priv fn composite_spans(b: Band, mut layer: Layer, cov: raster.Coverage, area: raster.Region, color: [f32; 3], ink: Ink, clip: [f32], mask: [f32]) {
+fn composite_spans(b: Band, mut layer: Layer, cov: raster.Coverage, area: raster.Region, color: [f32; 3], ink: Ink, clip: [f32], mask: [f32]) {
     let alphas = cov.alphas()
     for span in cov.spans() {
         let row = area.y0 + span.y.to_i32()
@@ -279,7 +305,7 @@ priv fn normal_spans(mut rgba: [f32], rect: raster.Region, cov: raster.Coverage,
 }
 
 @overflow(wrap)
-priv fn fill_solid(mut rgba: [f32], color: [f32; 4]) {
+fn fill_solid(mut rgba: [f32], color: [f32; 4]) {
     let lanes = std.simd.f32x4.from_array(color)
     let at: u64 = 0
     while at + 16 <= rgba.len() {
@@ -304,7 +330,7 @@ priv fn paint_run(mut rgba: [f32], line: u64, at: Run, alphas: [u16], x0: i32, x
         if alpha >= 1.0f32 {
             fill_solid(mut rgba[first * 4..(first + count) * 4], [cs[0], cs[1], cs[2], 1.0f32])
         } else if alpha > 0.0f32 {
-            for i in first..first + count { composite_normal(mut rgba, i, cs, alpha) }
+            fill_over(mut rgba[first * 4..(first + count) * 4], cs, alpha)
         }
         return
     }

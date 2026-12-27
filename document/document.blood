@@ -37,6 +37,10 @@ priv const MAX_JBIG2_GLOBALS: u64 = 67108864
     priv partial: mem.Once<mem.Held<Shared>>
     /// Páginas bajo cada nodo del árbol sin `/Count`.
     priv page_counts: mem.Once<mem.Held<Shared>>
+    /// Lo que otros paquetes leen una vez por documento y dejan en su arena: parejas de clave y dirección (`shelved`).
+    priv shelf: mem.Once<mem.Held<Shared>>
+    /// Lo coge quien va a poner algo en `shelf`, para no leerlo dos veces.
+    pub shelf_lock: mem.Lock
 }
 
 /// Abre un documento desde un archivo mapeado en memoria. Todo lo que el documento guarda queda en `a`.
@@ -54,6 +58,17 @@ pub fn Document.open_on(a: mem.Arena, fl: inflate.Flate, path: [u8]) -> Document
     // pide otro hilo: mirar un archivo grande que ya está en ella cuesta milisegundos.
     held[0].read_ahead_apart()
     try { from_parts(a, fl, held)? } catch {
+        e => {
+            held[0].close()
+            fail e
+        }
+    }
+}
+
+/// Como `open_on`, sin mirar la xref del fichero: los objetos se buscan uno a uno. Para cuando leerla ha fallado sin remedio.
+pub fn Document.open_rebuilt(a: mem.Arena, fl: inflate.Flate, path: [u8]) -> Document from {} needs { Io } fails { error.Error } {
+    let held: [source.Source] = a.hold(a.one(source.Source.open(a, path)?)).get()
+    try { recover(a, fl.over(held), held, .None)? } catch {
         e => {
             held[0].close()
             fail e
@@ -154,9 +169,10 @@ fn new_document(a: mem.Arena, held: mem.Held<source.Source>, objects: u64, fl: i
     let marks: mem.Once<mem.Held<u64>> = a.once()
     let partial: mem.Once<mem.Held<Shared>> = a.once()
     let page_counts: mem.Once<mem.Held<Shared>> = a.once()
+    let shelf: mem.Once<mem.Held<Shared>> = a.once()
     Document {
         a, src: held.get(), xref, dict, objects, incremental: false, crypt: .None, fl, substitutes, lenient: false, repair, marks,
-        partial, page_counts,
+        partial, page_counts, shelf, shelf_lock: a.lock(),
     }
 }
 
@@ -211,11 +227,30 @@ pub fn Document.close(d: Document) needs { Io } {
     d.src[0].close()
 }
 
+/// Suelta lo que el documento tiene fuera de su arena cuando un trap lo dejó a medias y ningún hilo lo usa ya.
+pub fn Document.abandon(d: Document) needs { Io } {
+    d.drop_caches()
+    d.src[0].abandon()
+}
+
 /// Bytes inmutables del archivo del documento.
 pub fn Document.source(d: Document) -> source.Source { d.src[0] }
 
 /// La arena del documento: lo que se resuelva en ella vive lo que él.
 pub fn Document.arena(d: Document) -> mem.Arena { d.a }
+
+/// Lo que alguien guardó con `key`: casi siempre, su dirección en la arena del documento. Sin cerrojo.
+pub fn Document.shelved(d: Document, key: u64) -> Option<u64> needs { mem.Mem } {
+    let .Some(shelf) = d.shelf.get() else { return .None }
+    shelf.get()[0].get(key)
+}
+
+/// Guarda `at` con `key`, con `shelf_lock` cogido si dos hilos podrían dar valores distintos. Cabe todo: un objeto da como mucho
+/// siete claves (la suya, la de su contenido, si está cortado y las de sus cuatro propósitos) y hay ocho casillas por objeto.
+pub fn Document.shelve(d: Document, key: u64, at: u64) needs { mem.Mem } {
+    let shelf = d.shelf.get_or(d.a) { new_shared(d.a, std.u64.saturating_mul(d.xref.count, 4)) }
+    shelf.get()[0].put(key, at)
+}
 
 /// Diccionario del trailer.
 pub fn Document.trailer(d: Document) -> syntax.Dict { d.dict }
@@ -456,8 +491,19 @@ priv fn Document.load_object_stream(d: Document, a: mem.Arena, stream_num: u32, 
 /// `room` bytes que siguen.
 priv fn read_pairs(a: mem.Arena, header: [u8], count: u64, room: u64) -> Vec<Pair> needs { mem.Mem } {
     let pairs: Vec<Pair> = []
+    // Mientras sean cifras y un espacio, que es lo corriente, sin pasar por el analizador.
+    let at: u64 = 0
+    while pairs.len() < count && header.len() >= 16 && at <= header.len() - 16 {
+        let (num, x) = digits.spaced_number(std.bytes.load_u64_le(header, at))
+        if x == 0 { break }
+        let (offset, y) = digits.spaced_number(std.bytes.load_u64_le(header, at + x))
+        if y == 0 { break }
+        if offset > room { return pairs }
+        pairs.push(Pair { num: num.to_u32(), offset })
+        at += x + y
+    }
     // Los números no dejan trozos de la cabecera en la arena, que se libera antes que esta.
-    let lex = syntax.Lexer.new(a, header, 0)
+    let lex = syntax.Lexer.new(a, header[at..header.len()], 0)
     while pairs.len() < count {
         let num = next_int(mut lex)
         if num < 0 || num > 0xFFFFFFFF { break }

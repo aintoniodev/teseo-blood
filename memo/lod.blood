@@ -3,9 +3,9 @@
 /// Cada nivel de la cadena se dibuja una vez en una textura a su tamaño proyectado en la página, con supermuestreo. La
 /// textura de un nivel se compone remuestreando (bilineal) la del nivel inferior con cada colocación de la plantilla: el
 /// coste es una pasada de texeles por nivel y no depende del número de hojas. El nivel más alto, que se ve a tamaño de
-/// página, no tiene textura: la página compone en cada píxel sus colocaciones de la textura del nivel inferior, que cuesta
-/// menos que dibujarla y remuestrearla. El nodo base (las hojas, que no son grupos) se integra por área evaluándolo punto
-/// a punto.
+/// página, solo tiene textura si la página se lee en un punto por píxel (`full_stack`); si no, la página compone en cada
+/// muestra sus colocaciones de la textura del nivel inferior. El nodo base (las hojas, que no son grupos) se integra por
+/// área evaluándolo punto a punto.
 ///
 /// Los niveles se componen de abajo arriba sobre las texturas ya promediadas (`texel.blood`).
 ///
@@ -402,24 +402,48 @@ fn template_pass(a: mem.Arena, plan: Pyramid, source: Texels, grid_to_node: geom
     height: u64
     /// Filas de cada pieza.
     block: u64
+    /// Muestras por lado del texel: la rejilla de `pass` es así de fina.
+    samples: u64
     out: std.ffi.MutPtr<[f32; 4]>
 }
 
 /// Una fila de la textura con su marco. Escribe dentro del bloque que `room` ha medido: el índice no desborda.
 @overflow(wrap)
-priv fn put_row(out: std.ffi.MutPtr<[f32; 4]>, row: u64, line: [[f32; 4]]) needs { std.Unsafe } {
+fn put_row(out: std.ffi.MutPtr<[f32; 4]>, row: u64, line: [[f32; 4]]) needs { std.Unsafe } {
     let at = (row + 1) * (line.len() + 2)
     out.write_at(at, EMPTY)
     for k in 0..line.len() { out.write_at(at + 1 + k, line[k]) }
     out.write_at(at + line.len() + 1, EMPTY)
 }
 
-pub fn LevelJob.work(j: LevelJob, t: par.Task) needs { std.Unsafe, mem.Mem, libm.Libm } {
-    let rows = Rows.new(j.width)
+/// La fila `row` de la textura: la media de las muestras de cada texel, con `sub` de fila de trabajo.
+priv fn LevelJob.mean_row(j: LevelJob, row: u64, mut line: [[f32; 4]], mut sub: [[f32; 4]], mut rows: Rows) needs { libm.Libm } {
+    let n = j.samples
+    if n == 1 {
+        j.pass.compose(row.to_f64() + 0.5, mut line, mut rows)
+        return
+    }
+    for k in 0..line.len() { line[k] = EMPTY }
+    for i in 0..n {
+        j.pass.compose((row * n + i).to_f64() + 0.5, mut sub, mut rows)
+        for k in 0..line.len() {
+            let sum = kernels.F4.new(line[k])
+            for m in 0..n { sum = sum.add(kernels.F4.new(sub[k * n + m])) }
+            line[k] = sum.to_array()
+        }
+    }
+    let share = 1.0f32 / (n * n).to_f32()
+    for k in 0..line.len() { line[k] = scaled(line[k], share) }
+}
+
+pub fn LevelJob.work(j: LevelJob, t: par.Task) needs { par.Threads, std.Unsafe, mem.Mem, libm.Libm } {
+    let across = j.width * j.samples
+    let rows = Rows.new(across)
+    let sub: Vec<[f32; 4]> = std.Vec.filled(across, EMPTY)
     let line: Vec<[f32; 4]> = std.Vec.filled(j.width, EMPTY)
     while t.next() is .Some(block) {
         for row in block * j.block..std.num.min((block + 1) * j.block, j.height) {
-            j.pass.compose(row.to_f64() + 0.5, mut line.slice_mut(0, j.width), mut rows)
+            j.mean_row(row, mut line.slice_mut(0, j.width), mut sub.slice_mut(0, across), mut rows)
             put_row(j.out, row, line.view_of())
         }
     }
@@ -437,7 +461,7 @@ pub fn LevelJob.work(j: LevelJob, t: par.Task) needs { std.Unsafe, mem.Mem, libm
 
 /// Un paso de SplitMix64: desplazamientos fijos dentro de cada submuestra.
 @inline(always) @overflow(wrap)
-priv fn jitter(mut state: u64) -> f64 {
+fn jitter(mut state: u64) -> f64 {
     state += 0x9E3779B97F4A7C15
     let z = state
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
@@ -445,11 +469,11 @@ priv fn jitter(mut state: u64) -> f64 {
     fraction(z ^ (z >> 31))
 }
 
-@inline @overflow(wrap) priv fn jitter_seed(row: u64) -> u64 { (row * 0x9E3779B97F4A7C15) ^ 0x12345678 }
+@inline @overflow(wrap) fn jitter_seed(row: u64) -> u64 { (row * 0x9E3779B97F4A7C15) ^ 0x12345678 }
 
 /// Dibuja filas del nodo base (nivel 1) evaluando sus hojas punto a punto e integrando por área cada texel. Así las hojas,
 /// que no son grupos, se componen con su modo de fusión sobre lo ya dibujado, como manda la norma.
-pub fn BaseJob.work(j: BaseJob, t: par.Task) needs { std.Unsafe, mem.Mem, libm.Libm } {
+pub fn BaseJob.work(j: BaseJob, t: par.Task) needs { par.Threads, std.Unsafe, mem.Mem, libm.Libm } {
     let bbox = j.points.plan[0].base_bbox
     let dx = bbox.width() / j.width.to_f64()
     let dy = bbox.height() / j.height.to_f64()
@@ -502,27 +526,36 @@ fn block_rows(height: u64, least: u64) -> u64 { if height >= least { TEXTURE_BLO
 
 @inline fn pieces(rows: u64, block: u64) -> u64 { (rows + block - 1) / block }
 
-/// La textura del nodo base, en `data`, que tiene sitio para ella con su marco.
+/// La textura del nodo base, en `data`, que tiene sitio para ella con su marco: por líneas si a cada texel le tocan pocos
+/// puntos, o punto a punto si le tocan más o no se puede barrer.
 fn build_base(crew: Crew, a: mem.Arena, points: PointJob, size: (u64, u64), data: [[f32; 4]]) -> Texels from { data } needs { Render } {
     let bbox = points.plan[0].base_bbox
     let (width, height) = size
     let side = (BASE_SAMPLES_PER_SIDE / std.num.min(width, height).to_f64()).ceil()
     let grid = (if side < 2.0 { 2.0 } else if side > 16.0 { 16.0 } else { side }).to_u64()
     let block = block_rows(height, PARALLEL_ROWS / 4)
-    crew.each(pieces(height, block), .Base(BaseJob { points, width, height, block, grid, out: room(a, data, width, height) }))
+    let out = room(a, data, width, height)
+    // Con más puntos por texel (texturas pequeñas) su error ya es menor que el de los remuestreos.
+    let swept: Option<Sweep> = if grid == 2 { Sweep.of(a, points.plan[0], width, height, grid) } else { .None }
+    if swept is .Some(sweep) {
+        crew.each(pieces(height, block), .Sweep(SweepJob { points, sweep, width, height, block, out }))
+    } else {
+        crew.each(pieces(height, block), .Base(BaseJob { points, width, height, block, grid, out }))
+    }
     texels(bbox, width, height, data)
 }
 
 /// Construye las texturas del nodo base hacia arriba hasta el último nivel guardado, de ocho en ocho
 /// píxeles si `wide`; `.None` si no caben.
-priv fn build_levels(crew: Crew, a: mem.Arena, points: PointJob, density: f64, wide: bool) -> Option<Texels> from {} needs { Render } {
+priv fn build_levels(crew: Crew, a: mem.Arena, points: PointJob, stack: Stack, wide: bool) -> Option<Texels> from {} needs { Render } {
     let plan = points.plan[0]
     let bbox = plan.base_bbox
     let .Some(scales) = plan.scales() else { return .None }
-    let levels = plan.cached_levels()
+    let levels = stack.levels
     let sizes: Vec<(u64, u64)> = Vec.with_capacity(levels)
     let most: [u64; 2] = [0, 0]
     for level in 1..levels + 1 {
+        let density = if level == levels { stack.top } else { stack.density }
         let .Some(size) = texture_size(bbox, plan.level_scale(scales, level), density) else { return .None }
         let (w, h) = size
         if wide && plane_of(size) > MOST_TEXELS { return .None }
@@ -536,14 +569,15 @@ priv fn build_levels(crew: Crew, a: mem.Arena, points: PointJob, density: f64, w
     for level in 2..levels + 1 {
         let (w, h) = sizes[level - 1]
         let data = if level % 2 == 0 { front(a, evens, (w + 2) * (h + 2)) } else { front(a, odds, (w + 2) * (h + 2)) }
-        let grid_to_node = geom.Matrix.new(bbox.width() / w.to_f64(), 0.0, 0.0, bbox.height() / h.to_f64(), bbox.x0(), bbox.y0())
+        let samples = std.num.max(level_samples(below.width, w, scales.child), plan.small_level_samples(w))
+        let grid_to_node = geom.Matrix.new(bbox.width() / (w * samples).to_f64(), 0.0, 0.0, bbox.height() / (h * samples).to_f64(), bbox.x0(), bbox.y0())
         let pass = template_pass(a, plan, below, grid_to_node, .None)
         let own = block_rows(h, PARALLEL_ROWS)
         let out = room(a, data, w, h)
-        if wide {
+        if wide && samples == 1 {
             crew.each(pieces(h, own), .Wide(WideJob { pass: WidePass.of(pass, Sheet.of(a, below)), width: w, height: h, block: own, out }))
         } else {
-            crew.each(pieces(h, own), .Level(LevelJob { pass, width: w, height: h, block: own, out }))
+            crew.each(pieces(h, own), .Level(LevelJob { pass, width: w, height: h, block: own, samples, out }))
         }
         below = texels(bbox, w, h, data)
     }
@@ -556,7 +590,23 @@ priv fn page_grid(plan: Pyramid, samples: u64) -> geom.Matrix {
     geom.Matrix.new(step, 0.0, 0.0, step, 0.0, 0.0).then(plan.top_inv)
 }
 
-priv fn border_of(plan: Pyramid, grid: geom.Matrix) -> Option<Border> { .Some(Border { rect: plan.base_bbox, cell: grid.determinant().abs().sqrt() }) }
+/// Parte del lado de un nodo que puede salirse una copia por el redondeo de su matriz.
+priv const BOX_SLACK: f64 = 1e-6
+
+/// El recorte del nodo superior, o `.None` si sus copias no se salen de él: el borde de sus texturas ya baja en rampa y, con el
+/// recorte encima, el punto que cae justo entre dos nodos pegados se atenuaba dos veces y dejaba una raya.
+priv fn border_of(plan: Pyramid, grid: geom.Matrix) -> Option<Border> {
+    let r = plan.base_bbox
+    let dx = r.width() * BOX_SLACK
+    let dy = r.height() * BOX_SLACK
+    for op in plan.template {
+        let p = op.placed
+        if p.x0() < r.x0() - dx || p.y0() < r.y0() - dy || p.x1() > r.x1() + dx || p.y1() > r.y1() + dy {
+            return .Some(Border { rect: r, cell: grid.determinant().abs().sqrt() })
+        }
+    }
+    .None
+}
 
 /// La pasada de la página sobre el nodo superior, recortada por su `BBox`. Con dos niveles o más, el más alto no tiene
 /// textura: cada colocación de la plantilla es un grupo que compone, píxel a píxel, las colocaciones de `top` (el nivel
@@ -583,30 +633,60 @@ priv fn page_pass(a: mem.Arena, plan: Pyramid, top: Texels, samples: u64) -> Pag
     PagePass { pass, groups: out.view(a), joined }
 }
 
+/// La página, un punto por píxel, con el nivel más alto ya en `top`.
+priv fn stack_pass(a: mem.Arena, plan: Pyramid, top: Texels) -> PagePass from { plan, top } needs { mem.Mem } {
+    let grid = page_grid(plan, 1)
+    PagePass { pass: template_pass(a, plan, top, grid, border_of(plan, grid)), groups: a.keep(Vec.new()), joined: false }
+}
+
 /// Dibuja la cadena sobre `under` (RGB opaco) o, vacío, sobre papel blanco; `.None` si no cabe en texturas.
 pub fn Pyramid.render_levels(p: Pyramid, crew: Crew, a: mem.Arena, s: scene.Scene, view: surface.View, under: [u8]) -> Option<surface.Image>
     needs { Render } fails { error.Error }
 {
-    if !p.cacheable() { return .None }
+    let rgb: Vec<u8> = std.Vec.filled(view.width.to_u64() * view.height.to_u64() * 3, 0u8)
+    if !p.draw_levels(crew, a, s, view, under, std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of())), .None) { return .None }
+    .Some(surface.Image.new(view.width, view.height, move rgb)?)
+}
+
+/// La cadena sola, sin papel ni operaciones de la raíz: una capa del tamaño de la página, con el color premultiplicado de 0 a
+/// 65535. `.None` si las texturas no caben.
+pub fn Pyramid.render_layer(p: Pyramid, crew: Crew, a: mem.Arena, s: scene.Scene, view: surface.View) -> Option<[[u16; 4]]> from {} needs { Render } {
+    let pixels = a.keep(std.Vec.filled(view.width.to_u64() * view.height.to_u64(), [0u16; 4]))
+    let at = mem.address(a, pixels)
+    if !p.draw_levels(crew, a, s, view, [], std.ffi.MutPtr.from_raw<u8>(at), .Some(std.ffi.MutPtr.from_raw<[u16; 4]>(at))) { return .None }
+    .Some(pixels)
+}
+
+/// Construye las texturas y dibuja las filas en `out` (RGB) o, si se da, en `layer`. Falso si las texturas no caben.
+priv fn Pyramid.draw_levels(
+    p: Pyramid, crew: Crew, a: mem.Arena, s: scene.Scene, view: surface.View, under: [u8], out: std.ffi.MutPtr<u8>, layer: Option<std.ffi.MutPtr<[u16; 4]>>,
+) -> bool needs { Render } {
+    if !p.cacheable() { return false }
     let fine = p.sampling()
     let width = view.width.to_u64()
     let height = view.height.to_u64()
-    let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
-    let out = std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of()))
-    let points = PointJob { a, s, plan: a.one(p), width, prune: false, batches: a.keep(Vec.new()), out }
+    let points = PointJob { a, s, plan: a.one(p), width, prune: false, batches: leaf_batches(a, s, p), out }
     let samples = page_samples(fine.page, view.width, view.height)
     let page = page_pass(a, p, Texels { to_texel: geom.Matrix.identity(), width: 0, height: 0, data: [] }, samples)
     let wide: Option<WidePage> = .None
-    if samples == 1 && p.is_wide() {
-        if build_levels(crew, a, points, fine.density, true) is .Some(top) { wide = .Some(WidePage.of(a, page_pass(a, p, top, 1), Sheet.of(a, top))) }
+    if p.is_wide() {
+        // Con un solo nivel ya está en textura.
+        if samples == 1 && p.template_count >= 2 {
+            if build_levels(crew, a, points, p.full_stack(fine.density), true) is .Some(top) {
+                wide = .Some(WidePage.of(a, stack_pass(a, p, top), Sheet.of(a, top)))
+            }
+        }
+        if wide is .None {
+            if build_levels(crew, a, points, p.plain_stack(fine.density), true) is .Some(top) { wide = .Some(WidePage.of(a, page_pass(a, p, top, samples), Sheet.of(a, top))) }
+        }
     }
     if wide is .None {
-        let .Some(top) = build_levels(crew, a, points, fine.density, false) else { return .None }
+        let .Some(top) = build_levels(crew, a, points, p.plain_stack(fine.density), false) else { return false }
         page = page_pass(a, p, top, samples)
     }
     let job = LodPageJob {
-        points, page, wide, samples, height, under, before: RootInk.new(view, p, p.root_before), after: RootInk.new(view, p, p.root_after)
+        points, page, wide, samples, height, under, layer, before: RootInk.new(a, view, p, p.root_before), after: RootInk.new(a, view, p, p.root_after)
     }
     crew.each(pieces(height, PAGE_BLOCK_ROWS), .LodPage(job))
-    .Some(surface.Image.new(view.width, view.height, move rgb)?)
+    true
 }

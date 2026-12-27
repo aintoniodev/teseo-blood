@@ -2,6 +2,7 @@
 /// están en `trap`: solo una biblioteca contiene un trap.
 namespace inflate
 
+priv const GIANT: u64 = 103200259
 pub shareable extern service TestJobs {
     fn paste(to: u64, from: [u8]) -> u64 = "memcpy";
     fn open(@ptr path: [u8], flags: i32, ...mode: i32) -> i32 = "open";
@@ -10,6 +11,8 @@ pub shareable extern service TestJobs {
     fn unlink(@ptr path: [u8]) -> i32 = "unlink";
     fn getpid() -> i32 = "getpid";
     @c_symbol("inflate_test_paste") fn sink() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("inflate_test_place") fn place() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("inflate_test_placed") fn placed() -> std.ffi.CFn<fn(u64) -> u64>;
     @c_symbol("inflate_test_slow") fn slow() -> std.ffi.CFn<fn(u64) -> u64>;
 }
 
@@ -51,11 +54,53 @@ priv fn gather(fl: Flate, input: [u8], cfg: Config, room: u64) -> (Vec<u8>, Stat
     (move buf, stats)
 }
 
+/// Dónde va una posición: en `to`, salvo la segunda unidad, que no la quiere nadie.
+@c_fn("inflate_test_place") pub fn test_place(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let s = Spot.of(arg)
+        let c = s.context<Sheet>()
+        if s.pos / PLACE_UNIT == 1 { NOWHERE } else { c.to + s.pos }
+    }
+}
+@c_fn("inflate_test_placed") pub fn test_placed(arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        let s = Spot.of(arg)
+        assert s.len > 0 && s.pos / PLACE_UNIT == (s.pos + s.len - 1) / PLACE_UNIT
+        let c = s.context<Sheet>()
+        let _ = c.got[0].fetch_add(s.len, .Relaxed)
+    }
+    1
+}
+/// Bytes por bloque de quien recibe: pocos, para que casi todo tramo cruce de uno a otro.
+priv const PLACE_UNIT: u64 = 1000
+
+/// Lo mismo escrito en su sitio (`placed`), con la segunda unidad a cero.
+priv fn gather_placed(fl: Flate, input: [u8], cfg: Config, room: u64) -> Vec<u8> needs { Io, TestJobs } fails { error.Error } {
+    let buf = std.Vec.zeroed_u8(room + 1)
+    let got = std.Vec.zeroed_atomic_u64(1)
+    let ctx = context_at(Sheet { to: Sys.address(buf, 0, 0), room, got })
+    let done = try fl.run_placed(flate.parse_zlib_header(input)?, cfg, std.u64.MAX, Placed { place: TestJobs.place().raw(), done: TestJobs.placed().raw(), ctx, unit: PLACE_UNIT })
+    Sys.free(ctx)
+    match move done {
+        .Ok(total) => {
+            let skipped = std.num.min(total.saturating_sub(PLACE_UNIT), PLACE_UNIT)
+            assert total == room && seen(got) == total - skipped
+        }
+        .Err(e) => { fail e }
+    }
+    buf.truncate(room)
+    buf
+}
+
 priv fn both(fl: Flate, input: [u8], text: [u8], cfg: Config) needs { Io, TestJobs } fails { error.Error } {
     let (a, _) = fl.inflate_with(input, .None, std.u64.MAX, cfg)?
     assert a.view_of() == text
     let (b, _) = gather(fl, input, cfg, text.len())?
     assert b.view_of() == text
+    if fl.threads() > 1 {
+        let c = gather_placed(fl, input, cfg, text.len())?
+        for i in 0..text.len() { assert c[i] == if i / PLACE_UNIT == 1 { 0 } else { text[i] } }
+    }
 }
 
 priv fn hex(s: str) -> Vec<u8> {
@@ -474,17 +519,31 @@ priv fn drain_serial(input: [u8]) -> Read {
 }
 
 /// Misma salida y mismo error que en serie. Con error, uno puede haber dado más que el otro, pero nunca algo distinto.
-priv fn same_in_order(fl: Flate, input: [u8]) needs { Io } {
+priv fn same_in_order(fl: Flate, pool: par.Pool, input: [u8]) needs { Io } {
     let want = drain_serial(input)
     for cfg in [opts(1, 512, 65536), opts(2, 97, 65536), opts(4, 2048, 65536), opts(10, 301, 65536)] {
         let r = fl.ordered_with(input, cfg, 1048576)
         let got = drain(mut r)
         r.close()
-        assert got.error == want.error
-        if want.error.len() == 0 { assert got.out == want.out }
-        let n = std.num.min<u64>(got.out.len(), want.out.len())
-        assert got.out[0..n] == want.out[0..n]
+        same_reading(got, want)
     }
+    // Con los hilos de un tablón, que siguen ahí de una lectura a otra.
+    let board = pool.board()
+    let team = board.crew(4)
+    for cfg in [opts(4, 2048, 65536), opts(10, 301, 65536)] {
+        let r = fl.ordered_crew(input, cfg, 1048576, .Some(board))
+        let got = drain(mut r)
+        r.close()
+        same_reading(got, want)
+    }
+    team.dismiss()
+    board.close()
+}
+priv fn same_reading(got: Read, want: Read) {
+    assert got.error == want.error
+    if want.error.len() == 0 { assert got.out == want.out }
+    let n = std.num.min<u64>(got.out.len(), want.out.len())
+    assert got.out[0..n] == want.out[0..n]
 }
 
 test "leer en orden da lo mismo que en serie, también si el flujo falla" {
@@ -494,13 +553,13 @@ test "leer en orden da lo mismo que en serie, también si el flujo falla" {
         let fl = e.flate()
         for s in [stored_stream(3000), fixed_stream(40, 3000), zone_stream(40, 40000, 40, 40, 4), long_distance_stream()] {
             assert drain_serial(s.stream).out == s.text
-            same_in_order(fl, s.stream)
+            same_in_order(fl, pool, s.stream)
             let len = s.stream.len()
-            for cut in [1u64, 2, 9, len / 3, len - 2] { same_in_order(fl, s.stream[0..cut]) }
+            for cut in [1u64, 2, 9, len / 3, len - 2] { same_in_order(fl, pool, s.stream[0..cut]) }
             for at in [0u64, len / 4, len / 2, len - 1] {
                 let bad = s.stream.clone()
                 bad[at] = bad[at] ^ 0x10
-                same_in_order(fl, bad)
+                same_in_order(fl, pool, bad)
             }
         }
         e.close()
@@ -538,6 +597,17 @@ test "un lector lento llena el tope sin pasarlo y dejarlo pronto para a los hilo
             // Y sin leer nada.
             e.flate().ordered_with(s.stream, opts(8, 2048, 262144), 4194304).close()
         }
+        // Con un tablón, igual: dejarla a medias retira la etapa y la siguiente lectura usa a los mismos hilos.
+        let board = pool.board()
+        let team = board.crew(7)
+        for _ in 0..20 {
+            let early = e.flate().ordered_on(board, s.stream, 8388608)
+            assert must(try early.next_slice(4)) == b"\x00\x00\x00\x00"
+            early.close()
+            e.flate().ordered_on(board, s.stream, 8388608).close()
+        }
+        team.dismiss()
+        board.close()
         e.close()
         pool.close()
     } }
@@ -630,6 +700,41 @@ test "una ventana trae el tramo que se le pide" {
         held[0].close()
         a.close()
         off_disk(path)
+        e.close()
+        pool.close()
+    } }
+}
+
+test "un bloque que no cabe en un trozo sigue en serie, sin repetir ni perder lo entregado" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, TestJobs } {
+        let pool = par.Pool.with_threads(4)
+        let e = Engine.open(pool)
+        let text = numbers(1000000, 131)
+        let w = BitSink.new()
+        let at: u64 = 0
+        while at < text.len() {
+            let end = std.num.min<u64>(at + 65535, text.len())
+            w.stored(false, text[at..end])
+            at = end
+        }
+        w.align()
+        // Un bloque dinámico y último: un cero y copias de 258 a distancia uno, cada una con dos bits a cero.
+        for b in [237u64, 193, 1, 9, 0, 0, 0, 128, 160, 254, 175, 238, 136, 26] { w.bits(b, 8) }
+        for _ in 0..100000 { w.bits(0, 8) }
+        w.bits(3, 8)
+        text.resize_u8(1000000 + GIANT, 0)
+        assert GIANT > BLOCK_MOST
+        let stream = w.finish(text)
+        let fl = e.flate()
+        assert must(try fl.inflate(stream, .None)) == text
+        // Con tope no se descomprime lo demás.
+        let part = must(try fl.inflate_limited(stream, .None, 2000000))
+        assert part.len() > 2000000 && part.len() < 3000000 && part[..] == text[0..part.len()]
+        let buf = std.Vec.zeroed_u8(text.len() + 1)
+        let got = std.Vec.zeroed_atomic_u64(1)
+        let total = must(try fl.chunks(stream, TestJobs.sink(), Sheet { to: Sys.address(buf, 0, 0), room: text.len(), got }))
+        buf.truncate(total)
+        assert total == text.len() && seen(got) == total && buf == text
         e.close()
         pool.close()
     } }

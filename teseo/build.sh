@@ -27,7 +27,8 @@ if [ "$(uname)" = Darwin ]; then
     # El programa de Rust dibuja en el hilo principal; aquí los marcos son más grandes: 64 MiB de pila.
     libs="-lobjc -Wl,-stack_size,0x4000000"
 else
-    libs="-lm -lpthread -ldl"
+    # Con `--lto full` la biblioteca es bitcode de LLVM: solo la enlaza `lld`, que hace ahí la optimización.
+    libs="-flto -fuse-ld=lld -lm -lpthread -ldl"
 fi
 
 (cd "$src" && blood build teseo --emit staticlib --lto full -o "$out/libteseo.a")

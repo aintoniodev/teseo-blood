@@ -13,7 +13,21 @@ const ARC_TOLERANCE: f64 = 0.004
 const STROKE_TOLERANCE: f64 = 0.02
 /// Giro máximo absoluto entre tramos seguidos de una curva, en radianes.
 priv const MAX_CURVE_TURN: f64 = 0.02
-priv const MAX_CURVE_SEGMENTS: u64 = 1000000
+/// Lo que se apartan del eje y del borde los tramos de dentro de una curva lisa, en píxeles de dispositivo.
+priv const INNER_AXIS: f64 = 0.002
+priv const INNER_SIDE: f64 = 0.002
+/// Lo mismo en los trazos finos de muchas curvas, como los de las letras. La flecha es mayor, pero los puntos de dentro se
+/// apartan hacia fuera y la línea encierra la tinta de la curva: el borde oscila alrededor del suyo, sin correrse.
+priv const LETTER_AXIS: f64 = 0.016
+priv const LETTER_SIDE: f64 = 0.008
+/// Segmentos desde los que un trazo cuenta como de muchas curvas, y medio ancho, en píxeles, hasta el que es fino.
+priv const LETTER_VERBS: u64 = 17
+priv const LETTER_RADIUS: f64 = 2.0
+/// Tangente del giro hasta el que una curva sigue a la anterior sin doblar: su extremo es como un punto de dentro.
+priv const SMOOTH_TURN: f64 = 0.12
+/// Tramos de una curva. Hacen falta como la raíz de lo que mide: con estos llega a miles de millones de píxeles. Cada hilo aplana
+/// la suya, a unos 200 bytes por tramo.
+priv const MAX_CURVE_SEGMENTS: u64 = 131072
 
 /// Factor de opacidad con el que hay que pintar el contorno que devuelve `stroke`.
 @derive(Copy, Eq, Show) pub struct Tone { pub alpha: f32 }
@@ -35,8 +49,8 @@ priv const MAX_CURVE_SEGMENTS: u64 = 1000000
 /// Un subtrazado: sus tramos son `pieces[from..to]`.
 @derive(Copy) struct Subpath { start: geom.Point, from: u64, to: u64, closed: bool, drawn: bool }
 
-/// Un trozo de cúbica pendiente de partir.
-@derive(Copy) priv struct Curve { depth: u32, p0: geom.Point, p1: geom.Point, p2: geom.Point, p3: geom.Point }
+/// Un trozo de cúbica pendiente de partir; `first` y `last`, si toca el comienzo o el final de la entera.
+@derive(Copy) priv struct Curve { depth: u32, first: bool, last: bool, p0: geom.Point, p1: geom.Point, p2: geom.Point, p3: geom.Point }
 
 /// El aplanado de una cúbica: puntos, tangentes y longitudes, uno de cada por tramo.
 struct Flat {
@@ -44,9 +58,14 @@ struct Flat {
     tangents: Vec<geom.Point>
     lengths: Vec<f64>
     priv stack: Vec<Curve>
+    /// Trazo fino de muchas curvas: tolerancias `LETTER_*`.
+    priv letter: bool
+    /// La curva empieza, o acaba, donde el trazo dobla o termina.
+    priv bends_first: bool
+    priv bends_last: bool
 }
 
-fn Flat.new() -> Flat { Flat { points: Vec.new(), tangents: Vec.new(), lengths: Vec.new(), stack: Vec.new() } }
+fn Flat.new() -> Flat { Flat { points: Vec.new(), tangents: Vec.new(), lengths: Vec.new(), stack: Vec.new(), letter: false, bends_first: true, bends_last: true } }
 
 fn Flat.clear(mut f: Flat) {
     f.points.truncate(0)
@@ -60,15 +79,29 @@ struct Build {
     subpaths: Vec<Subpath>
     priv line_buf: Vec<geom.Point>
     priv flat: Flat
+    /// Medio ancho y escala con los que juntar los tramos que no se ven (`thin.blood`); escala 0, ninguno.
+    priv half: f64
+    priv scale: f64
+    /// No junta nunca. Solo para las pruebas.
+    whole: bool
+    /// Sin las tolerancias `LETTER_*`.
+    fine: bool
+    /// Donde se buscan los subtrazados repetidos (`repeat.blood`).
+    priv table: Vec<u64>
 }
 
-fn Build.new() -> Build { Build { pieces: Vec.new(), subpaths: Vec.new(), line_buf: Vec.new(), flat: Flat.new() } }
+fn Build.new() -> Build {
+    Build { pieces: Vec.new(), subpaths: Vec.new(), line_buf: Vec.new(), flat: Flat.new(), half: 0.0, scale: 0.0, whole: false, fine: false, table: Vec.new() }
+}
 
 /// El subtrazado que se está leyendo: sus tramos empiezan en `from`.
 priv struct Active { open: bool, start: geom.Point, current: geom.Point, from: u64, line_mode: bool, drawn: bool }
 
 /// Lo que se necesita para trazar, con su memoria reutilizable: uno por trabajador.
 pub struct Stroker {
+    /// Aplana siempre con la tolerancia fina, también las letras: en un dibujo aproximado las celdas de muchos tramos dan un
+    /// promedio que cambia con el troceo.
+    pub fine: bool
     priv build: Build
     /// Los subtrazados ya en el dispositivo, para los trazos de ancho cero.
     priv device: Build
@@ -78,7 +111,7 @@ pub struct Stroker {
 }
 
 pub fn Stroker.new() -> Stroker {
-    Stroker { build: Build.new(), device: Build.new(), shapes: Shapes.new(), dash: DashScratch.new(), pattern: Pattern.new() }
+    Stroker { fine: false, build: Build.new(), device: Build.new(), shapes: Shapes.new(), dash: DashScratch.new(), pattern: Pattern.new() }
 }
 
 /// Traza `path` con `style` y añade a `out` (que antes se vacía) los tramos del contorno del trazo, ya transformados y
@@ -94,6 +127,7 @@ pub fn stroke(path: scene.PathRef, style: scene.StrokeStyle, to_device: geom.Mat
 pub fn Stroker.stroke(mut s: Stroker, path: scene.PathRef, style: scene.StrokeStyle, to_device: geom.Matrix, clip: raster.Region, mut out: Vec<raster.Line>) -> Tone needs { libm.Libm } fails { error.Error } {
     out.truncate(0)
     let dashed = s.pattern.build(style)?
+    s.shapes.walk.clear()
     if clip.is_empty() { return Tone { alpha: 1.0f32 } }
     let max_scale = matrix_max_scale(to_device)
     if style.width == 0.0 {
@@ -102,12 +136,19 @@ pub fn Stroker.stroke(mut s: Stroker, path: scene.PathRef, style: scene.StrokeSt
     let r = style.width * 0.5
     let local_margin = r * geom.max(style.miter_limit.abs(), 2.0) + STROKE_TOLERANCE / geom.max(max_scale, std.f64.MIN_POSITIVE) + 1e-9
     // Con guiones cuenta el largo exacto de cada curva: no se abrevia ninguna.
+    s.build.fine = s.fine
     s.build.run(path, r, max_scale, to_device, clip, local_margin, !dashed)
+    if dashed { s.build.drop_repeated() }
+    // Un trazo diminuto no pasa por la acumulación, que es quien los usa.
+    if raster.accum_pays(path, to_device) { s.shapes.walk.start(r, to_device, max_scale) }
     let frame = Frame { style, to_device, clip, r, max_scale, dash_scale: max_scale }
     let subpaths = s.build.subpaths.view_of()
     let pieces = s.build.pieces.view_of()
     draw_subpaths(frame, subpaths, pieces, dashed, s.pattern, mut s.shapes, mut s.dash, mut out)?
 }
+
+/// Lo macizo del último trazo, para `Rasterizer.fill_stroke`.
+pub fn Stroker.core(s: Stroker) -> raster.Core { s.shapes.walk.core() }
 
 fn matrix_max_scale(m: geom.Matrix) -> f64 {
     let col1 = m.a * m.a + m.b * m.b
@@ -151,6 +192,7 @@ priv fn Stroker.hairline(mut s: Stroker, path: scene.PathRef, style: scene.Strok
     let margin = STROKE_TOLERANCE / max_scale + 1e-9
     let half = 0.5 / max_scale
     s.build.run(path, half, max_scale, to_device, wide, margin, false)
+    if dashed { s.build.drop_repeated() }
     s.device.subpaths.truncate(0)
     s.device.pieces.truncate(0)
     let subpaths = s.build.subpaths.view_of()
@@ -255,17 +297,28 @@ priv fn midpoint(a: geom.Point, b: geom.Point) -> geom.Point { geom.Point { x: (
 /// El tramo se parte mientras sus puntos de control se alejen de la cuerda más que la tolerancia, o mientras la
 /// dirección de la tangente pueda girar más de lo que admite el grosor: en el borde desplazado el error angular se ve
 /// multiplicado por el radio.
+///
+/// Ese error desliza el borde a lo largo de sí mismo, así que solo se nota en los extremos de la curva, donde el trazo
+/// acaba o dobla. Con `smooth`, los tramos de dentro giran lo que admite la flecha del borde, que es mucho más. No vale
+/// con guiones, que acaban en cualquier sitio.
 @overflow(wrap)
-fn stroke_cubic_points(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point, half_width: f64, max_scale: f64, mut f: Flat) needs { libm.Libm } {
+fn stroke_cubic_points(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point, half_width: f64, max_scale: f64, smooth: bool, mut f: Flat) needs { libm.Libm } {
     f.clear()
     let tol_path = STROKE_TOLERANCE / geom.max(max_scale, std.f64.MIN_POSITIVE)
     let tol_sq = tol_path * tol_path
     let radius = half_width * max_scale
     let max_turn = if radius > 0.0 && radius.is_finite() { geom.min(2.0 * STROKE_TOLERANCE / radius, 0.5) } else { MAX_CURVE_TURN }
     let turn_tan = libm.Libm.tan(max_turn)
+    let fine = (if f.letter { LETTER_AXIS } else { INNER_AXIS }) / geom.max(max_scale, std.f64.MIN_POSITIVE)
+    let fine_sq = fine * fine
+    let inner_turn = (8.0 * (if f.letter { LETTER_SIDE } else { INNER_SIDE }) / radius).sqrt()
+    let loose = smooth && inner_turn > max_turn
+    let inner_tan = libm.Libm.tan(geom.min(inner_turn, 0.5))
     f.stack.truncate(0)
-    f.stack.push(Curve { depth: 0u32, p0, p1: c1, p2: c2, p3 })
+    f.stack.push(Curve { depth: 0u32, first: f.bends_first, last: f.bends_last, p0, p1: c1, p2: c2, p3 })
     let last = p0
+    // Lo que se aparta la curva del centro de la cuerda anterior.
+    let bulge = geom.Point { x: 0.0, y: 0.0 }
     let leaves: u64 = 0
     while f.stack.len() != 0 {
         let top = f.stack.len() - 1
@@ -275,13 +328,27 @@ fn stroke_cubic_points(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.
         let a1 = c.p1
         let a2 = c.p2
         let a3 = c.p3
-        let flat = point_segment_distance_sq(a1, a0, a3) <= tol_sq && point_segment_distance_sq(a2, a0, a3) <= tol_sq
+        let away = geom.max(point_segment_distance_sq(a1, a0, a3), point_segment_distance_sq(a2, a0, a3))
+        let e0 = geom.Point { x: a1.x - a0.x, y: a1.y - a0.y }
+        let e1 = geom.Point { x: a2.x - a1.x, y: a2.y - a1.y }
+        let e2 = geom.Point { x: a3.x - a2.x, y: a3.y - a2.y }
         // El giro solo decide cuando el tramo ya es plano.
-        let small_turn = flat && turns_at_most(geom.Point { x: a1.x - a0.x, y: a1.y - a0.y }, geom.Point { x: a2.x - a1.x, y: a2.y - a1.y }, geom.Point { x: a3.x - a2.x, y: a3.y - a2.y }, turn_tan)
+        let small_turn = away <= tol_sq && turns_at_most(e0, e1, e2, turn_tan)
+            || loose && !c.first && !c.last && away <= fine_sq && turns_at_most(e0, e1, e2, inner_tan)
         let can_split = c.depth < 48 && leaves + top < MAX_CURVE_SEGMENTS
         if small_turn || !can_split {
             leaves += 1
             if !same(a3, last) {
+                if f.letter {
+                    // Dos tercios de la flecha, la media de los dos tramos que se juntan en el punto.
+                    let own = geom.Point { x: 0.375 * (a1.x + a2.x - a0.x - a3.x), y: 0.375 * (a1.y + a2.y - a0.y - a3.y) }
+                    let count = f.points.len()
+                    if count != 0 {
+                        let joint = f.points[count - 1]
+                        f.points[count - 1] = geom.Point { x: joint.x + (bulge.x + own.x) / 3.0, y: joint.y + (bulge.y + own.y) / 3.0 }
+                    }
+                    bulge = own
+                }
                 f.points.push(a3)
                 let chord = match unit_from(a0, a3) { .Some(d) => d, .None => geom.Point { x: 1.0, y: 0.0 } }
                 let tangent = match cubic_end_dir(a0, a1, a2, a3) { .Some(d) => d, .None => chord }
@@ -298,8 +365,8 @@ fn stroke_cubic_points(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.
         let p123 = midpoint(p12, p23)
         let mid = midpoint(p012, p123)
         let next = c.depth + 1
-        f.stack.push(Curve { depth: next, p0: mid, p1: p123, p2: p23, p3: a3 })
-        f.stack.push(Curve { depth: next, p0: a0, p1: p01, p2: p012, p3: mid })
+        f.stack.push(Curve { depth: next, first: false, last: c.last, p0: mid, p1: p123, p2: p23, p3: a3 })
+        f.stack.push(Curve { depth: next, first: c.first, last: false, p0: a0, p1: p01, p2: p012, p3: mid })
     }
 }
 
@@ -316,6 +383,7 @@ priv fn new_piece(a: geom.Point, b: geom.Point, curve_next: bool) -> Option<Piec
 
 priv fn Build.materialize_lines(mut b: Build, mut act: Active) needs { libm.Libm } {
     if !act.line_mode { return }
+    if b.scale > 0.0 { thin(mut b.line_buf, b.half, b.scale) }
     let n = b.line_buf.len()
     for i in 1..n {
         let p = b.line_buf[i - 1]
@@ -377,17 +445,35 @@ priv fn Build.open(mut b: Build, mut act: Active, start: geom.Point) {
     act.drawn = false
 }
 
+/// Quita los subtrazados repetidos.
+priv fn Build.drop_repeated(mut b: Build) { drop_repeated(mut b.subpaths, b.pieces.view_of(), mut b.table) }
+
+/// Si las dos direcciones son casi la misma.
+priv fn goes_on(a: Option<geom.Point>, b: Option<geom.Point>) -> bool {
+    let .Some(from) = a else { return false }
+    let .Some(to) = b else { return false }
+    near_turn(from, to, SMOOTH_TURN)
+}
+
 /// Reduce `path` a subtrazados de tramos rectos.
 fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64, to_device: geom.Matrix, clip: raster.Region, margin: f64, cull: bool) needs { libm.Libm } {
     b.pieces.truncate(0)
     b.subpaths.truncate(0)
     b.line_buf.truncate(0)
+    b.half = half_width
+    b.scale = if cull && !b.whole { max_scale } else { 0.0 }
     let origin = geom.Point { x: 0.0, y: 0.0 }
     let act = Active { open: false, start: origin, current: origin, from: 0, line_mode: false, drawn: false }
     let has_pending = false
     let pending = origin
+    let radius = half_width * max_scale
+    let letter = cull && !b.whole && !b.fine && path.verbs.len() >= LETTER_VERBS && radius <= LETTER_RADIUS && raster.accum_pays(path, to_device)
+    // Hacia dónde acaba la curva anterior, si lo que se lee la sigue.
+    let heading: Option<geom.Point> = .None
     let segments = path.segments()
     while segments.next() is .Some(segment) {
+        let came = heading
+        heading = .None
         match segment {
             .Move(p) => {
                 if act.open { b.push_subpath(mut act, false, to_device, clip, margin) }
@@ -420,6 +506,14 @@ fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64,
                 act.drawn = true
                 b.materialize_lines(mut act)
                 let from = act.current
+                if letter {
+                    heading = cubic_end_dir(from, c1, c2, p)
+                    let ahead = segments
+                    let follows: Option<geom.Point> = if ahead.next() is .Some(.Cubic(n1, n2, n3)) { cubic_start_dir(p, n1, n2, n3) } else { .None }
+                    b.flat.bends_first = !goes_on(came, cubic_start_dir(from, c1, c2, p))
+                    b.flat.bends_last = !goes_on(heading, follows)
+                }
+                b.flat.letter = letter
                 cubic_points(from, c1, c2, p, cull, Rows { to_device, clip, margin }, half_width, max_scale, mut b.flat)
                 let first = b.pieces.len()
                 let has_previous = false
@@ -447,6 +541,9 @@ fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64,
                     has_previous = true
                     previous = tangent
                 }
+                b.flat.letter = false
+                b.flat.bends_first = true
+                b.flat.bends_last = true
                 act.current = last_point
                 let count = b.pieces.len()
                 if count > first {

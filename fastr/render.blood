@@ -34,19 +34,23 @@ pub bundle Render = { exactr.Render, gpu.Metal, batch.TableSys, mandel.Jobs, den
     pub gpu: bool
     /// Coberturas que se guardan de una página a otra; sin ellas, cada página empieza de cero.
     pub covers: Option<raster.CoverShelves> = .None
+    /// La memoria de trabajo de los hilos, de una página a otra (`state_shelf.blood`).
+    pub states: Option<StateShelf> = .None
+    /// Las arenas, de una página a otra (`mem/shelf.blood`).
+    pub arenas: Option<mem.ArenaShelf> = .None
     /// El lienzo ya caliente (`shelf.blood`); sin él, cada página pide el suyo.
     pub canvas: Option<CanvasShelf> = .None
     /// Grupos de la escena ya dibujados (`chain.blood`).
     pub painted: Option<[PaintedGroup]> = .None
+    /// Con ella, las operaciones que fallan se apuntan y se saltan (`most.blood`).
+    pub blame: Option<exactr.Blame> = .None
 }
 
 /// Sin letra de reserva ni GPU, e inflando en serie.
 pub fn Tools.of(pool: par.Pool) -> Tools { Tools { pool, fl: inflate.Flate.none(), builtin: .None, gpu: false } }
 
-/// Filas por banda de una página pequeña. Con 128 salían 8 bandas desiguales para 10 hilos; con 32 (31 bandas a 992 px) el
-/// reparto se equilibra y en un solo hilo cuesta un 4 % más de instrucciones. Vale también en serie: el dibujo no puede
-/// depender de quién lo haga.
-priv const SMALL_PAGE_BAND_HEIGHT: u64 = 32
+/// Filas que toma cada hilo de una vez en una página pequeña: con 32 salen unos 30 turnos, que se reparten bien entre 10 hilos.
+priv const SMALL_PAGE_TURN: u64 = 32
 
 /// La página cuando no hay nada que dibujar: vacía, o blanca si su matriz no tiene inversa.
 priv fn blank(view: surface.View) -> Option<surface.Image> fails { error.Error } {
@@ -60,8 +64,30 @@ priv fn blank(view: surface.View) -> Option<surface.Image> fails { error.Error }
 pub fn render(t: Tools, s: scene.Scene, view: surface.View) -> surface.Image needs { Render } fails { error.Error } {
     s.validate()?
     if blank(view)? is .Some(image) { return image }
-    let a = mem.Arena.open()
-    defer a.close()
+    begin_meter(t, view)?
+    let done = try render_somehow(t, s, view)
+    end_meter(t)?
+    done?
+}
+
+/// Empieza a contar un dibujo de la página. Los atajos reparten su trabajo con el pool, y es el pool quien les corta: lo que
+/// quede a medias se tira.
+priv fn begin_meter(t: Tools, view: surface.View) needs { Render } fails { error.Error } {
+    t.fl.renew()
+    t.fl.ink(0)
+    t.fl.check()?
+    t.pool.allow(patience(t.fl, view.width.to_u64() * view.height.to_u64()))
+}
+
+priv fn end_meter(t: Tools) needs { Render } fails { error.Error } {
+    let late = t.pool.expired()
+    t.pool.allow(0)
+    if late { fail t.fl.exhausted() }
+}
+
+priv fn render_somehow(t: Tools, s: scene.Scene, view: surface.View) -> surface.Image needs { Render } fails { error.Error } {
+    let a = mem.ArenaShelf.open(t.arenas)
+    defer mem.ArenaShelf.give(t.arenas, a)
     let s = without_plain_knockouts(a, s)
     let given = Request { t, a, scene: s, view }
     if knockout_needed(s) {
@@ -84,13 +110,43 @@ pub fn render(t: Tools, s: scene.Scene, view: surface.View) -> surface.Image nee
     let plan = prepare(t, a, seen.scene, view, BAND_HEIGHT)?
     if subpixel(seen, plan)? is .Some(image) { return image }
     if is_small_page(seen.scene, plan) {
-        let tuned = Plan { small: true, ..plan.relayout(a, SMALL_PAGE_BAND_HEIGHT) }
+        let tuned = Plan { small: true, ..plan.in_turns(SMALL_PAGE_TURN) }
         return render_bands(t.pool, a, seen.scene, tuned, [])?
     }
     render_bands(t.pool, a, seen.scene, plan, [])?
 }
 
-/// Solo el camino general, con el alto de banda que se pida: ni aceleraciones ni bandas de página pequeña.
+/// El camino general sin las operaciones que no se pueden dibujar, que quedan en `blame`. Es de esta escena, que no tiene grupos
+/// knockout que no sean parejas.
+pub fn render_blaming(t: Tools, s: scene.Scene, view: surface.View, blame: exactr.Blame) -> surface.Image needs { Render } fails { error.Error } {
+    if blank(view)? is .Some(image) { return image }
+    begin_meter(t, view)?
+    let done = try blaming_rounds(Tools { blame: .Some(blame), ..t }, s, view, blame)
+    end_meter(t)?
+    done?
+}
+
+priv fn blaming_rounds(t: Tools, s: scene.Scene, view: surface.View, blame: exactr.Blame) -> surface.Image needs { Render } fails { error.Error } {
+    let shared = mem.ArenaShelf.open(t.arenas)
+    defer mem.ArenaShelf.give(t.arenas, shared)
+    let ready = materialize(Request { t, a: shared, scene: s, view })?
+    for _ in 0..exactr.BLAME_ROUNDS {
+        let before = blame.total()
+        let a = mem.ArenaShelf.open(t.arenas)
+        defer mem.ArenaShelf.give(t.arenas, a)
+        // Cada vuelta pinta la página de nuevo, y solo queda la última.
+        t.fl.ink(0)
+        let plan = prepare(t, a, ready, view, BAND_HEIGHT)?
+        // Lo que ya se ha marcado al preparar no se pinta.
+        if blame.total() != before { continue }
+        let image = render_bands(t.pool, a, ready, plan, [])?
+        if blame.total() == before { return image }
+    }
+    fail .Unsupported("demasiadas piezas que no se pueden dibujar")
+}
+
+/// Solo el camino general, con el alto de banda que se pida, para las pruebas: con otro que no sea `BAND_HEIGHT` el dibujo puede
+/// cambiar (`Plan.in_turns`).
 pub fn render_with_band_height(t: Tools, s: scene.Scene, view: surface.View, band_height: u64) -> surface.Image needs { Render } fails { error.Error } {
     s.validate()?
     if blank(view)? is .Some(image) { return image }
@@ -100,6 +156,17 @@ pub fn render_with_band_height(t: Tools, s: scene.Scene, view: surface.View, ban
     let materialized = materialize(r)?
     let plan = prepare(t, a, materialized, view, band_height)?
     render_bands(t.pool, a, materialized, plan, [])?
+}
+
+/// El camino general, con turnos de `rows` filas: el dibujo tiene que ser siempre el mismo.
+pub fn render_in_turns(t: Tools, s: scene.Scene, view: surface.View, rows: u64) -> surface.Image needs { Render } fails { error.Error } {
+    s.validate()?
+    if blank(view)? is .Some(image) { return image }
+    let a = mem.Arena.open()
+    defer a.close()
+    let materialized = materialize(Request { t, a, scene: s, view })?
+    let plan = prepare(t, a, materialized, view, BAND_HEIGHT)?
+    render_bands(t.pool, a, materialized, plan.in_turns(rows), [])?
 }
 
 // Coste estimado, en ns de un hilo, por debajo del cual una página de rellenos lisos se dibuja entera en el hilo que
@@ -179,7 +246,7 @@ pub fn render_bands(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, un
             stale
         }
         job.first_failed[0].store(std.u64.MAX, .Relaxed)
-        let threads = std.num.max(std.num.min(pool.threads(), plan.band_count), 1)
+        let threads = std.num.max(std.num.min(pool.threads(), plan.turns()), 1)
         // Sin pasos en ninguna franja no merece la pena arrancar hilos.
         let empty = under.len() == 0 && plan.page is .None && plan.band_steps.len() == 0
         // Una página pequeña puede costar menos que despertar a los demás: se mide (`adaptive.blood`).
@@ -195,6 +262,7 @@ pub fn render_bands(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, un
         if plan.small { record(pool, serial, std.perf.now_ns() - started) }
         let failed = job.first_failed[0].load(.Relaxed)
         if failed != std.u64.MAX {
+            plan.fl.still()?
             // Un error no se puede pasar entre hilos (su texto no es `Copy`): se vuelve a dibujar aquí la primera banda
             // que falló, que da el mismo.
             let st = BandState.new()
@@ -219,29 +287,43 @@ priv fn band_byte(p: Plan, index: u64) -> u64 { index * p.band_height * p.width.
 /// Toma bandas hasta que no quedan. Las que van detrás de una que ya falló no se dibujan.
 priv fn draw_bands(job: BandJob, worker: u64) needs { Draw } {
     // Quien llega cuando ya no queda nada se va enseguida: los demás le esperan.
-    if job.next[0].load(.Relaxed) >= (if job.pieces.len() != 0 { job.pieces.len() } else { job.plan.band_count }) { return }
-    let st = BandState.new()
+    if job.next[0].load(.Relaxed) >= (if job.pieces.len() != 0 { job.pieces.len() } else { job.plan.turns() }) { return }
+    let st = state_of(job.plan.states)
+    st.watch = Watch.of(job.plan.fl, job.plan.width.to_u64() * job.plan.height.to_u64())
     let a = job.a.on(worker)
+    // Las bandas que quedan del turno.
+    let index: u64 = 0
+    let end: u64 = 0
     loop {
-        let index = job.next[0].fetch_add(1, .Relaxed)
         let wanted = raster.RowSpan.all()
-        if job.pieces.len() != 0 {
-            if index >= job.pieces.len() { break }
-            wanted = job.pieces[index].rows
-            index = job.pieces[index].band
-        } else if index >= job.plan.band_count { break }
+        index += 1
+        if index >= end {
+            index = job.next[0].fetch_add(1, .Relaxed)
+            if job.pieces.len() != 0 {
+                if index >= job.pieces.len() { break }
+                wanted = job.pieces[index].rows
+                index = job.pieces[index].band
+            } else {
+                if index >= job.plan.turns() { break }
+                index *= job.plan.turn
+                end = std.num.min(index + job.plan.turn, job.plan.band_count)
+            }
+        }
         if index > job.first_failed[0].load(.Relaxed) { continue }
         // Las coberturas guardadas de una banda son de un solo hilo.
         let covers: Option<raster.CoverShelves> = if wanted.from == 0 && wanted.to == std.u32.MAX { job.plan.covers } else { .None }
-        if covers is .Some(c) { st.cover_cache = c.take(index) }
+        // El del hilo espera aparte: sirve para los trozos de banda, también en otra página.
+        let own: Vec<raster.CoverageCache> = []
+        if covers is .Some(c) { own.push(std.mem.replace(mut st.cover_cache, c.take(index))) }
         try {
             // Cada trozo tiene sus propios bytes y lo toma un solo hilo.
             let band = Band { wanted, ..Band.new(job.scene, job.plan, a, index) }
             if job.stale { band.whiten_rows(job.out) }
             band.run(mut st, job.under, job.out, band_byte(job.plan, index))?
         } catch { _ => lower(job.first_failed, index) }
-        if covers is .Some(c) { c.give(index, std.mem.replace(mut st.cover_cache, raster.CoverageCache.new(0))) }
+        if covers is .Some(c) { if own.try_pop() is .Some(mine) { c.give(index, std.mem.replace(mut st.cover_cache, move mine)) } }
     }
+    keep_state(job.plan.states, move st)
 }
 
 priv fn lower(first: [Atomic<u64>], index: u64) {

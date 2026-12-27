@@ -17,6 +17,7 @@ pub extern service Sys {
     fn lock(lock: u64) -> i32 = "pthread_mutex_lock";
     fn unlock(lock: u64) -> i32 = "pthread_mutex_unlock";
     fn advise(at: u64, bytes: u64, advice: i32) -> i32 = "madvise";
+    fn clock(which: i32, mut time: [i64]) -> i32 = "clock_gettime";
 }
 
 /// What a function that allocates writes in `needs`. Reading needs nothing.
@@ -41,7 +42,7 @@ priv const OWN_HEAD: u64 = 64
 @derive(Copy) @repr(C) priv struct RawSlice { addr: u64, len: u64 }
 
 /// A `Copy` handle to a document's memory, for one worker. It is plain bits, so any struct may hold it.
-@derive(Copy) pub struct Arena { priv base: u64, priv shard: u64, priv shards: u64 }
+@derive(Copy, Eq) pub struct Arena { priv base: u64, priv shard: u64, priv shards: u64 }
 
 /// `len` items at `addr` as a slice without origin. `via` is 16 writable bytes, which may be `addr` itself.
 @inline
@@ -58,6 +59,18 @@ priv fn addr_of<T>(via: u64, s: [T]) -> u64 needs { std.Unsafe } {
 
 /// MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, whose values each system picks. The 3 that goes with them is read and write.
 priv fn map_flags() -> i32 { if std.os.target() is .MacOs { 0x1042 } else { 0x4022 } }
+
+/// `bytes` zeroed bytes straight from the system, which gets them back with `unmap`. 0 if there is no room.
+pub fn map_zeroed(bytes: u64) -> u64 needs { Mem } {
+    let at = Sys.map(0, bytes, 3, map_flags(), -1, 0)
+    if at == std.u64.MAX { 0 } else { at }
+}
+
+/// Gives back what `map_zeroed` gave, with the same `bytes`.
+pub fn unmap(at: u64, bytes: u64) needs { Mem } {
+    let rc = Sys.unmap(at, bytes)
+    assert rc == 0
+}
 
 /// Reserves a document's memory: one system call, and one page really used.
 pub fn Arena.open() -> Arena needs { Mem } { Arena.open_shards(SHARDS) }
@@ -88,20 +101,43 @@ pub fn Arena.close(a: Arena) needs { Mem } {
     assert rc == 0
 }
 
-/// Empties a one-worker arena to use it again, all zeros as if new: for small ones that is cheaper than closing it and
-/// opening another. `false`, with nothing done, if it holds more than `limit` bytes or a block of its own reservation.
+/// Gives back the memory of an arena left behind by a trap, but keeps its addresses: whoever still reads it finds zeros and
+/// not a segmentation fault. The arena is of no use afterwards, not even for `close`.
+pub fn Arena.abandon(a: Arena) needs { Mem } {
+    // MAP_FIXED puts new untouched pages over the old ones, in one call and whatever their number.
+    let fixed = map_flags() | 0x10
+    let head = a.counters()
+    let at = head[OWN].load(.Acquire)
+    while at != 0 {
+        let here = std.ffi.Ptr.from_raw<RawSlice>(at).read()
+        let _ = Sys.map(at, here.len, 3, fixed, -1, 0)
+        at = here.addr
+    }
+    let _ = Sys.map(a.base, a.shards * SHARD_BYTES, 3, fixed, -1, 0)
+}
+
+/// Empties the arena to use it again, all zeros as if new: for small ones that is cheaper than closing it and opening
+/// another. `false`, with nothing done, if it holds more than `limit` bytes or a block of its own reservation.
 /// As after `close`, nobody may hold a slice of it.
 pub fn Arena.renew(a: Arena, limit: u64) -> bool needs { Mem } {
-    if a.shards != 1 { return false }
     let next = a.counters()
-    let first = a.base + HEAD_BYTES
-    let used = next[0].load(.Acquire) - first
-    if used > limit || next[OWN].load(.Acquire) != 0 { return false }
+    if next[OWN].load(.Acquire) != 0 { return false }
+    let total: u64 = 0
+    for w in 0..a.shards {
+        let used = next[w * 16].load(.Acquire) - (a.base + w * SHARD_BYTES + HEAD_BYTES)
+        if used > limit { return false }
+        total += used
+    }
+    if total > limit { return false }
     let none: [u64; 8] = [0; 8]
-    let to = std.ffi.MutPtr.from_raw<[u64; 8]>(first)
-    for i in 0..(used + 63) / 64 { to.write_at(i, none) }
-    next[CLAIMED].store(0, .Relaxed)
-    next[0].store(first, .Release)
+    for w in 0..a.shards {
+        let first = a.base + w * SHARD_BYTES + HEAD_BYTES
+        let used = next[w * 16].load(.Acquire) - first
+        let to = std.ffi.MutPtr.from_raw<[u64; 8]>(first)
+        for i in 0..(used + 63) / 64 { to.write_at(i, none) }
+        next[w * 16].store(first, .Release)
+    }
+    next[CLAIMED].store(0, .Release)
     true
 }
 
@@ -109,7 +145,7 @@ pub fn Arena.renew(a: Arena, limit: u64) -> bool needs { Mem } {
 pub fn Arena.on(a: Arena, w: u64) -> Arena { Arena { shard: w % a.shards, ..a } }
 
 /// Bytes handed out so far, by all workers.
-pub fn Arena.used(a: Arena) -> u64 needs { Mem } {
+pub fn Arena.used(a: Arena) -> u64 needs { std.Unsafe } {
     let next = a.counters()
     let n: u64 = 0
     let own = next[OWN].load(.Acquire)
@@ -142,7 +178,7 @@ pub fn Arena.claim(a: Arena, bytes: u64, limit: u64) -> bool needs { Mem } {
 
 /// Each worker's next free address.
 @inline
-priv fn Arena.counters(a: Arena) -> [Atomic<u64>] from {} needs { Mem } { std.ffi.Ptr.from_raw<[Atomic<u64>]>(a.base).read() }
+priv fn Arena.counters(a: Arena) -> [Atomic<u64>] from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<[Atomic<u64>]>(a.base).read() }
 
 /// `bytes` zeroed bytes, 16-aligned, never fewer than 16.
 @inline
@@ -441,6 +477,12 @@ pub fn Lock.release(l: Lock) needs { Mem } { let _ = Sys.unlock(l.at) }
 
 /// The address of a slice of the arena, for passing it to C.
 pub fn address<T>(a: Arena, s: [T]) -> u64 needs { Mem } { addr_of<T>(a.take(16), s) }
+
+/// `address` for a loop: it takes its 16 bytes once, not on every call. One worker at a time.
+@derive(Copy) pub struct Finder { priv via: u64 }
+pub fn Finder.of(a: Arena) -> Finder needs { Mem } { Finder { via: a.take(16) } }
+@inline
+pub fn Finder.address<T>(f: Finder, s: [T]) -> u64 needs { std.Unsafe } { addr_of<T>(f.via, s) }
 
 /// Gives the system back the whole pages under `xs`, a buffer about to be freed: they read as zeros from now on. macOS keeps
 /// what `free` gets back, does not always reuse it, and counts even what `madvise` marked as reusable, so a big buffer that

@@ -1,0 +1,635 @@
+/// Cajas opacas del mismo color que comparten píxeles: las rayas de una tabla hechas a trozos.
+///
+/// Muchos programas dibujan cada raya como cajas o trazos sueltos que se tocan (tramo, cuadrito del cruce, tramo). En el píxel donde se
+/// juntan, cada una cubre una parte `a`, y compuestas una a una dejan asomar del fondo `Π(1 - aᵢ)`, más que lo que queda sin
+/// cubrir, `1 - U`, con `U` el área de su unión: el cruce sale más claro que la raya. Aquí la que llega pinta lo que falta para
+/// la unión:
+///
+///     a' = (U - W) / (1 - W)
+///
+/// con `W` lo que las de antes ya tapan del fondo, y entonces asoma `1 - U` justo. `a'` nunca es menos que `a`: un cruce no puede quedar
+/// más claro que ninguna de sus piezas, ni que como estaba. Dos cajas que se cruzan en ángulo recto ya daban la unión, y donde
+/// una pisa a otra igual se queda el valor de siempre.
+///
+/// Una tinta clara no se refuerza en un píxel que otra más oscura cubre a medias: taparía más la raya oscura (los fondos de celda
+/// que se pintan pegados a las rayas).
+///
+/// Solo cuentan las de antes que siguen a la vista: si algo de otra clase se ha dibujado entre las dos donde se juntan, esa
+/// pareja no se toca. Todo sale del plan, así que no depende de los hilos ni de cómo se repartan las bandas.
+namespace fastr
+
+/// Un rectángulo en la página, en píxeles, y el paso que lo pinta.
+@derive(Copy) pub struct Slab { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64, pub step: u32 = 0u32 }
+
+/// Las cajas de antes con que se junta el paso `step`, `near[from..to]`, y las suyas, `slabs[own..own_end]`.
+@derive(Copy) pub struct Joint { step: u32, from: u32, to: u32, own: u32, own_end: u32 }
+
+/// `near` son números de `slabs`.
+@derive(Copy) pub struct Joints { list: [Joint], near: [u32], slabs: [Slab] }
+
+/// Un paso hecho de cajas: las `slabs[from..to]` de la página, ya cortadas por su recorte. `walls` son los pasos de antes que no
+/// dibujan: principios y finales de grupo.
+@derive(Copy) priv struct Block { step: u32, walls: u32, from: u32, to: u32, color: [u32; 3] }
+
+/// Un bloque en un cajón, y el eslabón del anterior, más uno.
+@derive(Copy) priv struct Hung { block: u32, before: u32 }
+
+/// Lo que se va juntando de una página.
+///
+/// `ahead` y `behind` dicen si el último trazado tiene cajas en cada sentido de giro.
+priv struct Found { blocks: Vec<Block>, slabs: Vec<Slab>, step: u32, ahead: bool, behind: bool }
+
+/// Filas y columnas de cada cajón en que se buscan las parejas: la altura de una fila de tabla y el ancho de una celda.
+priv const DRAWER: i32 = 16
+priv const DRAWER_WIDE: i32 = 64
+/// Cajas hacia atrás que se miran en un cajón: caben de sobra los bordes de las celdas que lo tocan.
+priv const LOOK_BACK: u64 = 256
+/// Con cuántas se junta un paso como mucho; las demás, como siempre.
+priv const MOST_NEAR: u64 = 256
+/// Cajas de un solo trazado: las rayas de una tabla grande caben, y un dibujo de miles de cajitas no es una tabla.
+priv const MOST_SLABS: u64 = 256
+/// Eslabones de recorte que se miran.
+priv const MOST_LINKS: u64 = 16
+/// Rectángulos de un píxel cuya unión se calcula. En un cruce son cinco: dos tramos por raya y el cuadrito.
+priv const MOST_IN_CELL: u64 = 12
+/// Pasos de cajas en una página. Una tabla de mil celdas tiene unos cuatro mil trozos; con más son los puntos de una gráfica, y no
+/// se mira ninguno.
+priv const MOST_BLOCKS: u64 = 4096
+/// Cajas y pasos que se comparan en toda la página, unas 45 instrucciones cada vez: del orden de 1 ms. Al pasarlo, las demás van
+/// como siempre.
+priv const MOST_CHECKS: u64 = 500000
+
+priv fn slab_between(a: geom.Point, b: geom.Point) -> Slab { Slab { x0: geom.least(a.x, b.x), y0: geom.least(a.y, b.y), x1: geom.most(a.x, b.x), y1: geom.most(a.y, b.y) } }
+
+/// El rectángulo que forman cuatro puntos seguidos, si es recto.
+priv fn slab_of(p: [geom.Point], m: geom.Matrix) -> Option<Slab> {
+    let across = p[0].y == p[1].y && p[1].x == p[2].x && p[2].y == p[3].y && p[3].x == p[0].x
+    let along = p[0].x == p[1].x && p[1].y == p[2].y && p[2].x == p[3].x && p[3].y == p[0].y
+    if across || along { .Some(slab_between(m.apply(p[0]), m.apply(p[2]))) } else { .None }
+}
+
+/// Un tramo recto de un trazo continuo: también es una caja.
+priv fn slab_of_line(p: geom.Point, q: geom.Point, style: scene.StrokeStyle, m: geom.Matrix) -> Option<Slab> {
+    if (p.x == q.x) == (p.y == q.y) { return .None }
+    let r = style.width * 0.5
+    let past = if style.cap == .Square { r } else { 0.0 }
+    let wide = if p.y == q.y { past } else { r }
+    let tall = if p.y == q.y { r } else { past }
+    let low = geom.Point { x: geom.least(p.x, q.x) - wide, y: geom.least(p.y, q.y) - tall }
+    let high = geom.Point { x: geom.most(p.x, q.x) + wide, y: geom.most(p.y, q.y) + tall }
+    .Some(slab_between(m.apply(low), m.apply(high)))
+}
+
+/// La parte de la página que deja ver el recorte `id`, si es un rectángulo.
+priv fn window_of(p: Plan, s: scene.Scene, id: u32) -> Option<Slab> {
+    let w = Slab { x0: 0.0, y0: 0.0, x1: p.width.to_f64(), y1: p.height.to_f64() }
+    let at = id
+    for _ in 0..MOST_LINKS {
+        if at == CLIP_NONE { return .Some(w) }
+        let link = p.clip_links[at.to_u64()]
+        let .Some(e) = device_edges(link.clip, s) else { return .None }
+        w = Slab { x0: geom.most(w.x0, e[0]), y0: geom.most(w.y0, e[1]), x1: geom.least(w.x1, e[2]), y1: geom.least(w.y1, e[3]) }
+        at = link.parent
+    }
+    .None
+}
+
+/// Apunta en `f` lo que se ve de `one`. Un NaN no pasa la comparación.
+priv fn Found.push(mut f: Found, one: Slab, window: Slab) {
+    let cut = Slab { x0: geom.most(one.x0, window.x0), y0: geom.most(one.y0, window.y0), x1: geom.least(one.x1, window.x1), y1: geom.least(one.y1, window.y1), step: f.step }
+    if cut.x1 > cut.x0 && cut.y1 > cut.y0 { f.slabs.push(cut) }
+}
+
+/// Apunta en `f` las cajas de `path`, si no tiene otra cosa: rectángulos, o con `line` los tramos sueltos y los marcos de un trazo.
+priv fn Found.take(mut f: Found, path: scene.PathRef, line: Option<scene.StrokeStyle>, m: geom.Matrix, window: Slab) -> bool {
+    let p = path.points
+    let v = path.verbs
+    let from = f.slabs.len()
+    f.ahead = false
+    f.behind = false
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] != scene.VERB_MOVE { return false }
+        let n: u64 = 1
+        while i + n < v.len() && v[i + n] == scene.VERB_LINE { n += 1 }
+        if at + n > p.len() { return false }
+        let q = p[at..at + n]
+        i += n
+        at += n
+        let closed = i < v.len() && v[i] == scene.VERB_CLOSE
+        if closed { i += 1 }
+        // Hay quien vuelve al primer punto antes de cerrar.
+        let back = n == 5 && q[4].x == q[0].x && q[4].y == q[0].y
+        if line is .Some(style) {
+            if n == 2 && !closed {
+                let .Some(one) = slab_of_line(q[0], q[1], style, m) else { return false }
+                f.push(one, window)
+            } else {
+                // Un marco en inglete son sus cuatro lados, cada uno hasta las esquinas de fuera.
+                if !closed || !(n == 4 || back) || style.join != .Miter || style.miter_limit < 1.4143 || slab_of(q[0..4], m) is .None { return false }
+                for k in 0..4u64 {
+                    let .Some(one) = slab_of_line(q[k], q[(k + 1) % 4], scene.StrokeStyle { cap: .Square, ..style }, m) else { return false }
+                    f.push(one, window)
+                }
+            }
+        } else {
+            if !(n == 4 || back) { return false }
+            let .Some(one) = slab_of(q[0..4], m) else { return false }
+            if (q[1].x - q[0].x) * (q[2].y - q[1].y) - (q[1].y - q[0].y) * (q[2].x - q[1].x) > 0.0 { f.ahead = true } else { f.behind = true }
+            f.push(one, window)
+        }
+        if f.slabs.len() - from > MOST_SLABS { return false }
+    }
+    f.slabs.len() > from
+}
+
+/// Lo que puede pisar una caja a otra sin contar: programas que redondean las esquinas a centésimas. Tapa menos de 4 niveles.
+priv const SLACK: f64 = 0.015625
+
+/// Si `b` tapa parte de `a`.
+@inline
+priv fn hides(a: Slab, b: Slab) -> bool { geom.least(a.x1, b.x1) - geom.most(a.x0, b.x0) > SLACK && geom.least(a.y1, b.y1) - geom.most(a.y0, b.y0) > SLACK }
+
+/// Si alguna pisa a otra.
+priv fn crowded(slabs: [Slab]) -> bool {
+    for i in 1..slabs.len() {
+        for k in 0..i { if hides(slabs[i], slabs[k]) { return true } }
+    }
+    false
+}
+
+/// Los pasos de `p` que son cajas opacas de un color, en orden.
+priv fn blocks_of(p: Plan, s: scene.Scene) -> Found {
+    let f = Found { blocks: Vec.new(), slabs: Vec.new(), step: 0u32, ahead: false, behind: false }
+    let seen_clip = CLIP_NONE
+    let window = window_of(p, s, CLIP_NONE)
+    let walls: u32 = 0
+    for i in 0..p.steps.len() {
+        let .Draw { op, ctx, clip } = p.steps[i] else {
+            walls += 1
+            continue
+        }
+        let odd = false
+        let line: Option<scene.StrokeId> = .None
+        let path = scene.PathId { id: 0u32 }
+        let to_node = scene.MatrixId { id: 0u32 }
+        let paint = scene.PaintId { id: 0u32 }
+        let state = scene.StateId { id: 0u32 }
+        match op {
+            .Fill { path: one, to_node: m, rule, paint: ink, state: how } => {
+                odd = rule != .NonZero
+                path = one
+                to_node = m
+                paint = ink
+                state = how
+            }
+            .Stroke { path: one, to_node: m, style, paint: ink, state: how } => {
+                path = one
+                to_node = m
+                paint = ink
+                state = how
+                line = .Some(style)
+            }
+            _ => continue
+        }
+        if p.boxes[i].is_empty() { continue }
+        let .Some(data) = s.paths.get(path) else { continue }
+        // Casi todo lo que hay en una página son letras: se descartan sin mirar nada más.
+        let n = data.points.len()
+        if n < 2 || n > MOST_SLABS * 5 || data.boxes { continue }
+        if data.points[0].x != data.points[1].x && data.points[0].y != data.points[1].y || data.verbs[1] != scene.VERB_LINE { continue }
+        let .Rgb(color) = s.paints[paint.index()] else { continue }
+        let st = s.states[state.index()]
+        if (if line is .Some(_) { st.stroke_alpha } else { st.fill_alpha }) < 1.0f32 || st.blend != .Normal || !(st.soft_mask is .None) { continue }
+        let m = s.matrices[to_node.index()].then(p.contexts[ctx.to_u64()].node_to_device)
+        if !matrix_axis_aligned(m) { continue }
+        let style: Option<scene.StrokeStyle> = .None
+        if line is .Some(id) {
+            let how = s.strokes[id.index()]
+            if how.dash.len() != 0 || !(how.width > 0.0) || how.cap == .Round { continue }
+            style = .Some(how)
+        }
+        if clip != seen_clip {
+            seen_clip = clip
+            window = window_of(p, s, clip)
+        }
+        let .Some(open) = window else { continue }
+        let from = f.slabs.len()
+        f.step = i.to_u32()
+        // Dos cajas del trazado que se pisan dejan un hueco con la regla par-impar, y con la otra si giran al revés: así se hace un marco.
+        if f.take(data, style, m, open) && !((odd || f.ahead && f.behind) && crowded(f.slabs[from..f.slabs.len()])) {
+            if f.blocks.len() > MOST_BLOCKS { break }
+            f.blocks.push(Block { step: i.to_u32(), walls, from: from.to_u32(), to: f.slabs.len().to_u32(), color: [color[0].to_bits(), color[1].to_bits(), color[2].to_bits()] })
+        } else { f.slabs.truncate(from) }
+    }
+    f
+}
+
+/// Los píxeles que toca.
+@inline
+priv fn cells_of(s: Slab) -> raster.Region { raster.Region { x0: s.x0.floor().to_i32(), y0: s.y0.floor().to_i32(), x1: s.x1.ceil().to_i32(), y1: s.y1.ceil().to_i32() } }
+
+priv fn same_ink(a: Block, b: Block) -> bool { a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2] }
+
+/// Lo clara que es la tinta de un bloque.
+priv fn Block.light(b: Block) -> f32 { std.f32.from_bits(b.color[0]) * 0.3f32 + std.f32.from_bits(b.color[1]) * 0.59f32 + std.f32.from_bits(b.color[2]) * 0.11f32 }
+
+/// Si alguno de `dark` cubre a medias algún píxel de `area`. Reforzar ahí una tinta más clara taparía la raya oscura; si la oscura
+/// lo cubre todo, es el fondo.
+priv fn edged(blocks: [Block], slabs: [Slab], dark: [u32], area: raster.Region) -> bool {
+    for id in dark {
+        let one = blocks[id.to_u64()]
+        for k in one.from.to_u64()..one.to.to_u64() {
+            let s = slabs[k]
+            if intersect(cells_of(s), area).is_empty() { continue }
+            if s.x0 > area.x0.to_f64() || s.y0 > area.y0.to_f64() || s.x1 < area.x1.to_f64() || s.y1 < area.y1.to_f64() { return true }
+        }
+    }
+    false
+}
+
+/// Un paso de en medio que toca al que se mira; `block` es su número si es de cajas.
+@derive(Copy) priv struct Between { step: u32, block: Option<u32> }
+
+/// Si nada de lo de en medio tapa a `piece` en `area`. Vale otra caja opaca que solo la toque: de `piece`
+/// queda entonces en el píxel menos de lo que cubre, y la cuenta de arriba se queda corta, nunca larga.
+priv fn untouched(boxes: [raster.Region], blocks: [Block], slabs: [Slab], between: [Between], ink: Block, piece: Slab, area: raster.Region) -> bool {
+    let seen = Slab {
+        x0: geom.most(piece.x0, area.x0.to_f64()), y0: geom.most(piece.y0, area.y0.to_f64())
+        x1: geom.least(piece.x1, area.x1.to_f64()), y1: geom.least(piece.y1, area.y1.to_f64())
+    }
+    for one in between {
+        if intersect(boxes[one.step.to_u64()], area).is_empty() { continue }
+        let .Some(n) = one.block else { return false }
+        let other = blocks[n.to_u64()]
+        if same_ink(other, ink) { continue }
+        for k in other.from.to_u64()..other.to.to_u64() { if hides(seen, slabs[k]) { return false } }
+    }
+    true
+}
+
+/// Un cuarto de nivel de 256: menos no se ve, ni aunque se junten cuatro en un píxel.
+priv const LEVEL: f64 = 0.0009765625
+
+/// Lo que dos tramos de un eje ocupan de un píxel.
+@derive(Copy) priv struct Shares { product: f64, both: f64 }
+
+priv fn shares_at(a0: f64, a1: f64, b0: f64, b1: f64, at: f64) -> Shares {
+    let one = geom.least(a1 - at, 1.0) - geom.most(a0 - at, 0.0)
+    let two = geom.least(b1 - at, 1.0) - geom.most(b0 - at, 0.0)
+    let both = geom.least(geom.least(a1, b1) - at, 1.0) - geom.most(geom.most(a0, b0) - at, 0.0)
+    Shares { product: geom.most(one, 0.0) * geom.most(two, 0.0), both: geom.most(both, 0.0) }
+}
+
+/// Los repartos distintos que hay en los píxeles `from..to` de un eje: los de los píxeles donde acaba alguno y los que les siguen,
+/// que los demás son iguales al de antes. Da cuántos.
+priv fn shares_along(a0: f64, a1: f64, b0: f64, b1: f64, from: i32, to: i32, mut found: [Shares; 8]) -> u64 {
+    let n: u64 = 0
+    let low = from.to_f64()
+    let high = to.to_f64() - 1.0
+    let last = low - 1.0
+    for edge in [a0, b0, a1, b1] {
+        let at = geom.least(geom.most(edge.floor(), low), high)
+        if at != last {
+            found[n] = shares_at(a0, a1, b0, b1, at)
+            n += 1
+        }
+        last = at
+        if at < high {
+            last = at + 1.0
+            found[n] = shares_at(a0, a1, b0, b1, last)
+            n += 1
+        }
+    }
+    n
+}
+
+/// Si pintar una caja encima de otra deja en algún píxel de `shared` menos que la unión: comparten menos que el producto de lo que
+/// cubren. En un cruce en ángulo recto es igual y en dos repetidas es más, y ahí no hay nada que arreglar.
+priv fn falls_short(a: Slab, b: Slab, shared: raster.Region) -> bool {
+    let across: [Shares; 8] = [Shares { product: 0.0, both: 0.0 }; 8]
+    let down: [Shares; 8] = [Shares { product: 0.0, both: 0.0 }; 8]
+    let w = shares_along(a.x0, a.x1, b.x0, b.x1, shared.x0, shared.x1, mut across)
+    let h = shares_along(a.y0, a.y1, b.y0, b.y1, shared.y0, shared.y1, mut down)
+    for i in 0..w {
+        for k in 0..h { if across[i].product * down[k].product - across[i].both * down[k].both > LEVEL { return true } }
+    }
+    false
+}
+
+/// Cómo se tocan dos bloques: no comparten píxel, sí, o además a alguna caja de uno le falta algo con otra del otro.
+priv enum Contact { Apart, Meet, Short }
+
+priv fn contact_of(slabs: [Slab], one: Block, two: Block) -> Contact {
+    let made = Contact.Apart
+    for e in one.from.to_u64()..one.to.to_u64() {
+        let cells = cells_of(slabs[e])
+        for o in two.from.to_u64()..two.to.to_u64() {
+            let shared = intersect(cells_of(slabs[o]), cells)
+            if shared.is_empty() { continue }
+            if falls_short(slabs[e], slabs[o], shared) { return .Short }
+            made = .Meet
+        }
+    }
+    made
+}
+
+/// Las parejas de la página, si hay: un trozo de cero o uno, que el plan se copia mucho.
+fn Joints.of(a: mem.Arena, p: Plan, s: scene.Scene) -> [Joints] from {} needs { mem.Mem } {
+    let found = blocks_of(p, s)
+    let list: Vec<Joint> = []
+    let near: Vec<u32> = []
+    if found.blocks.len() >= 2 && found.blocks.len() <= MOST_BLOCKS {
+        let all = found.blocks.view_of()
+        let slabs = found.slabs.view_of()
+        // Los bloques que tocan cada cajón, del último al primero: `heads` es el último eslabón de cada uno, más uno.
+        let wide = p.width.to_i32() / DRAWER_WIDE + 1
+        let drawers = (p.height.to_i32() / DRAWER + 1).to_u64() * wide.to_u64()
+        let heads: Vec<u32> = Vec.with_capacity(drawers)
+        for _ in 0..drawers { heads.push(0u32) }
+        let links: Vec<Hung> = Vec.with_capacity(all.len() * 2)
+        let checks: u64 = 0
+        // Los de antes que tocan al que se mira: los de su tinta y los de otra más oscura.
+        let mates: Vec<u32> = []
+        let dark: Vec<u32> = []
+        // Lo que hay entre él y el primero de ellos, del último al primero, y de eso lo que toca a uno.
+        let between: Vec<Between> = []
+        let amid: Vec<Between> = []
+        for k in 0..all.len() {
+            let box = p.boxes[all[k].step.to_u64()]
+            let from = near.len()
+            mates.truncate(0)
+            dark.truncate(0)
+            let short = false
+            let first = k
+            for row in box.y0 / DRAWER..(box.y1 - 1) / DRAWER + 1 {
+                for col in box.x0 / DRAWER_WIDE..(box.x1 - 1) / DRAWER_WIDE + 1 {
+                    checks += 1
+                    if checks > MOST_CHECKS { break }
+                    let d = (row * wide + col).to_u64()
+                    let at = heads[d]
+                    let left = LOOK_BACK
+                    while at != 0 && left > 0 && mates.len() < MOST_NEAR && checks <= MOST_CHECKS {
+                        left -= 1
+                        checks += 1
+                        let j = links[at.to_u64() - 1].block
+                        at = links[at.to_u64() - 1].before
+                        let other = all[j.to_u64()]
+                        let common = intersect(p.boxes[other.step.to_u64()], box)
+                        // Una pareja que está en varios cajones se mira en el primero.
+                        if common.is_empty() || common.y0 / DRAWER != row || common.x0 / DRAWER_WIDE != col { continue }
+                        if !same_ink(other, all[k]) {
+                            if other.light() < all[k].light() { dark.push(j) }
+                            continue
+                        }
+                        if other.walls != all[k].walls { continue }
+                        checks += (other.to - other.from).to_u64() * (all[k].to - all[k].from).to_u64()
+                        match contact_of(slabs, other, all[k]) {
+                            .Apart => continue
+                            .Meet => {}
+                            .Short => { short = true }
+                        }
+                        mates.push(j)
+                        if j.to_u64() < first { first = j.to_u64() }
+                    }
+                    links.push(Hung { block: k.to_u32(), before: heads[d] })
+                    heads[d] = links.len().to_u32()
+                }
+            }
+            if !short { continue }
+            // Lo que hay en medio y lo toca, de una pasada para todas.
+            checks += (all[k].step - all[first].step).to_u64()
+            if checks > MOST_CHECKS { break }
+            between.truncate(0)
+            let at = k
+            let i = all[k].step
+            while i > all[first].step + 1 {
+                i -= 1
+                let its = p.boxes[i.to_u64()]
+                if its.x0 >= box.x1 || its.x1 <= box.x0 || its.y0 >= box.y1 || its.y1 <= box.y0 { continue }
+                while at > 0 && all[at].step > i { at -= 1 }
+                between.push(Between { step: i, block: if all[at].step == i { .Some(at.to_u32()) } else { .None } })
+            }
+            // Falta algo con alguna de las que siguen a la vista.
+            let lacks = false
+            for mate in mates {
+                let j = mate.to_u64()
+                let common = intersect(p.boxes[all[j].step.to_u64()], box)
+                amid.truncate(0)
+                for one in between {
+                    if one.step <= all[j].step { break }
+                    checks += 1
+                    if !intersect(p.boxes[one.step.to_u64()], common).is_empty() { amid.push(one) }
+                }
+                for e in all[j].from.to_u64()..all[j].to.to_u64() {
+                    let cells = intersect(cells_of(slabs[e]), common)
+                    checks += 1
+                    if cells.is_empty() { continue }
+                    // Sirve si alguna de las de ahora comparte píxeles con ella sin nada en medio.
+                    let good = false
+                    let gap = false
+                    for o in all[k].from.to_u64()..all[k].to.to_u64() {
+                        checks += 1
+                        let shared = intersect(cells_of(slabs[o]), cells)
+                        if shared.is_empty() { continue }
+                        checks += amid.len() + dark.len()
+                        good = checks <= MOST_CHECKS && untouched(p.boxes, all, slabs, amid.view_of(), all[k], slabs[e], shared) && !edged(all, slabs, dark.view_of(), shared)
+                        if !good { break }
+                        gap = gap || falls_short(slabs[e], slabs[o], shared)
+                    }
+                    if good && near.len() - from < MOST_NEAR {
+                        near.push(e.to_u32())
+                        lacks = lacks || gap
+                    }
+                }
+            }
+            if !lacks { near.truncate(from) }
+            // En el orden en que se pintan.
+            std.slice.sort_by_key(mut near.slice_mut(from, near.len()), { e => e.to_u64() })
+            if near.len() > from {
+                list.push(Joint { step: all[k].step, from: from.to_u32(), to: near.len().to_u32(), own: all[k].from, own_end: all[k].to })
+            }
+        }
+    }
+    let made: Vec<Joints> = []
+    if list.len() > 0 { made.push(Joints { list: a.keep(move list), near: a.keep(move near), slabs: a.keep(move found.slabs) }) }
+    a.keep(move made)
+}
+
+/// La del paso `step`, si se junta con alguna.
+fn joint_of(all: [Joints], step: Option<u32>) -> Option<Joint> {
+    if all.len() == 0 { return .None }
+    let .Some(want) = step else { return .None }
+    let list = all[0].list
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if list[mid].step == want { return .Some(list[mid]) }
+        if list[mid].step < want { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// Lo que cubre del píxel `(x, y)`, con el origen en su esquina.
+@inline
+priv fn in_cell(s: Slab, x: f64, y: f64) -> Slab {
+    Slab { x0: geom.most(s.x0 - x, 0.0), y0: geom.most(s.y0 - y, 0.0), x1: geom.least(s.x1 - x, 1.0), y1: geom.least(s.y1 - y, 1.0), step: s.step }
+}
+
+/// El área de la unión de los `n` primeros, que son de un píxel. Entre dos alturas seguidas de sus bordes ninguno empieza ni
+/// acaba: allí basta con lo que ocupan de ancho.
+priv fn union_area(cells: [Slab; 12], n: u64) -> f64 {
+    let total: f64 = 0.0
+    let y: f64 = 0.0
+    while y < 1.0 {
+        // La altura siguiente en que cambia algo.
+        let next: f64 = 1.0
+        for i in 0..n {
+            if cells[i].y0 > y { next = geom.least(next, cells[i].y0) }
+            if cells[i].y1 > y { next = geom.least(next, cells[i].y1) }
+        }
+        let x: f64 = 0.0
+        let wide: f64 = 0.0
+        while x < 1.0 {
+            // Desde `x`, hasta dónde llega lo cubierto; si no lo está, dónde empieza lo siguiente.
+            let reach = x
+            let start: f64 = 1.0
+            for i in 0..n {
+                let c = cells[i]
+                if c.y0 > y || c.y1 <= y || c.x1 <= x { continue }
+                if c.x0 <= x { reach = geom.most(reach, c.x1) } else { start = geom.least(start, c.x0) }
+            }
+            if reach > x {
+                wide += reach - x
+                x = reach
+            } else { x = start }
+        }
+        total += wide * (next - y)
+        y = next
+    }
+    total
+}
+
+/// Añade a los `n` primeros de `cells` lo que cubren `slabs` del píxel `(x, y)`; `MOST_IN_CELL + 1` si no caben.
+priv fn gather_cells(slabs: [Slab], x: f64, y: f64, n: u64, mut cells: [Slab; 12]) -> u64 {
+    let count = n
+    for s in slabs {
+        if s.x0 >= x + 1.0 || s.x1 <= x || s.y0 >= y + 1.0 || s.y1 <= y { continue }
+        if count >= MOST_IN_CELL { return MOST_IN_CELL + 1 }
+        cells[count] = in_cell(s, x, y)
+        count += 1
+    }
+    count
+}
+
+/// La cobertura con que hay que pintar en el píxel `(x, y)` las cajas `own`, que por sí solas lo cubren `alone`.
+fn joined_cover(own: [Slab], near: [Slab], x: i32, y: i32, alone: f64) -> f64 {
+    let px = x.to_f64()
+    let py = y.to_f64()
+    let cells: [Slab; 12] = [Slab { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }; 12]
+    let n = gather_cells(near, px, py, 0, mut cells)
+    // Con demasiadas en un píxel, como siempre.
+    if n == 0 || n > MOST_IN_CELL { return alone }
+    // Lo que tapan ya, pintadas en su orden y con esta misma regla. Es más que su unión donde alguna está repetida.
+    let done: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        if done >= 1.0 { return alone }
+        // Las de un paso se pintan de una vez.
+        let its: [Slab; 12] = [cells[i]; 12]
+        let count: u64 = 1
+        while i + count < n && cells[i + count].step == cells[i].step {
+            its[count] = cells[i + count]
+            count += 1
+        }
+        i += count
+        done += (1.0 - done) * geom.most((union_area(cells, i) - done) / (1.0 - done), union_area(its, count))
+    }
+    if done >= 1.0 { return alone }
+    let all = gather_cells(own, px, py, n, mut cells)
+    if all > MOST_IN_CELL { return alone }
+    geom.least(geom.most((union_area(cells, all) - done) / (1.0 - done), alone), 1.0)
+}
+
+/// Las de `slabs` que tocan `area`.
+priv fn touching(slabs: [Slab], area: raster.Region, mut found: Vec<Slab>) {
+    for s in slabs {
+        if s.x0 < area.x1.to_f64() && s.x1 > area.x0.to_f64() && s.y0 < area.y1.to_f64() && s.y1 > area.y0.to_f64() { found.push(s) }
+    }
+}
+
+/// Lo mismo para un dibujo pequeño, en `cells`, de cuatro por fila.
+fn Joints.mend_tiny(j: Joints, joint: Joint, mut cells: [f32; 16], area: raster.Region) {
+    let near: Vec<Slab> = []
+    for k in j.near[joint.from.to_u64()..joint.to.to_u64()] { touching(j.slabs[k.to_u64()..k.to_u64() + 1], area, mut near) }
+    let own = j.slabs[joint.own.to_u64()..joint.own_end.to_u64()]
+    for y in area.y0..area.y1 {
+        for x in area.x0..area.x1 {
+            let at = ((y - area.y0) * 4 + x - area.x0).to_u64()
+            if cells[at] > 0.0f32 { cells[at] = joined_cover(own, near.view_of(), x, y, cells[at].to_f64()).to_f32() }
+        }
+    }
+}
+
+/// Hasta qué píxel, sin contarlo, todos los de una fila desde `x` están igual cubiertos por `slabs`; `x` si en él acaba alguna.
+priv fn calm_until(slabs: [Slab], x: i32) -> i32 {
+    let until = 2147483647
+    for s in slabs {
+        for edge in [s.x0, s.x1] {
+            if edge <= x.to_f64() { continue }
+            until = imin(until, edge.floor().to_i32())
+        }
+    }
+    until
+}
+
+/// `cov`, la cobertura de las cajas de `joint` en `area`, con lo que falta para la unión en los píxeles que comparte. Donde el
+/// recorte corta el píxel no se toca: allí no se sabe qué parte de cada una se ve.
+/// Sin valor si en `area` no comparte ninguno.
+fn Joints.mend(j: Joints, joint: Joint, cov: raster.Coverage, area: raster.Region, clip: ClipMask, mask: [f32], top: i32, width: u64) -> Option<raster.Coverage> {
+    let near: Vec<Slab> = []
+    for k in j.near[joint.from.to_u64()..joint.to.to_u64()] { touching(j.slabs[k.to_u64()..k.to_u64() + 1], area, mut near) }
+    if near.len() == 0 { return .None }
+    let own: Vec<Slab> = []
+    touching(j.slabs[joint.own.to_u64()..joint.own_end.to_u64()], area, mut own)
+    // Las de la fila en curso.
+    let near_row: Vec<Slab> = []
+    let own_row: Vec<Slab> = []
+    let row = area.y0 - 1
+    let out = raster.Coverage.new()
+    let alphas = cov.alphas()
+    for span in cov.spans() {
+        if span.is_full() {
+            out.push_full(span.y, span.x, span.len)
+            continue
+        }
+        let y = area.y0 + span.y.to_i32()
+        if y != row {
+            row = y
+            let line = raster.Region { x0: area.x0, y0: y, x1: area.x1, y1: y + 1 }
+            near_row.truncate(0)
+            touching(near.view_of(), line, mut near_row)
+            own_row.truncate(0)
+            touching(own.view_of(), line, mut own_row)
+        }
+        let calm = area.x0
+        let last: u16 = 0
+        let made: f64 = 0.0
+        for i in 0..span.len {
+            let x = area.x0 + (span.x + i).to_i32()
+            let alpha = alphas[(span.alpha + i).to_u64()]
+            let alone = alpha.to_f64() / 65535.0
+            // En una raya larga casi todos los píxeles son iguales.
+            if x >= calm || alpha != last {
+                made = joined_cover(own_row.view_of(), near_row.view_of(), x, y, alone)
+                last = alpha
+                calm = imin(calm_until(own_row.view_of(), x), calm_until(near_row.view_of(), x))
+            }
+            if made > alone && clip.alpha_at(mask, x, y, top, width) == 1.0f32 { alpha = (made * 65535.0).round().to_u16() }
+            out.push_alpha(span.y, span.x + i, alpha)
+        }
+    }
+    .Some(out)
+}

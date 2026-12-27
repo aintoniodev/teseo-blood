@@ -1,0 +1,227 @@
+/// Dónde basta un color por píxel en un sombreado con tabla, y la tabla ya promediada por píxeles de los axiales.
+///
+/// En un axial la media de un píxel solo depende de dónde cae su centro en el eje. Si ahí la tabla fuera una recta, sería el
+/// color del centro; cada quiebro la aparta como mucho lo que cambia la pendiente por un octavo del ancho del píxel en el eje
+/// (la media de |x| en un tramo de ancho `w` es `w / 4`, y un quiebro aporta la mitad). Con la suma de los quiebros que el
+/// píxel puede tocar se sabe sin sondas si basta un color (`RampTable.bend`).
+///
+/// Donde no basta, `Smear` guarda la media de las 64 muestras cada octavo de píxel. No se usa donde hay un salto ni en los
+/// extremos del eje: ahí se toman las muestras de verdad.
+namespace shading
+
+/// Un axial visto desde el dispositivo: la posición en el eje (0 a 1) de `(x, y)` es `base + gx x + gy y`.
+@derive(Copy) pub struct Slope { pub base: f64, pub gx: f64, pub gy: f64, pub domain: [f64; 2], pub extend: [bool; 2] }
+
+/// Tramos de la media por píxel: con ocho, un quiebro aparta la recta de la curva como mucho su pendiente por `w / 256`.
+priv const PARTS: f64 = 8.0
+/// Nodos que se calculan de una vez: un píxel del eje. Una figura pequeña no paga más de lo que toca.
+priv const BLOCK: u64 = 8
+/// Un cuarto de nivel de 8 bits: lo que se admite al interpolar la media.
+priv const QUARTER: f32 = 0.25f32 / 255.0f32
+/// Alcances distintos que se guardan: de 1 a 8 tramos y las potencias de dos hasta 128.
+pub const REACHES: u64 = 12
+
+/// `.None` si no es axial o su eje no se puede medir.
+pub fn Shading.slope(s: Shading, inverse: geom.Matrix) -> Option<Slope> {
+    let .Axial { coords, domain, extend, .. } = s.kind else { return .None }
+    let dx = coords[2] - coords[0]
+    let dy = coords[3] - coords[1]
+    let length = dx * dx + dy * dy
+    if !(length > 0.0 && length.is_finite()) { return .None }
+    let m = inverse
+    let base = ((m.e - coords[0]) * dx + (m.f - coords[1]) * dy) / length
+    let gx = (m.a * dx + m.b * dy) / length
+    let gy = (m.c * dx + m.d * dy) / length
+    if !(base.is_finite() && gx.is_finite() && gy.is_finite()) { return .None }
+    .Some(Slope { base, gx, gy, domain, extend })
+}
+
+/// Lo que un píxel abarca del eje.
+@inline pub fn Slope.width(s: Slope) -> f64 { s.gx.abs() + s.gy.abs() }
+
+/// Si la media por píxel cabe en la memoria de un hilo: un eje de hasta 8192 píxeles, lo que mide un tramo de la tabla fina.
+/// En los más largos cada tramo abarca varios píxeles.
+@inline pub fn Slope.smears(s: Slope) -> bool { s.width() * 8192.0 >= 1.0 }
+
+@inline pub fn RampTable.steps(r: RampTable) -> u64 { r.smooth.len() }
+/// Tramos por unidad del parámetro.
+@inline pub fn RampTable.density(r: RampTable) -> f64 { r.scale }
+/// `t` en tramos desde el principio de la tabla.
+@inline(always) pub fn RampTable.position(r: RampTable, t: f64) -> f64 { (t - r.low) * r.scale }
+/// El color en `x` tramos, dentro del tramo `i`, que tiene que ser liso.
+@inline(always) pub fn RampTable.color(r: RampTable, i: u64, x: f64) -> [f32; 3] { between(r.nodes, i, (x - i.to_f64()).to_f32()) }
+/// El color en `t`, o `.None` donde hay que evaluar la función.
+pub fn RampTable.color_at(r: RampTable, t: f64) -> Option<[f32; 3]> { r.at(t) }
+
+/// El hueco de `REACHES` para un alcance de `tramos`, o `.None` si es demasiado.
+@inline
+pub fn reach_slot(steps: f64) -> Option<u64> {
+    if !(steps < 128.0) { return .None }
+    let n = steps.to_u64() + 1
+    if n <= 8 { return .Some(n - 1) }
+    let slot: u64 = 8
+    let most: u64 = 16
+    while most < n {
+        most *= 2
+        slot += 1
+    }
+    .Some(slot)
+}
+
+priv fn slot_reach(slot: u64) -> u64 { if slot < 8 { slot + 1 } else { 16u64 << (slot - 8) } }
+
+/// Suma de los quiebros que puede tocar un píxel centrado en el tramo `i` y con el alcance de `slot`, en el canal que más
+/// tiene. Infinita si toca un tramo que no se puede interpolar, y cero si va casi en línea recta (lo que mira `average`).
+/// Deja de sumar cuando a `calm` ya no le puede bastar: en un sombreado pequeño cada píxel abarca muchos tramos distintos.
+@overflow(wrap)
+pub fn RampTable.bend(r: RampTable, i: u64, slot: u64) -> f32 {
+    let reach = slot_reach(slot)
+    let end = r.smooth.len() - 1
+    let first = i.saturating_sub(reach)
+    let last = std.num.min(i + reach, end)
+    // Donde va recto no hay tramos malos.
+    if r.average_spans(first.saturating_sub(1), std.num.min(last + 1, end)) { return 0.0f32 }
+    // Ahí cualquier quiebro pide las muestras.
+    if r.strict() { return std.f32.INFINITY }
+    for s in r.smooth[first..last + 1] { if !s { return std.f32.INFINITY } }
+    // El píxel más estrecho de este alcance mide al menos la mitad.
+    let most = if reach < 2 { std.f32.INFINITY } else { TOLERANCE * 8.0f32 / (reach / 2).to_f32() }
+    let sum: [f32; 3] = [0.0f32; 3]
+    for j in first..last + 2 {
+        for k in 0..3u64 {
+            let at = r.nodes[j][k]
+            // Más allá de los extremos el color no cambia.
+            let before = if j == 0 { at } else { r.nodes[j - 1][k] }
+            let after = if j > end { at } else { r.nodes[j + 1][k] }
+            sum[k] += (after - at - (at - before)).abs()
+        }
+        // El doble, para que el redondeo no decida.
+        if sum[0] + sum[1] + sum[2] > 6.0f32 * most { break }
+    }
+    std.f32.max(sum[0], std.f32.max(sum[1], sum[2]))
+}
+
+/// Si junto a un quiebro hay que tomar las muestras de verdad. Con pocos quiebros son pocos píxeles y sale exacto; con muchos,
+/// casi todos tocan alguno y vale la cota.
+@inline(always) pub fn RampTable.strict(r: RampTable) -> bool { r.sparse }
+
+/// Si con quiebros `bend` basta el color del centro en un píxel que abarca `width` tramos: medio nivel.
+@inline(always) pub fn calm(bend: f32, width: f32, strict: bool) -> bool { if strict { bend == 0.0f32 } else { bend * width * 0.125f32 <= TOLERANCE } }
+
+/// La media por píxel de un axial a lo largo del eje. Se calcula por bloques, según se pide. Los números no dependen de
+/// quién ni cuándo los pida.
+pub struct Smear {
+    /// Color del nodo y, detrás, 1 si hasta el siguiente se puede interpolar.
+    priv nodes: Vec<[f32; 4]>
+    priv ready: Vec<bool>
+    /// Nodos por unidad del eje; 0 sin preparar.
+    priv scale: f64
+}
+
+pub fn Smear.new() -> Smear { Smear { nodes: Vec.new(), ready: Vec.new(), scale: 0.0 } }
+
+pub fn Smear.forget(mut s: Smear) { s.scale = 0.0 }
+
+priv fn Smear.start(mut s: Smear, slope: Slope) {
+    s.scale = PARTS / slope.width()
+    let blocks = (s.scale.ceil().to_u64() + 1) / BLOCK + 1
+    if s.nodes.len() < blocks * BLOCK { s.nodes = std.Vec.filled(blocks * BLOCK, [0.0f32; 4]) }
+    if s.ready.len() < blocks { s.ready = std.Vec.filled(blocks, false) } else { std.slice.fill(mut s.ready[0..blocks], false) }
+}
+
+/// El color medio del píxel de centro `at`, o `.None` si hay que tomar sus muestras. El píxel tiene que caber en el eje.
+@overflow(wrap)
+pub fn Smear.color(mut s: Smear, r: RampTable, slope: Slope, at: f64) -> Option<[f32; 3]> {
+    if s.scale == 0.0 { s.start(slope) }
+    let x = at * s.scale
+    let i = x.to_u64()
+    if !s.ready[i / BLOCK] { s.fill(r, slope, i / BLOCK) }
+    let node = s.nodes[i]
+    if node[3] == 0.0f32 { return .None }
+    let to = s.nodes[i + 1]
+    let f = (x - i.to_f64()).to_f32()
+    .Some([node[0] + (to[0] - node[0]) * f, node[1] + (to[1] - node[1]) * f, node[2] + (to[2] - node[2]) * f])
+}
+
+@inline(never) @overflow(wrap)
+priv fn Smear.fill(mut s: Smear, r: RampTable, slope: Slope, block: u64) {
+    s.ready[block] = true
+    let reach = 0.5 * slope.width()
+    // Las muestras de cada nodo sirven para los tramos de sus dos lados.
+    let near: [[f32; 3]; 64] = [[0.0f32; 3]; 64]
+    let far: [[f32; 3]; 64] = [[0.0f32; 3]; 64]
+    r.comb(slope, (block * BLOCK).to_f64() / s.scale, mut near)
+    let from = middle_of(near[..])
+    for k in block * BLOCK..(block + 1) * BLOCK {
+        let at = k.to_f64() / s.scale
+        let next = (k + 1).to_f64() / s.scale
+        r.comb(slope, next, mut far)
+        let to = middle_of(far[..])
+        let fits = r.all_smooth(slope, at - reach, next + reach) && r.lies_flat(slope, near[..], (at + next) * 0.5, far[..])
+        s.nodes[k] = [from[0], from[1], from[2], if fits { 1.0f32 } else { 0.0f32 }]
+        // El último de un bloque se interpola con el primero del siguiente, que puede no estar.
+        if k + 1 == (block + 1) * BLOCK && k + 1 < s.nodes.len() && block + 1 < s.ready.len() && !s.ready[block + 1] {
+            s.nodes[k + 1] = [to[0], to[1], to[2], 0.0f32]
+        }
+        from = to
+        near = far
+    }
+}
+
+/// Si la media de los píxeles entre dos nodos, de muestras `near` y `far`, va en línea recta: en `middle`, el punto medio, se
+/// aparta menos de `QUARTER`. Las muestras de un píxel forman un peine, y si la función varía más fino que sus púas las
+/// desviaciones pueden anularse justo ahí; por eso cada muestra, por su cuenta, tampoco puede apartarse más de un nivel de media.
+priv fn RampTable.lies_flat(r: RampTable, slope: Slope, near: [[f32; 3]], middle: f64, far: [[f32; 3]]) -> bool {
+    let sum: [f32; 3] = [0.0f32; 3]
+    let loose: [f32; 3] = [0.0f32; 3]
+    let half: [[f32; 3]; 64] = [[0.0f32; 3]; 64]
+    r.comb(slope, middle, mut half)
+    for i in 0..64u64 {
+        for k in 0..3u64 {
+            let gap = (near[i][k] + far[i][k]) * 0.5f32 - half[i][k]
+            sum[k] += gap
+            loose[k] += gap.abs()
+        }
+    }
+    for k in 0..3u64 { if !(sum[k].abs() <= 64.0f32 * QUARTER && loose[k] <= 128.0f32 * TOLERANCE) { return false } }
+    true
+}
+
+/// El color de la tabla en la posición `at` del eje, sin pasar de sus extremos.
+@inline(always) @overflow(wrap)
+priv fn RampTable.along(r: RampTable, slope: Slope, at: f64) -> [f32; 3] {
+    let held = if at < 0.0 { 0.0 } else if at > 1.0 { 1.0 } else { at }
+    let x = geom.max(r.position(slope.domain[0] + held * (slope.domain[1] - slope.domain[0])), 0.0)
+    r.color(std.num.min(x.to_u64(), r.smooth.len() - 1), x)
+}
+
+/// El tramo de la posición `at` del eje.
+priv fn RampTable.step_of(r: RampTable, slope: Slope, at: f64) -> u64 {
+    let held = geom.min(geom.max(at, 0.0), 1.0)
+    let x = r.position(slope.domain[0] + held * (slope.domain[1] - slope.domain[0]))
+    std.num.min(geom.max(x, 0.0).to_u64(), r.smooth.len() - 1)
+}
+
+/// Si se puede interpolar todo entre `from` y `to` del eje. Un salto está siempre en un tramo que no.
+priv fn RampTable.all_smooth(r: RampTable, slope: Slope, from: f64, to: f64) -> bool {
+    let a = r.step_of(slope, from)
+    let b = r.step_of(slope, to)
+    let first = std.num.min(a, b).saturating_sub(1)
+    let last = std.num.min(std.num.max(a, b) + 1, r.smooth.len() - 1)
+    for s in r.smooth[first..last + 1] { if !s { return false } }
+    true
+}
+
+/// Las 8 × 8 muestras del píxel de centro `at`, interpoladas.
+priv fn RampTable.comb(r: RampTable, slope: Slope, at: f64, mut out: [[f32; 3]; 64]) {
+    for sy in 0..8u64 {
+        let line = at + (sy.to_f64() - 3.5) * 0.125 * slope.gy
+        for sx in 0..8u64 { out[sy * 8 + sx] = r.along(slope, line + (sx.to_f64() - 3.5) * 0.125 * slope.gx) }
+    }
+}
+
+priv fn middle_of(samples: [[f32; 3]]) -> [f32; 3] {
+    let sum: [f32; 3] = [0.0f32; 3]
+    for c in samples { for k in 0..3u64 { sum[k] += c[k] } }
+    [sum[0] / 64.0f32, sum[1] / 64.0f32, sum[2] / 64.0f32]
+}

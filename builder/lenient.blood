@@ -24,13 +24,24 @@ const LOST_PATTERN: str = "patrón que no se pudo leer"
 /// El patrón que queda en el color cuando `scn` nombraba uno que no se pudo leer.
 const LOST_DEF: u32 = 0xffffffff
 
-/// Si el error es de lo que dice el fichero y no de leerlo: entonces solo se pierde la pieza que lo dio.
+/// El error de escribir con una fuente que no se pudo leer.
+const LOST_FONT: str = "fuente que no se pudo leer"
+
+/// La fuente que queda en el estado cuando la elegida no se pudo leer. No está en la tabla de fuentes.
+const LOST_FONT_ID: u32 = 0xffffffff
+
+/// Si el error es de lo que dice el fichero y no de leerlo: entonces solo se pierde la pieza que lo dio. Sin memoria la página ya
+/// está perdida (`inflate/budget.blood`), y seguir con las demás piezas solo gastaría más.
 fn is_damage(e: error.Error) -> bool {
+    if inflate.is_out_of_memory(e) { return false }
     match e {
         .Syntax { .. } | .Invalid(_) | .Missing(_) | .Unsupported(_) => true
         .Io(_) => false
     }
 }
+
+/// Si el motivo es un tope de tamaño y no algo que no se conoce.
+fn is_limit(why: str) -> bool { (try why.find("demasiad")) is .Ok(_) }
 
 /// Si es una pieza rota que por sí sola no hace fallar la página: un XObject imagen o un sombreado. Los topes de tamaño no lo
 /// son.
@@ -85,16 +96,41 @@ fn KeptError.error(k: KeptError) -> error.Error {
 }
 
 /// Lo que se ha saltado al interpretar una página.
-struct Skips { count: u32, first: Option<error.Error> }
+struct Skips {
+    /// Fallos perdonados: con uno más, a lo que se estaba construyendo le falta algo.
+    count: u32
+    /// De ellos, los que repiten uno ya contado: usar un patrón o una fuente que no se pudo leer.
+    repeated: u32
+    /// Y los que usan algo que no se admite, sin contar repetidos.
+    unsupported: u32
+    first: Option<error.Error>
+}
 
-fn Skips.new() -> Skips { Skips { count: 0, first: .None } }
+/// Las cuentas de `Skips` en un momento, o lo que han subido desde entonces.
+@derive(Copy) struct Tally { count: u32, repeated: u32, unsupported: u32 }
+
+fn Skips.new() -> Skips { Skips { count: 0, repeated: 0, unsupported: 0, first: .None } }
+
+fn Skips.tally(s: Skips) -> Tally { Tally { count: s.count, repeated: s.repeated, unsupported: s.unsupported } }
+
+fn Skips.since(s: Skips, before: Tally) -> Tally {
+    Tally { count: s.count - before.count, repeated: s.repeated - before.repeated, unsupported: s.unsupported - before.unsupported }
+}
 
 /// Cuenta algo que falta o está a medias y no es un error de por sí.
 fn Skips.add(mut s: Skips, pieces: u32) { s.count = std.u32.saturating_add(s.count, pieces) }
 
+/// Lo omitido, para el aviso de la página: se suma a lo que ya hubiera.
+fn Tally.tell(t: Tally, mut s: Tables) {
+    s.skipped = std.u32.saturating_add(s.skipped, t.count - t.repeated)
+    s.lost_text.unsupported = std.u32.saturating_add(s.lost_text.unsupported, t.unsupported)
+}
+
 /// El error queda para cuando no hay nada que dibujar: entonces se devuelve el primero que se perdonó.
 fn Builder.check_something_drawn(mut b: Builder) fails { error.Error } {
-    b.scene.skipped = b.skips.count
+    b.scene.skipped = 0
+    b.scene.lost_text.unsupported = 0
+    b.skips.tally().tell(mut b.scene)
     let .Some(first) = b.skips.first.clone() else { return }
     for i in 0..b.scene.nodes.len() {
         for op in b.scene.nodes[i].ops {
@@ -108,8 +144,16 @@ fn Builder.check_something_drawn(mut b: Builder) fails { error.Error } {
 fn Builder.forgive(mut b: Builder, move e: error.Error) fails { error.Error } {
     if !is_damage(e) || b.skips.count >= MAX_SKIPPED { fail e }
     b.skips.count += 1
-    // Pintar con un patrón que ya falló no es otro daño: manda el primero.
-    if e is .Invalid(why) && why == LOST_PATTERN { return }
+    // Usar un patrón o una fuente que ya falló no es otro daño: manda el primero.
+    if e is .Invalid(why) && (why == LOST_PATTERN || why == LOST_FONT) {
+        b.skips.repeated += 1
+        return
+    }
+    // Lo que no se admite solo pierde su pieza, aunque sea lo único de la página: no es un fichero roto.
+    if e is .Unsupported(why) {
+        b.skips.unsupported += 1
+        if !is_limit(why) { return }
+    }
     if b.skips.first is .None { b.skips.first = .Some(e) }
 }
 
@@ -142,15 +186,30 @@ fn Builder.note_failed(mut b: Builder, key: FailedKey, move e: error.Error) -> e
 /// Un flujo cortado se usa hasta donde llega, pero se avisa.
 fn Builder.note_partial(mut b: Builder, stream: syntax.Stream) needs { document.Io } { if context(b.held).d.is_partial(stream) { b.skips.add(1) } }
 
+/// Un perfil de color que no se lee entero no se aplica, pero se avisa.
+fn Builder.note_profile(mut b: Builder, raw: syntax.Obj) needs { document.Io } {
+    let c = context(b.held)
+    if color.profile_is_too_long(c.d, c.a, raw, 0) { b.skips.add(1) }
+}
+
+fn Builder.note_image_profile(mut b: Builder, reference: syntax.ObjRef) needs { document.Io } {
+    let c = context(b.held)
+    if (try c.d.resolve(c.a, reference)) is .Ok(.Stream(s)) { if s[0].dict.get(b"ColorSpace") is .Some(raw) { b.note_profile(raw) } }
+}
+
 /// Recuerda que a `node` le falta algo.
-fn Builder.built_node(mut b: Builder, node: scene.NodeId, before: u32) {
-    let missing = b.skips.count - before
-    if missing > 0 { b.torn_nodes.insert(node.id.to_u64(), missing) }
+fn Builder.built_node(mut b: Builder, node: scene.NodeId, before: Tally) {
+    let missing = b.skips.since(before)
+    if missing.count > 0 { b.torn_nodes.insert(node.id.to_u64(), missing) }
 }
 
 /// Usar otra vez un nodo incompleto cuenta como volver a construirlo.
 fn Builder.reuse_node(mut b: Builder, node: scene.NodeId) {
-    if b.torn_nodes.lookup(node.id.to_u64()) is .Some(missing) { b.skips.add(missing) }
+    if b.torn_nodes.lookup(node.id.to_u64()) is .Some(missing) {
+        b.skips.add(missing.count)
+        b.skips.repeated = std.u32.saturating_add(b.skips.repeated, missing.repeated)
+        b.skips.unsupported = std.u32.saturating_add(b.skips.unsupported, missing.unsupported)
+    }
 }
 
 /// Una máscara suave que vale 0 en todas partes.

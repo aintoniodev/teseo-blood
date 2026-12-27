@@ -49,33 +49,17 @@ pub fn materialize_within(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.
     // Las operaciones de la raíz que cambian de matriz: (posición, matriz).
     let moved: Vec<(u64, scene.MatrixId)> = []
     let planes = Planes { a, shard: 31, filled: 0 }
+    let failed: std.Map<u64, error.Error> = std.Map.new()
     for index in 0..s.images.len() {
         if !used[index] { continue }
-        let lazy = is_flate(s.images[index])
-        let expected = expected_bytes(s.images[index].width, s.images[index].height)?
-        if crowded is .Some(plan) && is_plain(s.images[index]) && expected <= limit {
-            // Una cortada no se puede leer así: sigue por el camino de siempre.
-            let shrunk = try load(mut planes, s.images[index], plan.shrink(index))
-            if shrunk is .Ok(loaded) {
-                images[index] = scene.ImageSource { width: loaded.width, height: loaded.height, data: loaded.data, ..s.images[index] }
-                continue
-            }
-        }
-        if lazy && expected > limit {
-            if place(t.fl, mut planes, s, index, view)? is .Some(found) {
-                let (op_index, placed, matrix) = found
-                if matrices.len() == 0 { for m in s.matrices { matrices.push(m.clone()) } }
-                let id = scene.MatrixId.of(matrices.len().to_u32())
-                matrices.push(matrix)
-                images[index] = placed
-                moved.push((op_index, id))
-                continue
-            }
-        }
-        if replacement_for_fast(t.fl, mut planes, s.images[index], view, limit)? is .Some(r) {
-            images[index] = scene.ImageSource { width: r.width, height: r.height, data: r.data, ..s.images[index] }
+        let done = try fill_image(t.fl, mut planes, s, index, view, limit, crowded, mut images, mut matrices, mut moved)
+        if done is .Err(e) {
+            if t.blame is .None || !exactr.is_blamed(e) { fail e.clone() }
+            failed.insert(index, e.clone())
+            images[index] = scene.ImageSource { width: 1, height: 1, data: exactr.flat_gray(a), gray: false, ..s.images[index] }
         }
     }
+    if t.blame is .Some(b) { exactr.blame_images(b, s, failed) }
     if moved.len() == 0 { return scene.Scene { images: a.keep(move images), ..s } }
     // Las matrices nuevas van en las operaciones de la raíz que se han movido.
     let root = s.root.index()
@@ -88,6 +72,41 @@ pub fn materialize_within(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.
     for node in s.nodes { nodes.push(node.clone()) }
     nodes[root] = scene.Node { ops: a.keep(move ops), ..nodes[root] }
     scene.Scene { images: a.keep(move images), matrices: a.keep(move matrices), nodes: a.keep(move nodes), ..s }
+}
+
+/// Deja en `images` la imagen `index` lista para pintarla; si se promedia ya en su sitio, con su matriz nueva en `matrices` y
+/// apuntada en `moved`.
+priv fn fill_image(
+    fl: inflate.Flate, mut planes: Planes, s: scene.Scene, index: u64, view: surface.View, limit: u64, crowded: Option<Crowd>
+    mut images: Vec<scene.ImageSource>, mut matrices: Vec<geom.Matrix>, mut moved: Vec<(u64, scene.MatrixId)>,
+) needs { Render } fails { error.Error } {
+    let lazy = is_flate(s.images[index])
+    let expected = expected_bytes(s.images[index].width, s.images[index].height)?
+    if crowded is .Some(plan) && is_plain(s.images[index]) && expected <= limit {
+        fl.spend(expected)?
+        fl.check()?
+        // Una cortada no se puede leer así: sigue por el camino de siempre.
+        let shrunk = try load(mut planes, s.images[index], plan.shrink(index))
+        if shrunk is .Ok(loaded) {
+            images[index] = scene.ImageSource { width: loaded.width, height: loaded.height, data: loaded.data, gray: false, ..s.images[index] }
+            return
+        }
+    }
+    if lazy { fl.check()? }
+    if lazy && expected > limit {
+        if place(fl, mut planes, s, index, view)? is .Some(found) {
+            let (op_index, placed, matrix) = found
+            if matrices.len() == 0 { for m in s.matrices { matrices.push(m.clone()) } }
+            let id = scene.MatrixId.of(matrices.len().to_u32())
+            matrices.push(matrix)
+            images[index] = placed
+            moved.push((op_index, id))
+            return
+        }
+    }
+    if replacement_for_fast(fl, mut planes, s.images[index], view, limit)? is .Some(r) {
+        images[index] = scene.ImageSource { width: r.width, height: r.height, data: r.data, gray: false, ..s.images[index] }
+    }
 }
 
 /// Los píxeles de una imagen ya decodificada.
@@ -129,9 +148,9 @@ priv fn reduce_fallback(fl: inflate.Flate, mut planes: Planes, image: scene.Imag
         source: from_file, from, to, predictor, src_w, src_h, out_w: target_w, out_h: target_h, transposed: false
         ax, cx: 0.0, ay, cy: 0.0, pixel_area: ax * ay, expected, cut
     }
-    let reduced = run_reduction(fl, job)?
+    let reduced = run_reduction(fl, job, .Raw)?
     let room = planes.room(target_w * target_h * 3)
-    let rgb = room.keep(reduced.raw_image())
+    let rgb = room.keep(std.mem.replace(mut reduced.rgb, []))
     Loaded { width: target_w.to_u32(), height: target_h.to_u32(), data: .Rgb(rgb) }
 }
 
@@ -155,7 +174,9 @@ priv fn crowded_plan(s: scene.Scene, view: surface.View, limit: u64) -> Option<C
     let count: u64 = 0
     for image in s.images {
         if is_plain(image) {
-            total = std.u64.saturating_add(total, expected_bytes(image.width, image.height)?)
+            // La que no se puede ni medir la rechaza quien la vaya a pintar.
+            let .Ok(bytes) = try expected_bytes(image.width, image.height) else { continue }
+            total = std.u64.saturating_add(total, bytes)
             count += 1
         }
     }
@@ -281,11 +302,11 @@ priv fn all_opaque(alpha: [u8]) -> bool {
 }
 
 priv fn placed_image(fl: inflate.Flate, mut planes: Planes, job: StreamJob, area: PageArea) -> scene.ImageSource from {} needs { inflate.Io, filters.PredictorJobs, Jobs, mem.Mem } fails { error.Error } {
-    let reduced = run_reduction(fl, job)?
+    let reduced = run_reduction(fl, job, .Raw)?
     let width = area.width.to_u32()
     let height = area.height.to_u32()
     let room = planes.room(area.width * area.height * 4)
-    let rgb = room.keep(reduced.raw_image())
+    let rgb = room.keep(std.mem.replace(mut reduced.rgb, []))
     let alpha = reduced.coverage()
     let data: scene.ImageData = if all_opaque(alpha.view_of()) {
         .Rgb(rgb)

@@ -4,7 +4,8 @@ namespace inflate
 /// Cómo acabó una pasada.
 priv enum Ran {
     Done(u64, Stats)
-    Overflow
+    /// No cupo en el destino; de esto ya se había pagado el trabajo.
+    Overflow(u64)
     /// Un bloque no cabe en un trozo (`check_block`); lo entregado es el principio, hasta aquí.
     Oversize(u64)
 }
@@ -45,7 +46,7 @@ priv fn has_trapped(flags: [std.sync.Atomic<u64>]) -> bool { flags[TRAPPED].load
 
 /// Lo que dice el estado cuando ya no queda nadie.
 priv fn verdict(mut s: State) -> Ran fails { error.Error } {
-    if s.overflow { return .Overflow }
+    if s.overflow { return .Overflow(s.total_len) }
     let failed = std.mem.replace(mut s.error, .None)
     if move failed is .Some(e) {
         if is_oversize(e) { return .Oversize(s.total_len) }
@@ -70,6 +71,24 @@ pub fn Flate.inflate(fl: Flate, input: [u8], size_hint: Option<u64>) -> Vec<u8> 
 /// Como `inflate`, pero para poco después de `limit` bytes: la salida pasa de `limit` si el flujo da más, y nunca se
 /// reserva mucho más.
 pub fn Flate.inflate_limited(fl: Flate, input: [u8], size_hint: Option<u64>, limit: u64) -> Vec<u8> needs { Io } fails { error.Error } {
+    // Nunca más de lo que cabe, aunque quien llama no ponga tope.
+    let most = std.num.min<u64>(limit, input.len().saturating_mul(DEFLATE_MOST))
+    let room = fl.room(most)?
+    if room >= most { return fl.inflate_free(input, size_hint, limit)? }
+    let out = fl.inflate_free(input, if size_hint is .Some(n) { .Some(std.num.min<u64>(n, room)) } else { .None }, room)?
+    if out.len() > room { fail fl.overflow(room) }
+    out
+}
+
+/// La mayor salida que se infla en paralelo de una vez: con lo que ocupan los hilos aparte, la mitad de lo que se da a un documento.
+priv const SHARED_MOST: u64 = 268435456
+/// Lo que se prueba, sin saber cuánto da el flujo, cuando no cupo en lo esperado. Lo probado se suelta, pero el sistema tarda en
+/// recuperarlo, así que es poco al lado de lo que se da a un documento. Un flujo mayor se mide antes de guardarlo.
+priv const TRIED_MOST: u64 = 67108864
+/// Lo más que da un byte de Deflate: 258 bytes con dos bits.
+priv const DEFLATE_MOST: u64 = 1032
+
+priv fn Flate.inflate_free(fl: Flate, input: [u8], size_hint: Option<u64>, limit: u64) -> Vec<u8> needs { Io } fails { error.Error } {
     let threads = fl.threads()
     if threads == 1 || input.len() < SERIAL_THRESHOLD { return fl.serial(input, size_hint, limit)? }
     let payload = flate.parse_zlib_header(input)?
@@ -89,7 +108,8 @@ priv fn Flate.inflate_capped(fl: Flate, pool: par.Pool, input: [u8], size_hint: 
     let payload = flate.parse_zlib_header(input)?
     let ceiling = std.u64.saturating_add(limit, 1)
     let hint = size_hint ?? 0
-    let capacity = std.num.min<u64>(std.num.clamp(if hint > 0 { hint } else { std.u64.saturating_mul(payload.len(), 5) }, 1048576, 1073741824), ceiling)
+    let capacity = std.num.min<u64>(std.num.clamp(if hint > 0 { hint } else { std.u64.saturating_mul(payload.len(), 5) }, 1048576, SHARED_MOST), ceiling)
+    let measured = false
     loop {
         // A cero sin tocar las páginas: solo ocupa lo que se escribe.
         let storage = std.Vec.zeroed_u8(capacity)
@@ -99,13 +119,50 @@ priv fn Flate.inflate_capped(fl: Flate, pool: par.Pool, input: [u8], size_hint: 
                 storage.truncate(total)
                 return (move storage, stats)
             }
-            .Overflow => {}
-            .Oversize(_) => { return (fl.serial(input, size_hint, limit)?, Stats.zero()) }
+            // El intento no cuenta: con un hilo no lo hay.
+            .Overflow(paid) => { fl.refund(paid) }
+            .Oversize(_) => {
+                storage = []
+                return (fl.serial(input, size_hint, limit)?, Stats.zero())
+            }
         }
-        // Más que el tope: basta el principio, en serie.
-        if capacity >= ceiling { return (fl.serial(input, size_hint, limit)?, Stats.zero()) }
-        // Con tope se salta a él: la memoria sin escribir no cuesta y cada reintento repite el trabajo.
-        capacity = if limit == std.u64.MAX { capacity * 2 } else { ceiling }
+        storage = []
+        if capacity < std.num.min<u64>(ceiling, TRIED_MOST) {
+            // Con tope se salta: la memoria sin escribir no cuesta y cada reintento repite el trabajo.
+            capacity = if limit == std.u64.MAX { capacity * 2 } else { std.num.min<u64>(ceiling, TRIED_MOST) }
+            continue
+        }
+        // Grande: se mide sin guardarlo, para que lo que ocupe, y si cabe, no dependa de cuántos hilos hay.
+        fl.clear_pools()
+        let whole = if measured { Option<u64>.None } else { fl.length(input, limit)? }
+        // Dañado, o más de lo medido: que lo diga quien lo infla en serie.
+        let .Some(whole) = whole else { return (fl.serial(input, size_hint, limit)?, Stats.zero()) }
+        if whole > limit && limit == BUFFER_MOST {
+            // Pasa de lo que se da a cualquier flujo: el principio tampoco sirve.
+            fl.spend(ceiling)?
+            fail fl.overflow(limit)
+        }
+        if whole > std.num.min<u64>(limit, SHARED_MOST) { return (fl.serial(input, size_hint, limit)?, Stats.zero()) }
+        measured = true
+        capacity = std.num.max<u64>(whole, 1)
+    }
+}
+
+/// Lo que da `input`, sin guardarlo, o algo más de `limit` si pasa. `.None` si está dañado.
+priv fn Flate.length(fl: Flate, input: [u8], limit: u64) -> Option<u64> needs { Sys, std.Unsafe } fails { error.Error } {
+    let d = flate.Decoder.with_tables(input, fl.take_tables())?
+    d.hurry()
+    let buf = Vec.filled(131072, 0u8)
+    let total: u64 = 0
+    loop {
+        fl.still()?
+        let n: u64 = 0
+        try { n = d.read(mut buf)? } catch { _ => { return .None } }
+        total += n
+        if n == 0 || total > limit {
+            fl.give_tables(d.into_tables())
+            return .Some(total)
+        }
     }
 }
 
@@ -195,7 +252,7 @@ fn Flate.run_placed(fl: Flate, payload: [u8], cfg: Config, ahead: u64, p: Placed
     let .Some(pool) = fl.pool else { fail .Invalid("flate: sin hilos") }
     match run_pipeline(fl, pool, payload, cfg, ahead, .Placed(p), .None)? {
         .Done(total, _) => total
-        .Overflow => { fail .Invalid("flate: memoria de salida insuficiente") }
+        .Overflow(_) => { fail .Invalid("flate: memoria de salida insuficiente") }
         .Oversize(_) => { fail .Invalid("flate: bloque demasiado grande") }
     }
 }
@@ -206,7 +263,7 @@ priv fn Flate.chunks_run(fl: Flate, input: [u8], cfg: Config, ahead: u64, entry:
             let payload = flate.parse_zlib_header(input)?
             return match run_pipeline(fl, pool, payload, cfg, ahead, .Sink(entry, ctx), .None)? {
                 .Done(total, stats) => (total, stats)
-                .Overflow => { fail .Invalid("flate: memoria de salida insuficiente") }
+                .Overflow(_) => { fail .Invalid("flate: memoria de salida insuficiente") }
                 .Oversize(done) => (fl.chunks_serial(input, done, entry, ctx)?, Stats.zero())
             }
         }
@@ -221,14 +278,14 @@ priv fn Flate.chunks_serial(fl: Flate, input: [u8], skip: u64, entry: u64, ctx: 
     let sheet = Sys.calloc(1, std.mem.size_of<Slice>())
     assert sheet != 0
     let done = match fl.file_of(input) {
-        .Some(b) => try serial_window(input.len(), b, mut buf, skip, sheet, entry, ctx)
+        .Some(b) => try serial_window(fl, input.len(), b, mut buf, skip, sheet, entry, ctx)
         .None => try serial_memory(fl, input, mut buf, skip, sheet, entry, ctx)
     }
     Sys.free(sheet)
     unwrap(move done)?
 }
 
-priv fn serial_window(total: u64, b: Backing, mut buf: Vec<u8>, skip: u64, sheet: u64, entry: u64, ctx: u64) -> u64 needs { source.Sys, par.Indirect, std.Unsafe } fails { error.Error } {
+priv fn serial_window(fl: Flate, total: u64, b: Backing, mut buf: Vec<u8>, skip: u64, sheet: u64, entry: u64, ctx: u64) -> u64 needs { Sys, source.Sys, par.Indirect, std.Unsafe } fails { error.Error } {
     let src = b.source[0]
     let start = b.start
     let d = flate.WindowDecoder.new(total, { at, mut out => try src.read_at(start + at, mut out) })?
@@ -237,13 +294,14 @@ priv fn serial_window(total: u64, b: Backing, mut buf: Vec<u8>, skip: u64, sheet
     loop {
         let n = d.read(mut buf.slice_mut(0, 131072), { at, mut out => try src.read_at(start + at, mut out) })?
         if n == 0 { return pos }
+        fl.spend(n)?
         let seen = std.num.min<u64>(skip.saturating_sub(pos), n)
         if seen < n { hand_over(sheet, entry, Slice { pos: pos + seen, bytes: buf[seen..n], worker: 0, ctx }) }
         pos += n
     }
 }
 
-priv fn serial_memory(fl: Flate, input: [u8], mut buf: Vec<u8>, skip: u64, sheet: u64, entry: u64, ctx: u64) -> u64 needs { par.Indirect, std.Unsafe } fails { error.Error } {
+priv fn serial_memory(fl: Flate, input: [u8], mut buf: Vec<u8>, skip: u64, sheet: u64, entry: u64, ctx: u64) -> u64 needs { Sys, par.Indirect, std.Unsafe } fails { error.Error } {
     let d = flate.Decoder.with_tables(input, fl.take_tables())?
     d.hurry()
     let pos: u64 = 0
@@ -253,6 +311,7 @@ priv fn serial_memory(fl: Flate, input: [u8], mut buf: Vec<u8>, skip: u64, sheet
             fl.give_tables(d.into_tables())
             return pos
         }
+        fl.spend(n)?
         let seen = std.num.min<u64>(skip.saturating_sub(pos), n)
         if seen < n { hand_over(sheet, entry, Slice { pos: pos + seen, bytes: buf[seen..n], worker: 0, ctx }) }
         pos += n

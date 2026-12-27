@@ -4,6 +4,10 @@
 /// imagen en cada píxel del resultado es el producto de un peso en cada eje. Los pesos se guardan en coma fija y todas
 /// las sumas son enteras, así que el resultado no depende del orden de llegada de los trozos ni del número de hilos.
 ///
+/// Cada fila del resultado se suma aparte (`slabs`), y con 24 bytes por píxel la página entera a 8000 px pide más de un giga. Pero
+/// la imagen llega casi en orden: en cuanto una fila tiene todo lo suyo se pasa a color y su sitio sirve para otra (`Outlet`), y
+/// solo viven las que están a medias.
+///
 /// Rust tiene además una variante de 32 bits para las rachas cuyo peso total cabe (`narrow`). Cuando cabe, da los
 /// mismos números que la de 64: aquí solo está esta.
 namespace fastr
@@ -40,7 +44,7 @@ struct VecAxis {
 /// Mapa de las filas de la imagen a las filas o columnas del resultado.
 struct SlabAxis { hits: Vec<Hits>, totals: Vec<u64>, clip: Vec<f64>, n_out: u64 }
 
-@inline priv fn unit_clamp(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+@inline fn unit_clamp(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
 
 priv fn weight_source(c: u64, lo_s: f64, hi_s: f64, scale: f64) -> u32 {
     let lo = geom.max(c.to_f64(), lo_s)
@@ -92,7 +96,7 @@ priv fn hit_weight_dev(lo: f64, hi: f64, o: u64, abs_slope: f64) -> u32 {
 }
 
 @inline
-priv fn hit_weight(hits: Hits, k: u64) -> u32 {
+fn hit_weight(hits: Hits, k: u64) -> u32 {
     if hits.count == 1 || k == 0 { hits.first } else if k + 1 == hits.count { hits.last } else { hits.mid }
 }
 
@@ -149,15 +153,27 @@ fn SlabAxis.build(n_src: u64, n_out: u64, slope: f64, offset: f64) -> SlabAxis {
     active_start: u64
     active_end: u64
     expected: u64
+    /// Qué hacer con las filas que acaban. Sin nada, las sumas se quedan en `slabs`, que ya vienen con su sitio.
+    outlet: Option<Outlet> = .None
 }
 
 @c_fn("fastr_feed") pub fn fastr_feed(arg: u64) -> u64 {
     provide { std.Unsafe } {
         let s = inflate.Slice.of(arg)
-        let r = s.context<Reduction>()
-        if s.rows != 0 { let _ = r.feed_rows(s.pos, s.bytes, s.rows) } else { r.feed(s.pos, s.bytes) }
+        s.context<Reduction>().take(s.pos, s.bytes, s.rows)
     }
     1
+}
+
+/// Suma un trozo de la imagen, que son `rows` filas separadas por un byte si no es 0, y acaba las filas que con él están enteras.
+priv fn Reduction.take(r: Reduction, pos: u64, bytes: [u8], rows: u64) needs { std.Unsafe } {
+    if rows == 0 {
+        r.feed(pos, bytes)
+        r.arrived(pos, bytes.len())
+        return
+    }
+    let _ = r.feed_rows(pos, bytes, rows)
+    r.arrived(pos, rows * r.src_w * 3)
 }
 
 fn Reduction.feed(r: Reduction, pos: u64, data: [u8]) {
@@ -235,6 +251,19 @@ fn Reduction.feed_full_pixels(r: Reduction, first_pixel: u64, count: u64, bytes:
     let pixel = first_pixel
     let remaining = count
     let cursor: u64 = 0
+    if r.is_narrow() {
+        // Hasta el principio de una fila y las filas enteras; lo que sobre sigue abajo.
+        let col = pixel % r.src_w
+        let head = if col == 0 { 0 } else { std.num.min(remaining, r.src_w - col) }
+        if head > 0 { r.process_segment(pixel / r.src_w, col, bytes[0..head * 3]) }
+        let rows = (remaining - head) / r.src_w
+        if rows > 0 { r.feed_narrow((pixel + head) / r.src_w, rows, bytes[head * 3..(head + rows * r.src_w) * 3], 0) }
+        let done = head + rows * r.src_w
+        if done == remaining { return }
+        pixel += done
+        remaining -= done
+        cursor = done * 3
+    }
     let need = r.n_out * 3
     let scratch: Vec<u64> = std.Vec.filled(need, 0u64)
     let pending: Option<PendingRow> = .None
@@ -320,6 +349,10 @@ priv fn touches(range: OutRange, src_start: u64, src_end: u64) -> bool {
     range.count > 0 && range.start < src_end && range.start + range.count > src_start
 }
 
+/// Si todas las columnas del rango están en `[src_start, src_end)`.
+@inline
+priv fn OutRange.is_within(range: OutRange, src_start: u64, src_end: u64) -> bool { range.start >= src_start && range.start + range.count <= src_end }
+
 priv fn Reduction.fill_row_partial(r: Reduction, mut scratch: [u64], src_start: u64, src_end: u64, bytes: [u8]) -> Option<(u64, u64)> {
     let (j0, j1) = r.candidate_outputs(src_start, src_end)
     while j0 < j1 {
@@ -331,13 +364,19 @@ priv fn Reduction.fill_row_partial(r: Reduction, mut scratch: [u64], src_start: 
         j1 -= 1
     }
     if j0 >= j1 { return .None }
-    r.accumulate_clipped(mut scratch, bytes, src_start, src_end, j0)
-    if j1 - 1 > j0 {
-        r.accumulate_clipped(mut scratch, bytes, src_start, src_end, j1 - 1)
-        if j0 + 1 < j1 - 1 {
-            accumulate_run(mut scratch[(j0 + 1) * 3..(j1 - 1) * 3], bytes, src_start, r.hot[j0 + 1..j1 - 1])
-        }
+    // Las de los lados pueden no caber enteras en la racha, y no solo una por lado: con el redondeo de sus bordes dos salidas
+    // seguidas llegan a compartir dos columnas. De golpe van las que caben enteras.
+    let from = j0
+    let to = j1
+    while from < to && !r.ranges[from].is_within(src_start, src_end) {
+        r.accumulate_clipped(mut scratch, bytes, src_start, src_end, from)
+        from += 1
     }
+    while from < to && !r.ranges[to - 1].is_within(src_start, src_end) {
+        to -= 1
+        r.accumulate_clipped(mut scratch, bytes, src_start, src_end, to)
+    }
+    if from < to { accumulate_run(mut scratch[from * 3..to * 3], bytes, src_start, r.hot[from..to]) }
     .Some((j0, j1 - 1))
 }
 
@@ -361,6 +400,7 @@ priv fn add_weighted(mut acc: [u64], from: [u64], weight: u64) {
 fn Reduction.flush_range(r: Reduction, slab_index: u64, weight: u64, from: [u64], first_j: u64) {
     let base = first_j * 3
     let end = base + from.len()
+    if r.outlet is .Some(o) { r.open_slab(o, slab_index) }
     r.slabs[slab_index].with { mut acc => add_weighted(mut acc.slice_mut(base, end), from, weight) }
 }
 
@@ -368,6 +408,7 @@ priv fn Reduction.flush_to_slab(r: Reduction, slab_index: u64, weight: u64, scra
     let base = first_j * 3
     let end = (last_j + 1) * 3
     let from = scratch[base..end]
+    if r.outlet is .Some(o) { r.open_slab(o, slab_index) }
     r.slabs[slab_index].with { mut acc => add_weighted(mut acc.slice_mut(base, end), from, weight) }
 }
 
@@ -432,7 +473,7 @@ priv fn lanes(v: simd<u32, 4>) -> u64 {
 
 /// Suma en `slots`, tres por salida, los píxeles de cada rango de `ranges`, con sus pesos.
 @overflow(wrap)
-priv fn accumulate_run(mut slots: [u64], bytes: [u8], src_start: u64, ranges: [HotRange]) {
+fn accumulate_run(mut slots: [u64], bytes: [u8], src_start: u64, ranges: [HotRange]) {
     let n = ranges.len()
     assert slots.len() >= n * 3
     for j in 0..n {
@@ -493,6 +534,12 @@ priv fn Reduction.accumulate_clipped(r: Reduction, mut scratch: [u64], bytes: [u
     }
 }
 
+/// Una imagen de más bytes que estos se infla sin que un hilo se adelante más de `AHEAD` a lo ya sumado ni haya más de
+/// `IN_FLIGHT` sin entregar: lo que se adelanta deja filas a medias, y las dos cosas ocupan. Las menores van como siempre.
+priv const LARGE: u64 = 268435456
+priv const IN_FLIGHT: u64 = 100663296
+priv const AHEAD: u64 = 67108864
+
 /// Trabajo de reducción de una imagen Flate.
 @derive(Copy) struct StreamJob {
     source: source.Source
@@ -514,11 +561,15 @@ priv fn Reduction.accumulate_clipped(r: Reduction, mut scratch: [u64], bytes: [u
     cut: scene.Cut
 }
 
-/// Las sumas ya hechas, con lo que hace falta para sacar de ellas colores y cobertura.
+/// Lo que se quiere de la imagen reducida: sola sobre blanco (`Reduced.rgb`), como capa premultiplicada en coma flotante para
+/// pintar encima (`Reduced.rgba`) o sus colores tal cual (`Reduced.rgb`).
+@derive(Copy) enum Wanted { Alone, Layer, Raw }
+
+/// La imagen reducida, con lo que hace falta para sacar su cobertura.
 struct Reduced {
-    slabs: Vec<Vec<u64>>
+    rgb: Vec<u8>
+    rgba: Vec<f32>
     ranges: Vec<OutRange>
-    slab_totals: Vec<u64>
     slab_clip: Vec<f64>
     transposed: bool
     pixel_area: f64
@@ -535,11 +586,11 @@ struct Reduced {
 }
 
 /// Infla la imagen de `job` y suma cada píxel donde cae.
-fn run_reduction(fl: inflate.Flate, job: StreamJob) -> Reduced needs { inflate.Io, filters.PredictorJobs, Jobs } fails { error.Error } {
+fn run_reduction(fl: inflate.Flate, job: StreamJob, want: Wanted) -> Reduced needs { inflate.Io, filters.PredictorJobs, Jobs } fails { error.Error } {
     if job.from > job.to || job.to > job.source.bytes.len() { fail .Invalid("rango de imagen no válido") }
     if job.src_w > MAX_SOURCE_DIM || job.src_h > MAX_SOURCE_DIM { fail .Unsupported("imagen demasiado ancha o alta para reducir en streaming") }
     let input = job.source.bytes[job.from..job.to]
-    let whole = try reduce(fl, job, .Flate(input))
+    let whole = try reduce(fl, job, .Flate(input), want)
     match move whole {
         .Ok(reduced) => reduced
         // Dañada: otra vez, con lo que se pueda leer y el resto en gris. Si no se puede, un solo punto gris en el mismo
@@ -549,32 +600,51 @@ fn run_reduction(fl: inflate.Flate, job: StreamJob) -> Reduced needs { inflate.I
             .Flat => {
                 job.cut.set()
                 let gray: [u8; 3] = [exactr.DAMAGED_GRAY; 3]
-                reduce(fl, StreamJob { src_w: 1, src_h: 1, expected: 3, ..job }, .Read(gray))?
+                reduce(fl, StreamJob { src_w: 1, src_h: 1, expected: 3, ..job }, .Read(gray), want)?
             }
             .Bytes(bytes) => {
                 job.cut.set()
-                reduce(fl, job, .Read(bytes.view_of()))?
+                reduce(fl, job, .Read(bytes.view_of()), want)?
             }
         }
     }
 }
 
-priv fn reduce(fl: inflate.Flate, job: StreamJob, given: Given) -> Reduced needs { inflate.Io, filters.PredictorJobs, Jobs } fails { error.Error } {
+priv fn reduce(fl: inflate.Flate, job: StreamJob, given: Given, want: Wanted) -> Reduced needs { inflate.Io, filters.PredictorJobs, Jobs } fails { error.Error } {
     let across = if job.transposed { job.out_h } else { job.out_w }
     let along = if job.transposed { job.out_w } else { job.out_h }
     let VecAxis { ranges, hot, n_out, slope, offset, scale, active_start, active_end, .. } = VecAxis.build(job.src_w, across, job.ax, job.cx)
     let SlabAxis { hits, totals, clip, .. } = SlabAxis.build(job.src_h, along, job.ay, job.cy)
     let slabs: Vec<std.sync.Mutex<Vec<u64>>> = Vec.new_linear()
-    for _i in 0..along { slabs.push_linear(new_slab(n_out * 3)) }
+    for _i in 0..along { slabs.push_linear(std.sync.Mutex.new(Vec.new())) }
     let pending: Vec<std.sync.Mutex<Vec<Partial>>> = Vec.new_linear()
     pending.push_linear(std.sync.Mutex.new(Vec.new()))
+    let spare: Vec<std.sync.Mutex<Vec<Vec<u64>>>> = Vec.new_linear()
+    spare.push_linear(std.sync.Mutex.new(Vec.new()))
+    let awaited: Vec<std.sync.Atomic<u64>> = Vec.new_linear()
+    let untouched: Vec<u64> = []
+    let due = awaited_bytes(hits.view_of(), along, job.src_w * 3)
+    for k in 0..along {
+        if due[k] == 0 { untouched.push(k) }
+        awaited.push_linear(std.sync.Atomic.new(due[k]))
+    }
+    let cells = job.out_w * job.out_h
+    let rgb: Vec<u8> = if want is .Layer { [] } else { std.Vec.zeroed_u8(cells * 3) }
+    let rgba: Vec<f32> = if want is .Layer { std.Vec.filled(cells * 4, 0.0f32) } else { [] }
+    let outlet = Outlet {
+        want, awaited: awaited.view_of(), spare: spare.view_of(), totals: totals.view_of(), clip: clip.view_of(), pixel_area: job.pixel_area
+        transposed: job.transposed, out_w: job.out_w, to: if want is .Layer { start_of<f32>(rgba.view_of()) } else { start_of<u8>(rgb.view_of()) }
+    }
     let reduction = Reduction {
         ranges: ranges.view_of(), hot: hot.view_of(), hits: hits.view_of(), slabs: slabs.view_of(), pending: pending.view_of()
         src_w: job.src_w, src_h: job.src_h, n_out, offset, slope, scale, active_start, active_end, expected: job.expected
+        outlet: .Some(outlet)
     }
     let done = try feed_given(fl, given, job.predictor, reduction)
-    let out: Vec<Vec<u64>> = Vec.with_capacity(along)
-    for m in move slabs { out.push(std.sync.Mutex.into_inner(move m)) }
+    // Las filas que la imagen no toca.
+    for k in untouched { reduction.settle(outlet, k, []) }
+    for m in move slabs { let _ = std.sync.Mutex.into_inner(move m) }
+    for m in move spare { let _ = std.sync.Mutex.into_inner(move m) }
     let left: u64 = 0
     for m in move pending {
         let rest = std.sync.Mutex.into_inner(move m)
@@ -587,11 +657,12 @@ priv fn reduce(fl: inflate.Flate, job: StreamJob, given: Given) -> Reduced needs
     if !enough { fail .Invalid("imagen RGB truncada: el flujo Flate termina antes que la imagen") }
     if left != 0 { fail .Invalid("imagen RGB incompleta al terminar el flujo Flate") }
     Reduced {
-        slabs: move out, ranges: move ranges, slab_totals: move totals, slab_clip: move clip, transposed: job.transposed
+        rgb: move rgb, rgba: move rgba, ranges: move ranges, slab_clip: move clip, transposed: job.transposed
         pixel_area: job.pixel_area, out_w: job.out_w, out_h: job.out_h
     }
 }
 
+/// Las sumas de una fila, a cero. Para pruebas.
 fn new_slab(cells: u64) -> std.sync.Mutex<Vec<u64>> { std.sync.Mutex.new(std.Vec.filled(cells, 0u64)) }
 
 /// Pasa la imagen a las sumas. Devuelve si estaba entera.
@@ -605,89 +676,21 @@ priv fn feed_given(fl: inflate.Flate, given: Given, predictor: Option<filters.Pr
         }
     }
     if predictor is .Some(p) { return filters.inflate_predicted_grouped(fl, input, p, expected, Jobs.feed(), reduction, p.is_rgb8(reduction.src_w))? }
-    fl.chunks(input, Jobs.feed(), reduction)? >= expected
+    if expected < LARGE { return fl.chunks(input, Jobs.feed(), reduction)? >= expected }
+    fl.chunks_windowed(input, .Some(expected), IN_FLIGHT, AHEAD, Jobs.feed(), reduction)? >= expected
 }
 
-priv fn feed_salvaged(r: Reduction, bytes: [u8]) {
+priv fn feed_salvaged(r: Reduction, bytes: [u8]) needs { std.Unsafe } {
     r.feed(0, bytes)
+    r.arrived(0, bytes.len())
     let gray: Vec<u8> = std.Vec.filled(65536, exactr.DAMAGED_GRAY)
     let at = bytes.len()
     while at < r.expected {
         let len = std.num.min(r.expected - at, 65536)
         r.feed(at, gray[0..len])
+        r.arrived(at, len)
         at += len
     }
-}
-
-/// Color y cobertura de un píxel del resultado.
-@inline(always)
-priv fn Reduced.values(r: Reduced, row: u64, col: u64) -> ([f32; 3], f32) {
-    let slab_index = if r.transposed { col } else { row }
-    let vec_index = if r.transposed { row } else { col }
-    let total_x = r.ranges[vec_index].total
-    let total_y = r.slab_totals[slab_index]
-    let denom = std.u64.saturating_mul(total_x, total_y)
-    let base = vec_index * 3
-    let color = [0.0f32; 3]
-    if denom != 0 {
-        let d = denom.to_f64()
-        let nums = r.slabs[slab_index].view_of()[base..base + 3]
-        color = [(nums[0].to_f64() / d / 255.0).to_f32(), (nums[1].to_f64() / d / 255.0).to_f32(), (nums[2].to_f64() / d / 255.0).to_f32()]
-    }
-    let coverage: f32 = if r.pixel_area > 0.0 {
-        unit_clamp(r.ranges[vec_index].clip * r.slab_clip[slab_index] / r.pixel_area).to_f32()
-    } else { 0.0f32 }
-    (color, coverage)
-}
-
-@inline priv fn unit_clamp_f32(v: f32) -> f32 { if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v } }
-
-/// `(v * 255).round() as u8` con `v` entre 0 y 1, o no numérico.
-@inline
-priv fn to_u8_255(v: f32) -> u8 {
-    let x = v * 255.0f32
-    let n = x.to_u32()
-    (if x - n.to_f32() >= 0.5f32 { n + 1 } else { n }).to_u8()
-}
-
-/// La imagen sola sobre blanco.
-fn Reduced.alone(r: Reduced) -> Vec<u8> {
-    let rgb: Vec<u8> = std.Vec.filled(r.out_w * r.out_h * 3, 0u8)
-    for row in 0..r.out_h {
-        for col in 0..r.out_w {
-            let (color, cov) = r.values(row, col)
-            let base = (row * r.out_w + col) * 3
-            for ch in 0..3u64 { rgb[base + ch] = to_u8_255(unit_clamp_f32(color[ch] * cov + (1.0f32 - cov))) }
-        }
-    }
-    rgb
-}
-
-/// Capa premultiplicada en coma flotante para pintar encima.
-fn Reduced.layer(r: Reduced) -> Vec<f32> {
-    let rgba: Vec<f32> = std.Vec.filled(r.out_w * r.out_h * 4, 0.0f32)
-    for row in 0..r.out_h {
-        for col in 0..r.out_w {
-            let (color, cov) = r.values(row, col)
-            let base = (row * r.out_w + col) * 4
-            for ch in 0..3u64 { rgba[base + ch] = unit_clamp_f32(color[ch]) * cov }
-            rgba[base + 3] = cov
-        }
-    }
-    rgba
-}
-
-/// Bytes RGB de la imagen reducida.
-fn Reduced.raw_image(r: Reduced) -> Vec<u8> {
-    let rgb: Vec<u8> = std.Vec.filled(r.out_w * r.out_h * 3, 0u8)
-    for row in 0..r.out_h {
-        for col in 0..r.out_w {
-            let (color, _) = r.values(row, col)
-            let base = (row * r.out_w + col) * 3
-            for ch in 0..3u64 { rgb[base + ch] = to_u8_255(unit_clamp_f32(color[ch])) }
-        }
-    }
-    rgb
 }
 
 /// Cobertura de cada píxel del recuadro.
@@ -695,8 +698,9 @@ fn Reduced.coverage(r: Reduced) -> Vec<u8> {
     let alpha: Vec<u8> = Vec.with_capacity(r.out_w * r.out_h)
     for row in 0..r.out_h {
         for col in 0..r.out_w {
-            let (_, cov) = r.values(row, col)
-            alpha.push(to_u8_255(cov))
+            let slab = if r.transposed { col } else { row }
+            let across = if r.transposed { row } else { col }
+            alpha.push(to_u8_255(cover(r.ranges[across].clip, r.slab_clip[slab], r.pixel_area)))
         }
     }
     alpha

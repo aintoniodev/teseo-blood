@@ -302,9 +302,11 @@ priv fn parse_post(a: mem.Arena, table: [u8], count: u64) -> PostNames from {} n
     pub cmaps: Cmaps
     pub post_names: PostNames
     priv advances: [u16]
+    /// Dónde está `hmtx` y cuántos glifos traen en ella su avance; `.None` si falta ella o `hhea`.
+    priv metrics: Option<(u64, u64, u64)>
     /// Si la fuente solo se dibuja bien con sus instrucciones. El asa y no el valor: con sus tramos aquí dentro, Blood
     /// ata la fuente a quien la carga.
-    priv hints: Option<mem.Held<GlyphHints>>
+    priv hints: Option<mem.Held<Instructions>>
 }
 
 priv fn required(sfnt: Sfnt, tag: [u8]) -> (u64, u64) fails { error.Error } {
@@ -340,6 +342,10 @@ pub fn TrueTypeFont.parse(a: mem.Arena, data: [u8]) -> TrueTypeFont from {} need
     let post: [u8] = if sfnt.table(b"post") is .Some(table) { table } else { b"" }
     let post_names = parse_post(a, post, num_glyphs)
     let advances = read_advances(a, sfnt, num_glyphs)
+    let metrics: Option<(u64, u64, u64)> = .None
+    if sfnt.table(b"hhea") is .Some(hhea) && hhea.len() >= 36 && sfnt.span(b"hmtx") is .Some((at, len)) {
+        metrics = .Some((at, len, std.bytes.load_u16_be(hhea, 34).to_u64()))
+    }
     TrueTypeFont {
         data
         glyf_at
@@ -352,20 +358,51 @@ pub fn TrueTypeFont.parse(a: mem.Arena, data: [u8]) -> TrueTypeFont from {} need
         cmaps
         post_names
         advances
+        metrics
         hints: .None
     }
 }
 
-/// La misma fuente ejecutando sus instrucciones, si las trae (`needs_instructions`).
+/// La misma fuente ejecutando sus instrucciones, si las trae.
 pub fn TrueTypeFont.instructed(f: TrueTypeFont, a: mem.Arena) -> TrueTypeFont from {} needs { mem.Mem } fails { error.Error } {
     let data = a.hold(f.data).get()
-    let hints: Option<mem.Held<GlyphHints>> = .None
+    let hints: Option<mem.Held<Instructions>> = .None
     try {
         let sfnt = Sfnt.parse(data)?
-        if Instructions.prepare(a, sfnt) is .Some(program) { hints = .Some(a.hold(a.one(GlyphHints { program, metrics: side_bearings(a, sfnt) }))) }
+        if Instructions.prepare(a, sfnt) is .Some(program) { hints = .Some(a.hold(a.one(program))) }
     } catch { _ => {} }
     // Se lee otra vez en vez de copiarla: así lo que sale no depende de `f`. Son fuentes raras.
     TrueTypeFont { hints, ..TrueTypeFont.parse(a, data)? }
+}
+
+/// Glifos que se prueban para saber si la fuente necesita sus instrucciones.
+priv const SHIFT_SAMPLES: u64 = 16
+
+/// Lo más que mueven las instrucciones un punto, en em, en unos cuantos glifos repartidos por la tabla. La fuente tiene que
+/// llevarlas ya puestas (`instructed`); si no, 0.
+pub fn TrueTypeFont.program_shift(f: TrueTypeFont) -> f64 needs { mem.Mem } {
+    let .Some(held) = f.hints else { return 0.0 }
+    let hints = held.get()[0]
+    let vm: Vec<HintVm> = Vec.new()
+    vm.push(HintVm.of(hints))
+    // Los compuestos, que es donde se descolocan los trazos; si no hay, todos los que tengan algo.
+    let plain: Vec<u64> = Vec.new()
+    let built: Vec<u64> = Vec.new()
+    for gid in 0..f.num_glyphs {
+        let (from, to) = f.glyph_range(gid) catch { _ => (0u64, 0u64) }
+        if to < from + 2 || to > f.data.len() { continue }
+        if f.data[from] & 0x80 != 0 { built.push(gid) } else { plain.push(gid) }
+    }
+    let from_plain = built.len() == 0
+    let count = if from_plain { plain.len() } else { built.len() }
+    let samples = std.num.min(count, SHIFT_SAMPLES)
+    let most = 0.0
+    for k in 0..samples {
+        let at = k * count / samples
+        let gid = if from_plain { plain[at] } else { built[at] }
+        most = geom.max(most, glyph_shift(f.data, { g => f.glyph_range(g)? }, gid, mut vm, f.side_bearings(), hints) catch { _ => 0.0 })
+    }
+    most / f.units_per_em
 }
 
 /// Avance en em, para fuentes sin `/Widths`.
@@ -394,16 +431,21 @@ priv fn TrueTypeFont.glyph_range(f: TrueTypeFont, gid: u64) -> (u64, u64) fails 
     (f.glyf_at + start, f.glyf_at + stop)
 }
 
+priv fn TrueTypeFont.side_bearings(f: TrueTypeFont) -> SideBearings from { f } {
+    let .Some((at, len, listed)) = f.metrics else { return SideBearings.none() }
+    SideBearings.of(f.data[at..at + len], listed)
+}
+
 /// Contorno del glifo en unidades de em.
 pub fn TrueTypeFont.outline(f: TrueTypeFont, gid: u64) -> scene.PathData fails { error.Error } {
     let scale = 1.0 / f.units_per_em
-    outline_from_glyf(f.data, { g => f.glyph_range(g)? }, gid, scale, MAX_GLYPH_POINTS, .None)?
+    outline_from_glyf(f.data, { g => f.glyph_range(g)? }, gid, scale, MAX_GLYPH_POINTS, f.side_bearings(), .None)?
 }
 
 /// Lo mismo con sus instrucciones, si las tiene (`instructed`).
 pub fn TrueTypeFont.outline_as_drawn(f: TrueTypeFont, gid: u64) -> scene.PathData needs { mem.Mem } fails { error.Error } {
     let .Some(held) = f.hints else { return f.outline(gid)? }
-    outline_from_glyf(f.data, { g => f.glyph_range(g)? }, gid, 1.0 / f.units_per_em, MAX_GLYPH_POINTS, .Some(held.get()[0]))?
+    outline_from_glyf(f.data, { g => f.glyph_range(g)? }, gid, 1.0 / f.units_per_em, MAX_GLYPH_POINTS, f.side_bearings(), .Some(held.get()[0]))?
 }
 
 pub fn read_advances(a: mem.Arena, sfnt: Sfnt, num_glyphs: u64) -> [u16] from {} needs { mem.Mem } {

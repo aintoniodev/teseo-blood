@@ -1,0 +1,118 @@
+/// Cuánto trabajo pide una página punto a punto, contado mientras se hace.
+///
+/// En grupos knockout, mosaicos y máscaras unos dentro de otros no hay cuenta previa que valga: lo que cuesta un punto depende de lo
+/// que toca. Así que se cuenta lo hecho, en ns de un hilo más o menos: piezas miradas, muestras pintadas, lienzos preparados. La
+/// cuenta sale de la escena y de los puntos, nunca del reloj, y el total de una página es la suma de sus filas: da lo mismo quién
+/// haga cada una. Por eso cortar al pasar del tope no depende de los hilos, y una fila que falla no hace saltarse las demás.
+///
+/// Antes de dibujar se miden dos muestras de cada `PROBE_ROWS` filas: la primera, que va en todos los píxeles, y otra, que solo va en
+/// los que la piden (`touch.blood`). Si a ese paso no caben las muestras pedidas, se toman las que
+/// quepan: no falta ninguna pieza, pero los bordes tienen menos tonos, y se avisa (`Flate.coarsen`).
+/// Si no cabe ni una por píxel, una por bloque de píxeles, hasta `BLOCK_MOST` de lado, con el mismo aviso.
+namespace exactr
+
+/// Cada cuántas filas se mide una como mucho, y las que se miden al menos: con menos, una fila cargada pesa demasiado o se escapa.
+priv const PROBE_ROWS: u64 = 8
+priv const PROBE_LEAST: u64 = 64
+/// Lo que se deja llenar con lo medido: lo demás es por si las filas que no se miraron piden más.
+priv const PROBE_SHARE: f64 = 0.9
+/// Lo que apunta cada hilo por su cuenta antes de sumarlo a la de todos.
+priv const QUANTUM: u64 = 1000000
+
+/// Costes en ns, de orden de magnitud: una pieza mirada, una consulta, un elemento, un nodo; y por muestra, prepararle el nodo,
+/// prepararle y componerle un lienzo, pintarla lisa, y pintarla con una imagen, un sombreado o una rejilla.
+const LOOK: u64 = 10
+const QUERY: u64 = 80
+const ELEMENT: u64 = 25
+const NODE: u64 = 40
+const NODE_SAMPLE: u64 = 1
+const CANVAS_SAMPLE: u64 = 10
+const FLAT_SAMPLE: u64 = 3
+const IMAGE_SAMPLE: u64 = 10
+const SHADE_SAMPLE: u64 = 25
+const CELL: u64 = 20
+/// Una muestra de la página: su sitio y su suma.
+const ROW_SAMPLE: u64 = 5
+
+/// La cuenta de todos los hilos y su tope.
+@derive(Copy) pub struct Meter { total: [Atomic<u64>], most: u64 }
+
+fn Meter.new(a: mem.Arena, most: u64) -> Meter from {} needs { mem.Mem } { Meter { total: a.zeroed<Atomic<u64>>(1), most } }
+fn Meter.spent(m: Meter) -> u64 { m.total[0].load(.Relaxed) }
+fn Meter.is_over(m: Meter) -> bool { m.spent() > m.most }
+
+/// Una cuenta aparte y sin tope, para lo que no es de ninguna fila.
+fn Meter.aside(m: Meter, a: mem.Arena) -> Meter from {} needs { mem.Mem } { Meter.new(a, std.u64.MAX) }
+
+/// Suma a la de todos lo que este hilo lleva apuntado.
+fn Worker.hand_in(mut w: Worker, m: Meter) {
+    let mine = w.work.saturating_add(w.scratch.looked * LOOK)
+    w.work = 0
+    w.scratch.looked = 0
+    // Sin dar la vuelta: nadie apunta más allá del tope.
+    if m.total[0].load(.Relaxed) <= m.most { let _ = m.total[0].fetch_add(std.num.min(mine, 1u64 << 56), .Relaxed) }
+}
+
+/// Falla si entre todos se ha pasado del tope. Lo llama quien da muchas vueltas.
+@inline
+fn Ctx.settle(c: Ctx, mut w: Worker) fails { error.Error } {
+    if w.work + w.scratch.looked * LOOK >= QUANTUM { c.hand_in(mut w)? }
+}
+
+@cold
+priv fn Ctx.hand_in(c: Ctx, mut w: Worker) fails { error.Error } {
+    w.hand_in(c.meter)
+    if c.meter.is_over() { fail inflate.out_of_work() }
+}
+
+/// Las filas que se miden de `height`, y cuántas son.
+fn probed_rows(height: u64) -> (u64, u64) {
+    let step = std.num.clamp(height / PROBE_LEAST, 1, PROBE_ROWS)
+    (step, height / step)
+}
+
+/// Cuántas muestras caben en `left` de las `asked`, si la primera cuesta `first` y cada una de las demás `each`.
+fn samples_that_fit(asked: u32, first: f64, each: f64, left: u64) -> u32 {
+    let room = left.to_f64() * PROBE_SHARE - first
+    if each * (asked - 1).to_f64() <= room { return asked }
+    if room <= 0.0 { return 1 }
+    std.num.min(1 + (room / each).to_u64(), asked.to_u64()).to_u32()
+}
+
+/// Si al menos cabe la primera muestra en todos los píxeles.
+fn first_fits(first: f64, left: u64) -> bool { first <= left.to_f64() * PROBE_SHARE }
+
+/// Los lados de bloque que se prueban como mucho: ocho píxeles aún dejan ver de qué va la página.
+priv const BLOCK_MOST: u64 = 8
+/// Lo que se deja llenar con bloques: sus filas son pocas, así que lo medido vale menos que con las de la página.
+priv const BLOCK_SHARE: f64 = 0.7
+
+/// El lado de los bloques de píxeles que comparten una muestra, si una por píxel cuesta `first`. Lo de cada fila no mengua con las
+/// columnas: se cuenta solo lo que se ahorra en filas.
+fn block_that_fits(first: f64, left: u64) -> u64 {
+    if first_fits(first, left) { return 1 }
+    let room = left.to_f64() * BLOCK_SHARE
+    if first >= room * BLOCK_MOST.to_f64() { return BLOCK_MOST }
+    (first / room).ceil().to_u64()
+}
+
+/// Lo que cuesta una muestra de cada sombreado.
+fn shade_costs(a: mem.Arena, s: scene.Scene) -> [u64] from {} needs { mem.Mem } {
+    let out: Vec<u64> = Vec.with_capacity(s.shadings.len())
+    for one in s.shadings {
+        out.push(SHADE_SAMPLE + match one.kind {
+            .FunctionBased { function, .. } => function[0].cost(0)
+            .Axial { function, .. } => function[0].cost(0)
+            .Radial { function, .. } => function[0].cost(0)
+            .LatticeMesh { .. } => 0
+        })
+    }
+    a.keep(move out)
+}
+
+/// Las muestras de unos tramos.
+fn covered_samples(spans: [exact.Span]) -> u64 {
+    let n: u64 = 0
+    for r in spans { if r.end > r.start { n += r.end - r.start } }
+    n
+}

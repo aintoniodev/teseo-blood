@@ -16,8 +16,10 @@ priv const MIN_POINTS: u64 = 16
 priv const MAX_POINTS: u64 = 8192
 /// Bytes como mucho entre claves y coberturas; al pasarlos se vacía todo.
 priv const MAX_BYTES: u64 = 8388608
-/// Huellas vistas una vez como mucho; al pasarlas se olvidan.
-priv const MAX_SEEN: u64 = 65536
+/// Sitios para las huellas vistas una vez, una potencia de dos. Las que caen en el mismo se pisan.
+priv const MAX_SEEN: u64 = 4096
+/// Los primeros: 1 KB.
+priv const FIRST_SEEN: u64 = 256
 /// `size_of::<Entry>()` en Rust: cuenta para el tope igual que allí.
 priv const ENTRY_HEADER: u64 = 168
 
@@ -26,6 +28,9 @@ priv const ENTRY_HEADER: u64 = 168
     matrix: [u64; 6]
     area: [i32; 4]
     even_odd: bool
+    /// Calculada con la suma sin vigilar (`PathRef.plain`): puede diferir en un nivel de la otra, y quien la pida después tiene
+    /// que recibir la suya.
+    plain: bool
 }
 
 @derive(Copy) priv struct CacheEntry {
@@ -49,7 +54,11 @@ pub struct CoverageCache {
     /// colisiones en ellas. No cambia qué aciertos hay.
     priv salt: u64
     priv held: std.Map<u64, u64>
-    priv seen: std.Set<u64>
+    /// Las huellas vistas una vez, cada una en el sitio que dan sus bits bajos. Casi ninguna letra se repite entera, así que
+    /// apuntarla tiene que costar una lectura y una escritura.
+    priv seen: Vec<u32>
+    /// Huellas apuntadas desde que la tabla mide lo que mide.
+    priv marked: u64
     priv entries: Vec<CacheEntry>
     priv verbs: Vec<u8>
     priv points: Vec<PointBits>
@@ -72,12 +81,13 @@ pub struct CoverageCache {
 
 pub fn CoverageCache.new(salt: u64) -> CoverageCache { CoverageCache.bounded(salt, MAX_BYTES, MAX_SEEN) }
 
-/// Con otros topes de bytes y de huellas vistas.
+/// Con otros topes de bytes y de huellas vistas, que es una potencia de dos.
 pub fn CoverageCache.bounded(salt: u64, most_bytes: u64, most_seen: u64) -> CoverageCache {
     CoverageCache {
         salt
         held: std.Map.new()
-        seen: std.Set.new()
+        seen: Vec.new()
+        marked: 0
         entries: Vec.new()
         verbs: Vec.new()
         points: Vec.new()
@@ -94,11 +104,12 @@ pub fn CoverageCache.bytes(c: CoverageCache) -> u64 { c.bytes }
 /// Figuras guardadas.
 pub fn CoverageCache.len(c: CoverageCache) -> u64 { c.held.len() }
 
-fn placement(m: geom.Matrix, even_odd: bool, clip: Region) -> Placement {
+fn placement(m: geom.Matrix, even_odd: bool, clip: Region, plain: bool) -> Placement {
     Placement {
         matrix: [m.a.to_bits(), m.b.to_bits(), m.c.to_bits(), m.d.to_bits(), m.e.to_bits(), m.f.to_bits()]
         area: [clip.x0, clip.y0, clip.x1, clip.y1]
         even_odd
+        plain
     }
 }
 
@@ -109,7 +120,7 @@ priv fn same_placement(a: Placement, b: Placement) -> bool {
     for i in 0..4u64 {
         if a.area[i] != b.area[i] { return false }
     }
-    a.even_odd == b.even_odd
+    a.even_odd == b.even_odd && a.plain == b.plain
 }
 
 @inline(always) @overflow(wrap)
@@ -120,7 +131,7 @@ priv fn mix(h: u64, v: u64) -> u64 {
 /// Huella de la clave: mezcla multiplicativa palabra a palabra.
 @overflow(wrap)
 fn fingerprint(at: Placement, path: scene.PathRef) -> u64 {
-    let h: u64 = if at.even_odd { 1 } else { 0 }
+    let h: u64 = (if at.even_odd { 1u64 } else { 0u64 }) + (if at.plain { 2u64 } else { 0u64 })
     for i in 0..6u64 { h = mix(h, at.matrix[i]) }
     for i in 0..4u64 { h = mix(h, at.area[i].to_i64().to_u64()) }
     for v in path.verbs { h = mix(h, v.to_u64()) }
@@ -160,7 +171,7 @@ fn CoverageCache.matches(c: CoverageCache, e: CacheEntry, at: Placement, path: s
 pub fn CoverageCache.lookup(mut c: CoverageCache, path: scene.PathRef, m: geom.Matrix, even_odd: bool, clip: Region, mut out: Coverage) -> Cached {
     let count = path.points.len()
     if count < MIN_POINTS || count > MAX_POINTS { return .Draw }
-    let at = placement(m, even_odd, clip)
+    let at = placement(m, even_odd, clip, path.plain)
     let key = fingerprint(at, path)
     let slot = scramble(key ^ c.salt)
     if c.held.lookup(slot) is .Some(index) {
@@ -174,8 +185,29 @@ pub fn CoverageCache.lookup(mut c: CoverageCache, path: scene.PathRef, m: geom.M
         for i in e.alphas_from..e.alphas_to { out.alphas.push(alphas[i]) }
         return .Hit
     }
-    if c.seen.len() >= c.most_seen { c.seen.clear() }
-    if c.seen.insert(slot) { .Draw } else { .Keep(key) }
+    if c.first_time(slot) { .Draw } else { .Keep(key) }
+}
+
+/// Apunta la huella y dice si no estaba. Guarda los 32 bits de arriba: una coincidencia falsa solo hace guardar una figura
+/// que se ha visto una vez, y la tabla cabe en bloques que `malloc` reutiliza sin pedirlos al sistema.
+@inline(always)
+priv fn CoverageCache.first_time(mut c: CoverageCache, slot: u64) -> bool {
+    if c.marked >= c.seen.len() { c.widen() }
+    let at = slot & (c.seen.len() - 1)
+    let mark = (slot >> 32).to_u32()
+    if c.seen[at] == mark { return false }
+    c.seen[at] = mark
+    c.marked += 1
+    true
+}
+
+/// Más sitio para las huellas, o la misma tabla otra vez si ya tiene el suyo. Al crecer se olvidan las de antes: una figura de
+/// ellas que vuelva se guarda una vez más tarde. Empieza pequeña porque casi todos los documentos tienen una o dos páginas y
+/// hay una tabla por banda.
+@cold
+priv fn CoverageCache.widen(mut c: CoverageCache) {
+    c.marked = 0
+    if c.seen.len() < c.most_seen { c.seen = std.Vec.filled(std.num.min(std.num.max(c.seen.len() * 4, FIRST_SEEN), c.most_seen), 0u32) }
 }
 
 /// Guarda la cobertura recién rasterizada de una figura por la que `lookup` respondió `.Keep(key)`.
@@ -204,7 +236,7 @@ pub fn CoverageCache.keep(mut c: CoverageCache, key: u64, path: scene.PathRef, m
     for a in alphas { c.alphas.push(a) }
     let index = c.entries.len()
     c.entries.push(CacheEntry {
-        at: placement(m, even_odd, clip)
+        at: placement(m, even_odd, clip, path.plain)
         verbs_from
         verbs_to: c.verbs.len()
         points_from
@@ -228,6 +260,6 @@ pub fn CoverageCache.fill(mut c: CoverageCache, path: scene.PathRef, m: geom.Mat
     let found = c.lookup(path, m, even_odd, clip, mut out)
     if found is .Hit { return }
     flatten_within(path, m, clip, keeps_ink(path), mut lines)
-    ras.fill_shape(lines.view_of(), even_odd, clip, mut out)
+    if path.plain { ras.fill_plain(lines.view_of(), clip, mut out) } else { ras.fill_shape(lines.view_of(), even_odd, clip, mut out) }
     if found is .Keep(key) { c.keep(key, path, m, even_odd, clip, out) }
 }

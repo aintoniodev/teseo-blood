@@ -1,0 +1,190 @@
+/// Qué píxeles de una escena piden todas las muestras: por los que pasa algún borde y los que llevan un color que cambia (un
+/// degradado, una imagen, un mosaico). En los demás todas dan lo mismo, y basta una: el dibujo es el mismo byte a byte.
+namespace exactr
+
+/// Lo que se gasta como mucho en apuntarlos, en filas y palabras: unas décimas de segundo. Si no basta, son todos.
+priv const TOUCH_MOST: u64 = 30000000
+
+/// Lo que se mira. `hairlines`, aparte de la de quien dibuja: tiene un tope, y mirar no puede gastárselo.
+@derive(Copy) priv struct Looked { c: Ctx, hairlines: exact.HairlineCache }
+
+/// `soft`: los píxeles donde algún color cambia poco a poco, sin salto ni quiebro que no esté en `t`.
+priv struct Toucher { t: exact.Touched, soft: exact.Touched, visits: u64 }
+
+/// Los cortes que se apuntan de la función de un degradado. Con más, todos sus píxeles piden todas las muestras.
+priv const CUTS_MOST: u64 = 64
+
+/// Los píxeles de una página de `width` por `height`: los que piden todas las muestras y los que solo cambian poco a poco.
+fn Ctx.touched(c: Ctx, width: u64, height: u64) -> (exact.Touched, exact.Touched) needs { mem.Mem, libm.Libm } {
+    let q = Toucher { t: exact.Touched.new(width, height), soft: exact.Touched.new(width, height), visits: 0 }
+    let k = Looked { c, hairlines: exact.HairlineCache.new(c.a) }
+    let whole = q.t.window()
+    // Lo que no se puede mirar falla al dibujarlo; aquí solo pide todas las muestras.
+    let done = try k.node(mut q, c.scene.root, c.page_to_pixel, whole, 0)
+    if done is .Err(_) { q.t.full = true }
+    let Toucher { t, soft, .. } = move q
+    if soft.full { t.full = true }
+    (move t, move soft)
+}
+
+priv fn Looked.node(k: Looked, mut q: Toucher, id: scene.NodeId, m: geom.Matrix, within: exact.Window, depth: u64) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    if depth > MAX_DEPTH || id.index() >= k.c.scene.nodes.len() { fail .Invalid("nodo") }
+    let node = k.c.scene.nodes[id.index()]
+    let w = within
+    if node.bbox is .Some(r) {
+        w = w.narrow(r.transform_bbox(m))
+        if w.is_empty() { return }
+        q.t.frame(w, r, m)
+    }
+    let clips: std.Set<u64> = std.Set.new()
+    for op in node.ops {
+        q.visits += 1
+        if q.t.full || q.t.work + q.soft.work + q.visits > TOUCH_MOST {
+            q.t.full = true
+            return
+        }
+        k.op(mut q, op, m, w, mut clips, depth)?
+    }
+}
+
+/// Los recortes de `state` y su máscara; devuelve hasta dónde llega lo que se pinta con él.
+priv fn Looked.state(k: Looked, mut q: Toucher, id: scene.StateId, m: geom.Matrix, within: exact.Window, mut clips: std.Set<u64>, depth: u64) -> exact.Window needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let state = k.c.state(id)?
+    let w = within
+    let at = state.clip
+    while at is .Some(cid) {
+        if cid.index() >= k.c.scene.clips.len() { fail .Invalid("recorte inexistente") }
+        q.visits += 1
+        if q.visits > TOUCH_MOST { fail .Invalid("demasiados recortes") }
+        let clip = k.c.scene.clips[cid.index()]
+        let place = clip.to_node.then(m)
+        if clips.insert(cid.index()) {
+            let .Some(shape) = k.c.prepared.fill_shapes[clip.path.index()] else { fail .Invalid("trazado de recorte no preparado") }
+            shape.touch(mut q.t, within, place)
+        }
+        if k.c.scene.paths.get(clip.path) is .Some(data) { if data.bbox() is .Some(r) { w = w.narrow(r.transform_bbox(place)) } }
+        at = clip.parent
+    }
+    if state.soft_mask is .Some(mask) { if !w.is_empty() { k.node(mut q, mask.node, mask.to_node.then(m), w, depth + 1)? } }
+    w
+}
+
+/// Si `paint` no es un color liso.
+priv fn Looked.varies(k: Looked, paint: scene.PaintId) -> bool { k.c.scene.paints[paint.index()] is .Tiling(_) }
+
+priv fn Looked.op(k: Looked, mut q: Toucher, op: scene.Op, m: geom.Matrix, within: exact.Window, mut clips: std.Set<u64>, depth: u64) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let s = k.c.scene
+    let p = k.c.prepared
+    match op {
+        .Fill { path, to_node, paint, state, .. } => {
+            let w = k.state(mut q, state, m, within, mut clips, depth)?
+            let place = s.matrices[to_node.index()].then(m)
+            let .Some(shape) = p.fill_shapes[path.index()] else { fail .Invalid("trazado no preparado") }
+            if k.varies(paint) {
+                if s.paths.get(path) is .Some(data) { if data.bbox() is .Some(r) { q.t.box(w, r, place) } }
+            } else { shape.touch(mut q.t, w, place) }
+        }
+        .Stroke { path, to_node, style, paint, state } => {
+            let w = k.state(mut q, state, m, within, mut clips, depth)?
+            let place = s.matrices[to_node.index()].then(m)
+            if k.varies(paint) {
+                q.t.area(w, w.corners()[0..4])
+                return
+            }
+            if p.stroke_map.get(stroke_key(path, style)) is .Some(at) { p.strokes[at].touch(mut q.t, w, place) } else { k.hairline(mut q, path, style, place, w)? }
+        }
+        .Glyphs { run, state } => {
+            let w = k.state(mut q, state, m, within, mut clips, depth)?
+            let line = s.runs[run.index()]
+            for i in line.first.to_u64()..line.end.to_u64() {
+                q.visits += 1
+                if q.t.full || q.t.work + q.soft.work + q.visits > TOUCH_MOST { fail .Invalid("demasiadas letras") }
+                let item = s.glyphs[i]
+                let .Some(at) = p.glyph_map.get(item.glyph.id.to_u64()) else { fail .Invalid("glifo no preparado") }
+                let place = glyph_matrix(line.to_node, item.x).then(m)
+                if k.varies(line.paint) { if p.glyphs[at].bbox is .Some(r) { q.t.box(w, r, place) } } else { p.glyphs[at].shape.touch(mut q.t, w, place) }
+            }
+        }
+        .Shade { shading, to_node, state } => {
+            let w = k.state(mut q, state, m, within, mut clips, depth)?
+            let place = s.matrices[to_node.index()].then(m)
+            let shade = s.shadings[shading.index()]
+            let local = shade.bbox
+            if local is .None { if shade.kind is .LatticeMesh { vertices, .. } { local = vertices.bounds() } }
+            if !w.is_empty() && k.is_gradual(mut q, shade, place, w)? {
+                if local is .Some(r) {
+                    q.t.frame(w, r, place)
+                    q.soft.box(w, r, place)
+                } else { q.soft.area(w, w.corners()[0..4]) }
+            } else if local is .Some(r) { q.t.box(w, r, place) } else { q.t.area(w, w.corners()[0..4]) }
+        }
+        .Image { to_node, state, .. } => {
+            let w = k.state(mut q, state, m, within, mut clips, depth)?
+            q.t.box(w, geom.Rect.new(0.0, 0.0, 1.0, 1.0), s.matrices[to_node.index()].then(m))
+        }
+        .Child { node, to_node, state } => {
+            let w = k.state(mut q, state, m, within, mut clips, depth)?
+            if !w.is_empty() { k.node(mut q, node, s.matrices[to_node.index()].then(m), w, depth + 1)? }
+        }
+    }
+}
+
+/// Si el degradado cambia poco a poco fuera de los sitios que apunta: donde su función cambia de forma y donde acaba. Entre dos de
+/// ellos cada componente sube o baja sin volver atrás (`function/cuts.blood`), así que en un axial no hay en el píxel colores fuera
+/// de los de sus esquinas.
+priv fn Looked.is_gradual(k: Looked, mut q: Toucher, s: shading.Shading, m: geom.Matrix, w: exact.Window) -> bool needs { libm.Libm } fails { error.Error } {
+    if m.invert() is .None { return false }
+    match s.kind {
+        .Axial { coords, domain, function, .. } => {
+            let .Some(cuts) = function[0].cuts(geom.min(domain[0], domain[1]), geom.max(domain[0], domain[1]), CUTS_MOST) else { return false }
+            let dx = coords[2] - coords[0]
+            let dy = coords[3] - coords[1]
+            let length = dx * dx + dy * dy
+            if cuts.opaque || !(length > 0.0 && length.is_finite()) || domain[0] == domain[1] { return false }
+            cuts.at.push(domain[0])
+            cuts.at.push(domain[1])
+            for at in cuts.at {
+                let u = (at - domain[0]) / (domain[1] - domain[0])
+                q.t.across_at(w, geom.Point.new(coords[0] + u * dx, coords[1] + u * dy), geom.Point.new(-dy, dx), m)
+            }
+            true
+        }
+        .Radial { coords, domain, function, .. } => {
+            let .Some(cuts) = function[0].cuts(geom.min(domain[0], domain[1]), geom.max(domain[0], domain[1]), CUTS_MOST) else { return false }
+            let dx = coords[3] - coords[0]
+            let dy = coords[4] - coords[1]
+            let dr = coords[5] - coords[2]
+            // Uno dentro del otro sin tocarse: por cada punto pasa un solo círculo. Si no, hay un cono con bordes.
+            if cuts.opaque || !(libm.Libm.hypot(dx, dy) < 0.99 * dr.abs()) || domain[0] == domain[1] { return false }
+            cuts.at.push(domain[0])
+            cuts.at.push(domain[1])
+            for at in cuts.at {
+                let u = (at - domain[0]) / (domain[1] - domain[0])
+                q.t.ring(w, geom.Point.new(coords[0] + u * dx, coords[1] + u * dy), geom.max(coords[2] + u * dr, 0.0), m)
+            }
+            // Donde el círculo mengua hasta un punto, el color no es liso: el vértice.
+            let u = -coords[2] / dr
+            q.t.ring(w, geom.Point.new(coords[0] + u * dx, coords[1] + u * dy), 0.0, m)
+            true
+        }
+        _ => false
+    }
+}
+
+/// Un trazo de ancho cero, con la misma forma que usa quien dibuja: está en el espacio lineal de los píxeles.
+priv fn Looked.hairline(k: Looked, mut q: Toucher, path: scene.PathId, style: scene.StrokeId, place: geom.Matrix, w: exact.Window) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    hair_touch(k.c, k.hairlines, mut q.t, path, style, place, w)?
+}
+
+priv fn hair_touch(
+    c: Ctx, cache: exact.HairlineCache, mut t: exact.Touched, path: scene.PathId, style: scene.StrokeId, place: geom.Matrix, w: exact.Window,
+) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let linear = geom.Matrix.new(place.a, place.b, place.c, place.d, 0.0, 0.0)
+    let moved = geom.Matrix.translate(place.e, place.f)
+    let key = exact.HairlineKey { path, style, linear: [linear.a.to_bits(), linear.b.to_bits(), linear.c.to_bits(), linear.d.to_bits()] }
+    let .Some(data) = c.scene.paths.get(path) else { fail .Invalid("trazado inexistente") }
+    match cache.get(c.a, key, data.segments(), c.scene.strokes[style.index()], linear) {
+        .Ok(shape) => shape.touch(mut t, w, moved)
+        .Err(e) => fail e
+    }
+}

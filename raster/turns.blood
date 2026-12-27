@@ -1,0 +1,249 @@
+/// Si un trazado, con la matriz con que se pinta, da una sola vuelta: su número de vueltas es 0 o 1 en todo el plano, o 0 o -1.
+/// Así la suma de áreas con signo de sus tramos en un píxel es la cobertura (`plain.blood`).
+///
+/// Se prueba sobre la misma poligonal que se rasteriza (los mismos vértices de `flatten_within`, salvo la traslación, que no
+/// cambia el número de vueltas), no sobre las curvas: dos curvas que casi se tocan pueden cruzarse al hacerse cuerdas.
+///
+/// La prueba corta el plano en franjas horizontales por todos los vértices. Dentro de una franja ningún borde empieza ni acaba:
+/// si van en el mismo orden arriba y abajo no se cruzan, y el número de vueltas entre dos seguidos es el mismo en toda ella. Lo
+/// que no cumple se mide, y solo se acepta si su área entera cabe en `SPARE_AREA`. En un hueco así la suma puede fallar en 2: con
+/// una vuelta al revés da -1 donde la cobertura es 1, y con dos vueltas y la regla par-impar da 2 donde es 0. La mayor diferencia
+/// en un píxel entre la suma y la cobertura, aparte del redondeo de los vértices a `f32`, es entonces dos veces `SPARE_AREA`. Un
+/// hueco en que sobre más de una vuelta no se acepta por estrecho que sea.
+///
+/// Por qué la diferencia no pasa de 2 niveles de 255:
+/// - Lo que sobra: dos veces `SPARE_AREA` son 0,25 niveles. Se mide en píxeles, con la matriz de pintar, y se suma en toda la figura, no
+///   hueco a hueco: aunque todos los huecos caigan en el mismo píxel, no pasa de ahí.
+/// - El redondeo: la figura no mide más de `MOST_SPAN` = 256 píxeles y sus vértices se cuentan desde la esquina de la caja
+///   del paso (lo que se ve de él en la banda), que la figura toca: sus coordenadas no pasan de 256 y cada una
+///   se mueve 2^-17 como mucho. Un borde barre entonces en un píxel, de largo √2, menos de
+///   √2 · √2 · 2^-17 = 1,53e-5 píxeles cuadrados; `MOST_EDGES` = 384 bordes, 0,0059, que son 1,5 niveles.
+/// - Sumar en `f32` añade 2^-24 por tramo: 0,01 niveles.
+/// Son 1,76, y dos valores que distan menos de 2 se redondean a niveles que distan 2 como mucho. Es el peor caso: una letra tiene
+/// unos 60 bordes y casi nunca dos en el mismo píxel.
+namespace raster
+
+/// Bordes como mucho. Con más, no se prueba.
+priv const MOST_EDGES: u64 = 384
+/// Píxeles de ancho y de alto como mucho, también lo que quede fuera del recorte: más lejos, un `f32` redondea más.
+priv const MOST_SPAN: f64 = 256.0
+/// Un octavo de nivel de 255, en píxeles cuadrados: cada uno puede contar dos veces.
+priv const SPARE_AREA: f64 = 0.00049
+/// Lo cerca que puede quedar de un entero la cuenta de tramos de una curva. La traslación mueve sus cifras en 1e-10 como mucho,
+/// y más cerca de aquí podría salir un tramo más o menos al pintarla.
+priv const STEP_DOUBT: f64 = 1e-6
+/// Fin de cadena.
+priv const END: u32 = 0xffff_ffff
+
+/// De arriba abajo. `dir` es +1 si el contorno baja.
+@derive(Copy) priv struct TurnEdge { y0: f64, y1: f64, x0: f64, slope: f64, dir: i32 }
+
+priv struct Edges { list: Vec<TurnEdge>, ys: Vec<f64>, twice_area: f64, low: geom.Point, high: geom.Point }
+
+priv const EDGE_LOW: geom.Point = geom.Point { x: 1.0e300, y: 1.0e300 }
+priv const EDGE_HIGH: geom.Point = geom.Point { x: -1.0e300, y: -1.0e300 }
+
+/// Memoria de trabajo de la prueba, para no pedirla en cada letra.
+pub struct Turns { priv edges: Edges, priv heads: Vec<u32>, priv after: Vec<u32>, priv live: Vec<u32>, priv tops: Vec<f64>, priv bottoms: Vec<f64> }
+
+pub fn Turns.new() -> Turns {
+    Turns { edges: Edges { list: Vec.new(), ys: Vec.new(), twice_area: 0.0, low: EDGE_LOW, high: EDGE_HIGH }, heads: Vec.new(), after: Vec.new(), live: Vec.new(), tops: Vec.new(), bottoms: Vec.new() }
+}
+
+priv fn Edges.add(mut e: Edges, a: geom.Point, b: geom.Point) {
+    e.twice_area += a.x * b.y - b.x * a.y
+    if a.y == b.y { return }
+    let down = a.y < b.y
+    let p = if down { a } else { b }
+    let q = if down { b } else { a }
+    e.low = geom.Point { x: geom.least(e.low.x, geom.least(p.x, q.x)), y: geom.least(e.low.y, p.y) }
+    e.high = geom.Point { x: geom.most(e.high.x, geom.most(p.x, q.x)), y: geom.most(e.high.y, q.y) }
+    e.list.push(TurnEdge { y0: p.y, y1: q.y, x0: p.x, slope: (q.x - p.x) / (q.y - p.y), dir: if down { 1i32 } else { -1i32 } })
+    // El otro extremo lo apunta el borde siguiente: los contornos están cerrados, y los tramos llanos no cambian de altura.
+    e.ys.push(a.y)
+}
+
+@inline
+priv fn TurnEdge.at(e: TurnEdge, y: f64) -> f64 { e.x0 + e.slope * (y - e.y0) }
+
+/// Ordena como los números, con -0 antes que 0.
+priv fn order_key(x: f64) -> u64 {
+    let bits = x.to_bits()
+    if (bits >> 63u64) != 0 { bits ^ std.u64.MAX } else { bits | 0x8000_0000_0000_0000 }
+}
+
+/// Los bordes de la poligonal de `path`. `false` si son demasiados o la traslación podría cambiarlos.
+priv fn Edges.gather(mut e: Edges, path: scene.PathRef, m: geom.Matrix, ink: bool) -> bool needs { libm.Libm } {
+    let start = geom.Point { x: 0.0, y: 0.0 }
+    let at = start
+    let segments = path.segments()
+    while segments.next() is .Some(segment) {
+        match segment {
+            .Move(p) => {
+                e.add(at, start)
+                start = m.apply(p)
+                at = start
+            }
+            .Line(p) => {
+                let q = m.apply(p)
+                e.add(at, q)
+                at = q
+            }
+            .Cubic(c1, c2, p) => {
+                let a = m.apply(c1)
+                let b = m.apply(c2)
+                let q = m.apply(p)
+                let wanted = cubic_need(at, a, b, q)
+                if !wanted.is_finite() || wanted > MOST_EDGES.to_f64() { return false }
+                if wanted > 0.5 && (wanted - wanted.round()).abs() < STEP_DOUBT { return false }
+                let steps = cubic_steps(at, a, b, q)
+                let push = ink_push(ink, steps)
+                let last = at
+                for step in 1..steps + 1 {
+                    let next = cut_point(at, a, b, q, step, steps, push)
+                    e.add(last, next)
+                    last = next
+                }
+                at = last
+            }
+            .Close => {
+                e.add(at, start)
+                at = start
+            }
+        }
+        if e.list.len() > MOST_EDGES { return false }
+    }
+    e.add(at, start)
+    e.list.len() <= MOST_EDGES
+}
+
+/// Si `path`, pintado con `m` y aplanado con `ink`, da una sola vuelta. No depende de la traslación de `m`.
+pub fn one_turn(path: scene.PathRef, m: geom.Matrix, ink: bool) -> bool needs { libm.Libm } {
+    let room = Turns.new()
+    room.one_turn(path, m, ink)
+}
+
+/// `one_turn` con la memoria de `t`.
+pub fn Turns.one_turn(mut t: Turns, path: scene.PathRef, m: geom.Matrix, ink: bool) -> bool needs { libm.Libm } {
+    if path.verbs.len() == 0 || path.verbs[0] != scene.VERB_MOVE { return false }
+    t.edges.list.truncate(0)
+    t.edges.ys.truncate(0)
+    t.edges.twice_area = 0.0
+    t.edges.low = EDGE_LOW
+    t.edges.high = EDGE_HIGH
+    t.edges.gather(path, geom.Matrix { e: 0.0, f: 0.0, ..m }, ink) && t.sweep()
+}
+
+priv fn Turns.sweep(mut t: Turns) -> bool {
+    if t.edges.list.len() == 0 || !t.edges.twice_area.is_finite() || t.edges.twice_area == 0.0 { return false }
+    if !(t.edges.high.x - t.edges.low.x <= MOST_SPAN && t.edges.high.y - t.edges.low.y <= MOST_SPAN) { return false }
+    let levels = t.edges.levels()
+    let room = t.edges.list.len()
+    // `heads` empieza vacío; los demás se escriben antes de leerse.
+    t.heads.truncate(0)
+    for _ in 0..levels { t.heads.push(END) }
+    while t.after.len() < room {
+        t.after.push(END)
+        t.live.push(0u32)
+        t.tops.push(0.0)
+        t.bottoms.push(0.0)
+    }
+    sweep(t.edges.list.view_of(), t.edges.ys.view_of(), levels, t.edges.twice_area, mut t.heads, mut t.after, mut t.live, mut t.tops, mut t.bottoms)
+}
+
+/// Las alturas de los vértices, en orden y sin repetir, al principio de `ys`: cuántas son.
+priv fn Edges.levels(mut e: Edges) -> u64 {
+    std.slice.sort_by_key(mut e.ys.slice_mut(0, e.ys.len()), { y => order_key(y) })
+    let levels: u64 = 1
+    for i in 1..e.ys.len() {
+        if e.ys[i] == e.ys[levels - 1] { continue }
+        e.ys[levels] = e.ys[i]
+        levels += 1
+    }
+    levels
+}
+
+priv fn sweep(
+    list: [TurnEdge], ys: [f64], levels: u64, twice_area: f64, mut heads: [u32], mut after: [u32], mut live: [u32]
+    mut tops: [f64], mut bottoms: [f64],
+) -> bool {
+    // Con la y hacia abajo, un contorno que baja por la izquierda encierra un área negativa.
+    let sign: i32 = if twice_area < 0.0 { 1i32 } else { -1i32 }
+    // Los bordes que empiezan a cada altura, en cadena: ordenarlos a ellos costaría más que todo lo demás.
+    for i in 0..list.len() {
+        let y = list[i].y0
+        let lo: u64 = 0
+        let hi = levels - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if ys[mid] < y { lo = mid + 1 } else { hi = mid }
+        }
+        after[i] = heads[lo]
+        heads[lo] = i.to_u32()
+    }
+    // Los bordes de la franja, de izquierda a derecha: cuál es y su x arriba y abajo. El orden casi no cambia de una a otra.
+    let count: u64 = 0
+    let spent: f64 = 0.0
+    let top = ys[0]
+    for i in 1..levels {
+        let bottom = ys[i]
+        let from = count
+        count = 0
+        for k in 0..from {
+            let id = live[k]
+            // Lo que era abajo en la franja anterior es arriba en esta.
+            let was = bottoms[k]
+            if list[id.to_u64()].y1 <= top { continue }
+            place(mut live, mut tops, mut bottoms, count, id, was, list[id.to_u64()].at(bottom))
+            count += 1
+        }
+        let id = heads[i - 1]
+        while id != END {
+            let one = list[id.to_u64()]
+            place(mut live, mut tops, mut bottoms, count, id, one.at(top), one.at(bottom))
+            count += 1
+            id = after[id.to_u64()]
+        }
+        let high = bottom - top
+        let turns: i32 = 0
+        let far_top = -std.f64.INFINITY
+        let far_bottom = -std.f64.INFINITY
+        for k in 0..count {
+            let x_top = tops[k]
+            let x_bottom = bottoms[k]
+            if x_top < far_top || x_bottom < far_bottom {
+                // Se cruza con alguno de los `k` de su izquierda: entre los dos el número de vueltas falla en 2 como mucho.
+                spent += geom.most(far_top - x_top, far_bottom - x_bottom) * high * 2.0 * k.to_f64()
+            }
+            far_top = geom.most(far_top, x_top)
+            far_bottom = geom.most(far_bottom, x_bottom)
+            turns += list[live[k].to_u64()].dir
+            if turns == 0 || turns == sign { continue }
+            if k + 1 == count { return false }
+            let off = if turns * sign > 0 { turns * sign - 1 } else { 0 - turns * sign }
+            let wide = geom.most(geom.most(tops[k + 1] - x_top, bottoms[k + 1] - x_bottom), 0.0)
+            if off > 1 && wide > 0.0 { return false }
+            spent += wide * high
+        }
+        // También si no es un número.
+        if turns != 0 || !(spent <= SPARE_AREA) { return false }
+        top = bottom
+    }
+    true
+}
+
+/// Pone un borde en su sitio entre los `n` primeros, por su x en medio de la franja.
+@inline
+priv fn place(mut live: [u32], mut tops: [f64], mut bottoms: [f64], n: u64, id: u32, x_top: f64, x_bottom: f64) {
+    let to = n
+    let sum = x_top + x_bottom
+    while to > 0 && tops[to - 1] + bottoms[to - 1] > sum {
+        live[to] = live[to - 1]
+        tops[to] = tops[to - 1]
+        bottoms[to] = bottoms[to - 1]
+        to -= 1
+    }
+    live[to] = id
+    tops[to] = x_top
+    bottoms[to] = x_bottom
+}

@@ -194,6 +194,8 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
 - Una estructura con un tramo cuyo elemento lleva tramos (`Substitute` con `[Faces]`) hace que otro paquete que solo la alcanza por su
   contexto dé `view_escapes` en una función que no ha cambiado. Se busca revirtiendo paquetes en copias, y se arregla con `mem.Held` en el campo.
 - Un campo con trozos dentro de trozos deja prestado `..otra` (`LenderKilled`): guárdalo como `mem.Held<T>`. Un campo nuevo con valor por defecto no rompe a los demás.
+- Añadir un campo a `GraphicsState`, aunque sea un `u8`, dio `LenderKilled` en `flujo.read_direct`, que lo llevaba por valor en `DirectSource.start`: ahora va en `mem.Held`.
+  Para buscarlo, `blood build teseo --emit staticlib --opt 0` en copias tarda 40 s.
 - `--emit staticlib` rechaza paquetes con opciones `Link` (`gpu` pide `-lobjc`): se construye una copia sin esa línea, con su propio almacén, no el del original.
 - Solo una biblioteca contiene los traps. Tras uno, reabre lo que pueda tener un cerrojo cogido. Cada arena reserva 32 GiB de direcciones y caben unas 4.000.
 - `std.text.from_utf8` falla con `std.Malformed`, no da `Option`. Un `main` no pide un servicio con parámetros `@ptr`: lo da dentro, bajo `std.Unsafe`. `needs` va antes de `fails`.

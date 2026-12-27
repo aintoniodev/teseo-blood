@@ -27,11 +27,23 @@ priv const PROBE_BYTES: u64 = 262144
     /// Bytes por flujo: pasado `most`, falla y lo apunta en `over`. Quien lee por adelantado pone uno pequeño.
     most: u64
     over: [Atomic<u64>]
+    /// Los programas ya leídos. Están en la arena de estas fuentes, o en una que dura más.
+    programs: Programs
+    /// Bytes de los flujos leídos, ya descomprimidos.
+    seen: [Atomic<u64>]
 }
 
 pub fn Loader.new(a: mem.Arena, d: document.Document, shared: Shared) -> Loader from {} needs { mem.Mem } {
-    Loader { a, held: a.hold(a.one(d.clone())), shared: a.one(shared.clone()), taken: a.zeroed(1), most: MAX_PROGRAM_BYTES, over: a.zeroed(1) }
+    Loader { a, held: a.hold(a.one(d.clone())), shared: a.one(shared.clone()), taken: a.zeroed(1), most: MAX_PROGRAM_BYTES, over: a.zeroed(1), programs: Programs.new(a), seen: a.zeroed(1) }
 }
+
+/// Como `new`, sin leer de ningún flujo más de `most` bytes.
+pub fn Loader.within(a: mem.Arena, d: document.Document, shared: Shared, most: u64) -> Loader from {} needs { mem.Mem } {
+    Loader { a, held: a.hold(a.one(d.clone())), shared: a.one(shared.clone()), taken: a.zeroed(1), most: std.num.min(most, MAX_PROGRAM_BYTES), over: a.zeroed(1), programs: Programs.new(a), seen: a.zeroed(1) }
+}
+
+/// Lo que lleva leído de los flujos. Un programa que ya estaba leído cuenta lo mismo: no depende de quién llegó antes.
+pub fn Loader.bytes_seen(l: Loader) -> u64 { l.seen[0].load(.Relaxed) }
 
 fn Loader.d(l: Loader) -> document.Document from {} needs { mem.Mem } { l.held.get()[0] }
 
@@ -82,18 +94,30 @@ fn Loader.descriptor(l: Loader, dict: syntax.Dict) -> syntax.Dict from {} needs 
     no_entries(l.a)
 }
 
+/// Un número, o `default` si es otra cosa. Una medida rota vale lo que valdría sin ella: nunca quita las letras.
+priv fn number_or(value: syntax.Obj, default: f64) -> f64 {
+    let .Some(v) = value.as_f64() else { return default }
+    if v.is_finite() { v } else { default }
+}
+
 fn Loader.number_at(l: Loader, dict: syntax.Dict, key: [u8], default: f64) -> f64 needs { document.Io }
     fails { error.Error }
 {
     let .Some(value) = l.get(dict, key)? else { return default }
-    values.as_number(value, "métrica de fuente")?
+    number_or(value, default)
 }
 
 fn Loader.stream_bytes(l: Loader, obj: syntax.Obj) -> Vec<u8> needs { document.Io } fails { error.Error } {
     let .Some(stream) = obj.as_stream() else { fail invalid_font("se esperaba un flujo en la fuente") }
     let data = l.d().stream_data_capped(l.a, stream, filters.Cap.truncated(l.most + 1))?
-    if data.len() > l.most { l.over[0].store(1, .Relaxed); fail invalid_font("flujo de fuente demasiado grande") }
+    l.count(data.len())?
     data
+}
+
+/// Apunta un flujo de `size` bytes; falla si pasa de `most`.
+fn Loader.count(l: Loader, size: u64) fails { error.Error } {
+    let _ = l.seen[0].fetch_add(size, .Relaxed)
+    if size > l.most { l.over[0].store(1, .Relaxed); fail invalid_font("flujo de fuente demasiado grande") }
 }
 
 priv fn is_sfnt(data: [u8]) -> bool {
@@ -140,29 +164,31 @@ priv fn probe_program(data: [u8]) needs { mem.Mem } fails { error.Error } {
 }
 
 priv fn program_from(a: mem.Arena, move data: Vec<u8>) -> Program from {} needs { mem.Mem } fails { error.Error } {
-    if data.len() > PROBE_BYTES { probe_program(data.view_of())? }
+    if data.len() <= PROBE_BYTES { return parse_program(a, a.keep(move data))? }
+    probe_program(data.view_of())?
+    if is_sfnt(data.view_of()) { if font.slim_sfnt(data.view_of()) is .Some(slim) { return parse_program(a, a.keep(move slim))? } }
     parse_program(a, a.keep(move data))?
 }
 
-fn Loader.program_at(l: Loader, obj: syntax.Obj) -> Program from {} needs { document.Io } fails { error.Error } {
-    program_from(l.a, l.stream_bytes(obj)?)?
+fn Loader.program_at(l: Loader, obj: syntax.Obj, mut size: u64) -> Program from {} needs { document.Io } fails { error.Error } {
+    let data = l.stream_bytes(obj)?
+    size = data.len()
+    program_from(l.a, move data)?
 }
 
 fn Loader.load_program(l: Loader, descriptor: syntax.Dict) -> Option<Program> from {} needs { document.Io }
     fails { error.Error }
 {
-    if l.get(descriptor, b"FontFile")? is .Some(obj) { return .Some(l.instructed(descriptor, l.program_at(obj)?)?) }
-    if l.get(descriptor, b"FontFile2")? is .Some(obj) { return .Some(l.instructed(descriptor, l.program_at(obj)?)?) }
-    if l.get(descriptor, b"FontFile3")? is .Some(obj) { return .Some(l.instructed(descriptor, l.program_at(obj)?)?) }
+    if l.get(descriptor, b"FontFile")? is .Some(obj) { return .Some(own(l.a, l.shared_program(obj)?)) }
+    if l.get(descriptor, b"FontFile2")? is .Some(obj) { return .Some(own(l.a, l.shared_program(obj)?)) }
+    if l.get(descriptor, b"FontFile3")? is .Some(obj) { return .Some(own(l.a, l.shared_program(obj)?)) }
     .None
 }
 
 /// Con sus instrucciones, si es de las que no se dibujan bien sin ellas.
-fn Loader.instructed(l: Loader, descriptor: syntax.Dict, program: Program) -> Program from {} needs { document.Io } fails { error.Error } {
+fn Loader.instructed(l: Loader, program: Program) -> Program from {} needs { document.Io } {
     let .TrueType(f) = program else { return own(l.a, program) }
-    let .Some(.Name(name)) = l.get(descriptor, b"FontName")? else { return own(l.a, program) }
-    if !font.needs_instructions(name) { return own(l.a, program) }
-    .TrueType(l.a.one(f[0].instructed(l.a)?))
+    if f[0].placed(l.a) is .Some(with) { .TrueType(l.a.one(with)) } else { own(l.a, program) }
 }
 
 /// Un nombre que no existe (`/NULL`) es como no dar codificación: vale la de la fuente. Igual con `/MacExpertEncoding`, que
@@ -195,17 +221,16 @@ fn Loader.load_encoding(l: Loader, dict: syntax.Dict) -> font.Encoding from {} n
 fn Loader.differences(l: Loader, list: syntax.Obj, mut out: Vec<font.Difference>) needs { document.Io }
     fails { error.Error }
 {
-    let .Some(items) = list.as_array() else { fail invalid_font("Differences no es array") }
-    if items.len() > 4096 { fail invalid_font("Differences demasiado largo") }
+    let .Some(items) = list.as_array() else { return }
     let code: i64 = 0
-    for item in items {
+    for item in items[0..std.num.min<u64>(items.len(), 4096)] {
         let value = l.d().deref(l.a, item)?
         match value {
             .Name(name) => {
                 if code >= 0 && code <= 255 { out.push(font.Difference { code: code.to_u8(), name: l.a.hold(name).get() }) }
                 if code < std.i64.MAX { code += 1 }
             }
-            other => code = values.as_integer(other, "Differences")?
+            other => if other.as_i64() is .Some(n) { code = n }
         }
     }
 }
@@ -214,10 +239,13 @@ fn Loader.differences(l: Loader, list: syntax.Obj, mut out: Vec<font.Difference>
 priv struct Widths { present: bool, first: i64, list: Vec<f64> }
 
 fn Loader.load_widths(l: Loader, dict: syntax.Dict) -> Widths needs { document.Io } fails { error.Error } {
-    let .Some(list) = l.get(dict, b"Widths")? else { return Widths { present: false, first: 0, list: Vec.new() } }
-    let widths = values.parse_number_array(l.d(), l.a, list, "Widths")?
+    let absent = Widths { present: false, first: 0, list: Vec.new() }
+    let .Some(list) = l.get(dict, b"Widths")? else { return absent }
+    let .Some(items) = list.as_array() else { return absent }
+    let widths: Vec<f64> = Vec.with_capacity(items.len())
+    for item in items { widths.push(l.number_in(item)?) }
     let first: i64 = 0
-    if l.get(dict, b"FirstChar")? is .Some(v) { first = values.as_integer(v, "FirstChar")? }
+    if l.get(dict, b"FirstChar")? is .Some(v) { first = v.as_i64().unwrap_or(0) }
     Widths { present: true, first, list: move widths }
 }
 
@@ -398,6 +426,22 @@ priv fn scratch_letters(data: [u8]) -> Vec<u32> needs { mem.Mem } {
     letters_of(scratch, data)
 }
 
+/// Qué carácter es cada uno de los 256 códigos de una fuente simple; 0 si no se sabe. Es lo que hace falta para escribir con ella.
+pub fn Loader.letters_by_code(l: Loader, dict: syntax.Dict, mut out: Vec<u32>) needs { document.Io } fails { error.Error } {
+    let encoding = l.load_encoding(dict)?
+    let base = encoding.base ?? font.BaseEncoding.Standard
+    let encoding = font.Encoding { base: .Some(base), ..encoding }
+    for code in 0..256u64 {
+        let letter: u32 = 0
+        if encoding.name(l.a, code.to_u8()) is .Some(name) {
+            let good = true
+            try { std.bytes.validate_utf8(name)? } catch { _ => good = false }
+            if good { letter = font.name_to_unicode(name) ?? 0 }
+        }
+        out.push(letter)
+    }
+}
+
 /// Si el PDF dice que el código 32 es un espacio.
 fn Loader.known_space(l: Loader, dict: syntax.Dict, encoding: font.Encoding) -> bool needs { document.Io } {
     if encoding.name(l.a, 32) is .Some(name) {
@@ -433,7 +477,12 @@ fn Loader.load_simple(l: Loader, dict: syntax.Dict, descriptor: syntax.Dict, pro
         if widths.present {
             width = width_of(widths, code).unwrap_or(missing) / 1000.0
         } else if gid is .Some(g) {
-            width = program.advance(shared, g)?
+            // Una letra dañada no quita las demás.
+            width = missing / 1000.0
+            try { width = program.advance(shared, g)? } catch {
+                error.Error.Invalid(_) => {}
+                e => fail e
+            }
         } else {
             width = missing / 1000.0
         }
@@ -533,7 +582,7 @@ fn Loader.load_cid_program(l: Loader, dict: syntax.Dict, cid: syntax.Dict, cmap:
     let style = l.style(cid, cid_descriptor)?
     let named: [Program] = l.named(cid)?
     characters.by_glyph = named.len() > 0 && named[0] is .TrueType(_) && !cmap.is_predefined() && l.own_glyphs(cid)?
-    let fallback = Fallback.new(l.a, style.bold, style.italic, named)
+    let fallback = Fallback.new(l.a, style.bold, style.italic, cmap.vertical && cmap.is_predefined(), named)
     CidProgram { program: .Fallback(l.a.one(fallback.clone())), characters: .Some(characters.clone()) }
 }
 
@@ -588,11 +637,12 @@ fn Loader.first_descendant(l: Loader, dict: syntax.Dict) -> syntax.Dict from {} 
     }
 }
 
-/// `CIDToGIDMap` en flujo; un nombre (`Identity`) es como no traerlo.
+/// `CIDToGIDMap` en flujo; un nombre (`Identity`), otra cosa o un flujo sin una sola entrada es como no traerlo.
 fn Loader.gid_map(l: Loader, cid: syntax.Dict) -> Option<[u8]> from {} needs { document.Io } fails { error.Error } {
     let .Some(value) = l.get(cid, b"CIDToGIDMap")? else { return .None }
-    if value is .Name(_) { return .None }
+    if value.as_stream() is .None { return .None }
     let data = l.stream_bytes(value)?
+    if data.len() < 2 { return .None }
     .Some(l.a.keep(move data))
 }
 
@@ -604,10 +654,10 @@ fn Loader.load_composite(l: Loader, dict: syntax.Dict) -> Kind from {} needs { p
     let default_position: f64 = 0.88
     let default_advance: f64 = -1.0
     if l.get(cid, b"DW2")? is .Some(list) {
-        let values = values.parse_number_array(l.d(), l.a, list, "DW2")?
-        if values.len() != 2 { fail invalid_font("DW2 debe tener dos números") }
-        default_position = values[0] / 1000.0
-        default_advance = values[1] / 1000.0
+        if list.as_array() is .Some(pair) && pair.len() == 2 {
+            default_position = number_or(l.d().deref(l.a, pair[0])?, 880.0) / 1000.0
+            default_advance = number_or(l.d().deref(l.a, pair[1])?, -1000.0) / 1000.0
+        }
     }
     let default_width = l.number_at(cid, b"DW", 1000.0)? / 1000.0
     let widths: [CidMetrics<f64>] = l.a.one(l.load_cid_metrics(cid, b"W", 1, { v => v[0] / 1000.0 })?)
@@ -621,7 +671,7 @@ fn Loader.load_composite(l: Loader, dict: syntax.Dict) -> Kind from {} needs { p
 
 fn Loader.number_in(l: Loader, obj: syntax.Obj) -> f64 needs { document.Io } fails { error.Error } {
     let value = l.d().deref(l.a, obj)?
-    values.as_number(value, "W")?
+    number_or(value, 0.0)
 }
 
 fn Loader.cid_in(l: Loader, obj: syntax.Obj) -> u32 needs { document.Io } fails { error.Error } {
@@ -629,13 +679,14 @@ fn Loader.cid_in(l: Loader, obj: syntax.Obj) -> u32 needs { document.Io } fails 
     if n < 0.0 { 0 } else if n > 4294967295.0 { std.u32.MAX } else { n.to_u32() }
 }
 
-/// `W` y `W2`: `c [v ...]` o `c1 c2 v`, con `width` números por valor.
+/// `W` y `W2`: `c [v ...]` o `c1 c2 v`, con `width` números por valor. Si se corta, vale lo leído.
 fn Loader.load_cid_metrics<T: std.Copy>(l: Loader, dict: syntax.Dict, key: [u8], width: u64, value: ([f64]) -> T)
     -> CidMetrics<T> from {} needs { document.Io } fails { error.Error }
 {
     let out: Vec<Metric<T>> = Vec.new()
     if l.get(dict, key)? is .Some(list) {
-        let .Some(items) = list.as_array() else { fail invalid_font("W no es array") }
+        let none: [syntax.Obj] = []
+        let items = list.as_array().unwrap_or(none)
         let at: u64 = 0
         let values: Vec<f64> = Vec.new()
         while at + 2 <= items.len() {
@@ -651,13 +702,13 @@ fn Loader.load_cid_metrics<T: std.Copy>(l: Loader, dict: syntax.Dict, key: [u8],
                 }
                 at += 2
             } else {
-                if at + 2 + width > items.len() { fail invalid_font("W truncado") }
+                if at + 2 + width > items.len() { break }
                 for item in items[at + 2..at + 2 + width] { values.push(l.number_in(item)?) }
                 let last = l.cid_in(items[at + 1])?
                 out.push(Metric { first, last, value: value(values.view_of()) })
                 at += 2 + width
             }
-            if out.len() > MAX_CID_METRICS { fail invalid_font("W demasiado largo") }
+            if out.len() > MAX_CID_METRICS { break }
         }
     }
     out.sort_by_key({ m => m.first })

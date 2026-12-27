@@ -1,0 +1,446 @@
+/// El presupuesto de un documento: cuánta memoria puede llegar a ocupar el proceso con él y cuánto trabajo puede pedir.
+///
+/// Va dentro de `Flate` porque ese acceso ya llega a todo lo que lee o dibuja: el lector, el intérprete y las imágenes. Quien
+/// reserva según lo que diga el fichero pregunta antes (`room`) o mientras crece (`check`), y quien lee o ejecuta bytes los
+/// paga (`spend`). Agotado, sale un error `Unsupported`, que no se perdona como si fuera contenido dañado.
+///
+/// **Qué cambia el dibujo, y qué sale.** Solo lo que se cuenta: el tope de un búfer (`BUFFER_MOST`), lo que la página declara que
+/// va a guardar (`hold`), los bytes de `spend` y la cuenta de `fastr/toll.blood` salen del PDF y dan siempre lo mismo.
+///
+/// **Memoria.** Cada cosa grande tiene su tope: un flujo inflado, `BUFFER_MOST`; las imágenes de una página, `image.CEILING`; la
+/// escena, `MOST_SCENE`; y todo lo que se queda hasta el final, `MEMORY_BUDGET_BYTES`. Las imágenes que no caben de una en una se
+/// leen por filas, y las grandes, en serie. Con eso, lo que ocupa una página que se acepta no llega a la última red.
+///
+/// **La última red.** Por si algo creciera sin que nadie lo cuente, se le pregunta al sistema lo que ocupa el proceso, y pasado
+/// `NET_LIVING` o `NET_WHOLE` la página acaba en error, igual que con el reloj. Las dos medidas cambian de una vez a otra: solo
+/// pueden apuntar `LOST`, que no se borra hasta la página siguiente y que `Flate.sound` mira al final. Quien perdone un error por el
+/// camino no puede dar por bueno lo que salió sin él. Lo que `malloc` ya ha recuperado y se guarda no es del documento, y macOS no
+/// lo suelta aunque se le pida: cuenta para `NET_WHOLE`, no para `NET_LIVING`.
+///
+/// **Trabajo.** Son bytes, no segundos: el resultado no depende de la máquina ni de los hilos. Cada etapa de una página
+/// (leerla, dibujarla) empieza con el suyo entero (`renew`). El tiempo de dibujar se lleva aparte (`pay_time`), y su tope
+/// (`drawing_net`) es diez veces el de la cuenta, para el mismo número de píxeles.
+namespace inflate
+
+/// Lo que puede declarar una página que se queda hasta el final. Con un búfer de `BUFFER_MOST` a la vez caben en 2 GB.
+pub const MEMORY_BUDGET_BYTES: u64 = 1342177280
+/// El mayor búfer que se saca de un flujo. Al crecer viven el viejo y el nuevo, y con lo demás caben en lo de arriba.
+pub const BUFFER_MOST: u64 = 536870912
+/// La última red: lo vivo y lo que ocupa el proceso entero. Entre dos miradas se cuela poco más de `LOOK_BYTES` por hilo: con 14
+/// se han visto 190 MB, y con ellos la segunda sigue 200 MB por debajo de los 2 GB. Una página que se acepta no pasa de 1,2 GB.
+priv const NET_LIVING: u64 = 1610612736
+priv const NET_WHOLE: u64 = 1744830464
+/// Trabajo de una etapa, en bytes inflados: unos 6 s de un hilo a 2 GB/s.
+priv const WORK_BASE: u64 = 12884901888
+/// Y por cada byte del fichero: el trabajo de uno legítimo crece con él. Infla unas diez veces, cada byte de contenido vale
+/// `CONTENT_WEIGHT` y puede leerse por más de un camino.
+priv const WORK_PER_BYTE: u64 = 128
+/// Lo que cuesta interpretar un byte de contenido frente a inflarlo.
+pub const CONTENT_WEIGHT: u64 = 8
+/// Lo que se puede reservar sin volver a preguntar al sistema.
+priv const UNSEEN: u64 = 16777216
+
+/// Las cuentas, detrás de la rebanada que guarda `Flate.over`: trabajo gastado, trabajo máximo, última memoria medida, lo
+/// apuntado desde entonces y memoria máxima.
+const LEDGER_AT: u64 = 16
+const LEDGER_BYTES: u64 = 144
+priv const SPENT: u64 = 0
+priv const MOST_WORK: u64 = 1
+priv const SEEN: u64 = 2
+priv const SINCE: u64 = 3
+priv const MOST_MEMORY: u64 = 4
+/// Lo que lleva pintado la página, si algo no cupo, y el tope que ponen las pruebas.
+priv const INKED: u64 = 5
+priv const CUT: u64 = 6
+priv const MOST_INK: u64 = 7
+/// Por qué la página acaba en error, diga lo que diga quien la dibuja: `NO_MEMORY`, `NO_WORK` o 0. Y si algún flujo pasó de
+/// `BUFFER_MOST`.
+priv const LOST: u64 = 8
+priv const TRIMMED: u64 = 9
+/// Dónde está el estante de las arenas, o 0.
+priv const ARENAS: u64 = 10
+/// Si la página se tomó con menos muestras de las suyas.
+priv const COARSE: u64 = 11
+/// Lo declarado con `hold`.
+priv const HELD: u64 = 12
+/// De ello, lo que no está en `malloc` ni en las arenas.
+priv const PLANES: u64 = 13
+/// Los ns de procesador que lleva dibujando la etapa.
+priv const TIMED: u64 = 14
+/// Su tope, si lo ponen las pruebas.
+priv const MOST_TIME: u64 = 15
+priv const NO_MEMORY: u64 = 1
+priv const NO_WORK: u64 = 2
+
+@derive(Copy) @repr(C) priv struct RawCells { addr: u64, len: u64 }
+
+/// Las cuentas del documento, o ninguna.
+@inline
+priv fn Flate.ledger(fl: Flate) -> [Atomic<u64>] from {} needs { std.Unsafe } { std.ffi.Ptr.from_raw<[Atomic<u64>]>(fl.file + LEDGER_AT).read() }
+
+/// Abre las cuentas en `at`, que son `LEDGER_BYTES` a cero: primero la rebanada y luego las celdas.
+fn open_ledger(at: u64, file_bytes: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RawCells>(at).write(RawCells { addr: at + 16, len: 16 })
+    let cells = std.ffi.Ptr.from_raw<[Atomic<u64>]>(at).read()
+    cells[MOST_MEMORY].store(NET_LIVING, .Relaxed)
+    cells[MOST_WORK].store(WORK_BASE.saturating_add(file_bytes.saturating_mul(WORK_PER_BYTE)), .Relaxed)
+}
+
+/// Lo que ocupa el proceso, sin las páginas del fichero, que el sistema recupera cuando quiere. 0 si no lo dice.
+pub fn footprint() -> u64 needs { Sys, std.Unsafe } {
+    if std.os.target() is .MacOs {
+        // `rusage_info_v0`: 16 bytes de identificador y `ri_phys_footprint` el octavo número.
+        let info: Vec<u64> = std.Vec.filled(16, 0u64)
+        if Sys.process_usage(Sys.process_id(), 0, mut info) != 0 { return 0 }
+        return info[9]
+    }
+    let fd = Sys.open_file(b"/proc/self/statm\0", 0)
+    if fd < 0 { return 0 }
+    let text: Vec<u8> = std.Vec.filled(128, 0u8)
+    let got = Sys.read_file(fd, mut text)
+    let _ = Sys.close_file(fd)
+    // Total, residente y compartida, en páginas.
+    let found: [u64; 3] = [0; 3]
+    let field: u64 = 0
+    let i: u64 = 0
+    while i < 128 && i.to_i64() < got && field < 3 {
+        if text[i] == ' ' { field += 1 } else if text[i] >= '0' && text[i] <= '9' { found[field] = found[field] * 10 + (text[i] - '0').to_u64() }
+        i += 1
+    }
+    found[1].saturating_sub(found[2]) * 4096
+}
+
+priv const NO_ROOM: str = "el documento agota la memoria que se le da"
+priv fn out_of_memory() -> error.Error { .Unsupported(NO_ROOM) }
+/// El error del trabajo agotado, para quien lo cuenta aparte.
+pub fn out_of_work() -> error.Error { .Unsupported("el documento agota el trabajo que se le da") }
+
+priv fn Flate.lose(fl: Flate, why: u64) -> error.Error needs { std.Unsafe } {
+    if fl.file != 0 {
+        let cells = fl.ledger()
+        cells[LOST].store(why, .Relaxed)
+    }
+    if why == NO_MEMORY { out_of_memory() } else { out_of_work() }
+}
+
+/// El error de quien gastó en dibujar más tiempo del que quedaba (`left`): acaba la página.
+pub fn Flate.exhausted(fl: Flate) -> error.Error needs { std.Unsafe } { fl.lose(NO_WORK) }
+
+/// Falla si algo de la página dependió de la memoria medida o del reloj, o si se agotó el trabajo, aunque se perdonara.
+pub fn Flate.sound(fl: Flate) needs { std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return }
+    if fl.is_short() { fail out_of_memory() }
+    fl.still()?
+}
+
+/// Si a la página le faltó memoria.
+pub fn Flate.is_short(fl: Flate) -> bool needs { std.Unsafe } {
+    if fl.file == 0 { return false }
+    let cells = fl.ledger()
+    cells[LOST].load(.Relaxed) == NO_MEMORY
+}
+
+/// Falla si a la página ya le faltó memoria: no hay nada más que hacer en ella.
+pub fn Flate.has_room(fl: Flate) needs { std.Unsafe } fails { error.Error } { if fl.is_short() { fail out_of_memory() } }
+
+/// Si algún flujo de la página pasó de `BUFFER_MOST` y no se usó.
+pub fn Flate.is_trimmed(fl: Flate) -> bool needs { std.Unsafe } {
+    if fl.file == 0 { return false }
+    let cells = fl.ledger()
+    cells[TRIMMED].load(.Relaxed) != 0
+}
+
+/// Si `e` es de un presupuesto agotado.
+pub fn is_exhausted(e: error.Error) -> bool { e is .Unsupported(why) && why.starts_with("el documento agota ") }
+
+/// Si `e` es de la memoria agotada.
+pub fn is_out_of_memory(e: error.Error) -> bool { e is .Unsupported(why) && why == NO_ROOM }
+
+/// Dice dónde está el estante de las arenas del proceso, que tiene que durar más que el documento.
+pub fn Flate.know_arenas(fl: Flate, at: u64) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    cells[ARENAS].store(at, .Relaxed)
+}
+
+/// De los `whole` bytes del proceso, los vivos: los de `malloc` en uso y los de las arenas abiertas. Cuesta décimas de
+/// milisegundo; por debajo de un cuarto del tope, que es donde están las páginas de verdad, no se mira.
+priv fn Flate.living(fl: Flate, whole: u64) -> u64 needs { Sys, std.Unsafe } {
+    let cells = fl.ledger()
+    let shelf = cells[ARENAS].load(.Relaxed)
+    if shelf == 0 || whole <= cells[MOST_MEMORY].load(.Relaxed) / 4 || whole > NET_WHOLE { return whole }
+    if std.os.target() is .MacOs {
+        // `malloc_statistics_t`: bloques, bytes en uso, el máximo y lo reservado.
+        let info: Vec<u64> = std.Vec.filled(4, 0u64)
+        Sys.heap_usage(0, mut info)
+        let arenas = std.ffi.Ptr.from_raw<mem.ArenaShelf>(shelf).read()
+        return std.num.min(whole, info[1] + arenas.open_bytes() + cells[PLANES].load(.Relaxed))
+    }
+    whole
+}
+
+priv fn Flate.measure(fl: Flate) -> u64 needs { Sys, std.Unsafe } {
+    let cells = fl.ledger()
+    cells[SINCE].store(0, .Relaxed)
+    let now = fl.living(footprint())
+    cells[SEEN].store(now, .Relaxed)
+    now
+}
+
+/// Cuántos bytes puede ocupar un búfer que crece hasta no se sabe cuánto, si no pide más de `want`: nunca más de `BUFFER_MOST`,
+/// haya lo que haya ocupado. El que no quepa falla con `overflow`.
+pub fn Flate.room(fl: Flate, want: u64) -> u64 needs { Sys, std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return want }
+    let want = std.num.min<u64>(want, BUFFER_MOST)
+    let cells = fl.ledger()
+    let most = cells[MOST_MEMORY].load(.Relaxed)
+    let known = cells[SEEN].load(.Relaxed).saturating_add(cells[SINCE].load(.Relaxed))
+    if (known == 0 || most.saturating_sub(known) / 2 < want) && fl.measure() >= most { fail fl.lose(NO_MEMORY) }
+    want
+}
+
+/// Apunta `bytes` que la página se queda hasta el final. La suma no depende del orden ni de los hilos: pasada de
+/// `MEMORY_BUDGET_BYTES`, la página no sale nunca.
+pub fn Flate.hold(fl: Flate, bytes: u64) needs { Sys, std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    if bytes > MEMORY_BUDGET_BYTES || cells[HELD].fetch_add(bytes, .Relaxed) > MEMORY_BUDGET_BYTES - bytes { fail fl.lose(NO_MEMORY) }
+    fl.reserve(bytes)?
+}
+
+/// Como `hold`, para un plano que se le pide al sistema y no a `malloc`.
+pub fn Flate.hold_plane(fl: Flate, bytes: u64) needs { Sys, std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return }
+    fl.hold(bytes)?
+    let cells = fl.ledger()
+    let _ = cells[PLANES].fetch_add(bytes, .Relaxed)
+}
+
+/// La última red: falla si el proceso ya ocupa demasiado. Pregunta siempre: para llamarlo cada muchas vueltas.
+pub fn Flate.check(fl: Flate) needs { Sys, std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    if fl.measure() > cells[MOST_MEMORY].load(.Relaxed) { fail fl.lose(NO_MEMORY) }
+}
+
+/// El error de un búfer que no cupo en `room`, lo que dio `Flate.room`. Si era el tope de siempre, es cosa del flujo y se puede
+/// seguir sin él.
+pub fn Flate.overflow(fl: Flate, room: u64) -> error.Error needs { std.Unsafe } {
+    if room < BUFFER_MOST || fl.file == 0 { return fl.lose(NO_MEMORY) }
+    let cells = fl.ledger()
+    cells[TRIMMED].store(1, .Relaxed)
+    .Unsupported(TOO_BIG)
+}
+
+priv const TOO_BIG: str = "un flujo ocupa demasiado"
+
+/// Si `e` es de `overflow`: el flujo no está dañado y no hay nada que salvar.
+pub fn is_too_big(e: error.Error) -> bool { e is .Unsupported(why) && why == TOO_BIG }
+
+/// Apunta `bytes` que se van a ocupar un rato; falla si solos ya no caben, o si con ellos se llega a la última red.
+pub fn Flate.reserve(fl: Flate, bytes: u64) needs { Sys, std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return }
+    if bytes > MEMORY_BUDGET_BYTES { fail fl.lose(NO_MEMORY) }
+    let cells = fl.ledger()
+    let most = cells[MOST_MEMORY].load(.Relaxed)
+    let since = cells[SINCE].load(.Relaxed)
+    if bytes >= UNSEEN || since >= UNSEEN || cells[SEEN].load(.Relaxed).saturating_add(since) + bytes > most {
+        if fl.measure().saturating_add(bytes) > most { fail fl.lose(NO_MEMORY) }
+    }
+    let _ = cells[SINCE].fetch_add(bytes, .Relaxed)
+}
+
+/// Cada cuántos bytes pagados se mira también la memoria. Mirarla cuesta unos microsegundos, e inflar esto, decenas de
+/// milisegundos. Así, varios hilos que inflan a la vez no suman más de esto por encima de lo que se les da.
+priv const LOOK_BYTES: u64 = 8388608
+
+/// Paga `bytes` de trabajo. Una vez agotado, falla siempre hasta el `renew` siguiente.
+pub fn Flate.spend(fl: Flate, bytes: u64) needs { Sys, std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return }
+    let before = fl.pay(bytes)?
+    if before / LOOK_BYTES != (before + bytes) / LOOK_BYTES { fl.check()? }
+}
+
+/// Como `spend`, sin mirar la memoria; devuelve lo que ya se había pagado.
+pub fn Flate.pay(fl: Flate, bytes: u64) -> u64 needs { std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return 0 }
+    let cells = fl.ledger()
+    let most = cells[MOST_WORK].load(.Relaxed)
+    // Sin pasar nunca del tope más `bytes`, para que la suma no dé la vuelta.
+    if bytes > most || cells[SPENT].load(.Relaxed) > most - bytes {
+        cells[SPENT].store(most + 1, .Relaxed)
+        fail out_of_work()
+    }
+    cells[SPENT].fetch_add(bytes, .Relaxed)
+}
+
+/// Devuelve `bytes` pagados por algo que se tira y se va a repetir.
+fn Flate.refund(fl: Flate, bytes: u64) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    let seen = cells[SPENT].load(.Relaxed)
+    // Ya agotado, se queda agotado.
+    while seen >= bytes && seen <= cells[MOST_WORK].load(.Relaxed) {
+        let (now, done) = cells[SPENT].compare_exchange(seen, seen - bytes, .Relaxed, .Relaxed)
+        if done { return }
+        seen = now
+    }
+}
+
+/// Lo que puede pedir dibujar `NET_PIXELS` píxeles según la cuenta de `fastr/toll.blood`, en ns de un hilo. De 4.563 páginas a
+/// 1000 px, la que más pide suma 0,602 G: esto es algo más de diez veces eso. Una sintética de la arena, una costura larguísima,
+/// pide 0,9 G, siete veces menos.
+pub const TOLL_LIMIT: u64 = 6250000000
+/// Los píxeles que cubre. En una imagen mayor crece en proporción, y una menor tiene lo mismo.
+pub const TOLL_PIXELS: u64 = 1048576
+/// Cuántas veces lo que admite la cuenta se deja gastar en dibujar. La cuenta es de este equipo: con uno cinco veces más lento, lo
+/// que cabe en ella sigue acabando con la mitad de esto.
+priv const NET_TIMES: u64 = 10
+
+/// `each`, que es para `TOLL_PIXELS` píxeles, en una imagen de `pixels`.
+pub fn for_pixels(each: u64, pixels: u64) -> u64 { (each.to_f64() * (std.num.max(pixels, TOLL_PIXELS).to_f64() / TOLL_PIXELS.to_f64())).to_u64() }
+
+/// Los ns de procesador, entre todos los hilos, que se pueden gastar en dibujar una imagen de `pixels`; con varias muestras por
+/// píxel, `pixels` las cuenta todas. Es la última red, para lo que la cuenta no ve, y acaba la página con error. 0 si no hay
+/// documento.
+pub fn Flate.drawing_net(fl: Flate, pixels: u64) -> u64 needs { std.Unsafe } {
+    if fl.file == 0 { return 0 }
+    let cells = fl.ledger()
+    let own = cells[MOST_TIME].load(.Relaxed)
+    if own == 0 { for_pixels(TOLL_LIMIT * NET_TIMES, pixels) } else { own }
+}
+
+/// Apunta `ns` de procesador gastados en dibujar. Pasados `most`, la página acaba en error.
+pub fn Flate.pay_time(fl: Flate, ns: u64, most: u64) needs { std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    if cells[TIMED].fetch_add(ns, .Relaxed).saturating_add(ns) > most { fail fl.lose(NO_WORK) }
+}
+
+/// Falla si el trabajo ya se agotó: así paran todos los hilos en cuanto se le acaba a uno.
+pub fn Flate.still(fl: Flate) needs { std.Unsafe } fails { error.Error } {
+    if fl.file == 0 { return }
+    fl.has_room()?
+    let cells = fl.ledger()
+    if cells[LOST].load(.Relaxed) != 0 || cells[SPENT].load(.Relaxed) > cells[MOST_WORK].load(.Relaxed) { fail out_of_work() }
+}
+
+/// Lo que `spend` admite todavía.
+pub fn Flate.left(fl: Flate) -> u64 needs { std.Unsafe } {
+    if fl.file == 0 { return std.u64.MAX }
+    let cells = fl.ledger()
+    cells[MOST_WORK].load(.Relaxed).saturating_sub(cells[SPENT].load(.Relaxed))
+}
+
+/// Empieza una etapa de una página: el trabajo de las anteriores no se le cobra, pero si se agotó, la página está perdida.
+pub fn Flate.renew(fl: Flate) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    if cells[SPENT].load(.Relaxed) > cells[MOST_WORK].load(.Relaxed) { cells[LOST].store(NO_WORK, .Relaxed) }
+    cells[SPENT].store(0, .Relaxed)
+    cells[TIMED].store(0, .Relaxed)
+}
+
+/// Como `renew`, para quien se queda con lo que hizo hasta agotar los bytes: se corta siempre en el mismo, y se avisa.
+pub fn Flate.start_over(fl: Flate) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    cells[SPENT].store(0, .Relaxed)
+    cells[TIMED].store(0, .Relaxed)
+}
+
+/// Lo que lleva pintado la página, en la cuenta de `fastr/toll.blood`.
+pub fn Flate.inked(fl: Flate) -> u64 needs { std.Unsafe } {
+    if fl.file == 0 { return 0 }
+    let cells = fl.ledger()
+    cells[INKED].load(.Relaxed)
+}
+
+/// Lo que ya hay pintado pasa a ser `total`.
+pub fn Flate.ink(fl: Flate, total: u64) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    cells[INKED].store(total, .Relaxed)
+}
+
+/// Algo de la página se queda sin hacer porque pide demasiado trabajo.
+pub fn Flate.cut(fl: Flate) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    cells[CUT].store(1, .Relaxed)
+}
+
+/// La página se dibuja entera, pero con menos muestras: sus bordes tienen menos tonos.
+pub fn Flate.coarsen(fl: Flate) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    cells[COARSE].store(1, .Relaxed)
+}
+
+pub fn Flate.is_coarse(fl: Flate) -> bool needs { std.Unsafe } {
+    if fl.file == 0 { return false }
+    let cells = fl.ledger()
+    cells[COARSE].load(.Relaxed) != 0
+}
+
+pub fn Flate.is_cut(fl: Flate) -> bool needs { std.Unsafe } {
+    if fl.file == 0 { return false }
+    let cells = fl.ledger()
+    cells[CUT].load(.Relaxed) != 0
+}
+
+/// Empieza a leer una página: con el trabajo entero y sin nada cortado.
+pub fn Flate.open_page(fl: Flate) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    fl.start_over()
+    let cells = fl.ledger()
+    cells[CUT].store(0, .Relaxed)
+    cells[COARSE].store(0, .Relaxed)
+    cells[HELD].store(0, .Relaxed)
+    cells[PLANES].store(0, .Relaxed)
+}
+
+/// Empieza una página nueva: olvida también cómo acabó la anterior.
+pub fn Flate.begin_page(fl: Flate) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    fl.open_page()
+    let cells = fl.ledger()
+    cells[LOST].store(0, .Relaxed)
+    cells[TRIMMED].store(0, .Relaxed)
+}
+
+/// El tope de lo pintado: `usual`, sin tope si no hay documento, o el de `limit_ink`.
+pub fn Flate.ink_limit(fl: Flate, usual: u64) -> u64 needs { std.Unsafe } {
+    if fl.file == 0 { return std.u64.MAX / 1048576 }
+    let cells = fl.ledger()
+    let own = cells[MOST_INK].load(.Relaxed)
+    if own == 0 { usual } else { own }
+}
+
+/// Cambia lo que se puede pintar. Para pruebas.
+pub fn Flate.limit_ink(fl: Flate, most: u64) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    cells[MOST_INK].store(most, .Relaxed)
+}
+
+/// Cambia el tiempo que se da para dibujar, en ns. Para pruebas.
+pub fn Flate.limit_time(fl: Flate, most: u64) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    cells[MOST_TIME].store(most, .Relaxed)
+}
+
+/// Cambia el trabajo que se da. Para pruebas.
+pub fn Flate.limit_work(fl: Flate, bytes: u64) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    cells[MOST_WORK].store(bytes, .Relaxed)
+}
+
+/// Cambia la memoria que se da. Para pruebas.
+pub fn Flate.limit_memory(fl: Flate, bytes: u64) needs { std.Unsafe } {
+    if fl.file == 0 { return }
+    let cells = fl.ledger()
+    cells[MOST_MEMORY].store(bytes, .Relaxed)
+}

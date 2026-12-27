@@ -87,12 +87,23 @@ priv fn Band.composite_pop(b: Band, mut st: BandState, gp: GroupPlan, clip: Clip
 }
 
 priv fn composite_isolated(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) {
+    // Lo corriente va en su propia copia del bucle, sin preguntar en cada píxel.
+    if ink.blend == .Normal && !parent.track_own {
+        isolated_rows(b, mut parent, child, ink, clip, mask, true)
+    } else {
+        isolated_rows(b, mut parent, child, ink, clip, mask, false)
+    }
+}
+
+/// Las filas de `composite_isolated`. `common`: modo normal y una capa que no lleva su alfa aparte.
+@inline(always)
+priv fn isolated_rows(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32], common: bool) {
     let r = child.rect
     let wide = r.width().to_u64()
     for row in r.y0..r.y1 {
         let line = (row - r.y0).to_u64() * wide
         // Lo opaco pasa tal cual donde el recorte no corta.
-        let (a, z) = if parent.track_own { (r.x0, r.x0) } else { plain_columns(ink, r.x0, r.x1, row) }
+        let (a, z) = if !common && parent.track_own { (r.x0, r.x0) } else { plain_columns(ink, r.x0, r.x1, row) }
         let col = r.x0
         while col < r.x1 {
             let index = line + (col - r.x0).to_u64()
@@ -112,7 +123,13 @@ priv fn composite_isolated(b: Band, mut parent: Layer, child: Layer, ink: Ink, c
             if clip_a <= 0.0f32 { continue }
             let cs: [f32; 3] = [unit(p[0] / ca), unit(p[1] / ca), unit(p[2] / ca)]
             let alpha = ca * ink.alpha * ink.mask.at(mask, x, row) * clip_a
-            if alpha > 0.0f32 { parent.composite(x, row, cs, alpha, ink.blend) }
+            if !(alpha > 0.0f32) { continue }
+            if !common {
+                parent.composite(x, row, cs, alpha, ink.blend)
+            } else if parent.contains(x, row) {
+                let under = parent.index_of(x, row)
+                composite_normal(mut parent.rgba, under, unit_rgb(cs), alpha)
+            }
         }
     }
 }
@@ -174,18 +191,34 @@ pub fn Band.render_node(
     }
     // Los recortes de cada operación van detrás de los del nodo y se quitan al acabarla.
     let own = clips.len()
-    for op in node.ops {
+    for i in 0..node.ops.len() {
         clips.truncate(own)
-        let state = b.state(op_state(op))?
-        if op is .Child { node: child, to_node, .. } {
-            b.render_child(mut st, op, state, child, to_node, to_device, mut clips, in_cell, depth)?
-            continue
+        let before = Standing { depth: 0, held: [] }
+        if b.plan.blame is .Some(blame) {
+            if blame.has(id.index(), i) { continue }
+            before = st.standing()
         }
-        if !append_state_clips(b.scene, state, to_device, mut clips) { continue }
-        b.draw_op(mut st, op, DrawCtx {
-            state: op_state(op), node_to_device: to_device, clips: .Direct(clips.view_of()), in_cell, depth, hint: .None, stroke_fast: .None
-        })?
+        let done = try b.render_op(mut st, node.ops[i], to_device, mut clips, in_cell, depth)
+        if done is .Err(e) {
+            let .Some(blame) = b.plan.blame else { fail e.clone() }
+            if b.strict || !exactr.is_blamed(e) { fail e.clone() }
+            st.mend(before)
+            blame.mark(id.index(), i, e)
+        }
     }
+}
+
+/// Una operación de un nodo sin plan. `clips` son los recortes del nodo; los suyos los deja detrás.
+priv fn Band.render_op(b: Band, mut st: BandState, op: scene.Op, to_device: geom.Matrix, mut clips: Vec<ResolvedClip>, in_cell: bool, depth: u64) needs { Draw } fails { error.Error } {
+    let state = b.state(op_state(op))?
+    if op is .Child { node: child, to_node, .. } {
+        b.render_child(mut st, op, state, child, to_node, to_device, mut clips, in_cell, depth)?
+        return
+    }
+    if !append_state_clips(b.scene, state, to_device, mut clips) { return }
+    b.draw_op(mut st, op, DrawCtx {
+        state: op_state(op), node_to_device: to_device, clips: .Direct(clips.view_of()), in_cell, depth, hint: .None, stroke_fast: .None
+    })?
 }
 
 priv fn Band.render_child(
@@ -247,6 +280,63 @@ fn Band.quads_end(b: Band, steps: [u32]) -> u64 {
     last
 }
 
+/// Da un paso de la banda.
+@inline(always)
+/// `close_mosaic`; si no se puede, la culpa es de todas sus piezas, que comparten el recorte que falla.
+priv fn Band.end_mosaic(b: Band, mut st: BandState, run: Mosaic) needs { Draw } fails { error.Error } {
+    let before = if b.plan.blame is .Some(_) { st.standing() } else { Standing { depth: 0, held: [] } }
+    let done = try b.close_mosaic(mut st, run)
+    if done is .Err(e) {
+        let .Some(blame) = b.plan.blame else { fail e.clone() }
+        if !exactr.is_blamed(e) { fail e.clone() }
+        st.mend(before)
+        st.pool.sums = Vec.new()
+        for step in run.from..run.to {
+            let from = b.plan.origins[step.to_u64()]
+            blame.mark(from.node.to_u64(), from.op.to_u64(), e)
+        }
+    }
+}
+
+/// Un paso; `part`, el mosaico en que está, si está en uno.
+priv fn Band.run_step(b: Band, mut st: BandState, step: u32, part: Option<u64>) needs { Draw } fails { error.Error } {
+    match b.plan.steps[step.to_u64()] {
+        .Draw { op, ctx, clip } => {
+            let context = b.plan.contexts[ctx.to_u64()]
+            if part is .Some(at) {
+                let run = b.plan.mosaics[at]
+                let tile = b.plan.tiles[(run.first + step - run.from).to_u64()]
+                if tile.shared { return b.draw_tile(mut st, run, tile, op, context.node_to_device)? }
+            }
+            b.draw_op(mut st, op, DrawCtx {
+                state: op_state(op)
+                node_to_device: context.node_to_device
+                clips: .Plan(clip)
+                in_cell: context.in_cell
+                depth: context.depth.to_u64()
+                hint: .Some(b.plan.boxes[step.to_u64()])
+                stroke_fast: if op is .Stroke { .. } { b.plan.find_stroke(step) } else { .None }
+                step: .Some(step)
+            })?
+        }
+        .GroupStart(id) => {
+            st.watch.paint(b.width * b.rows)?
+            b.flush_batch(mut st)
+            st.multi_broken = true
+            b.push_group(mut st, b.plan.groups[id.to_u64()])
+        }
+        .PairSwap(_) => {
+            b.flush_batch(mut st)
+            st.multi_broken = true
+            st.swap_pair()
+        }
+        .GroupEnd(id) => {
+            b.flush_batch(mut st)
+            b.pop_group(mut st, id)?
+        }
+    }
+}
+
 /// Dibuja una banda sobre `under`, la página de debajo si la hay, y escribe sus bytes RGB en `out`, a partir de `at`. La imagen
 /// llega en blanco.
 pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8>, at: u64) needs { Draw } fails { error.Error } {
@@ -276,7 +366,15 @@ pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8
     let inside_joined = false
     let quads = b.quads_end(steps)
     let at_step: u64 = 0
+    let mosaics = b.plan.mosaics
+    let part: u64 = 0
+    let inside_part = false
     for step in steps {
+        if inside_part && step >= mosaics[part].to {
+            b.end_mosaic(mut st, mosaics[part])?
+            inside_part = false
+            part += 1
+        }
         st.noting = at_step < quads
         at_step += 1
         if inside_joined && step >= joined[next].to {
@@ -291,35 +389,27 @@ pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8
                 inside_joined = true
             }
         }
-        match b.plan.steps[step.to_u64()] {
-            .Draw { op, ctx, clip } => {
-                let context = b.plan.contexts[ctx.to_u64()]
-                b.draw_op(mut st, op, DrawCtx {
-                    state: op_state(op)
-                    node_to_device: context.node_to_device
-                    clips: .Plan(clip)
-                    in_cell: context.in_cell
-                    depth: context.depth.to_u64()
-                    hint: .Some(b.plan.boxes[step.to_u64()])
-                    stroke_fast: if op is .Stroke { .. } { b.plan.find_stroke(step) } else { .None }
-                })?
-            }
-            .GroupStart(id) => {
-                b.flush_batch(mut st)
-                st.multi_broken = true
-                b.push_group(mut st, b.plan.groups[id.to_u64()])
-            }
-            .PairSwap(_) => {
-                b.flush_batch(mut st)
-                st.multi_broken = true
-                st.swap_pair()
-            }
-            .GroupEnd(id) => {
-                b.flush_batch(mut st)
-                b.pop_group(mut st, id)?
+        if !inside_part && mosaics.len() != 0 {
+            while part < mosaics.len() && step >= mosaics[part].to { part += 1 }
+            if part < mosaics.len() && step >= mosaics[part].from {
+                b.open_mosaic(mut st)
+                inside_part = true
             }
         }
+        let before = if b.plan.blame is .Some(_) { st.standing() } else { Standing { depth: 0, held: [] } }
+        let part_of: Option<u64> = if inside_part { .Some(part) } else { .None }
+        let done = try b.run_step(mut st, step, part_of)
+        if done is .Err(e) {
+            let .Some(blame) = b.plan.blame else { fail e.clone() }
+            if !exactr.is_blamed(e) { fail e.clone() }
+            // Un grupo que no se puede componer deja la pila como si se hubiera compuesto.
+            if b.plan.steps[step.to_u64()] is .GroupEnd(id) { before.depth -= if b.plan.groups[id.to_u64()].pair is .Some(_) { 2 } else { 1 } }
+            st.mend(before)
+            let from = b.plan.origins[step.to_u64()]
+            blame.mark(from.node.to_u64(), from.op.to_u64(), e)
+        }
     }
+    if inside_part { b.end_mosaic(mut st, mosaics[part])? }
     if inside_joined { b.close_joined(mut st)? }
     b.flush_batch(mut st)
     let done = st.pop_layer()
@@ -328,8 +418,9 @@ pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8
     let from = std.num.max(b.wanted.from.to_u64(), top) - top
     let to = std.num.min(b.wanted.to.to_u64(), top + b.rows) - top
     let bytes = std.mem.replace(mut st.bytes, Vec.new())
+    let finder = mem.Finder.of(b.a)
     done.inked_to_rgb((from, to), mut bytes, { first, strip =>
-        let _ = mem.Sys.copy(out.raw() + at + first * 3, mem.address(b.a, strip), strip.len())
+        let _ = mem.Sys.copy(out.raw() + at + first * 3, finder.address(strip), strip.len())
     })
     st.bytes = bytes
     st.free.push(move done)

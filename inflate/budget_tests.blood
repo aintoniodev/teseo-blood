@@ -1,0 +1,193 @@
+namespace inflate
+
+/// Un megabyte de ceros en bloques fijos, `times` veces, sin Adler: quien lo infla no debe llegar al final.
+priv fn zeros(times: u64) -> Vec<u8> {
+    let w = BitSink.new()
+    w.bits(3, 3)
+    w.fixed(0)
+    // Copia de 258 (285) a distancia 1.
+    for _ in 0..times * 4064 { w.fixed(285); w.bits(0, 5) }
+    w.fixed(256)
+    w.finish(std.Vec.zeroed_u8(times * 4064 * 258 + 1))
+}
+
+test "el trabajo de un documento se paga una sola vez y con cualquier número de hilos igual" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, mem.Sys } {
+        let bomb = zeros(8)
+        for threads in [1u64, 3, 14] {
+            let pool = par.Pool.with_threads(threads)
+            let e = Engine.open(pool)
+            let a = mem.Arena.open()
+            let held = [source.Source.of(a, bomb)]
+            let fl = e.flate().over(held)
+            let whole = must(try fl.inflate(bomb, .None))
+            let left = fl.left()
+            fl.renew()
+            assert fl.left() - left == whole.len()
+            // Justo lo que pide, y un byte menos.
+            fl.limit_work(whole.len())
+            assert must(try fl.inflate(bomb, .None)).len() == whole.len()
+            fl.renew()
+            fl.limit_work(whole.len() - 1)
+            let refused = try fl.inflate(bomb, .None)
+            assert refused is .Err(e) && is_exhausted(e)
+            // Agotado, ni lo pequeño; el de la etapa siguiente es otro.
+            assert (try fl.spend(1)) is .Err(_)
+            fl.renew()
+            assert (try fl.spend(1)) is .Ok(_)
+            // Sin documento no hay presupuesto.
+            assert must(try e.flate().inflate(bomb, .None)).len() == whole.len()
+            fl.forget_file()
+            a.close()
+            e.close()
+            pool.close()
+        }
+    } }
+}
+
+test "lo que se infla no pasa de la memoria del documento" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, mem.Sys } {
+        let used = footprint()
+        assert used > 100000 && used < 17179869184
+        let bomb = zeros(64)
+        for threads in [1u64, 4] {
+            let pool = par.Pool.with_threads(threads)
+            let e = Engine.open(pool)
+            let a = mem.Arena.open()
+            let held = [source.Source.of(a, bomb)]
+            let fl = e.flate().over(held)
+            assert must(try fl.inflate(bomb, .None)).len() > 60000000
+            fl.limit_memory(footprint() + 33554432)
+            let refused = try fl.inflate(bomb, .None)
+            assert refused is .Err(e) && is_exhausted(e)
+            // Lo pequeño aún cabe.
+            fl.limit_memory(footprint() + 67108864)
+            assert (try fl.reserve(65536)) is .Ok(_)
+            assert (try fl.reserve(134217728)) is .Err(_)
+            fl.limit_memory(65536)
+            assert (try fl.check()) is .Err(_)
+            fl.forget_file()
+            a.close()
+            e.close()
+            pool.close()
+        }
+    } }
+}
+
+test "lo que se perdona sin memoria o sin tiempo sigue siendo un error de la página" {
+    provide { std.Unsafe } { provide { Sys, par.Threads, par.Indirect, source.Sys, mem.Sys } {
+        let bomb = zeros(8)
+        let pool = par.Pool.with_threads(1)
+        let e = Engine.open(pool)
+        let a = mem.Arena.open()
+        let held = [source.Source.of(a, bomb)]
+        let fl = e.flate().over(held)
+        fl.begin_page()
+        assert (try fl.sound()) is .Ok(_)
+        // La memoria: aunque luego quepa, y aunque empiece otra etapa.
+        fl.limit_memory(65536)
+        assert (try fl.check()) is .Err(_)
+        fl.limit_memory(MEMORY_BUDGET_BYTES)
+        fl.renew()
+        assert fl.is_short() && (try fl.sound()) is .Err(_)
+        fl.begin_page()
+        assert !fl.is_short() && (try fl.sound()) is .Ok(_)
+        // El trabajo de una etapa: lo olvida quien se queda con lo hecho, no quien sigue.
+        fl.limit_work(1000)
+        assert (try fl.pay(2000)) is .Err(_)
+        fl.start_over()
+        assert (try fl.sound()) is .Ok(_)
+        assert (try fl.pay(2000)) is .Err(_)
+        fl.renew()
+        assert !fl.is_short() && (try fl.sound()) is .Err(_)
+        // El reloj no lo olvida nadie hasta la página siguiente.
+        fl.begin_page()
+        assert (try fl.pay_time(2000, 1000)) is .Err(_)
+        fl.start_over()
+        assert (try fl.sound()) is .Err(_)
+        // Un flujo que pasa del tope de siempre es cosa suya: se avisa y la página sigue.
+        fl.begin_page()
+        let _ = fl.overflow(BUFFER_MOST)
+        assert fl.is_trimmed() && (try fl.sound()) is .Ok(_)
+        let _ = fl.overflow(BUFFER_MOST - 1)
+        assert (try fl.sound()) is .Err(_)
+        fl.forget_file()
+        a.close()
+        e.close()
+        pool.close()
+    } }
+}
+
+test "repetir a solas es también descomprimir con un hilo" { provide { std.Unsafe } { provide { mem.Sys, par.Threads, par.Indirect, Sys, source.Sys } {
+    let pool = par.Pool.with_threads(6)
+    let e = Engine.open(pool)
+    assert e.flate().threads() == 6
+    assert e.flate().alone().threads() == 1
+    assert Flate.none().alone().threads() == 1
+    e.close()
+    pool.close()
+} } }
+
+test "un flujo que pasa de lo que se reparte acaba igual con cualquier número de hilos" { provide { std.Unsafe } { provide { mem.Sys, par.Threads, par.Indirect, Sys, source.Sys } {
+    // Bloques de ceros de un mega, hasta unos 270 MB: algo más de lo que se infla en paralelo.
+    let input: Vec<u8> = Vec.new()
+    {
+        let w = BitSink.new()
+        let piece = std.Vec.filled(1032001, 0u8)
+        let sum: u32 = 1
+        for i in 0..263u64 {
+            w.zeros(i == 262, 4000, 1)
+            sum = flate.adler32_update(sum, piece)
+        }
+        w.align()
+        for k in 0..4u64 { w.out.push(((sum.to_u64() >> (24 - 8 * k)) & 255).to_u8()) }
+        input.push_bytes(w.out.view_of())
+    }
+    let first: Option<u64> = .None
+    for threads in [1u64, 3, 14] {
+        let pool = par.Pool.with_threads(threads)
+        let e = Engine.open(pool)
+        let a = mem.Arena.open()
+        let held = [source.Source.of(a, b"nada")]
+        let fl = e.flate().over(held)
+        fl.begin_page()
+        let got: u64 = 0
+        try { got = fl.inflate_limited(input, .None, SHARED_MOST + 5000000)?.len() } catch { _ => {} }
+        fl.forget_file()
+        a.close()
+        e.close()
+        pool.close()
+        assert got > SHARED_MOST
+        if first is .Some(before) { assert got == before }
+        first = .Some(got)
+    }
+} } }
+
+test "lo que se declara cabe o no sin mirar lo que ocupa el proceso" { provide { std.Unsafe } { provide { mem.Sys, par.Threads, par.Indirect, Sys, source.Sys } {
+    let pool = par.Pool.with_threads(1)
+    let e = Engine.open(pool)
+    let a = mem.Arena.open()
+    let held = [source.Source.of(a, b"nada")]
+    let fl = e.flate().over(held)
+    let half = MEMORY_BUDGET_BYTES / 2
+    fl.begin_page()
+    // Justo lo que cabe, y un byte más.
+    assert (try fl.hold(half)) is .Ok(_) && (try fl.hold(half)) is .Ok(_)
+    assert (try fl.hold(1)) is .Err(_) && fl.is_short()
+    // La página siguiente empieza sin nada.
+    fl.begin_page()
+    assert (try fl.hold_plane(half)) is .Ok(_)
+    assert (try fl.reserve(MEMORY_BUDGET_BYTES + 1)) is .Err(_)
+    // Un búfer mide lo mismo haya lo que haya ocupado.
+    fl.begin_page()
+    assert must(try fl.room(std.u64.MAX)) == BUFFER_MOST
+    let full = std.Vec.filled(67108864, 1u8)
+    assert must(try fl.room(std.u64.MAX)) == BUFFER_MOST && full[5] == 1
+    // La red del dibujo crece con los píxeles, sin escalones, y es diez veces la cuenta.
+    for pixels in [1u64, 1048576, 1572864, 3000000, 64000000] { assert fl.drawing_net(pixels) >= for_pixels(TOLL_LIMIT, pixels) * 10 - 10 }
+    assert fl.drawing_net(3145728) == fl.drawing_net(1048576) * 3
+    fl.forget_file()
+    a.close()
+    e.close()
+    pool.close()
+} } }

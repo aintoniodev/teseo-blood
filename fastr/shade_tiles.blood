@@ -1,18 +1,72 @@
-/// Sombreados con tabla de color, por teselas. Donde el color no puede cambiar (una función constante, o más allá de los
+/// Sombreados con tabla de color, por filas. Donde el color no puede cambiar (una función constante, o más allá de los
 /// extremos prolongados: el interior de una viñeta, el fondo de una sombra) se pone sin calcular el parámetro de cada
-/// píxel. El color es el mismo que saldría píxel a píxel, así que el dibujo no depende de cómo caigan las teselas.
+/// píxel. En los axiales, además, el parámetro crece lo mismo en cada píxel, y una fila igual a la anterior o de un solo color
+/// se copia. Nada depende de cómo caigan las teselas.
+///
+/// Cada fila se resuelve en `CalmRow.tint` y se compone después. Los píxeles a los que no les basta la tabla van por donde
+/// siempre: el color único de `RampTable.average` o las 64 muestras.
 namespace fastr
 
 /// Tamaño de la tesela en píxeles.
 priv const TILE_WIDE: i32 = 32
 priv const TILE_HIGH: i32 = 8
+/// Muestras por lado, y las que se evalúan de una vez.
+priv const GRID: u64 = 8
+priv const BATCH: u64 = 4096
+/// Margen, en partes del eje, para dar un píxel por dentro o por fuera: de sobra para el redondeo.
+priv const SAFE: f64 = 1e-9
 
-/// Pinta `bounds` con la tabla `ramp`, sin caja en el sombreado.
+/// Una fila de colores y lo que se guarda de un sombreado mientras se pinta.
+pub struct CalmRow {
+    /// Color y parte cubierta de cada píxel.
+    priv tint: Vec<[f32; 4]>
+    /// `RampTable.bend` por alcance y tramo; NaN sin calcular.
+    priv bends: Vec<f32>
+    /// Un bit por alcance preparado.
+    priv slots: u64
+    priv smear: shading.Smear
+    /// Puntos apartados en `ShadeScratch.points`.
+    priv used: u64
+}
+
+fn CalmRow.new() -> CalmRow { CalmRow { tint: Vec.new(), bends: Vec.new(), slots: 0, smear: shading.Smear.new(), used: 0 } }
+
+/// Empieza un sombreado.
+priv fn CalmRow.start(mut c: CalmRow, wide: u64) {
+    if c.tint.len() < wide { c.tint = std.Vec.filled(wide, [0.0f32; 4]) }
+    c.slots = 0
+    c.smear.forget()
+}
+
+/// Los quiebros alrededor del tramo `i`.
+@inline(always) @overflow(wrap)
+priv fn CalmRow.bend(mut c: CalmRow, table: shading.RampTable, slot: u64, i: u64) -> f32 {
+    let at = slot * table.steps() + i
+    let known = c.bends[at]
+    if known == known { return known }
+    let found = table.bend(i, slot)
+    c.bends[at] = found
+    found
+}
+
+/// Deja listo el alcance `slot`.
+@inline
+priv fn CalmRow.prepare(mut c: CalmRow, table: shading.RampTable, slot: u64) {
+    if c.slots >> slot & 1 != 0 { return }
+    c.slots = c.slots | 1u64 << slot
+    let n = table.steps()
+    if c.bends.len() < n * shading.REACHES { c.bends = std.Vec.filled(n * shading.REACHES, 0.0f32) }
+    std.slice.fill(mut c.bends[slot * n..(slot + 1) * n], std.f32.NAN)
+}
+
+/// Pinta `bounds` con la tabla `table`. Con caja en el sombreado, lo que cae dentro entero se pinta como si no la hubiera.
 fn Band.paint_tiles(b: Band, mut st: BandState, paint: ShadePaint, table: shading.RampTable, bounds: raster.Region) needs { Draw } {
-    if paint.shade.fills_plane() && table.only_color() is .Some(color) {
-        b.paint_even(mut st, paint.ink, bounds, color)
+    st.shade.calm.start(bounds.width().to_u64())
+    let .Some(box) = paint.shade.bbox else {
+        b.paint_whole(mut st, paint, table, bounds)
         return
     }
+    let free = ShadePaint { shade: shading.Shading { bbox: .None, ..paint.shade }, ..paint }
     let top = bounds.y0
     while top < bounds.y1 {
         let bottom = imin(top + TILE_HIGH, bounds.y1)
@@ -20,30 +74,314 @@ fn Band.paint_tiles(b: Band, mut st: BandState, paint: ShadePaint, table: shadin
         while left < bounds.x1 {
             let right = imin(left + TILE_WIDE, bounds.x1)
             let tile = raster.Region { x0: left, x1: right, y0: top, y1: bottom }
-            let held = paint.shade.held_over(paint.inv_device, geom.Rect.new(left.to_f64(), top.to_f64(), right.to_f64(), bottom.to_f64()))
-            let color: Option<[f32; 3]> = if held is .Some(t) { table.average([t; 5]) } else { .None }
-            if color is .Some(c) { b.paint_even(mut st, paint.ink, tile, c) } else { b.paint_rows(mut st, paint, tile, 8) }
+            let whole = holds(box, paint.inv_device, tile)
+            // Las teselas seguidas que caen dentro van juntas.
+            while whole && right < bounds.x1 {
+                let more = raster.Region { x0: right, x1: imin(right + TILE_WIDE, bounds.x1), y0: top, y1: bottom }
+                if !holds(box, paint.inv_device, more) { break }
+                right = more.x1
+            }
+            if whole {
+                b.paint_whole(mut st, free, table, raster.Region { x1: right, ..tile })
+            } else if tile_box(paint.inv_device, tile).intersect(box) is .Some(_) {
+                b.paint_slabs(mut st, paint, tile, GRID)
+            }
             left = right
         }
         top = bottom
     }
 }
 
-/// Compone `color` en todo `r`.
-priv fn Band.paint_even(b: Band, mut st: BandState, ink: Ink, r: raster.Region, color: [f32; 3]) {
+priv fn tile_box(inverse: geom.Matrix, r: raster.Region) -> geom.Rect {
+    geom.Rect.new(r.x0.to_f64(), r.y0.to_f64(), r.x1.to_f64(), r.y1.to_f64()).transform_bbox(inverse)
+}
+
+/// Si las cuatro esquinas de `r` caen en la caja; entonces también lo de dentro.
+priv fn holds(box: geom.Rect, inverse: geom.Matrix, r: raster.Region) -> bool {
+    let t = tile_box(inverse, r)
+    box.contains(geom.Point.new(t.x0(), t.y0())) && box.contains(geom.Point.new(t.x1(), t.y1()))
+}
+
+/// Pinta `bounds`, sin caja.
+priv fn Band.paint_whole(b: Band, mut st: BandState, paint: ShadePaint, table: shading.RampTable, bounds: raster.Region) needs { Draw } {
+    if paint.shade.fills_plane() && table.only_color() is .Some(color) {
+        b.paint_even(mut st, paint.ink, bounds, color)
+        return
+    }
+    if paint.shade.slope(paint.inv_device) is .Some(slope) {
+        b.paint_axial(mut st, paint, table, slope, bounds)
+        return
+    }
+    let top = bounds.y0
+    while top < bounds.y1 {
+        let bottom = imin(top + TILE_HIGH, bounds.y1)
+        let left = bounds.x0
+        // Las teselas seguidas con el parámetro libre se pintan juntas, desde `from`.
+        let from = left
+        while left < bounds.x1 {
+            let right = imin(left + TILE_WIDE, bounds.x1)
+            let held = paint.shade.held_over(paint.inv_device, geom.Rect.new(left.to_f64(), top.to_f64(), right.to_f64(), bottom.to_f64()))
+            let color: Option<[f32; 3]> = if held is .Some(t) { table.average([t; 5]) } else { .None }
+            if color is .Some(c) {
+                if from < left { b.paint_radial(mut st, paint, table, raster.Region { x0: from, x1: left, y0: top, y1: bottom }) }
+                b.paint_even(mut st, paint.ink, raster.Region { x0: left, x1: right, y0: top, y1: bottom }, c)
+                from = right
+            }
+            left = right
+        }
+        if from < bounds.x1 { b.paint_radial(mut st, paint, table, raster.Region { x0: from, x1: bounds.x1, y0: top, y1: bottom }) }
+        top = bottom
+    }
+}
+
+/// Un axial, fila a fila.
+priv fn Band.paint_axial(b: Band, mut st: BandState, paint: ShadePaint, table: shading.RampTable, slope: shading.Slope, r: raster.Region) needs { Draw } {
+    // A lo largo de la fila el color no cambia: basta un píxel.
+    let single = slope.gx == 0.0
+    let first = if single { raster.Region { x1: r.x0 + 1, ..r } } else { r }
+    let clip = paint.ink.clip
+    for row in r.y0..r.y1 {
+        if row == r.y0 || slope.gy != 0.0 {
+            let all = single || slope.gy == 0.0
+            let used = st.shade.axial_row(paint, table, slope, raster.Region { y0: row, y1: row + 1, ..first }, all, clip, st.bufs.view(clip.buf()), b)
+            if used { st.shade.settle(paint, r.x0) }
+        }
+        b.compose_row(mut st, paint.ink, r, row, if single { 0 } else { 1 })
+    }
+}
+
+/// Resuelve en `calm.tint` la fila `r`. Con `all`, también los píxeles fuera del recorte: la fila se va a repetir. Devuelve si
+/// quedan muestras por evaluar (`settle`).
+@overflow(wrap)
+priv fn ShadeScratch.axial_row(
+    mut s: ShadeScratch, paint: ShadePaint, table: shading.RampTable, slope: shading.Slope, r: raster.Region, all: bool, clip: ClipMask, cover: [f32], b: Band
+) -> bool needs { Draw } {
+    s.make_room(BATCH + GRID * GRID)
+    s.calm.used = 0
+    let half = 0.5 * slope.width()
+    let out = half + SAFE * (1.0 + half)
+    let wide = slope.domain[1] - slope.domain[0]
+    // Lo que abarca el píxel, en tramos.
+    let span = 2.0 * half * wide.abs() * table.density()
+    let slot = shading.reach_slot(span * 0.5)
+    if slot is .Some(n) { s.calm.prepare(table, n) }
+    let level = slot ?? 0
+    let known = !(slot is .None)
+    let width = span.to_f32()
+    let strict = table.strict()
+    let before = table.color_at(slope.domain[0])
+    let after = table.color_at(slope.domain[1])
+    let line = slope.base + slope.gy * (r.y0.to_f64() + 0.5)
+    let end = table.steps() - 1
+    for col in r.x0..r.x1 {
+        let at = line + slope.gx * (col.to_f64() + 0.5)
+        let i = (col - r.x0).to_u64()
+        if at - out >= 0.0 && at + out <= 1.0 {
+            let x = table.position(slope.domain[0] + at * wide)
+            let k = std.num.min(geom.max(x, 0.0).to_u64(), end)
+            let bend = if known { s.calm.bend(table, level, k) } else { std.f32.MAX }
+            if known && shading.calm(bend, width, strict) {
+                let c = table.color(k, x)
+                s.calm.tint[i] = [c[0], c[1], c[2], 1.0f32]
+                continue
+            }
+            // Junto a un salto no hay media que interpolar.
+            if !strict && bend < std.f32.INFINITY && slope.smears() {
+                if s.calm.smear.color(table, slope, at) is .Some(c) {
+                    s.calm.tint[i] = [c[0], c[1], c[2], 1.0f32]
+                    continue
+                }
+            }
+        } else if at + out < 0.0 {
+            if !slope.extend[0] {
+                s.calm.tint[i] = [0.0f32; 4]
+                continue
+            }
+            if before is .Some(c) {
+                s.calm.tint[i] = [c[0], c[1], c[2], 1.0f32]
+                continue
+            }
+        } else if at - out > 1.0 {
+            if !slope.extend[1] {
+                s.calm.tint[i] = [0.0f32; 4]
+                continue
+            }
+            if after is .Some(c) {
+                s.calm.tint[i] = [c[0], c[1], c[2], 1.0f32]
+                continue
+            }
+        }
+        s.calm.tint[i] = [0.0f32; 4]
+        if !all && clip.alpha_at(cover, col, r.y0, b.top, b.width) <= 0.0f32 { continue }
+        if flat_color(paint, table, col, r.y0) is .Some(c) {
+            s.calm.tint[i] = [c[0], c[1], c[2], 1.0f32]
+            continue
+        }
+        s.set_aside(paint, r.x0, col, r.y0)
+    }
+    s.calm.used != 0
+}
+
+/// Aparta las muestras de un píxel; si ya hay muchas, evalúa antes las que había.
+priv fn ShadeScratch.set_aside(mut s: ShadeScratch, paint: ShadePaint, x0: i32, col: i32, row: i32) needs { mem.Mem, libm.Libm } {
+    if s.calm.used >= BATCH { s.settle(paint, x0) }
+    let start = s.calm.used
+    let end = push_pixel(paint, mut s.points, start, col, row, GRID)
+    s.calm.used = end
+    if end > start { s.pixels.push(PixelPoints { col, row, start, end }) }
+}
+
+/// Evalúa las muestras apartadas y deja su media en la fila que empieza en `x0`.
+priv fn ShadeScratch.settle(mut s: ShadeScratch, paint: ShadePaint, x0: i32) needs { mem.Mem, libm.Libm } {
+    evaluate(paint, mut s, s.calm.used)
+    for n in 0..s.pixels.len() {
+        let p = s.pixels[n]
+        let sum: [f32; 3] = [0.0f32; 3]
+        let covered: u32 = 0
+        for i in p.start..p.end {
+            if s.results[i] is .Some(c) {
+                for ch in 0..3u64 { sum[ch] += c[ch] }
+                covered += 1
+            }
+        }
+        if covered == 0 { continue }
+        let inv = 1.0f32 / covered.to_f32()
+        s.calm.tint[(p.col - x0).to_u64()] = [sum[0] * inv, sum[1] * inv, sum[2] * inv, covered.to_f32() / (GRID * GRID).to_f32()]
+    }
+    s.pixels.truncate(0)
+    s.calm.used = 0
+}
+
+/// Un radial, fila a fila.
+priv fn Band.paint_radial(b: Band, mut st: BandState, paint: ShadePaint, table: shading.RampTable, r: raster.Region) needs { Draw } {
+    let wide = r.width().to_u64()
+    let clip = paint.ink.clip
+    let left = r.x0.to_f64()
+    st.shade.make_lattice(wide + 1)
+    paint.shade.parameters_along(paint.inv_device, left, r.y0.to_f64(), mut st.shade.lower[0..wide + 1])
+    for row in r.y0..r.y1 {
+        st.shade.next_row()
+        paint.shade.parameters_along(paint.inv_device, left, row.to_f64() + 1.0, mut st.shade.lower[0..wide + 1])
+        paint.shade.parameters_along(paint.inv_device, left + 0.5, row.to_f64() + 0.5, mut st.shade.middle[0..wide])
+        if st.shade.radial_row(paint, table, raster.Region { y0: row, y1: row + 1, ..r }, clip, st.bufs.view(clip.buf()), b) { st.shade.settle(paint, r.x0) }
+        b.compose_row(mut st, paint.ink, r, row, 1)
+    }
+}
+
+@inline(always) priv fn less(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+@inline(always) priv fn more(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+@overflow(wrap)
+priv fn ShadeScratch.radial_row(mut s: ShadeScratch, paint: ShadePaint, table: shading.RampTable, r: raster.Region, clip: ClipMask, cover: [f32], b: Band) -> bool
+    needs { Draw }
+{
+    s.make_room(BATCH + GRID * GRID)
+    s.calm.used = 0
+    let end = table.steps() - 1
+    let scale = table.density()
+    for col in r.x0..r.x1 {
+        let i = (col - r.x0).to_u64()
+        let t = s.corners(i)
+        let corners = (t[0] + t[1] + t[2] + t[3]) * 0.25
+        // Donde el parámetro se dobla (el vértice) no vale, ni con un NaN.
+        if (corners - t[4]).abs() * scale <= 0.5 {
+            let span = (more(more(more(t[0], t[1]), more(t[2], t[3])), t[4]) - less(less(less(t[0], t[1]), less(t[2], t[3])), t[4])) * scale
+            if shading.reach_slot(span) is .Some(slot) {
+                s.calm.prepare(table, slot)
+                let x = table.position((corners + 2.0 * t[4]) / 3.0)
+                let k = std.num.min(more(x, 0.0).to_u64(), end)
+                if shading.calm(s.calm.bend(table, slot, k), span.to_f32(), table.strict()) {
+                    let c = table.color(k, x)
+                    s.calm.tint[i] = [c[0], c[1], c[2], 1.0f32]
+                    continue
+                }
+            }
+        }
+        s.calm.tint[i] = [0.0f32; 4]
+        if clip.alpha_at(cover, col, r.y0, b.top, b.width) <= 0.0f32 { continue }
+        if table.average(t) is .Some(c) {
+            s.calm.tint[i] = [c[0], c[1], c[2], 1.0f32]
+            continue
+        }
+        s.set_aside(paint, r.x0, col, r.y0)
+    }
+    s.calm.used != 0
+}
+
+/// Compone la fila resuelta en la `row` de `r`. Con `stride` 0, todos los píxeles son como el primero.
+priv fn Band.compose_row(b: Band, mut st: BandState, ink: Ink, r: raster.Region, row: i32, stride: u64) {
     let layer = st.pop_layer()
-    fill_even(b, mut layer, ink, r, color, st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf()))
+    lay_row(b, mut layer, ink, r, row, st.shade.calm.tint.view_of(), stride, st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf()))
     st.stack.push(move layer)
 }
 
 @overflow(wrap)
-priv fn fill_even(b: Band, mut layer: Layer, ink: Ink, r: raster.Region, color: [f32; 3], clip: [f32], mask: [f32]) {
-    for row in r.y0..r.y1 {
-        for col in r.x0..r.x1 {
-            let clip_a = ink.clip.alpha_at(clip, col, row, b.top, b.width)
-            if clip_a <= 0.0f32 { continue }
-            let alpha = ink.alpha * clip_a * ink.mask.at(mask, col, row)
-            if alpha > 0.0f32 { layer.composite(col, row, color, alpha, ink.blend) }
+priv fn lay_row(b: Band, mut layer: Layer, ink: Ink, r: raster.Region, row: i32, tint: [[f32; 4]], stride: u64, clip: [f32], mask: [f32]) {
+    let x0 = imax(r.x0, layer.rect.x0)
+    let x1 = imin(r.x1, layer.rect.x1)
+    if x0 >= x1 || row < layer.rect.y0 || row >= layer.rect.y1 { return }
+    let start = layer.index_of(x0, row)
+    let plain = ink.blend == .Normal && !layer.track_own
+    if plain && ink.alpha == 1.0f32 && ink.mask is .None {
+        // Donde el recorte es entero el color se pone tal cual.
+        let whole: Option<raster.Region> = match ink.clip {
+            .Full => .Some(raster.Region { x0, x1, y0: row, y1: row + 1 })
+            .Rect(c) => .Some(intersect(c, raster.Region { x0, x1, y0: row, y1: row + 1 }))
+            _ => .None
+        }
+        if whole is .Some(run) {
+            if run.is_empty() { return }
+            let n = run.width().to_u64()
+            let at = layer.index_of(run.x0, row)
+            put_run(mut layer.rgba[at * 4..(at + n) * 4], tint, (run.x0 - r.x0).to_u64(), stride)
+            return
         }
     }
+    for col in x0..x1 {
+        let c = tint[(col - r.x0).to_u64() * stride]
+        if c[3] == 0.0f32 { continue }
+        let clip_a = ink.clip.alpha_at(clip, col, row, b.top, b.width)
+        if clip_a <= 0.0f32 { continue }
+        let alpha = c[3] * ink.alpha * clip_a * ink.mask.at(mask, col, row)
+        if !(alpha > 0.0f32) { continue }
+        let index = start + (col - x0).to_u64()
+        if plain && alpha == 1.0f32 {
+            let at = index * 4
+            layer.rgba[at] = unit(c[0])
+            layer.rgba[at + 1] = unit(c[1])
+            layer.rgba[at + 2] = unit(c[2])
+            layer.rgba[at + 3] = 1.0f32
+        } else {
+            layer.composite_index(index, [c[0], c[1], c[2]], alpha, ink.blend)
+        }
+    }
+}
+
+/// Pone en `out` los colores de `tint` desde `from`. Lo cubierto a medias se mezcla.
+@overflow(wrap)
+priv fn put_run(mut out: [f32], tint: [[f32; 4]], from: u64, stride: u64) {
+    let n = out.len() / 4
+    let one = std.simd.f32x4.splat(1.0f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    if stride == 0 && tint[0][3] == 1.0f32 {
+        let v = std.simd.f32x4.min(std.simd.f32x4.max(std.simd.f32x4.from_array(tint[0]), zero), one)
+        for i in 0..n { std.simd.f32x4.store_slice(v, mut out, i * 4) }
+        return
+    }
+    for i in 0..n {
+        let c = tint[(from + i) * stride]
+        if c[3] == 1.0f32 {
+            std.simd.f32x4.store_slice(std.simd.f32x4.min(std.simd.f32x4.max(std.simd.f32x4.from_array(c), zero), one), mut out, i * 4)
+        } else if c[3] > 0.0f32 {
+            composite_normal(mut out, i, unit_rgb([c[0], c[1], c[2]]), c[3])
+        }
+    }
+}
+
+/// Compone `color` en todo `r`.
+priv fn Band.paint_even(b: Band, mut st: BandState, ink: Ink, r: raster.Region, color: [f32; 3]) {
+    let tint: [[f32; 4]; 1] = [[color[0], color[1], color[2], 1.0f32]]
+    let layer = st.pop_layer()
+    for row in r.y0..r.y1 { lay_row(b, mut layer, ink, r, row, tint[..], 0, st.bufs.view(ink.clip.buf()), st.bufs.view(ink.mask.buf())) }
+    st.stack.push(move layer)
 }

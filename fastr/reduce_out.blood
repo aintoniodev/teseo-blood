@@ -1,0 +1,139 @@
+/// Las filas acabadas de una reducción (`reduce.blood`): cuándo tienen todo lo suyo y cómo pasan de sumas a colores.
+namespace fastr
+
+/// Adónde van las filas que acaban, desde cualquier hilo. Cada una se escribe una vez y en su sitio.
+@derive(Copy) struct Outlet {
+    want: Wanted
+    /// Los bytes de la imagen que le faltan a cada fila. La que llega a cero se acaba.
+    awaited: [std.sync.Atomic<u64>]
+    /// Sitio de filas acabadas, a cero, para las siguientes.
+    spare: [std.sync.Mutex<Vec<Vec<u64>>>]
+    totals: [u64]
+    clip: [f64]
+    pixel_area: f64
+    transposed: bool
+    out_w: u64
+    /// Dónde empieza el resultado: bytes, o `f32` si es una capa.
+    to: u64
+}
+
+@derive(Copy) @repr(C) priv struct RawOut { addr: u64, len: u64 }
+
+/// La dirección del primer elemento de `s`.
+fn start_of<T>(s: [T]) -> u64 needs { inflate.Sys, std.Unsafe } {
+    let via = inflate.Sys.calloc(1, 16)
+    assert via != 0
+    std.ffi.MutPtr.from_raw<[T]>(via).write(s.clone())
+    let addr = std.ffi.Ptr.from_raw<RawOut>(via).read().addr
+    inflate.Sys.free(via)
+    addr
+}
+
+/// Los bytes de la imagen que caen en cada una de las `along` filas del resultado: todos los de las filas que la tocan.
+fn awaited_bytes(hits: [Hits], along: u64, width: u64) -> Vec<u64> {
+    let sums: Vec<u64> = std.Vec.filled(along, 0u64)
+    for h in hits { for k in 0..h.count { sums[h.start + k] += width } }
+    sums
+}
+
+/// Pone el sitio de la fila `slab` si aún no lo tiene.
+fn Reduction.open_slab(r: Reduction, o: Outlet, slab: u64) {
+    let there = r.slabs[slab].with { mut acc => acc.len() != 0 }
+    if there { return }
+    let place: Vec<u64> = []
+    o.spare[0].with { mut v => if v.try_pop() is .Some(old) { place = move old } }
+    if place.len() == 0 { place = std.Vec.filled(r.n_out * 3, 0u64) }
+    // Otro hilo puede haberla puesto mientras.
+    r.slabs[slab].with { mut acc => if acc.len() == 0 { std.mem.swap(mut acc, mut place) } }
+    if place.len() != 0 { o.keep(move place) }
+}
+
+priv fn Outlet.keep(o: Outlet, move place: Vec<u64>) {
+    let back = move place
+    o.spare[0].with { mut v => v.push(std.mem.replace(mut back, [])) }
+}
+
+/// Los bytes `[pos, pos + len)` de la imagen ya están sumados: acaba las filas a las que no les falte nada más. Un píxel que
+/// parten dos trozos lo suma quien trae el segundo, antes de llamar aquí.
+fn Reduction.arrived(r: Reduction, pos: u64, len: u64) needs { std.Unsafe } {
+    let .Some(o) = r.outlet else { return }
+    let end = std.num.min(std.u64.saturating_add(pos, len), r.expected)
+    let width = r.src_w * 3
+    let at = pos
+    // Las filas seguidas que caen en la misma se descuentan de una vez.
+    let slab: u64 = 0
+    let sum: u64 = 0
+    while at < end {
+        let row = at / width
+        let stop = std.num.min((row + 1) * width, end)
+        if row < r.src_h {
+            let h = r.hits[row]
+            for k in 0..h.count {
+                if sum != 0 && slab != h.start + k {
+                    r.deliver(o, slab, sum)
+                    sum = 0
+                }
+                slab = h.start + k
+                sum += stop - at
+            }
+        }
+        at = stop
+    }
+    if sum != 0 { r.deliver(o, slab, sum) }
+}
+
+priv fn Reduction.deliver(r: Reduction, o: Outlet, slab: u64, bytes: u64) needs { std.Unsafe } {
+    if o.awaited[slab].fetch_sub(bytes, .AcqRel) != bytes { return }
+    let sums: Vec<u64> = []
+    r.slabs[slab].with { mut acc => std.mem.swap(mut acc, mut sums) }
+    r.settle(o, slab, sums.view_of())
+    if sums.len() == 0 { return }
+    std.slice.fill(mut sums.slice_mut(0, r.n_out * 3), 0u64)
+    o.keep(move sums)
+}
+
+/// La cobertura de un píxel: la parte que tapa la imagen.
+@inline
+fn cover(across: f64, along: f64, pixel_area: f64) -> f32 {
+    if pixel_area > 0.0 { unit_clamp(across * along / pixel_area).to_f32() } else { 0.0f32 }
+}
+
+@inline priv fn unit_clamp_f32(v: f32) -> f32 { if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v } }
+
+/// Escribe la fila `slab` del resultado, o la columna si va traspuesto, a partir de sus sumas. Sin ellas, la imagen no la toca.
+fn Reduction.settle(r: Reduction, o: Outlet, slab: u64, sums: [u64]) needs { std.Unsafe } {
+    let total_y = o.totals[slab]
+    let bytes = std.ffi.MutPtr.from_raw<u8>(o.to)
+    let reals = std.ffi.MutPtr.from_raw<f32>(o.to)
+    for x in 0..r.n_out {
+        let range = r.ranges[x]
+        let denom = std.u64.saturating_mul(range.total, total_y)
+        let color = [0.0f32; 3]
+        if denom != 0 && sums.len() != 0 {
+            let d = denom.to_f64()
+            let nums = sums[x * 3..x * 3 + 3]
+            color = [(nums[0].to_f64() / d / 255.0).to_f32(), (nums[1].to_f64() / d / 255.0).to_f32(), (nums[2].to_f64() / d / 255.0).to_f32()]
+        }
+        let pixel = if o.transposed { x * o.out_w + slab } else { slab * o.out_w + x }
+        match o.want {
+            .Raw => for c in 0..3u64 { bytes.write_at(pixel * 3 + c, to_u8_255(unit_clamp_f32(color[c]))) }
+            .Alone => {
+                let cov = cover(range.clip, o.clip[slab], o.pixel_area)
+                for c in 0..3u64 { bytes.write_at(pixel * 3 + c, to_u8_255(unit_clamp_f32(color[c] * cov + (1.0f32 - cov)))) }
+            }
+            .Layer => {
+                let cov = cover(range.clip, o.clip[slab], o.pixel_area)
+                for c in 0..3u64 { reals.write_at(pixel * 4 + c, unit_clamp_f32(color[c]) * cov) }
+                reals.write_at(pixel * 4 + 3, cov)
+            }
+        }
+    }
+}
+
+/// `(v * 255).round() as u8` con `v` entre 0 y 1, o no numérico.
+@inline
+fn to_u8_255(v: f32) -> u8 {
+    let x = v * 255.0f32
+    let n = x.to_u32()
+    (if x - n.to_f32() >= 0.5f32 { n + 1 } else { n }).to_u8()
+}

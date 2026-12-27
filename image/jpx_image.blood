@@ -94,6 +94,21 @@ priv fn Plan.row(p: Plan, source: jpx.Decoded, y: u64, bits: u8, mut out: [u16],
     }
 }
 
+/// Si cada píxel de la fila es, tal cual, un byte seguido del componente.
+priv fn Plan.is_plain(p: Plan, source: jpx.Decoded, width: u64) -> bool {
+    if p.palette is .Some(_) || p.depth != 8 || source.components[p.component].data.wide { return false }
+    let left = source.origin_x
+    let origin = source.components[p.component].origin_x
+    source.components[p.component].dx == 1 && source.components[p.component].height != 0 && left >= origin && left - origin + width <= source.components[p.component].width
+}
+
+/// La fila `y` de un componente que cumple `is_plain`.
+priv fn Plan.plain_row(p: Plan, source: jpx.Decoded, y: u64, width: u64) -> [u8] {
+    let row = at_sample(source.origin_y + y, source.components[p.component].dy.to_u64(), source.components[p.component].origin_y, source.components[p.component].height)
+    let from = row * source.components[p.component].width + source.origin_x - source.components[p.component].origin_x
+    source.components[p.component].data.bytes[from..from + width]
+}
+
 priv fn palette_value(source: jpx.Decoded, p: Plan, column: u64, value: u64) -> u64 {
     match source.header.palette {
         .Some(palette) => {
@@ -176,23 +191,42 @@ priv fn default_colours(header: jpx.Header, available: u64) -> u64 {
     std.num.max(std.num.min(wanted, available), 1)
 }
 
+/// Cómo se lee el fichero. Las muestras, que llegan por ventanas, van aparte: `read.image` dice lo que mide todo, y sus
+/// componentes, qué filas hay.
 priv struct Picture {
-    source: jpx.Decoded
     channels: Channels
-    space: color.Space
+    /// En la arena: el lector sigue leyendo mientras se usa.
+    space: mem.Held<color.Space>
     /// El PDF trae su propio `/ColorSpace`.
     declared: bool
+    matte: bool
 }
 
 priv fn available_channels(header: jpx.Header, count: u64) -> u64 { all_channels(header, count, false).len() }
 
-/// El tamaño mínimo que hay que reconstruir de una imagen de `full` píxeles; `.None` es entera. La banda baja no es el
-/// promedio por áreas de la imagen, así que solo se usa cuando entera no cabe: el doble de lo dibujado, o menos.
-priv fn wanted_size(shrink: Option<Shrink>, full: (u32, u32)) -> Option<(u32, u32)> {
+/// El tamaño mínimo que hay que reconstruir de una imagen de `full` píxeles; `.None` es entera. Nunca menos del doble de lo
+/// dibujado, o del cuádruple si se iba a notar el detalle que falta, salvo que ni así quepa la página. Con lo dibujado justo, el
+/// texto escaneado se aleja hasta 2,4 niveles de media y 72 en un píxel.
+priv fn wanted_size(c: Ctx, dict: syntax.Dict, data: [u8], shrink: Option<Shrink>, full: (u32, u32)) -> Option<(u32, u32)> needs { Io } fails { error.Error } {
     let .Some(s) = shrink else { return .None }
-    if !s.coarse { return .None }
-    let lower = Shrink { drawn: s.drawn, factor: geom.min(s.factor, 1.0), shared: s.shared, budgeted: s.budgeted, coarse: s.coarse }
-    .Some(lower.least(full))
+    if s.coarse {
+        let lower = Shrink { factor: geom.min(s.factor, 1.0), ..s }
+        return .Some(lower.least(full))
+    }
+    let .Some(scaled) = s.scaled else { return .None }
+    if !averages(c, dict, data)? { return .None }
+    .Some(jpx.sharp_size(data, Shrink.new(scaled, 1.0).least(full))?)
+}
+
+/// Si la banda baja vale por el promedio de los píxeles. No con tintas planas, cuyo color no es proporcional a la muestra,
+/// ni con la opacidad del propio fichero.
+priv fn averages(c: Ctx, dict: syntax.Dict, data: [u8]) -> bool needs { Io } fails { error.Error } {
+    if mask_in_data(c, dict)? > 0 { return false }
+    let found = jpx.info(data)?
+    if declared_space(c, dict, available_channels(found.header, found.components))? is .Some(space) {
+        if space is .Tint(_) { return false }
+    }
+    true
 }
 
 /// El `/ColorSpace` del PDF, si sirve para este fichero: uno que pida más canales de los `available` que trae no vale.
@@ -247,8 +281,14 @@ priv fn request(c: Ctx, dict: syntax.Dict, data: [u8], want: Option<(u32, u32)>)
 pub fn stored_size(c: Ctx, dict: syntax.Dict, input: Input, shrink: Option<Shrink>) -> (u32, u32) needs { Io } fails { error.Error } {
     let coded = coded_data(c, dict, input)?
     let full = jpx.size(coded.data())?
-    let want = request(c, dict, coded.data(), wanted_size(shrink, full))?
+    let want = request(c, dict, coded.data(), wanted_size(c, dict, coded.data(), shrink, full)?)?
     jpx.output_size(coded.data(), want)?
+}
+
+/// Si hay que leerla sin otras a la vez (`jpx.is_crowded`).
+pub fn is_crowded(c: Ctx, dict: syntax.Dict, input: Input) -> bool needs { Io } fails { error.Error } {
+    let coded = coded_data(c, dict, input)?
+    jpx.is_crowded(coded.data())
 }
 
 /// Si el fichero trae el canal de opacidad que `/SMaskInData` pide usar.
@@ -272,21 +312,42 @@ pub fn mask_in_data(c: Ctx, dict: syntax.Dict) -> i64 needs { Io } fails { error
     if v is .Int(n) { n } else { 0 }
 }
 
-priv fn load(c: Ctx, dict: syntax.Dict, data: [u8], want: Option<(u32, u32)>) -> Picture needs { Io } fails { error.Error } {
-    let source = jpx.decode(c.pool, data, want)?
-    let count = source.components.len()
-    let declared = declared_space(c, dict, available_channels(source.header, count))?
+/// Lo que cuesta una muestra de JPX en una pasada de su bloque frente a inflar un byte.
+priv const JPX_WEIGHT: u64 = 2
+
+/// Abre el fichero y paga todo su trabajo de una vez, aunque luego se lea por franjas o falle.
+priv fn opened(c: Ctx, data: [u8], want: Option<(u32, u32)>) -> jpx.Windows needs { Io } fails { error.Error } {
+    let size = jpx.output_size(data, want)?
+    let count = jpx.info(data)?.components
+    let work: u64 = 0
+    c.d.flate().reserve(jpx.flowing_bytes(size, count))?
+    let flowing = try jpx.open_flowing(data, want, mut work)
+    if flowing is .Ok(.Some(read)) {
+        c.d.flate().spend(work * JPX_WEIGHT)?
+        return read
+    }
+    // Lo que falle lo dice el camino que lo decodifica entero, que se apunta antes de empezar.
+    c.d.flate().reserve(jpx.whole_bytes(size, count))?
+    work = 0
+    let read = try jpx.open_whole(c.pool, data, want, mut work)
+    c.d.flate().spend(work * JPX_WEIGHT)?
+    move read?
+}
+
+priv fn picture_of(c: Ctx, dict: syntax.Dict, read: jpx.Windows) -> Picture from {} needs { Io } fails { error.Error } {
+    let count = read.image.components.len()
+    let declared = declared_space(c, dict, available_channels(read.image.header, count))?
     let indexed = false
     let colours: Option<u64> = .None
     if declared is .Some(found) {
         indexed = found is .Indexed(_)
         colours = .Some(found.components())
     }
-    let found = channels(source.header, count, indexed, colours)
+    let found = channels(read.image.header, count, indexed, colours)
     let space: color.Space = match declared {
         .Some(s) => s
-        .None => if is_lab(source.header) {
-            .Lab(lab_space(source).lab)
+        .None => if is_lab(read.image.header) {
+            .Lab(lab_space(read.image).lab)
         } else if found.colour.len() == 3 {
             .Rgb
         } else if found.colour.len() == 4 {
@@ -297,7 +358,7 @@ priv fn load(c: Ctx, dict: syntax.Dict, data: [u8], want: Option<(u32, u32)>) ->
     }
     if found.colour.len() != space.components() { fail .Invalid("el JPX no tiene las componentes de su ColorSpace") }
     let has_space = declared is .Some(_)
-    Picture { source: move source, channels: move found, space, declared: has_space }
+    Picture { channels: move found, space: c.a.hold(c.a.one(space.clone())), declared: has_space, matte: has_matte(c, dict)? }
 }
 
 priv fn is_lab(header: jpx.Header) -> bool {
@@ -414,17 +475,31 @@ priv fn matte_samples(c: Ctx, dict: syntax.Dict, space: color.Space, bits: u8) -
 /// Lo que sale de convertir: el color, la opacidad del fichero y el alfa de la clave de color.
 priv struct Samples8 {
     rgb: Vec<u8>
+    /// El color ya en el almacén, si se ha convertido allí mismo; entonces `rgb` está vacío.
+    stored: Option<mem.Held<u8>>
     has_alpha: bool
     alpha: Vec<u8>
     has_keyed: bool
     keyed: Vec<u8>
+    /// Bytes por píxel de `rgb` y de `stored`: uno si es gris.
+    step: u64
+    /// Lo que mide el color, si ya se ha reducido.
+    shown: Option<(u32, u32)> = .None
 }
 
-/// Las muestras en RGB y, con `/SMaskInData`, la opacidad del fichero.
-priv fn convert(c: Ctx, dict: syntax.Dict, picture: Picture, in_data: i64, key: Option<Vec<i64>>) -> Samples8 needs { Io } fails { error.Error } {
+/// Adónde va el color: al almacén, donde se queda; aparte, para reducirlo; aparte y solo su primer canal, que es el alfa de
+/// una máscara; o al almacén, promediado según llega.
+@derive(Copy, Eq) priv enum Keep { Store, Apart, First, Shrunk }
+
+/// Si las muestras salen siempre con los tres canales iguales.
+priv fn Picture.is_gray(p: Picture) -> bool needs { mem.Mem } { p.space.get()[0] is .Gray && !p.matte }
+
+/// Las muestras en RGB, o una por píxel si son grises, y, con `/SMaskInData`, la opacidad del fichero. Las filas se convierten según llegan: nunca está la
+/// imagen entera sin convertir.
+priv fn convert(c: Ctx, dict: syntax.Dict, picture: Picture, mut read: jpx.Windows, in_data: i64, key: Option<Vec<i64>>, keep: Keep, landing: Landing) -> Samples8 from {} needs { Io } fails { error.Error } {
     let sources: Vec<Plan> = []
     for i in 0..picture.channels.colour.len() {
-        if plan(picture.source, picture.channels.colour[i]) is .Some(found) { sources.push(found) }
+        if plan(read.image, picture.channels.colour[i]) is .Some(found) { sources.push(found) }
     }
     let components = sources.len()
     if components == 0 || components != picture.channels.colour.len() { fail .Invalid("JPX: canales no válidos") }
@@ -435,26 +510,26 @@ priv fn convert(c: Ctx, dict: syntax.Dict, picture: Picture, in_data: i64, key: 
     let premultiplied = false
     if picture.channels.opacity is .Some(found) {
         if in_data > 0 {
-            if plan(picture.source, found.channel) is .Some(source) {
+            if plan(read.image, found.channel) is .Some(source) {
                 opacity = .Some(source)
                 premultiplied = found.premultiplied || in_data == 2
             }
         }
     }
     // Sin `/ColorSpace` en el PDF, `/Decode` no cuenta.
-    let lab = picture.space is .Lab(_) && !picture.declared
+    let lab = picture.space.get()[0] is .Lab(_) && !picture.declared
     let decode_dict: syntax.Dict = dict
     if !picture.declared {
         let entries: Vec<syntax.Entry> = []
         if lab {
-            let found = lab_space(picture.source).decode
+            let found = lab_space(read.image).decode
             let numbers: Vec<syntax.Obj> = []
             for i in 0..6u64 { numbers.push(.Real(found[i])) }
             entries.push(syntax.Entry { key: c.a.dup(b"Decode"), value: .Array(c.a.keep(move numbers)) })
         }
         decode_dict = syntax.Dict { entries: c.a.keep(move entries) }
     }
-    let matte = matte_samples(c, dict, picture.space, bits)?
+    let matte = matte_samples(c, dict, picture.space.get()[0], bits)?
     // La opacidad del fichero manda sobre la clave.
     let ranges: Vec<i64> = []
     if key is .Some(found) {
@@ -464,46 +539,119 @@ priv fn convert(c: Ctx, dict: syntax.Dict, picture: Picture, in_data: i64, key: 
         }
     }
     // Se crea antes de repartir: en los hilos solo se copia, vacío, y ya no puede fallar.
-    let converter = Converter.new(c, decode_dict, picture.space, bits.to_u32())?
-    let width = picture.source.width
-    let height = picture.source.height
-    let pixels = width * height
+    let converter = Converter.new(c, decode_dict, picture.space.get()[0], bits.to_u32(), read.image.width * read.image.height)?
+    let width = read.image.width
+    let pixels = width * read.image.height
     let reading = Reading {
         width, bits, premultiplied, opacity,
-        ycc: !picture.declared && components == 3 && is_sycc(picture.source.header),
+        ycc: !picture.declared && components == 3 && is_sycc(read.image.header),
     }
-    let rgb: Vec<u8> = Vec.filled(pixels * 3, 0u8)
+    let step: u64 = if keep == .First || picture.is_gray() { 1 } else { 3 }
     let has_alpha = opacity is .Some(_)
-    let alpha: Vec<u8> = if has_alpha { Vec.filled(pixels, 0u8) } else { [] }
     let has_keyed = !ranges.is_empty()
-    let keyed: Vec<u8> = if has_keyed { Vec.filled(pixels, 0u8) } else { [] }
-    let rows = par.job_len(c.pool, height, BAND)
+    let into = Sink {
+        keep, step
+        room: if keep == .Store { c.store.room(pixels * step) } else { Room.none() }
+        rgb: Vec.with_capacity(if keep == .Store || keep == .Shrunk { 0 } else { pixels * step })
+        alpha: if has_alpha { Vec.filled(pixels, 0u8) } else { [] }
+        keyed: if has_keyed { Vec.filled(pixels, 0u8) } else { [] }
+        batch: [], carry: Carry { line: 0, sums: [] }
+    }
+    let space = c.a.one(picture.space.get()[0].clone())
+    while read.next(c.pool) is .Some(rows) {
+        try { into.window(c, read.image, sources, reading, matte, converter, space, ranges, landing, rows)? } catch { e => {
+            if keep == .Store { into.room.discard() }
+            fail e
+        } }
+    }
+    let stored: Option<mem.Held<u8>> = .None
+    if keep == .Shrunk {
+        into.carry.settle(landing)
+        stored = .Some(c.a.hold(c.store.seal(landing.room)))
+    }
+    if keep == .Store { stored = .Some(c.a.hold(c.store.seal(into.room))) }
+    Samples8 {
+        rgb: std.mem.replace(mut into.rgb, []), stored, has_alpha, alpha: std.mem.replace(mut into.alpha, []), has_keyed, keyed: std.mem.replace(mut into.keyed, []), step, shown: if keep == .Shrunk { landing.target } else { .None }
+    }
+}
+
+/// Lo que va saliendo de `convert`.
+priv struct Sink {
+    keep: Keep
+    /// Bytes por píxel que se guardan.
+    step: u64
+    room: Room
+    rgb: Vec<u8>
+    alpha: Vec<u8>
+    keyed: Vec<u8>
+    batch: Vec<u8>
+    /// Para `.Shrunk`: lo que lleva a medias.
+    carry: Carry
+}
+
+/// Convierte las filas `rows`, que son las que hay en `image`.
+priv fn Sink.window(mut s: Sink, c: Ctx, image: jpx.Decoded, sources: [Plan], r: Reading, matte: [u16], converter: Converter, space: [color.Space], ranges: [i64], landing: Landing, rows: (u64, u64)) needs { Io } fails { error.Error } {
+    let width = r.width
+    let (first, end) = rows
+    let share = par.job_len(c.pool, end - first, BAND)
     // Rust parte los tres planos a la vez; un reparto de Blood solo escribe en uno, así que el alfa va aparte.
-    if opacity is .Some(source) {
-        par.for_each_job(c.pool, mut alpha.slice_mut(0, pixels), width * rows) { i, mut band =>
-            opacity_band(picture.source, source, width, i * rows, mut band)
+    if r.opacity is .Some(source) {
+        par.for_each_job(c.pool, mut s.alpha.slice_mut(first * width, end * width), width * share) { i, mut band =>
+            opacity_band(image, source, width, first + i * share, mut band)
         }
     }
-    if has_keyed {
-        par.for_each_job(c.pool, mut keyed.slice_mut(0, pixels), width * rows) { i, mut band =>
-            keyed_band(picture.source, sources, reading, ranges, i * rows, mut band)
+    if ranges.len() != 0 {
+        par.for_each_job(c.pool, mut s.keyed.slice_mut(first * width, end * width), width * share) { i, mut band =>
+            keyed_band(image, sources, r, ranges, first + i * share, mut band)
         }
     }
-    // Un error no cruza de hilo: se apunta su banda y se repite aquí.
+    // Una imagen que ha venido entera se convierte por tandas de unas filas para cada hilo: lo que hay repetido es una tanda.
+    let most = BAND * 4 * c.pool.threads()
+    let batch = std.mem.replace(mut s.batch, [])
+    let from = first
+    while from < end {
+        let count = std.num.min(most, end - from)
+        let length = count * width * 3
+        if batch.len() < length { batch.resize_u8(length, 0) }
+        colour_rows(c, image, sources, r, matte, converter, space, from, mut batch.slice_mut(0, length))?
+        let line = width * s.step
+        let kept = count * line
+        // Los grises se quedan en el primer canal, delante en la misma tanda.
+        if s.step == 1 { first_channel(mut batch.slice_mut(0, length), kept) }
+        match s.keep {
+            .Store => s.room.place(from * line, batch.view_of()[0..kept])
+            .Apart => s.rgb.push_bytes(batch.view_of()[0..kept])
+            .First => s.rgb.push_bytes(batch.view_of()[0..kept])
+            .Shrunk => shrink_rows(c, landing, batch.view_of()[0..kept], line, from, mut s.carry)
+        }
+        from += count
+    }
+    s.batch = move batch
+}
+
+@overflow(wrap)
+priv fn first_channel(mut rgb: [u8], n: u64) {
+    if rgb.len() < 3 * n { return }
+    for i in 0..n { rgb[i] = rgb[3 * i] }
+}
+
+/// El color de las filas desde la `top`, entre los hilos.
+priv fn colour_rows(c: Ctx, image: jpx.Decoded, sources: [Plan], r: Reading, matte: [u16], converter: Converter, space: [color.Space], top: u64, mut out: [u8]) needs { Io } fails { error.Error } {
+    let line = r.width * 3
+    let count = out.len() / line
+    let rows = par.job_len(c.pool, count, BAND)
     let failed: Vec<Atomic<u64>> = []
-    for _i in 0..par.parts(height, rows) { failed.push(Atomic.new(0u64)) }
+    for _i in 0..par.parts(count, rows) { failed.push(Atomic.new(0u64)) }
     let marks = failed.view_of()
-    let space = c.a.one(picture.space.clone())
-    par.for_each_job(c.pool, mut rgb.slice_mut(0, pixels * 3), width * 3 * rows) { i, mut band =>
-        if !colour_fits(picture.source, sources, reading, matte, converter, space, i * rows, mut band) { marks[i].store(1, .Release) }
+    par.for_each_job(c.pool, mut out, line * rows) { i, mut band =>
+        if !colour_fits(image, sources, r, matte, converter, space, top + i * rows, mut band) { marks[i].store(1, .Release) }
     }
     for i in 0..marks.len() {
-        if marks[i].load(.Acquire) != 0 {
-            let (lo, hi) = par.part(height, rows, i)
-            colour_band(picture.source, sources, reading, matte, converter, space, lo, mut rgb.slice_mut(lo * width * 3, hi * width * 3))?
-        }
+        if marks[i].load(.Acquire) == 0 { continue }
+        // Un error no cruza de hilo: se repite aquí.
+        let (lo, hi) = par.part(count, rows, i)
+        colour_band(image, sources, r, matte, converter, space, top + lo, mut out[lo * line..hi * line])?
     }
-    Samples8 { rgb: move rgb, has_alpha, alpha: move alpha, has_keyed, keyed: move keyed }
 }
 
 /// Filas que convierte un hilo de una vez.
@@ -555,6 +703,7 @@ priv fn colour_fits(image: jpx.Decoded, sources: [Plan], r: Reading, matte: [u16
 
 /// El RGB de las filas desde `top`, con una copia propia de `blank`, el conversor sin estrenar.
 priv fn colour_band(image: jpx.Decoded, sources: [Plan], r: Reading, matte: [u16], blank: Converter, space: [color.Space], top: u64, mut out: [u8]) needs { libm.Libm } fails { error.Error } {
+    if blank.is_plain_rgb() && !r.ycc && !r.premultiplied && plain_band(image, sources, r.width, top, mut out) { return }
     let converter = blank.clone()
     let width = r.width
     let length = width * sources.len()
@@ -570,6 +719,30 @@ priv fn colour_band(image: jpx.Decoded, sources: [Plan], r: Reading, matte: [u16
             }
         }
         converter.write_as(space, row, mut out[line * width * 3..(line + 1) * width * 3])?
+    }
+}
+
+/// Las filas desde `top` de tres componentes de 8 bits que ya son el RGB. `false`, sin escribir, si no lo son.
+priv fn plain_band(image: jpx.Decoded, sources: [Plan], width: u64, top: u64, mut out: [u8]) -> bool {
+    if sources.len() != 3 { return false }
+    for k in 0..3u64 { if !sources[k].is_plain(image, width) { return false } }
+    for line in 0..out.len() / (width * 3) {
+        let y = top + line
+        weave(sources[0].plain_row(image, y, width), sources[1].plain_row(image, y, width), sources[2].plain_row(image, y, width), mut out[line * width * 3..(line + 1) * width * 3])
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn weave(red: [u8], green: [u8], blue: [u8], mut out: [u8]) {
+    let n = out.len() / 3
+    let r = red[0..n]
+    let g = green[0..n]
+    let b = blue[0..n]
+    for i in 0..n {
+        out[3 * i] = r[i]
+        out[3 * i + 1] = g[i]
+        out[3 * i + 2] = b[i]
     }
 }
 
@@ -602,13 +775,31 @@ priv fn reduced(plane: [u8], size: (u32, u32), target: (u32, u32), channels: u64
     reducer.take()
 }
 
+/// Si su `/SMask` trae `/Matte`, que se deshace canal a canal.
+priv fn has_matte(c: Ctx, dict: syntax.Dict) -> bool needs { Io } fails { error.Error } {
+    let .Some(soft) = values.get_optional(c.d, c.a, dict, b"SMask")? else { return false }
+    let .Stream(found) = soft else { return false }
+    values.get_optional(c.d, c.a, found[0].dict, b"Matte")? is .Some(_)
+}
+
+/// Si el diccionario trae una máscara, valga o no.
+priv fn has_mask(c: Ctx, dict: syntax.Dict) -> bool needs { Io } fails { error.Error } {
+    values.get_optional(c.d, c.a, dict, b"SMask")? is .Some(_) || values.get_optional(c.d, c.a, dict, b"Mask")? is .Some(_)
+}
+
 /// Lo que se guarda de la imagen: su color y su alfa, reducidos a `target` sin que lo escondido tiña.
 priv fn finished(c: Ctx, dict: syntax.Dict, input: Input, move samples: Samples8, size: (u32, u32), interpolate: bool, shrink: Option<Shrink>) -> scene.ImageSource from {} needs { Io } fails { error.Error } {
     let target: Option<(u32, u32)> = if shrink is .Some(s) { s.target(size) } else { .None }
     let shown: (u32, u32) = if target is .Some(t) { t } else { size }
     let weights: Option<Weights> = .None
     let alpha: Option<scene.ImageAlpha> = .None
-    let failure: Option<error.Error> = .None
+    if samples.shown is .Some(small) {
+        let .Some(there) = samples.stored else { fail .Invalid("imagen sin muestras") }
+        let rgb = there.get()
+        let own = parse_mask(c, dict, input, size, 8, shrink)?
+        let data: scene.ImageData = if own is .Some(found) { .Masked { rgb, alpha: found } } else { .Rgb(rgb) }
+        return scene.ImageSource { width: small.0, height: small.1, interpolate, data, gray: samples.step == 1 }
+    }
     // La opacidad del fichero sustituye a la máscara del estado; la clave, no.
     if samples.has_alpha || samples.has_keyed {
         let replaces = samples.has_alpha
@@ -625,15 +816,15 @@ priv fn finished(c: Ctx, dict: syntax.Dict, input: Input, move samples: Samples8
         if target is .Some(_) && alpha is .Some(_) { weights = mask_weights(c, dict, input, size, 8)? }
     }
     let rgb: [u8] = if target is .Some(t) {
-        let small = reduced(samples.rgb.view_of(), size, t, 3, weights)
+        let small = reduced(samples.rgb.view_of(), size, t, samples.step, weights)
         c.store.keep(move small)
-    } else {
+    } else if samples.stored is .Some(there) { there.get() } else {
         let whole = std.mem.replace(mut samples.rgb, [])
         c.store.keep(move whole)
     }
     c.store.release_weights(weights)
     let data: scene.ImageData = if alpha is .Some(found) { .Masked { rgb, alpha: found } } else { .Rgb(rgb) }
-    scene.ImageSource { width: shown.0, height: shown.1, interpolate, data }
+    scene.ImageSource { width: shown.0, height: shown.1, interpolate, data, gray: samples.step == 1 }
 }
 
 /// La imagen `dict`, comprimida con JPXDecode. Con `shrink` se reconstruye la resolución que pide lo que se dibuja; sin
@@ -645,23 +836,49 @@ pub fn jpx_picture(c: Ctx, dict: syntax.Dict, input: Input, interpolate: bool, s
     finished(c, dict, input, move samples, size, interpolate, shrink)?
 }
 
-priv fn no_samples8() -> Samples8 { Samples8 { rgb: [], has_alpha: false, alpha: [], has_keyed: false, keyed: [] } }
+priv fn no_samples8() -> Samples8 { Samples8 { rgb: [], stored: .None, has_alpha: false, alpha: [], has_keyed: false, keyed: [], step: 3 } }
 
 priv struct Converted {
     samples: Samples8
     size: (u32, u32)
 }
 
+/// Píxeles por debajo de los que no merece la pena mirar si la imagen es lisa.
+priv const FLAT_LEAST: u64 = 65536
+
 /// Decodifica y convierte; el JPEG 2000 ya se ha soltado al volver.
 priv fn jpx_samples(c: Ctx, dict: syntax.Dict, input: Input, shrink: Option<Shrink>) -> Converted needs { Io } fails { error.Error } {
     let in_data = mask_in_data(c, dict)?
     let coded = coded_data(c, dict, input)?
     let full = jpx.size(coded.data())?
-    let want = request(c, dict, coded.data(), wanted_size(shrink, full))?
-    let picture = load(c, dict, coded.data(), want)?
+    let want = request(c, dict, coded.data(), wanted_size(c, dict, coded.data(), shrink, full)?)?
+    let read = opened(c, coded.data(), want)?
+    let picture = picture_of(c, dict, read)?
     let key = key_ranges(c, dict)?
-    let samples = convert(c, dict, picture, in_data, key)?
-    let size = (picture.source.width.to_u32(), picture.source.height.to_u32())
+    // De un solo color, como la tinta de un escaneo por capas: basta una muestra, que se estira como la imagen. Con `/Matte`
+    // no llega `shrink` y hacen falta todas.
+    if in_data == 0 && key is .None && shrink is .Some(_) && read.image.width * read.image.height >= FLAT_LEAST { let _ = read.flatten() }
+    let size = (read.image.width.to_u32(), read.image.height.to_u32())
+    let target: Option<(u32, u32)> = if shrink is .Some(s) { s.target(size) } else { .None }
+    // La opacidad y la clave salen de la propia imagen: sin ellas no se sabe aún qué color cuenta.
+    let own_alpha = in_data > 0 || key is .Some(_)
+    let weights: Option<Weights> = .None
+    if !own_alpha {
+        if target is .Some(_) && has_mask(c, dict)? { weights = mask_weights(c, dict, input, size, 8)? }
+        if target is .Some(t) {
+            let landing = Landing.flowing(c, size, t, weights, if picture.is_gray() { 1 } else { 3 })
+            let read_all = try convert(c, dict, picture, mut read, in_data, key, .Shrunk, landing)
+            c.store.release_weights(weights)
+            match read_all {
+                .Ok(samples) => return Converted { samples: move samples, size }
+                .Err(e) => {
+                    landing.room.discard()
+                    fail e
+                }
+            }
+        }
+    }
+    let samples = convert(c, dict, picture, mut read, in_data, key, if target is .Some(_) { .Apart } else { .Store }, Landing.nowhere(c))?
     Converted { samples: move samples, size }
 }
 
@@ -676,12 +893,11 @@ pub struct JpxPlane {
 pub fn jpx_mask(c: Ctx, dict: syntax.Dict, input: Input, target: Option<(u32, u32)>) -> JpxPlane needs { Io } fails { error.Error } {
     let coded = coded_data(c, dict, input)?
     let want = request(c, dict, coded.data(), target)?
-    let picture = load(c, dict, coded.data(), want)?
-    let rgb = convert(c, dict, picture, 0, .None)?
-    let size = (picture.source.width.to_u32(), picture.source.height.to_u32())
-    let pixels = rgb.rgb.len() / 3
-    let gray: Vec<u8> = Vec.filled(pixels, 0u8)
-    for i in 0..pixels { gray[i] = rgb.rgb[3 * i] }
+    let read = opened(c, coded.data(), want)?
+    let picture = picture_of(c, dict, read)?
+    let samples = convert(c, dict, picture, mut read, 0, .None, .First, Landing.nowhere(c))?
+    let size = (read.image.width.to_u32(), read.image.height.to_u32())
+    let gray = std.mem.replace(mut samples.rgb, [])
     if target is .Some(t) {
         if t.0 != size.0 || t.1 != size.1 {
             let small = (std.num.min(t.0, size.0), std.num.min(t.1, size.1))

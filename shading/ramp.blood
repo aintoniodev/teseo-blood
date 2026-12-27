@@ -10,7 +10,7 @@ namespace shading
 priv const STEPS: u64 = 1024
 priv const FINE_STEPS: u64 = 8192
 /// Medio nivel de 8 bits.
-priv const TOLERANCE: f32 = 0.5f32 / 255.0f32
+const TOLERANCE: f32 = 0.5f32 / 255.0f32
 /// Parte del dominio que un píxel puede abarcar para resolverse con un color.
 priv const PIXEL_SPAN: f64 = 1.0 / 128.0
 /// La misma parte donde la tabla es una recta entera (`RampTable.straight`): un degradado corto cruza muchos tramos por
@@ -19,26 +19,30 @@ priv const STRAIGHT_SPAN: f64 = 1.0 / 8.0
 
 /// Los tramos de una tabla.
 @derive(Copy) pub struct RampTable {
-    priv low: f64
+    low: f64
     /// Tramos por unidad del parámetro.
-    priv scale: f64
-    priv nodes: [[f32; 3]]
-    priv smooth: [bool]
+    scale: f64
+    nodes: [[f32; 3]]
+    smooth: [bool]
     /// A qué recta pertenece cada tramo: dentro de una, todos los nodos quedan a menos de `TOLERANCE / 2` de ella. Un tramo
     /// que no se puede interpolar va solo.
-    priv straight: [u32]
+    straight: [u32]
     /// Toda la tabla es del mismo color.
-    priv even: bool
+    even: bool
+    /// Tiene pocos quiebros (`few_kinks`).
+    sparse: bool
 }
 
-/// Lo que hace falta para afinar después la tabla de una función opaca, de la que no se conocen todos los cortes.
-@derive(Copy) priv struct Opaque {
+/// Lo que hace falta para afinar después la tabla: la de una función opaca, de la que no se conocen todos los cortes, o la
+/// que tiene tramos que no se pueden interpolar.
+@derive(Copy) priv struct Finer {
     cuts: mem.Held<f64>
+    opaque: bool
     /// La de `FINE_STEPS`, si algún píxel la pide.
     fine: mem.Once<mem.Held<RampTable>>
 }
 
-@derive(Copy) pub struct Ramp { priv table: mem.Held<RampTable>, priv opaque: Option<Opaque> }
+@derive(Copy) pub struct Ramp { priv table: mem.Held<RampTable>, priv finer: Option<Finer> }
 
 /// La tabla de un sombreado axial o radial; `.None` en los demás o si el dominio de `t` es un punto. Vive en `a`.
 pub fn Ramp.new(a: mem.Arena, shade: Shading, b: batch.BatchFunction) -> Option<Ramp> needs { mem.Mem, libm.Libm } {
@@ -62,22 +66,73 @@ pub fn Ramp.new(a: mem.Arena, shade: Shading, b: batch.BatchFunction) -> Option<
     let function.Cuts { at, opaque } = move found
     let cuts = a.hold(a.keep(move at))
     let table = RampTable.build(a, b, low, high, STEPS, cuts)
-    if table.get()[0].rough() > STEPS / 8 { table = RampTable.build(a, b, low, high, FINE_STEPS, cuts) }
-    .Some(Ramp { table, opaque: if opaque { .Some(Opaque { cuts, fine: a.once() }) } else { .None } })
+    let rough = table.get()[0].rough()
+    if rough > STEPS / 8 { table = RampTable.build(a, b, low, high, FINE_STEPS, cuts) }
+    let later = opaque || rough != 0 && rough <= STEPS / 8
+    .Some(Ramp { table, finer: if later { .Some(Finer { cuts, opaque, fine: a.once() }) } else { .None } })
 }
 
 /// La tabla que vale donde un píxel abarca al menos `step` en `t`, si hay alguna. De una función opaca no se sabe qué hay
-/// entre muestras, así que un tramo no puede medir más de un píxel. Solo depende de `step`: el dibujo no cambia con el
-/// orden de las bandas.
+/// entre muestras, así que un tramo no puede medir más de un píxel. De las demás, los tramos malos se afinan solo si miden
+/// más de un píxel: si no, partirlos cuesta más que los pocos píxeles que tocan. Solo depende de `step`: el dibujo no cambia
+/// con el orden de las bandas.
 pub fn Ramp.select(r: Ramp, a: mem.Arena, b: batch.BatchFunction, step: f64) -> Option<mem.Held<RampTable>> needs { mem.Mem, libm.Libm } {
-    let .Some(opaque) = r.opaque else { return .Some(r.table) }
+    let .Some(finer) = r.finer else { return .Some(r.table) }
     let table = r.table.get()[0]
     if step * table.scale >= 1.0 { return .Some(r.table) }
+    if !finer.opaque { return .Some(finer.fine.get_or(a, { => table.refined(a, b, finer.cuts.get()) })) }
     let steps = table.smooth.len()
     let resolved = step * table.scale * (FINE_STEPS / steps).to_f64() >= 1.0
     if steps >= FINE_STEPS || !resolved { return .None }
     let high = table.low + steps.to_f64() / table.scale
-    .Some(opaque.fine.get_or(a, { => RampTable.build(a, b, table.low, high, FINE_STEPS, opaque.cuts) }))
+    .Some(finer.fine.get_or(a, { => RampTable.build(a, b, table.low, high, FINE_STEPS, finer.cuts) }))
+}
+
+/// La misma tabla con `FINE_STEPS` tramos: los que no se podían interpolar se vuelven a muestrear partidos, y los demás se
+/// reparten en su recta, que ya valía. Una cuesta corta queda interpolada, y un salto, en un tramo más estrecho. Hacen falta
+/// todos los cortes.
+priv fn RampTable.refined(r: RampTable, a: mem.Arena, b: batch.BatchFunction, cuts: [f64]) -> mem.Held<RampTable> needs { mem.Mem, libm.Libm } {
+    let coarse = r.smooth.len()
+    let parts = FINE_STEPS / coarse
+    let steps = coarse * parts
+    let scale = r.scale * parts.to_f64()
+    // De cada tramo malo, los nodos de dentro y los puntos medios de sus partes.
+    let ts: Vec<f64> = Vec.new()
+    for i in 0..coarse {
+        if r.smooth[i] { continue }
+        for k in 0..2 * parts + 1 { ts.push(r.low + ((2 * parts * i + k).to_f64() * 0.5) / scale) }
+    }
+    let colors: Vec<Option<[f32; 3]>> = std.Vec.filled(ts.len(), .None)
+    b.eval_flat(ts[..], mut colors[..])
+    let nodes: Vec<[f32; 3]> = Vec.with_capacity(steps + 1)
+    let smooth: Vec<bool> = Vec.with_capacity(steps)
+    let at: u64 = 0
+    for i in 0..coarse {
+        if r.smooth[i] {
+            for k in 0..parts {
+                nodes.push(between(r.nodes, i, k.to_f32() / parts.to_f32()))
+                smooth.push(true)
+            }
+            continue
+        }
+        for k in 0..parts {
+            // El primero es el de antes, para que el tramo anterior siga siendo su recta.
+            nodes.push(if k == 0 { r.nodes[i] } else { colors[at + 2 * k] ?? [0.0f32; 3] })
+            smooth.push(halfway(colors[at + 2 * k], colors[at + 2 * k + 1], colors[at + 2 * k + 2]))
+        }
+        at += 2 * parts + 1
+    }
+    nodes.push(r.nodes[coarse])
+    let inside: Vec<f64> = Vec.new()
+    for c in cuts {
+        let i = std.num.min(geom.max((c - r.low) * r.scale, 0.0).to_u64(), coarse - 1)
+        // Un corte pegado a un nodo puede ser del tramo de al lado.
+        if !r.smooth[i] || !r.smooth[i.saturating_sub(1)] || !r.smooth[std.num.min(i + 1, coarse - 1)] { inside.push(c) }
+    }
+    probe(b, r.low, scale, nodes[..], mut smooth, inside[..])
+    let straight = straight_runs(nodes[..], smooth[..])
+    let even = is_even(nodes[..], smooth[..])
+    a.hold(a.one(RampTable { low: r.low, scale, nodes: a.keep(move nodes), smooth: a.keep(move smooth), straight: a.keep(move straight), even, sparse: r.sparse }))
 }
 
 /// Muestrea la función en `steps` tramos y la prueba en los cortes.
@@ -97,7 +152,20 @@ priv fn RampTable.build(a: mem.Arena, b: batch.BatchFunction, low: f64, high: f6
     probe(b, low, scale, nodes[..], mut smooth, cuts.get())
     let straight = straight_runs(nodes[..], smooth[..])
     let even = is_even(nodes[..], smooth[..])
-    a.hold(a.one(RampTable { low, scale, nodes: a.keep(move nodes), smooth: a.keep(move smooth), straight: a.keep(move straight), even }))
+    let sparse = few_kinks(nodes[..])
+    a.hold(a.one(RampTable { low, scale, nodes: a.keep(move nodes), smooth: a.keep(move smooth), straight: a.keep(move straight), even, sparse }))
+}
+
+/// Si la pendiente cambia de golpe (más de un octavo de nivel de un tramo al siguiente) en pocos sitios: uno de cada 64 nodos
+/// o menos. Es lo normal en un degradado de unos cuantos colores; una función muestreada en bytes va a escalones.
+priv fn few_kinks(nodes: [[f32; 3]]) -> bool {
+    let n: u64 = 0
+    for j in 1..nodes.len() - 1 {
+        let most: f32 = 0.0f32
+        for k in 0..3u64 { most = std.f32.max(most, (nodes[j + 1][k] - nodes[j][k] - (nodes[j][k] - nodes[j - 1][k])).abs()) }
+        if most > TOLERANCE * 0.25f32 { n += 1 }
+    }
+    n * 64 <= nodes.len()
 }
 
 priv fn is_even(nodes: [[f32; 3]], smooth: [bool]) -> bool {
@@ -185,7 +253,7 @@ priv fn probe(b: batch.BatchFunction, low: f64, scale: f64, nodes: [[f32; 3]], m
 
 /// El color a `f` tramos del nodo `i`.
 @inline
-priv fn between(nodes: [[f32; 3]], i: u64, f: f32) -> [f32; 3] {
+fn between(nodes: [[f32; 3]], i: u64, f: f32) -> [f32; 3] {
     let a = nodes[i]
     let b = nodes[i + 1]
     [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
@@ -200,7 +268,7 @@ priv fn RampTable.rough(r: RampTable) -> u64 {
 
 /// El color interpolado en `t`, o `.None` donde hay que evaluar la función.
 @inline
-priv fn RampTable.at(r: RampTable, t: f64) -> Option<[f32; 3]> {
+fn RampTable.at(r: RampTable, t: f64) -> Option<[f32; 3]> {
     let x = (t - r.low) * r.scale
     if !(x >= 0.0 && x <= r.smooth.len().to_f64()) { return .None }
     let i = std.num.min(x.to_u64(), r.smooth.len() - 1)
@@ -223,11 +291,16 @@ pub fn RampTable.average(r: RampTable, t: [f64; 5]) -> Option<[f32; 3]> {
     let end = r.smooth.len() - 1
     let first = std.num.min(((low - r.low) * r.scale).to_u64(), end).saturating_sub(1)
     let last = std.num.min(std.num.min(((high - r.low) * r.scale).to_u64(), end) + 1, end)
+    if !r.average_spans(first, last) { return .None }
+    r.at((corners + 2.0 * t[4]) / 3.0)
+}
+
+/// Si basta un color en un píxel que va del tramo `first` al `last`.
+fn RampTable.average_spans(r: RampTable, first: u64, last: u64) -> bool {
     let straight = r.smooth[first] && r.straight[first] == r.straight[last]
     let share = if straight { STRAIGHT_SPAN } else { PIXEL_SPAN }
-    if last - first > (r.smooth.len().to_f64() * share).to_u64() { return .None }
-    if !straight && !r.bends_little(first, last) { return .None }
-    r.at((corners + 2.0 * t[4]) / 3.0)
+    if last - first > (r.smooth.len().to_f64() * share).to_u64() { return false }
+    straight || r.bends_little(first, last)
 }
 
 /// Si el color va casi en línea recta del tramo `first` al `last`.

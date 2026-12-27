@@ -3,14 +3,24 @@
 /// Construida en serie, la página hace siempre los mismos operadores en el mismo orden. Dibujar solo los `k` primeros falla
 /// desde un `k` en adelante: el operador `k - 1` es el culpable. Casi siempre es el último que empezó; si el trap salta al
 /// dibujar y no al leer, se busca partiendo por la mitad.
+///
+/// Los topes cuentan trabajo y no tiempo: con el reloj, la misma página saldría distinta según la carga del ordenador.
 namespace teseo
 
-/// Dibujos de más por página, con traps o sin ellos. Bastan para 3 culpables buscados por mitades entre un millón de
-/// operadores, o para los `MAX_SALVAGE_SKIPS` que se señalan solos.
-priv const MAX_TRIES: u32 = 64
-/// Tope de tiempo de todos ellos: una página que ya tardaba no se convierte en un cuelgue. Al pasarlo se deja lo que se
-/// sabe que sale.
-priv const MAX_NS: u64 = 10_000_000_000
+/// Dibujos de más por página. Un culpable que se señala solo gasta dos y uno buscado por mitades entre un millón de
+/// operadores, veintidós: caben los `MAX_SALVAGE_SKIPS` de los primeros, o uno de los segundos y varios de los primeros.
+priv const MAX_TRIES: u32 = 40
+/// Operadores que se ejecutan entre todas las pasadas. Con esto caben las 40 en una página de cien mil operadores, y en una
+/// de un millón, las cuatro que bastan si el culpable se señala solo.
+priv const MAX_WORK: u64 = 4_000_000
+/// Bytes que se dan por perdidos entre todos los traps de una página: lo que no se pudo devolver. Es la mitad del giga que
+/// un lector puede gastar sin que lo mate un teléfono corriente; la otra mitad queda para la pasada que sale.
+priv const MAX_LOST_BYTES: u64 = 536870912
+/// Lo que se lleva cada trap del montón de quien falla, que nadie puede devolver. Pintando, por píxel: la imagen son tres
+/// bytes y las capas van por bandas; con grupos y 14 hilos, una página de 4000 px pide 85 MB en total (5,3 por píxel).
+priv const CANVAS_BYTES: u64 = 6
+/// Y por byte de contenido: él mismo y las tablas de la escena que salen de él (medido: 2,6 en uno de rectángulos).
+priv const CONTENT_BYTES: u64 = 4
 
 /// Lo que se va sabiendo. `book` se cambia tras cada trap: los cerrojos de sus cachés pueden haberse quedado cogidos.
 struct Rescue {
@@ -20,20 +30,52 @@ struct Rescue {
     start: u64
     keep: mem.Arena
     failed: [Atomic<u64>]
+    open: Open
     book: mem.Held<Book>
     fresh: bool
     tries: u32
+    work: u64
+    lost_bytes: u64
+    traps: u64
     reopens: u32
     lost: bool
 }
 
-fn reopen(run: Run, path: [u8]) -> Result<Book, str> from {} needs { Page, pages.Open, PageJobs, Traps } {
+fn reopen(run: Run, path: [u8], rebuild: bool) -> Result<Book, str> from {} needs { Page, pages.Open, PageJobs, Traps } { reopen_on(run, run.tools.fl, path, rebuild) }
+
+/// Como `reopen`, para descomprimir con `fl`.
+fn reopen_on(run: Run, fl: inflate.Flate, path: [u8], rebuild: bool) -> Result<Book, str> from {} needs { Page, pages.Open, PageJobs, Traps } {
     let again = mem.Arena.open()
-    let done = open_guarded(run.tools, path, again)
+    let done = open_guarded(run.tools, fl, path, again, rebuild)
     match move done {
-        .Ok(opened) => .Ok(Book { d: opened.d, tree: opened.tree, fonts: builder.Fonts.open(again).for_one_document() })
-        .Err(text) => .Err(text)
+        .Ok(opened) => .Ok(Book { d: opened.d, tree: opened.tree, fonts: builder.Fonts.open(again).for_one_document(), keep: again, own: opened.own, rebuild: opened.rebuild })
+        .Err(text) => {
+            again.abandon()
+            .Err(text)
+        }
     }
+}
+
+/// Tras un trap: devuelve lo que tenían la página y su documento, que no se vuelven a usar, y dice cuántos bytes se quedan
+/// sin devolver. Si algún hilo sigue con ellos no se tocan.
+fn give_back(run: Run, book: Book, open: Open) -> u64 needs { Page } {
+    run.tools.fl.stop_abandoned()
+    let stage = open.at()
+    let lost: u64 = if stage == PAINTING { std.u64.saturating_mul(run.side.to_u64() * run.side.to_u64(), CANVAS_BYTES) } else { 0 }
+    let settled = run.tools.pool.settled()
+    if stage >= STORE_OPEN {
+        let store = open.store.read(0)
+        if settled { store.close() }
+    }
+    // La de la página y las del dibujo, donde quedan las imágenes infladas: todas salen del estante.
+    let held = mem.ArenaShelf.recall(run.tools.arenas, settled)
+    if !settled { lost = std.u64.saturating_add(lost, held) }
+    open.set(NOTHING_OPEN)
+    if !settled { return std.u64.saturating_add(lost, book.own.used()) }
+    book.d.abandon()
+    if book.own != book.keep { book.own.abandon() }
+    book.keep.abandon()
+    lost
 }
 
 /// Dibuja con `s`. `true` si no hubo trap. Con `emit`, además guarda la página.
@@ -41,9 +83,9 @@ priv fn Rescue.draw(mut r: Rescue, s: Option<builder.Salvage>, emit: bool) -> bo
     r.tries += 1
     if !r.fresh {
         r.reopens += 1
-        let again = reopen(r.run, r.path)
+        let again = reopen(r.run, r.path, r.book.get()[0].rebuild)
         match move again {
-            .Ok(book) => r.book = r.keep.hold(r.keep.one(book))
+            .Ok(book) => { r.book = r.keep.hold(r.keep.one(book)); watch_arenas(r.run, book) }
             .Err(_) => { r.lost = true; return false }
         }
         r.book.get()[0].fonts.never_ahead()
@@ -51,30 +93,47 @@ priv fn Rescue.draw(mut r: Rescue, s: Option<builder.Salvage>, emit: bool) -> bo
     }
     r.failed[0].store(0, .Relaxed)
     let how = Attempt { plain: true, salvage: s, emit, start: .Some(r.start) }
-    let ok = r.run.tools.pool.guard(PageJobs.page(), Job { run: r.run, book: r.book.get()[0], number: r.number, failed: r.failed, how })
-    if !ok { r.run.tools.fl.stop_abandoned(); r.fresh = false }
+    let ok = r.run.tools.pool.guard(PageJobs.page(), Job { run: r.run, book: r.book.get()[0], number: r.number, failed: r.failed, how, open: r.open })
+    if s is .Some(counts) { r.work = std.u64.saturating_add(r.work, counts.started()) }
+    if !ok {
+        r.lost_bytes = std.u64.saturating_add(r.lost_bytes, give_back(r.run, r.book.get()[0], r.open))
+        r.traps += 1
+        r.fresh = false
+    }
     ok
 }
 
-priv fn Rescue.spent(r: Rescue) -> bool {
-    r.lost || r.tries >= MAX_TRIES || std.perf.now_ns().saturating_sub(r.start) >= MAX_NS
+priv fn Rescue.spent(r: Rescue, s: builder.Salvage) -> bool needs { mem.Mem } {
+    let heap = std.u64.saturating_mul(std.u64.saturating_mul(s.content(), CONTENT_BYTES), r.traps)
+    r.lost || r.tries >= MAX_TRIES || r.work >= MAX_WORK || std.u64.saturating_add(r.lost_bytes, heap) >= MAX_LOST_BYTES
 }
 
-/// `true` si la página ha salido, entera o sin lo que falla. Primero, por el camino corriente de una pieza: puede que lo que
-/// falle sea un atajo.
+/// Dibuja y guarda, y dice lo que le falta a la página. Con `cut`, solo hasta ese operador.
+priv fn Rescue.finish(mut r: Rescue, s: builder.Salvage, skipped: u64, cut: Option<u64>) -> bool needs { Page, pages.Open, PageJobs, Traps } {
+    if !r.draw(.Some(s), true) { return false }
+    // Si no quedó nada ya se ha dicho como error.
+    if r.failed[0].load(.Acquire) != 0 { return true }
+    let what: str = if skipped == 1 { "1 operador saltado" } else { "$skipped operadores saltados" }
+    if cut is .Some(k) { what.push("; sin dibujar desde el operador ${k + 1}") }
+    tell(.Some(r.number), what)
+    true
+}
+
+/// `true` si la página ha salido, entera o sin lo que falla, o si ya se ha dicho su error. Primero, por el camino corriente
+/// de una pieza: puede que lo que falle sea un atajo.
 fn Rescue.run(mut r: Rescue) -> bool needs { Page, pages.Open, PageJobs, Traps } {
     if r.draw(.None, true) { return true }
     let s = builder.Salvage.open(r.keep)
     let skips: Vec<u64> = []
     // Los primeros `good` operadores salen.
     let good: u64 = 0
-    while skips.len() < builder.MAX_SALVAGE_SKIPS && !r.spent() {
+    while skips.len() < builder.MAX_SALVAGE_SKIPS && !r.spent(s) {
         s.start(std.u64.MAX, skips.view_of())
-        if r.draw(.Some(s), true) { return true }
+        if r.finish(s, skips.len(), .None) { return true }
         if r.lost { return false }
         let bad = s.started()
         let guess = bad.saturating_sub(1)
-        while bad > good + 1 && !r.spent() {
+        while bad > good + 1 && !r.spent(s) {
             s.start(guess, skips.view_of())
             if r.draw(.Some(s), false) { good = guess } else { bad = guess }
             guess = good + (bad - good) / 2
@@ -83,7 +142,7 @@ fn Rescue.run(mut r: Rescue) -> bool needs { Page, pages.Open, PageJobs, Traps }
         skips.push(bad - 1)
         good = bad
     }
-    if r.lost { return false }
+    if r.lost || good == 0 { return false }
     s.start(good, skips.view_of())
-    r.draw(.Some(s), true)
+    r.finish(s, skips.len(), .Some(good))
 }

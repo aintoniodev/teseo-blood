@@ -4,6 +4,9 @@ namespace font
 priv const MAX_DEPTH: u64 = 16
 priv const MAX_COMPONENTS: u64 = 256
 
+/// Puntos de un glifo de muestra (`glyph_shift`): los que pasan no son letras.
+priv const SHIFT_BUDGET: u64 = 4096
+
 priv const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001
 priv const ARGS_ARE_XY_VALUES: u16 = 0x0002
 priv const WE_HAVE_A_SCALE: u16 = 0x0008
@@ -12,54 +15,66 @@ priv const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040
 priv const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080
 priv const SCALED_COMPONENT_OFFSET: u16 = 0x0800
 priv const WE_HAVE_INSTRUCTIONS: u16 = 0x0100
+priv const USE_MY_METRICS: u16 = 0x0200
 priv const UNSCALED_COMPONENT_OFFSET: u16 = 0x1000
 
 @derive(Copy) struct GlyphPoint { x: f64, y: f64, on: bool }
 
-/// Los contornos de un glifo: sus puntos seguidos y dónde acaba cada contorno.
-struct Shape { points: Vec<GlyphPoint>, ends: Vec<u64>, budget: u64 }
+/// Los contornos de un glifo: sus puntos seguidos, dónde acaba cada contorno y los puntos fantasma de los lados (el origen y
+/// el avance) del último glifo leído, en las coordenadas de sus puntos.
+struct Shape { points: Vec<GlyphPoint>, ends: Vec<u64>, sides: (f64, f64), budget: u64 }
 
-/// Las instrucciones de una fuente y sus márgenes.
-@derive(Copy) pub struct GlyphHints { pub program: Instructions, pub metrics: SideBearings }
+priv fn Shape.empty(budget: u64) -> Shape { Shape { points: Vec.new(), ends: Vec.new(), sides: (0.0, 0.0), budget } }
 
-/// `hmtx` y cuántos glifos traen su avance.
-@derive(Copy) pub struct SideBearings { hmtx: [u8], listed: u64 }
+/// `hmtx` y cuántos glifos traen su avance; `.None` si a la fuente le falta la tabla.
+@derive(Copy) pub struct SideBearings { hmtx: Option<[u8]>, listed: u64 }
 
-fn side_bearings(a: mem.Arena, sfnt: Sfnt) -> SideBearings from {} needs { mem.Mem } {
-    let none = SideBearings { hmtx: b"", listed: 0 }
-    let .Some(hhea) = sfnt.table(b"hhea") else { return none }
-    let .Some(hmtx) = sfnt.table(b"hmtx") else { return none }
-    if hhea.len() < 36 { return none }
-    SideBearings { hmtx: a.hold(hmtx).get(), listed: std.bytes.load_u16_be(hhea, 34).to_u64() }
-}
-/// Los puntos fantasma de los lados de un glifo cuya caja empieza en `x_min`: el origen y el avance.
+/// Sin márgenes: el origen es el cero de los puntos.
+fn SideBearings.none() -> SideBearings { SideBearings { hmtx: .None, listed: 0 } }
+
+fn SideBearings.of(hmtx: [u8], listed: u64) -> SideBearings from { hmtx } { SideBearings { hmtx: .Some(hmtx), listed } }
+
+/// Los puntos fantasma de los lados de un glifo cuya caja empieza en `x_min`: el origen y el avance. Lo que una tabla cortada, o
+/// que dice no tener avances, no trae vale 0, como en los lectores maduros.
 priv fn SideBearings.sides(s: SideBearings, gid: u64, x_min: f64) -> (f64, f64) {
-    if s.listed == 0 { return (0.0, 0.0) }
-    let row = std.num.min<u64>(gid, s.listed - 1)
+    let .Some(hmtx) = s.hmtx else { return (0.0, 0.0) }
     let bearing_at = if gid < s.listed { 4 * gid + 2 } else { 4 * s.listed + 2 * (gid - s.listed) }
-    if 4 * row + 2 > s.hmtx.len() || bearing_at + 2 > s.hmtx.len() { return (0.0, 0.0) }
-    let left = x_min - std.bytes.load_u16_be(s.hmtx, bearing_at).to_i16().to_f64()
-    (left, left + std.bytes.load_u16_be(s.hmtx, 4 * row).to_f64())
+    let bearing = if s.listed > 0 && bearing_at + 2 <= hmtx.len() { std.bytes.load_u16_be(hmtx, bearing_at).to_i16().to_f64() } else { 0.0 }
+    let row = std.num.min<u64>(gid, s.listed.saturating_sub(1))
+    let advance = if s.listed > 0 && 4 * row + 2 <= hmtx.len() { std.bytes.load_u16_be(hmtx, 4 * row).to_f64() } else { 0.0 }
+    let left = x_min - bearing
+    (left, left + advance)
 }
 
 /// Ejecuta las instrucciones de un glifo sobre sus puntos, desde `point`, y sus contornos, desde `contour`. Si fallan se
 /// quedan como estaban.
-priv fn Shape.instruct(mut shape: Shape, mut vm: Vec<HintVm>, given: Option<GlyphHints>, glyph: [u8], gid: u64, code: [u8], point: u64, contour: u64) {
-    let .Some(hints) = given else { return }
-    if glyph.len() < 4 || vm.len() == 0 { return }
+priv fn Shape.instruct(mut shape: Shape, mut vm: Vec<HintVm>, given: Option<Instructions>, code: [u8], point: u64, contour: u64) {
+    let .Some(program) = given else { return }
+    if vm.len() == 0 { return }
     let n = shape.points.len()
     let ends = shape.ends[contour..].to_vec()
-    let sides = hints.metrics.sides(gid, std.bytes.load_u16_be(glyph, 2).to_i16().to_f64())
-    try { vm[0].glyph(hints.program, code, mut shape.points.slice_mut(point, n), ends.view_of(), point, sides)? } catch { _ => {} }
+    let sides = shape.sides
+    try { vm[0].glyph(program, code, mut shape.points.slice_mut(point, n), ends.view_of(), point, sides)? } catch { _ => {} }
 }
 
 /// Contorno de un glifo `glyf`, escalado. `locate` dice qué tramo de `data` ocupa cada glifo. El presupuesto acota los
 /// puntos y los componentes, también en glifos compuestos que se repiten sin fin.
-pub fn outline_from_glyf(data: [u8], locate: (u64) -> (u64, u64) fails E, gid: u64, scale: f64, budget: u64, hints: Option<GlyphHints>) -> scene.PathData fails { error.Error, E } {
-    let shape = Shape { points: Vec.new(), ends: Vec.new(), budget }
+///
+/// El origen del glifo no es el cero de sus puntos: está a la izquierda de su caja lo que diga su margen (`hmtx`; en la norma
+/// de OpenType, `pp1 = xMin - lsb`). Se corre aquí, una sola vez y con el glifo entero: sus componentes van colocados en las
+/// coordenadas del compuesto, y las instrucciones mueven los puntos sin mover el origen (`HintVm.glyph`).
+pub fn outline_from_glyf(data: [u8], locate: (u64) -> (u64, u64) fails E, gid: u64, scale: f64, budget: u64, metrics: SideBearings, hints: Option<Instructions>) -> scene.PathData fails { error.Error, E } {
+    let shape = Shape.empty(budget)
     let vm: Vec<HintVm> = Vec.new()
-    if hints is .Some(h) { vm.push(HintVm.of(h.program)) }
-    glyph_contours(data, locate, gid, 0, mut shape, mut vm, hints)?
+    if hints is .Some(program) { vm.push(HintVm.of(program)) }
+    glyph_contours(data, locate, gid, 0, mut shape, mut vm, metrics, hints)?
+    let (origin, _) = shape.sides
+    if origin != 0.0 {
+        for i in 0..shape.points.len() {
+            let p = shape.points[i]
+            shape.points[i] = GlyphPoint { x: p.x - origin, ..p }
+        }
+    }
     let builder = scene.PathBuilder.new()
     let start: u64 = 0
     for end in shape.ends {
@@ -69,20 +84,42 @@ pub fn outline_from_glyf(data: [u8], locate: (u64) -> (u64, u64) fails E, gid: u
     builder.finish()
 }
 
-priv fn glyph_contours(data: [u8], locate: (u64) -> (u64, u64) fails E, gid: u64, depth: u64, mut shape: Shape, mut vm: Vec<HintVm>, given: Option<GlyphHints>) fails { error.Error, E } {
+/// Lo más que mueven las instrucciones un punto del glifo, en unidades de la fuente. 0 si no cambian nada.
+fn glyph_shift(data: [u8], locate: (u64) -> (u64, u64) fails E, gid: u64, mut vm: Vec<HintVm>, metrics: SideBearings, hints: Instructions) -> f64 fails { error.Error, E } {
+    let plain = Shape.empty(SHIFT_BUDGET)
+    let drawn = Shape.empty(SHIFT_BUDGET)
+    let none: Vec<HintVm> = Vec.new()
+    glyph_contours(data, locate, gid, 0, mut plain, mut none, metrics, .None)?
+    glyph_contours(data, locate, gid, 0, mut drawn, mut vm, metrics, .Some(hints))?
+    if plain.points.len() != drawn.points.len() { return 0.0 }
+    let most = 0.0
+    for i in 0..plain.points.len() {
+        let p = plain.points[i]
+        let q = drawn.points[i]
+        most = geom.max(most, geom.max((p.x - q.x).abs(), (p.y - q.y).abs()))
+    }
+    most
+}
+
+priv fn glyph_contours(data: [u8], locate: (u64) -> (u64, u64) fails E, gid: u64, depth: u64, mut shape: Shape, mut vm: Vec<HintVm>, metrics: SideBearings, given: Option<Instructions>) fails { error.Error, E } {
     if depth > MAX_DEPTH { fail .Invalid("glifo compuesto demasiado profundo") }
     let (from, to) = locate(gid)?
     let glyph = data[from..to]
-    if glyph.len() == 0 { return }
+    if glyph.len() == 0 {
+        shape.sides = metrics.sides(gid, 0.0)
+        return
+    }
     if glyph.len() < 2 { fail .Invalid("glifo truncado") }
+    // Uno sin sitio para la caja solo puede ser un glifo sin contornos.
+    shape.sides = if glyph.len() >= 4 { metrics.sides(gid, std.bytes.load_u16_be(glyph, 2).to_i16().to_f64()) } else { (0.0, 0.0) }
     let num_contours = std.bytes.load_u16_be(glyph, 0).to_i16()
     if num_contours >= 0 {
         let point = shape.points.len()
         let contour = shape.ends.len()
         let (from, to) = parse_simple_glyph(glyph, num_contours.to_u64(), mut shape)?
-        shape.instruct(mut vm, given, glyph, gid, glyph[from..to], point, contour)
+        shape.instruct(mut vm, given, glyph[from..to], point, contour)
     } else if num_contours == -1 {
-        parse_compound_glyph(data, locate, glyph, gid, depth, mut shape, mut vm, given)?
+        parse_compound_glyph(data, locate, glyph, depth, mut shape, mut vm, metrics, given)?
     } else {
         fail .Invalid("número de contornos no válido")
     }
@@ -136,11 +173,12 @@ priv fn match_points(shape: Shape, placed: u64, child: u64, m: [f64; 4], parent:
     (p.x - (m[0] * q.x + m[2] * q.y), p.y - (m[1] * q.x + m[3] * q.y))
 }
 
-priv fn parse_compound_glyph(data: [u8], locate: (u64) -> (u64, u64) fails E, glyph: [u8], gid: u64, depth: u64, mut shape: Shape, mut vm: Vec<HintVm>, given: Option<GlyphHints>) fails { error.Error, E } {
+priv fn parse_compound_glyph(data: [u8], locate: (u64) -> (u64, u64) fails E, glyph: [u8], depth: u64, mut shape: Shape, mut vm: Vec<HintVm>, metrics: SideBearings, given: Option<Instructions>) fails { error.Error, E } {
     let pos: u64 = 10
     let placed = shape.points.len()
     let contour = shape.ends.len()
     let components: u64 = 0
+    let sides = shape.sides
     loop {
         components += 1
         if components > MAX_COMPONENTS || shape.budget == 0 { fail .Invalid("demasiados componentes") }
@@ -163,7 +201,9 @@ priv fn parse_compound_glyph(data: [u8], locate: (u64) -> (u64, u64) fails E, gl
         let (m, next) = component_scale(glyph, pos, flags)?
         pos = next
         let child = shape.points.len()
-        glyph_contours(data, locate, component_gid, depth + 1, mut shape, mut vm, given)?
+        glyph_contours(data, locate, component_gid, depth + 1, mut shape, mut vm, metrics, given)?
+        // El compuesto tiene los márgenes de este componente, tal cual: sin su escala ni su desplazamiento.
+        if flags & USE_MY_METRICS != 0 { sides = shape.sides }
 
         let dx = arg1.to_f64()
         let dy = arg2.to_f64()
@@ -186,9 +226,10 @@ priv fn parse_compound_glyph(data: [u8], locate: (u64) -> (u64, u64) fails E, gl
             shape.points[i] = GlyphPoint { x: m[0] * p.x + m[2] * p.y + dx, y: m[1] * p.x + m[3] * p.y + dy, on: p.on }
         }
         if flags & MORE_COMPONENTS == 0 {
+            shape.sides = sides
             if flags & WE_HAVE_INSTRUCTIONS != 0 && glyph.len() - pos >= 2 {
                 let len = std.bytes.load_u16_be(glyph, pos).to_u64()
-                if len <= glyph.len() - pos - 2 { shape.instruct(mut vm, given, glyph, gid, glyph[pos + 2..pos + 2 + len], placed, contour) }
+                if len <= glyph.len() - pos - 2 { shape.instruct(mut vm, given, glyph[pos + 2..pos + 2 + len], placed, contour) }
             }
             break
         }

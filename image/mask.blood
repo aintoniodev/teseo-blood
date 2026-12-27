@@ -1,5 +1,5 @@
 /// Máscaras propias de una imagen (ISO 32000-1, 8.9.6 y 11.6.5.3): `/SMask`, la máscara por color y la máscara de
-/// recorte explícita. Todas acaban en un plano de alfa de 8 bits. Portado de `src/content/image_mask.rs` y de su
+/// recorte explícita. Todas acaban en un plano de alfa, de 8 bits o de 1 si no hay más que dos valores. Portado de `src/content/image_mask.rs` y de su
 /// `weights.rs`.
 ///
 /// Las ya decodificadas quedan en el `Store`: muchas imágenes pequeñas pueden compartir una máscara enorme. Se
@@ -15,11 +15,13 @@ priv struct Decoded {
     data: Vec<u8>
     /// El plano, si ya está donde se quedará; `data` va entonces vacío.
     room: Option<Room> = .None
+    /// En `room` hay un bit por píxel.
+    packed: bool = false
 }
 
 priv fn keep_mask(c: Ctx, key: MaskKey, move found: Decoded) -> scene.ImageAlpha from {} needs { Io } {
     if found.room is .Some(room) {
-        return c.store.insert_room(key, found.width, found.height, found.interpolate, found.replaces_soft_mask, room)
+        return c.store.insert_room(key, found.width, found.height, found.interpolate, found.replaces_soft_mask, found.packed, room)
     }
     let data = std.mem.replace(mut found.data, [])
     c.store.insert_mask(key, found.width, found.height, found.interpolate, found.replaces_soft_mask, move data)
@@ -46,9 +48,9 @@ pub fn parse_mask(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32), bit
     let .Stream(found) = mask else { fail .Invalid("Image /Mask no válida") }
     let stream = found[0].clone()
     let target = target_of(c, stream, shrink)?
-    let key = MaskKey { reference: stream.id, soft: false, target }
     // Sin `/ImageMask` los lectores maduros la toman por alfa: como plantilla destaparía justo lo que oculta.
     let stencil = is_stencil(c, stream.dict)?
+    let key = MaskKey { reference: stream.id, soft: false, target }
     if c.store.mask(key) is .Some(alpha) { return .Some(alpha) }
     let decoded = if stencil { explicit_mask(c, stream, target)? } else { alpha_mask(c, stream, target)? }
     .Some(keep_mask(c, key, move decoded))
@@ -61,7 +63,7 @@ priv fn target_of(c: Ctx, stream: syntax.Stream, shrink: Option<Shrink>) -> Opti
     let dict = stream.dict
     let .Some(found) = shrink else { return .None }
     let drawn: (f64, f64) = if found.shared is .Some(d) { d } else { found.drawn }
-    let reduced = Shrink { drawn, factor: found.factor, shared: found.shared, budgeted: found.budgeted, coarse: found.coarse }
+    let reduced = Shrink { drawn, factor: found.factor, shared: found.shared, budgeted: found.budgeted, coarse: found.coarse, scaled: found.scaled }
     if is_jpx(c, dict)? {
         // Su tamaño sale del fichero y se elige siempre, quepa o no.
         let stored = stored_size(c, dict, .Stream(stream.clone()), .Some(reduced))?
@@ -108,12 +110,56 @@ priv fn gray_alpha(c: Ctx, stream: syntax.Stream, target: Option<(u32, u32)>, re
     let bits = values.as_integer(bits_obj, "BitsPerComponent")?
     let shown: (u32, u32) = if target is .Some(t) { t } else { size }
     let interpolate = parse_interpolate(c, dict)?
+    if target is .None && bits == 1 {
+        if (try packed_alpha(c, dict, input, size)) is .Ok(.Some(room)) {
+            return Decoded { width: size.0, height: size.1, interpolate, replaces_soft_mask, data: [], room: .Some(room), packed: true }
+        }
+    }
     if spread_plane(c, dict, input, size, bits, target, .None, 1) is .Some(room) {
         return Decoded { width: shown.0, height: shown.1, interpolate, replaces_soft_mask, data: [], room: .Some(room) }
     }
     let data = decode_plane(c, dict, input, size, bits, target, 1)?
     Decoded { width: shown.0, height: shown.1, interpolate, replaces_soft_mask, data: move data }
 }
+
+/// Una máscara gris de 1 bit, tal cual, si sus dos valores son el transparente y el opaco. `.None` si no lo son o hay que
+/// leerla como siempre.
+priv fn packed_alpha(c: Ctx, dict: syntax.Dict, input: Input, size: (u32, u32)) -> Option<Room> from {} needs { Io } fails { error.Error } {
+    if is_dct(c, dict)? || size.0.to_u64() * size.1.to_u64() > jpeg.MAX_PIXELS { return .None }
+    let converter = converter_for(c, dict, 1)?
+    if converter.count != 1 { return .None }
+    let pair: Vec<u8> = Vec.filled(6, 0u8)
+    if !converter.fill([0u16, 1], mut pair.slice_mut(0, 6)) { return .None }
+    let opaque_ones = pair[0] == 0 && pair[3] == 255
+    if !opaque_ones && !(pair[0] == 255 && pair[3] == 0) { return .None }
+    let row_bytes = (size.0.to_u64() + 7) / 8
+    let data = packed_samples(c, dict, input, row_bytes, size.1.to_u64())?
+    .Some(packed_room(c, data.view_of(), row_bytes * size.1.to_u64(), opaque_ones))
+}
+
+/// Los `length` bytes de unas muestras de 1 bit, dadas la vuelta si lo opaco es el cero. Lo que falte es transparente.
+priv fn packed_room(c: Ctx, data: [u8], length: u64, opaque_ones: bool) -> Room from {} needs { Io } {
+    let room = c.store.room(length)
+    let end = std.num.min(length, data.len())
+    if opaque_ones {
+        room.push(data[0..end])
+        return room
+    }
+    let some: Vec<u8> = Vec.filled(std.num.min(end, FLIPPED), 0u8)
+    let at: u64 = 0
+    while at < end {
+        let n = std.num.min(end - at, FLIPPED)
+        flip(data[at..at + n], mut some.slice_mut(0, n))
+        room.push(some.view_of()[0..n])
+        at += n
+    }
+    room
+}
+
+/// Bytes a los que se da la vuelta de una vez.
+priv const FLIPPED: u64 = 4096
+
+priv fn flip(data: [u8], mut out: [u8]) { for i in 0..out.len() { out[i] = data[i] ^ 255 } }
 
 /// Un píxel cuyas muestras, sin decodificar, caen todas en su rango no pinta.
 priv fn color_key(c: Ctx, dict: syntax.Dict, input: Input, ranges: [syntax.Obj], size: (u32, u32), bits: i64, target: Option<(u32, u32)>) -> scene.ImageAlpha from {} needs { Io } fails { error.Error } {
@@ -161,27 +207,40 @@ priv fn stencil_rows(c: Ctx, stream: syntax.Stream, mut sink: PlaneSink) needs {
     }
 }
 
+/// Ocho píxeles de cada vez: el producto pone una copia del byte cada nueve bits, así que el bit alto de cada octeto es un
+/// píxel, por orden.
 @overflow(wrap)
-priv fn fill_alpha(samples: [u8], at: u64, painted: bool, mut line: [u8]) {
+fn fill_alpha(samples: [u8], at: u64, painted: bool, mut line: [u8]) {
     let n = line.len()
-    for x in 0..n {
-        let i = at + x / 8
-        let paints = i < samples.len() && ((samples[i] & (0x80u8 >> (x % 8).to_u8())) != 0) == painted
-        line[x] = if paints { 255 } else { 0 }
+    let flip: u8 = if painted { 0 } else { 255 }
+    let from = std.num.min(at, samples.len())
+    let row = samples[from..std.num.min(samples.len(), from + (n + 7) / 8)]
+    let whole = std.num.min(row.len(), n / 8)
+    for i in 0..whole {
+        let bits = (row[i] ^ flip).to_u64() * 0x8040201008040201
+        std.bytes.store_u64_le_slice(mut line, i * 8, (bits >> 7 & 0x0101010101010101) * 255)
+    }
+    for x in whole * 8..n {
+        let i = x / 8
+        line[x] = if i < row.len() && ((row[i] ^ flip) & (0x80u8 >> (x % 8).to_u8())) != 0 { 255 } else { 0 }
     }
 }
 
-/// Una plantilla de 1 bit: pinta donde ella pintaría.
+/// Una plantilla de 1 bit: pinta donde ella pintaría. Las muestras que falten no pintan.
 priv fn explicit_mask(c: Ctx, stream: syntax.Stream, target: Option<(u32, u32)>) -> Decoded needs { Io } fails { error.Error } {
     let (width, height) = stencil_size(c, stream.dict)?
     let size = (width.to_u32(), height.to_u32())
-    let sink = PlaneSink.plane(0)
-    if target is .Some(t) { sink = PlaneSink.reduced(size, t, 1) }
-    stencil_rows(c, stream, mut sink)?
-    let data = sink.finish()
     let shown: (u32, u32) = if target is .Some(t) { t } else { size }
     let interpolate = parse_interpolate(c, stream.dict)?
-    Decoded { width: shown.0, height: shown.1, interpolate, replaces_soft_mask: false, data: move data }
+    let painted = painted_bit(c, stream.dict)?
+    let samples = stream_samples(c, stream)?
+    let room = Room.none()
+    if target is .Some(t) {
+        room = reduce_bits(c, samples.view_of(), if painted { 0x00 } else { 0xff }, size, t, if painted { (0, 255) } else { (255, 0) }, 1)
+    } else {
+        room = packed_room(c, samples.view_of(), (width + 7) / 8 * height, painted)
+    }
+    Decoded { width: shown.0, height: shown.1, interpolate, replaces_soft_mask: false, data: [], room: .Some(room), packed: target is .None }
 }
 
 /// Los pesos de la máscara propia de `dict`, con el mismo orden de preferencia que `parse_mask`. Quien los recibe los

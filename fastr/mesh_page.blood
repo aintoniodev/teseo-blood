@@ -20,7 +20,7 @@ priv const MOVE_CHUNK: u64 = 16384
 @derive(Copy) priv struct PreparedGeom { points: DevicePoints, blocks: MeshBlocks, quilt: Quilt, clean: bool }
 
 /// Página lista para dibujarse, con un fondo u otro.
-@derive(Copy) pub struct PreparedMesh { priv program: MeshProgram, priv geoms: [PreparedGeom], priv width: u32, priv height: u32, priv side: u64, priv pool: par.Pool, priv a: mem.Arena, priv quads: bool }
+@derive(Copy) pub struct PreparedMesh { priv program: MeshProgram, priv geoms: [PreparedGeom], priv width: u32, priv height: u32, priv side: u64, priv pool: par.Pool, priv a: mem.Arena, priv quads: bool, priv fl: inflate.Flate }
 
 /// Transformar los vértices que no se pueden tabular.
 @derive(Copy) priv struct MoveJob { vertices: shading.MeshVertices, matrix: geom.Matrix, out: std.ffi.MutPtr<[f32; 2]> }
@@ -49,6 +49,9 @@ priv const MOVE_CHUNK: u64 = 16384
     a: mem.Arena
     /// Solo repite el refinado de los píxeles ya marcados.
     again: bool
+    /// Sin alisar ni refinar nada.
+    plain: bool
+    till: Till
     /// El color se puede calcular de cuatro en cuatro (`takes_quads`).
     quads: bool
 }
@@ -56,7 +59,7 @@ priv const MOVE_CHUNK: u64 = 16384
 @derive(Copy) priv enum MeshJob { Move(MoveJob), Boxes(BoxesJob), Squares(SquaresJob), Tiles(TileJob) }
 
 @c_fn("fastr_mesh") pub fn fastr_mesh(arg: u64) -> u64 {
-    provide { std.Unsafe } { provide { mem.Sys } {
+    provide { std.Unsafe } { provide { par.Threads, mem.Sys } {
         let t = par.Task.of(arg)
         match t.context<MeshJob>() {
             .Move(j) => while t.next() is .Some(i) { j.piece(i) }
@@ -123,7 +126,7 @@ pub fn MeshPage.prepare(m: MeshPage, t: Tools, a: mem.Arena, s: scene.Scene, vie
     }
     // Las esquinas de una tesela de `side` píxeles son una más.
     let side = std.num.max(tile_corners(), 2) - 1
-    PreparedMesh { program: m.program, geoms: a.keep(move geoms), width: view.width, height: view.height, side, pool: t.pool, a, quads: true }
+    PreparedMesh { program: m.program, geoms: a.keep(move geoms), width: view.width, height: view.height, side, pool: t.pool, a, quads: true, fl: t.fl }
 }
 
 /// La misma página por el camino sin vectores, para comparar los dos.
@@ -174,10 +177,12 @@ pub fn PreparedMesh.draw(m: PreparedMesh, backdrop: Option<[f32; 3]>) -> surface
     let flags: [u64] = m.a.zeroed(tiles * m.side)
     let count = m.sample_count()
     let ready = MeshProgram { simple: program.is_simple(), ..program }
+    // La mitad de lo que le queda a la página para dibujarla con sus pliegues alisados; la otra, por si no llega.
+    let most = toll_limit(m.fl, width * height).saturating_sub(m.fl.inked()) / 2
     let job = TileJob {
         program: ready, geoms: m.geoms, width, height, side: m.side, tiles_x
         xs: refine_offsets(m.a, count, 0), ys: refine_offsets(m.a, count, 1)
-        flags, flags_at: std.ffi.MutPtr.from_raw<u64>(mem.address(m.a, flags)), rgb: mem.address(m.a, rgb.view_of()), a: m.a, again: false, quads: m.quads && ready.takes_quads()
+        flags, flags_at: std.ffi.MutPtr.from_raw<u64>(mem.address(m.a, flags)), rgb: mem.address(m.a, rgb.view_of()), a: m.a, again: false, plain: false, till: Till.open(m.a, most), quads: m.quads && ready.takes_quads()
     }
     m.pool.each(tiles, Jobs.mesh(), MeshJob.Tiles(job))
     let refined: u64 = 0
@@ -186,8 +191,22 @@ pub fn PreparedMesh.draw(m: PreparedMesh, backdrop: Option<[f32; 3]>) -> surface
         let more = TileJob { xs: refine_offsets(m.a, 64, 0), ys: refine_offsets(m.a, 64, 1), again: true, ..job }
         m.pool.each(tiles, Jobs.mesh(), MeshJob.Tiles(more))
     }
+    m.fl.ink(m.fl.inked().saturating_add(job.till.spent()))
+    if job.till.is_over() {
+        // Sin alisar: ninguna celda falta, pero los pliegues y los bordes de la malla salen a escalones.
+        let plain = TileJob { plain: true, till: Till.open(m.a, most), ..job }
+        m.pool.each(tiles, Jobs.mesh(), MeshJob.Tiles(plain))
+        m.fl.ink(m.fl.inked().saturating_add(plain.till.spent()))
+        if plain.till.is_over() { fail m.fl.exhausted() }
+        m.fl.coarsen()
+    }
     surface.Image.new(m.width, m.height, move rgb)?
 }
+
+/// Una esquina, una muestra refinada y un píxel que quizá esté en un pliegue, en ns.
+priv const CORNER_COST: u64 = 8
+priv const POINT_COST_IN_MESH: u64 = 10
+priv const FOLD_COST: u64 = 20
 
 /// Memoria de un hilo para las teselas.
 priv struct TileScratch {
@@ -213,14 +232,17 @@ priv fn clear_to<T: std.Copy>(mut v: Vec<T>, n: u64, zero: T) {
 }
 
 /// Toma teselas hasta que no quedan.
-priv fn TileJob.work(j: TileJob, t: par.Task) needs { mem.Mem } {
+priv fn TileJob.work(j: TileJob, t: par.Task) needs { par.Threads, mem.Mem } {
     let s = TileScratch {
         vis: Vec.new(), samples: Vec.new(), cells: Vec.new(), wide: Vec.new(), colors: Vec.new(), rgb: Vec.new()
         sample: SampleScratch.new(j.geoms.len()), refine: RefineScratch.new(), stack: Vec.new(), quilt: QuiltScratch.new()
     }
     s.rgb = std.Vec.filled(j.side * j.side * 3, 0u8)
     let a = j.a.on(t.worker)
+    let purse = Purse.of(j.till, t)
     while t.next() is .Some(index) {
+        // Ya no vale lo que se dibuje.
+        if purse.dry { break }
         let x0 = index % j.tiles_x * j.side
         let y0 = index / j.tiles_x * j.side
         let tile = MeshTile { x0, y0, w: std.num.min(j.side, j.width - x0), h: std.num.min(j.side, j.height - y0) }
@@ -236,14 +258,15 @@ priv fn TileJob.work(j: TileJob, t: par.Task) needs { mem.Mem } {
             let own = mem.address(a, s.rgb.view_of())
             for lr in 0..tile.h { let _ = mem.Sys.copy(own + lr * tile.w * 3, j.rgb + ((y0 + lr) * j.width + x0) * 3, tile.w * 3) }
         } else {
-            j.base_tile(tile, mut marks, mut s)
+            j.base_tile(mut purse, tile, mut marks, mut s)
             for lr in 0..tile.h { j.flags_at.write_at(index * j.side + lr, marks[lr]) }
         }
-        j.refine_tile(tile, marks[0..tile.h], mut s)
+        j.refine_tile(mut purse, tile, marks[0..tile.h], mut s)
         // Cada tesela tiene sus propios bytes de la imagen.
         let own = mem.address(a, s.rgb.view_of())
         for lr in 0..tile.h { let _ = mem.Sys.copy(j.rgb + ((y0 + lr) * j.width + x0) * 3, own + lr * tile.w * 3, tile.w * 3) }
     }
+    purse.close()
 }
 
 /// El byte de un valor no negativo, redondeado como `f64::round`; 0 si es NaN.
@@ -255,23 +278,28 @@ priv fn rounded_byte(x: f64) -> u8 {
 }
 
 /// Visibilidad y color de las esquinas de una tesela, sus píxeles lisos y, en `marks`, los que piden refinado.
-priv fn TileJob.base_tile(j: TileJob, tile: MeshTile, mut marks: [u64; 64], mut s: TileScratch) {
+priv fn TileJob.base_tile(j: TileJob, mut purse: Purse, tile: MeshTile, mut marks: [u64; 64], mut s: TileScratch) needs { par.Threads, std.Unsafe } {
+    purse.mine += tile.w * tile.h * j.geoms.len() * CORNER_COST
     let corners = MeshTile { x0: tile.x0, y0: tile.y0, w: tile.w + 1, h: tile.h + 1 }
     let n = corners.w * corners.h
     clear_to(mut s.vis, n * j.geoms.len(), 0u32)
     for g in 0..j.geoms.len() {
         let e = j.geoms[g]
         if e.clean {
-            quilt_corners(e.quilt, e.points, corners, mut s.quilt, mut s.vis[g * n..(g + 1) * n])
+            quilt_corners(mut purse, e.quilt, e.points, corners, mut s.quilt, mut s.vis[g * n..(g + 1) * n])
         } else {
-            rasterize_corners(e.blocks, e.points, corners, mut s.stack, mut s.vis[g * n..(g + 1) * n])
+            rasterize_corners(mut purse, e.blocks, e.points, corners, mut s.stack, mut s.vis[g * n..(g + 1) * n])
         }
     }
     if s.colors.len() < 3 * n { s.colors = std.Vec.filled(3 * n, 0.0f32) }
     let quads = j.quads && j.program.masks_cover(tile.x0.to_f64(), tile.y0.to_f64(), (tile.x0 + tile.w).to_f64(), (tile.y0 + tile.h).to_f64())
     for row in 0..corners.h { j.corner_row(corners, row, n, quads, mut s) }
     j.pack_cells(n, mut s)
-    for lr in 0..tile.h { marks[lr] = j.fold_row(tile, lr, n, mut s) | average_row(s.colors.view_of(), n, lr, tile.w, mut s.rgb[lr * tile.w * 3..(lr + 1) * tile.w * 3]) }
+    for lr in 0..tile.h {
+        let jumps = if j.plain { 0 } else { j.fold_row(mut purse, tile, lr, n, mut s) }
+        let rough = average_row(s.colors.view_of(), n, lr, tile.w, mut s.rgb[lr * tile.w * 3..(lr + 1) * tile.w * 3])
+        marks[lr] = if j.plain { 0 } else { jumps | rough }
+    }
 }
 
 /// El color de una fila de esquinas, de cuatro en cuatro si se puede.
@@ -385,7 +413,7 @@ priv fn corners4(v: [u64; 4], shift: u64) -> Corners4 {
 
 /// Los píxeles de una fila que están junto a un pliegue o a un borde de malla.
 @inline(never) @overflow(wrap)
-priv fn TileJob.fold_row(j: TileJob, tile: MeshTile, lr: u64, n: u64, mut s: TileScratch) -> u64 {
+priv fn TileJob.fold_row(j: TileJob, mut purse: Purse, tile: MeshTile, lr: u64, n: u64, mut s: TileScratch) -> u64 needs { par.Threads, std.Unsafe } {
     let stride = tile.w + 1
     // Primero, de cuatro en cuatro, los que hay que mirar despacio: casi ninguno.
     let doubt: u64 = 0
@@ -415,13 +443,14 @@ priv fn TileJob.fold_row(j: TileJob, tile: MeshTile, lr: u64, n: u64, mut s: Til
     while doubt != 0 {
         let lc = doubt.trailing_zeros()
         doubt &= doubt - 1
-        if lc >= tile.w { break }
-        if j.is_fold(tile, lc, lr, n, mut s) { folds |= 1u64 << lc }
+        // Mirar uno puede ser recorrer la malla entera.
+        if lc >= tile.w || !purse.spare(FOLD_COST) { break }
+        if j.is_fold(tile, lc, lr, n, mut s, mut purse.mine) { folds |= 1u64 << lc }
     }
     folds
 }
 
-priv fn TileJob.is_fold(j: TileJob, tile: MeshTile, lc: u64, lr: u64, n: u64, mut s: TileScratch) -> bool {
+priv fn TileJob.is_fold(j: TileJob, tile: MeshTile, lc: u64, lr: u64, n: u64, mut s: TileScratch, mut cost: u64) -> bool {
     let i = lr * (tile.w + 1) + lc
     let k = i + tile.w + 1
     let bare = false
@@ -437,27 +466,28 @@ priv fn TileJob.is_fold(j: TileJob, tile: MeshTile, lc: u64, lr: u64, n: u64, mu
     }
     if !bare { return false }
     for g in j.geoms {
-        let near = if g.clean { g.quilt.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.quilt) } else { g.blocks.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.stack) }
+        let near = if g.clean { g.quilt.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.quilt, mut cost) } else { g.blocks.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.stack, mut cost) }
         if near { return true }
     }
     false
 }
 
 /// Integra con todas las muestras los píxeles marcados de una tesela y los deja en `s.rgb`.
-priv fn TileJob.refine_tile(j: TileJob, tile: MeshTile, flags: [u64], mut s: TileScratch) {
+priv fn TileJob.refine_tile(j: TileJob, mut purse: Purse, tile: MeshTile, flags: [u64], mut s: TileScratch) needs { par.Threads, std.Unsafe } {
     let marked: u64 = 0
     for word in flags { marked += word.popcount() }
     if marked == 0 { return }
     let n = j.xs.len()
+    purse.mine += marked * n * j.geoms.len() * POINT_COST_IN_MESH
     let stride = marked * n
     clear_to(mut s.samples, stride * j.geoms.len(), 0u32)
     let job = RefineJob { tile, flags, xs: j.xs, ys: j.ys }
     for g in 0..j.geoms.len() {
         let e = j.geoms[g]
         if e.clean {
-            quilt_samples(e.quilt, e.points, job, mut s.refine, mut s.quilt, mut s.samples[g * stride..(g + 1) * stride])
+            quilt_samples(mut purse, e.quilt, e.points, job, mut s.refine, mut s.quilt, mut s.samples[g * stride..(g + 1) * stride])
         } else {
-            refine_samples(e.blocks, e.points, job, mut s.refine, mut s.stack, mut s.samples[g * stride..(g + 1) * stride])
+            refine_samples(mut purse, e.blocks, e.points, job, mut s.refine, mut s.stack, mut s.samples[g * stride..(g + 1) * stride])
         }
     }
     let quads = j.quads && j.program.masks_cover(tile.x0.to_f64(), tile.y0.to_f64(), (tile.x0 + tile.w).to_f64(), (tile.y0 + tile.h).to_f64())

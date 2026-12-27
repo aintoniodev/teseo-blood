@@ -30,19 +30,76 @@ priv const DEVICE_BYTE_SCALE: f64 = 255.0
     pub a: mem.Arena
     pub occlusion: bool
     pub tiling_choice: Option<bool>
+    /// Las rejillas de las celdas diminutas (`cells.blood`).
+    pub cells: [mem.Once<Option<CellTable>>]
     pub page_to_pixel: geom.Matrix
+    /// Con ella, las operaciones que fallan se apuntan y se saltan (`blame.blood`).
+    pub blame: Option<Blame> = .None
+    /// Dentro de una máscara un fallo no se salta: a medias destaparía lo que oculta. Falla quien la usa.
+    pub strict: bool = false
+    /// Las operaciones que ya fallaban antes de esta vuelta, un bit cada una; con `blame`.
+    pub known: [u64] = []
+    /// Solo se mide: lo que falla se salta sin apuntarlo.
+    pub probing: bool = false
+    /// La cuenta de lo hecho y lo que cuesta una muestra de cada sombreado (`meter.blood`).
+    meter: Meter
+    shades: [u64]
 }
 
 /// Dibuja la escena en modo exacto. `fl` infla las imágenes que siguen comprimidas.
 pub fn render(pool: par.Pool, fl: inflate.Flate, s: scene.Scene, view: surface.View, options: surface.Options) -> surface.Image
     needs { Render } fails { error.Error }
 {
+    fl.renew()
+    fl.check()?
     render_internal(pool, fl, s, view, options, true, .None)?
+}
+
+/// Como `render`, o como `render_blaming` si hay `blame`, sin gastar más de lo que le queda a la página hasta `most` en la cuenta de
+/// `Flate.ink`. Con menos muestras de las pedidas si no caben, y entonces lo apunta.
+pub fn render_within(pool: par.Pool, fl: inflate.Flate, s: scene.Scene, view: surface.View, options: surface.Options, blame: Option<Blame>, most: u64) -> surface.Image
+    needs { Render } fails { error.Error }
+{
+    let .Some(b) = blame else {
+        fl.renew()
+        fl.check()?
+        return render_with(pool, fl, s, view, options, true, .None, .None, .Some(most))?
+    }
+    blaming(pool, fl, s, view, options, b, .Some(most))?
+}
+
+/// Dibujos que se hacen como mucho al quitar lo que falla: uno que lo marca todo, otro sin ello y los que haga falta porque lo
+/// quitado tapaba algo que también falla.
+pub const BLAME_ROUNDS: u64 = 8
+
+/// `render` sin las operaciones que no se pueden dibujar, que quedan en `blame`. Es de esta escena.
+pub fn render_blaming(pool: par.Pool, fl: inflate.Flate, s: scene.Scene, view: surface.View, options: surface.Options, blame: Blame) -> surface.Image
+    needs { Render } fails { error.Error }
+{
+    blaming(pool, fl, s, view, options, blame, .None)?
+}
+
+priv fn blaming(pool: par.Pool, fl: inflate.Flate, s: scene.Scene, view: surface.View, options: surface.Options, blame: Blame, most: Option<u64>) -> surface.Image
+    needs { Render } fails { error.Error }
+{
+    for _ in 0..BLAME_ROUNDS {
+        let before = blame.total()
+        let image = render_with(pool, fl, s, view, options, true, .None, .Some(blame), most)?
+        if blame.total() == before { return image }
+    }
+    fail .Unsupported("demasiadas piezas que no se pueden dibujar")
 }
 
 /// `render` eligiendo si se ocultan los elementos tapados y el recorrido de los mosaicos; para las pruebas.
 pub fn render_internal(
     pool: par.Pool, fl: inflate.Flate, s: scene.Scene, view: surface.View, options: surface.Options, occlusion: bool, tiling_choice: Option<bool>,
+) -> surface.Image needs { Render } fails { error.Error } {
+    render_with(pool, fl, s, view, options, occlusion, tiling_choice, .None, .None)?
+}
+
+priv fn render_with(
+    pool: par.Pool, fl: inflate.Flate, s: scene.Scene, view: surface.View, options: surface.Options, occlusion: bool, tiling_choice: Option<bool>
+    blame: Option<Blame>, most: Option<u64>,
 ) -> surface.Image needs { Render } fails { error.Error } {
     let (samples, seed) = match options.mode {
         .Exact { samples, seed } => (samples, seed)
@@ -60,9 +117,16 @@ pub fn render_internal(
     // La escena preparada vive en su propia arena.
     let a = mem.Arena.open()
     defer a.close()
-    let materialized = materialize_exact(a, fl, s)?
+    let materialized = materialize_exact(a, fl, s, blame)?
     let prepared = prepare(a, materialized)?
-    let c = Ctx { scene: materialized, prepared, a, occlusion, tiling_choice, page_to_pixel: view.page_to_pixel }
+    let points = if tiling_choice is .None { width.saturating_mul(height).saturating_mul(samples.to_u64()) } else { 0 }
+    let cells = cell_tables(a, materialized, points)
+    let known: [u64] = if blame is .Some(b) { b.known(a) } else { [] }
+    let left = if most is .Some(n) { n.saturating_sub(fl.inked()) } else { std.u64.MAX }
+    let c = Ctx {
+        scene: materialized, prepared, a, occlusion, tiling_choice, cells, page_to_pixel: view.page_to_pixel, blame, known
+        meter: Meter.new(a, left), shades: shade_costs(a, materialized)
+    }
 
     let rgb: Vec<u8> = std.Vec.filled(total, 0u8)
     let workers = std.num.min(std.num.max(pool.threads(), 1), height)
@@ -76,10 +140,54 @@ pub fn render_internal(
         out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of()))
         next: a.zeroed<Atomic<u64>>(1)
         first_failed: a.zeroed<Atomic<u64>>(1)
+        fl
+        // En el modo exacto las muestras las elige quien lo pide, y el tiempo crece con ellas. Con `most` corta antes la cuenta.
+        net: fl.drawing_net(width.saturating_mul(height).saturating_mul(if most is .None { samples.to_u64() } else { 1 }))
+        step: 1
+        from: 0
+        to: samples
+        touched: .None
+        soft: .None
+        loud: []
+        block: 1
+        tall: height
+    }
+    if most is .Some(_) {
+        let (touched, soft) = c.touched(width, height)
+        job.touched = .Some(touched.keep(a))
+        if samples > SOFT_LEAST {
+            job.soft = .Some(soft.keep(a))
+            job.loud = a.zeroed<Atomic<u64>>((width + 63) / 64 * height)
+        }
+        let (step, rows) = probed_rows(height)
+        let probe = Job { c: Ctx { probing: true, ..c }, step, height: rows, ..job }
+        // La primera muestra va en todos los píxeles; las demás, solo en los apuntados.
+        pool.run(std.num.min(workers, rows), Jobs.rows(), Job { to: 1, ..probe })
+        let first = c.meter.spent()
+        job.next[0].store(0, .Relaxed)
+        let scale = height.to_f64() / rows.to_f64()
+        // Si no cabe ni la primera, las demás dan igual.
+        if samples > 1 && first_fits(first.to_f64() * scale, left.saturating_sub(first)) { pool.run(std.num.min(workers, rows), Jobs.rows(), Job { from: 1, to: 2, ..probe }) }
+        job.next[0].store(0, .Relaxed)
+        fl.sound()?
+        let fit = samples_that_fit(samples, first.to_f64() * scale, (c.meter.spent() - first).to_f64() * scale, left.saturating_sub(c.meter.spent()))
+        if fit < samples {
+            fl.coarsen()
+            job.samples = fit
+            job.to = fit
+            job.block = block_that_fits(first.to_f64() * scale, left.saturating_sub(c.meter.spent()))
+            if job.block > 1 { job.height = (height + job.block - 1) / job.block }
+        }
     }
     job.first_failed[0].store(std.u64.MAX, .Relaxed)
     // En hilos del pool, también con uno solo: tienen la pila grande que piden 300 niveles.
     pool.run(workers, Jobs.rows(), job)
+    // Se paró por tiempo: no es de ninguna fila.
+    fl.sound()?
+    if most is .Some(_) {
+        fl.ink(fl.inked().saturating_add(c.meter.spent()))
+        if c.meter.is_over() { fail fl.exhausted() }
+    }
     let failed = job.first_failed[0].load(.Relaxed)
     if failed != std.u64.MAX {
         // Un error no se puede pasar entre hilos (su texto no es `Copy`): se vuelve a dibujar aquí la primera fila que
@@ -87,7 +195,8 @@ pub fn render_internal(
         let w = Worker.new(a, 0)
         let sums: Vec<f64> = std.Vec.filled(width * 3, 0.0)
         let t_values: Vec<f64> = std.Vec.filled(width, 0.0)
-        render_row(job, mut w, failed, mut sums, mut t_values)?
+        let again = Job { c: Ctx { meter: c.meter.aside(a), ..c }, ..job }
+        render_row(again, mut w, failed, mut sums, mut t_values)?
         assert false
     }
     surface.Image.new(view.width, view.height, move rgb)?
@@ -103,6 +212,23 @@ pub fn render_internal(
     out: std.ffi.MutPtr<u8>
     next: [Atomic<u64>]
     first_failed: [Atomic<u64>]
+    fl: inflate.Flate
+    /// Los ns de procesador que se pueden gastar.
+    net: u64
+    /// Cada cuántas filas se toma una. Más de una, solo al medir.
+    step: u64
+    /// Las muestras que se toman de las `samples`.
+    from: u32
+    to: u32
+    /// Los píxeles que piden todas las muestras; sin él, todos.
+    touched: Option<exact.TouchedRef>
+    /// Los que cambian poco a poco. Al mirar cada fila se apuntan en `loud` los que cambian demasiado, que las piden también.
+    soft: Option<exact.TouchedRef>
+    loud: [Atomic<u64>]
+    /// El lado de los bloques de píxeles que comparten una muestra, cuando ni una por píxel cabe. Entonces `height` son filas de bloques.
+    block: u64
+    /// Las filas de la página.
+    tall: u64
 }
 
 @c_fn("exactr_rows") pub fn exactr_rows(arg: u64) -> u64 {
@@ -114,19 +240,27 @@ pub fn render_internal(
     1
 }
 
-/// Toma filas hasta que no quedan. Las que van detrás de una que ya falló no se calculan.
+/// Toma filas hasta que no quedan. También las que van detrás de una que ya falló: si no, lo que se cuenta dependería de quién
+/// llegara antes.
 priv fn render_rows(job: Job, worker_index: u64) needs { mem.Mem, libm.Libm } {
     let w = Worker.new(job.c.a, worker_index)
     let sums: Vec<f64> = std.Vec.filled(job.width * 3, 0.0)
     let t_values: Vec<f64> = std.Vec.filled(job.width, 0.0)
+    let seen: u64 = 0
     loop {
+        if job.c.meter.is_over() { break }
+        // El último recurso, como en `fastr/watch.blood`: lo que se lleva gastado acaba la página con error.
+        let now = mem.thread_ns()
+        let paid = try job.fl.pay_time(if seen == 0 || now < seen { 0 } else { now - seen }, job.net)
+        if paid is .Err(_) { break }
+        seen = now
         let row = job.next[0].fetch_add(1, .Relaxed)
         if row >= job.height { break }
-        if row > job.first_failed[0].load(.Relaxed) { continue }
         try {
-            render_row(job, mut w, row, mut sums, mut t_values)?
+            render_row(job, mut w, row * job.step, mut sums, mut t_values)?
         } catch { _ => lower(job.first_failed, row) }
     }
+    w.hand_in(job.c.meter)
 }
 
 priv fn lower(first: [Atomic<u64>], row: u64) {
@@ -138,34 +272,191 @@ priv fn lower(first: [Atomic<u64>], row: u64) {
     }
 }
 
-priv fn render_row(job: Job, mut w: Worker, row: u64, mut sums: Vec<f64>, mut t_values: Vec<f64>) needs { mem.Mem, libm.Libm } fails { error.Error } {
+priv fn render_row(job: Job, mut w: Worker, row: u64, mut sums: Vec<f64>, mut t_values: Vec<f64>) needs { mem.Mem, libm.Libm, std.Unsafe } fails { error.Error } {
     let width = job.width
     let samples = job.samples
-    let seed = job.seed
     for i in 0..width * 3 { sums[i] = 0.0 }
-    for sample in 0..samples {
-        let y = 0.0
-        if samples == 1 {
-            y = row.to_f64() + 0.5
-            for col in 0..width { t_values[col] = col.to_f64() + 0.5 }
-        } else {
-            let n = samples.to_f64()
-            let s = sample.to_f64()
-            let ry = hash_unit(hash_ry(row.to_u32(), seed))
-            y = row.to_f64() + frac((s + 0.5) / n + ry)
-            let radical = sample.reverse_bits().to_f64() / 4294967296.0
+    if job.block > 1 {
+        job.blocks_row(mut w, row, mut sums, mut t_values)?
+        return
+    }
+    // La primera muestra va en todos los píxeles. Las demás, solo en los apuntados: en los otros darían lo mismo.
+    if job.from == 0 {
+        for col in 0..width { t_values[col] = col.to_f64() }
+        job.sample_row(mut w, row, 0, mut t_values, width, mut sums)?
+        job.look_softly(mut w, row, mut t_values, mut sums)?
+    }
+    let from = std.num.max(job.from, 1)
+    let .Some(map) = job.touched else {
+        for sample in from..job.to {
+            for col in 0..width { t_values[col] = col.to_f64() }
+            job.sample_row(mut w, row, sample, mut t_values, width, mut sums)?
+        }
+        job.write_row(row, sums)
+        return
+    }
+    if from < job.to {
+        let columns: Vec<u64> = std.mem.replace(mut w.columns, Vec.new())
+        map.columns(row, width, mut columns)
+        job.add_loud(row, mut columns)
+        let part: Vec<f64> = std.mem.replace(mut w.part, Vec.new())
+        let count = columns.len()
+        refill(mut part, count * 3, 0.0)
+        let done = try job.sample_columns(mut w, row, from, columns, mut t_values, mut part)
+        if done is .Ok(_) && !job.c.probing {
+            // Las sumas son exactas: cada muestra es un color de 24 bits por 255, y son pocas.
+            let at: u64 = 0
             for col in 0..width {
-                let rx = hash_unit(hash_rx(row.to_u32(), col.to_u32(), seed))
-                t_values[col] = col.to_f64() + frac(radical + rx)
+                if at < count && columns[at] == col {
+                    for ch in 0..3u64 { sums[col * 3 + ch] += part[at * 3 + ch] }
+                    at += 1
+                } else { for ch in 0..3u64 { sums[col * 3 + ch] *= samples.to_f64() } }
             }
         }
-        let pixel_run = exact.Run { origin: geom.Point.new(0.0, y), dir: geom.Point.new(1.0, 0.0), t: t_values.view_of() }
-        let page_run = pixel_run.transform(job.page_to_pixel_inv)
-        job.c.render_root(mut w, page_run, mut sums)?
+        w.columns = columns
+        w.part = part
+        done?
     }
-    let n = samples.to_f64()
-    let base = row * width * 3
-    for i in 0..width * 3 {
+    if !job.c.probing { job.write_row(row, sums) }
+}
+
+/// Una fila de bloques, cada uno con el color de su centro.
+priv fn Job.blocks_row(job: Job, mut w: Worker, row: u64, mut sums: Vec<f64>, mut t_values: Vec<f64>) needs { mem.Mem, libm.Libm, std.Unsafe } fails { error.Error } {
+    let b = job.block
+    let n = (job.width + b - 1) / b
+    let half = b.to_f64() / 2.0
+    for k in 0..n { t_values[k] = geom.min((k * b).to_f64() + half, job.width.to_f64() - 0.5) }
+    let y = geom.min((row * b).to_f64() + half, job.tall.to_f64() - 0.5)
+    job.sample_line(mut w, y, t_values.slice(0, n), mut sums)?
+    // De atrás adelante, para no pisar los que faltan.
+    for back in 0..job.width {
+        let col = job.width - 1 - back
+        for ch in 0..3u64 { sums[col * 3 + ch] = sums[col / b * 3 + ch] }
+    }
+    for line in row * b..std.num.min((row + 1) * b, job.tall) { job.write_row(line, sums) }
+}
+
+/// Con menos muestras, mirar un píxel que cambia poco a poco cuesta más que tomarlas.
+priv const SOFT_LEAST: u32 = 8
+/// Lo que puede cambiar un píxel así de esquina a esquina para que valga su centro, en niveles. Si es una rampa, el centro es la
+/// media; y si solo cambia medio píxel, se aparta de ella un octavo de esto: un nivel.
+priv const SOFT_MOST: f64 = 8.0
+/// Dónde se mira: el centro y, casi en ellas, las esquinas.
+priv const SOFT_AT: [(f64, f64); 5] = [(0.5, 0.5), (0.01, 0.01), (0.99, 0.01), (0.01, 0.99), (0.99, 0.99)]
+
+/// Los píxeles sin ningún borde donde el color cambia poco a poco: si apenas cambia, su suma pasa a ser la del centro.
+priv fn Job.look_softly(job: Job, mut w: Worker, row: u64, mut t_values: Vec<f64>, mut sums: Vec<f64>) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let .Some(soft) = job.soft else { return }
+    let .Some(map) = job.touched else { return }
+    let columns: Vec<u64> = std.mem.replace(mut w.gradual, Vec.new())
+    soft.columns_without(map, row, mut columns)
+    if columns.len() == 0 {
+        w.gradual = columns
+        return
+    }
+    let part: Vec<f64> = std.mem.replace(mut w.part, Vec.new())
+    let low: Vec<f64> = std.mem.replace(mut w.low, Vec.new())
+    let high: Vec<f64> = std.mem.replace(mut w.high, Vec.new())
+    let done = try job.look_at(mut w, row, columns, mut t_values, mut sums, mut part, mut low, mut high)
+    w.gradual = columns
+    w.part = part
+    w.low = low
+    w.high = high
+    done?
+}
+
+priv fn Job.look_at(
+    job: Job, mut w: Worker, row: u64, columns: [u64], mut t_values: Vec<f64>, mut sums: Vec<f64>, mut part: Vec<f64>, mut low: Vec<f64>, mut high: Vec<f64>,
+) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let n = columns.len()
+    let middle: Vec<f64> = Vec.new()
+    for k in 0..5u64 {
+        let (dx, dy) = SOFT_AT[k]
+        refill(mut part, n * 3, 0.0)
+        for i in 0..n { t_values[i] = columns[i].to_f64() + dx }
+        job.sample_line(mut w, row.to_f64() + dy, t_values.slice(0, n), mut part)?
+        if k == 0 {
+            middle = part.clone()
+            low = part.clone()
+            high = part.clone()
+        } else {
+            for i in 0..n * 3 {
+                low[i] = geom.min(low[i], part[i])
+                high[i] = geom.max(high[i], part[i])
+            }
+        }
+    }
+    for i in 0..n {
+        let col = columns[i]
+        let wide = false
+        for ch in 0..3u64 { wide = wide || high[i * 3 + ch] - low[i * 3 + ch] > SOFT_MOST }
+        if wide { let _ = job.loud[row * ((job.width + 63) / 64) + col / 64].fetch_or(1u64 << (col % 64), .Relaxed) } else {
+            for ch in 0..3u64 { sums[col * 3 + ch] = middle[i * 3 + ch] }
+        }
+    }
+}
+
+/// Añade las columnas de `loud` a las que ya hay, en orden.
+priv fn Job.add_loud(job: Job, row: u64, mut columns: Vec<u64>) {
+    if job.soft is .None { return }
+    let across = (job.width + 63) / 64
+    let before = columns.len()
+    for k in 0..across {
+        let bits = job.loud[row * across + k].load(.Relaxed)
+        while bits != 0 {
+            columns.push(k * 64 + bits.trailing_zeros())
+            bits &= bits - 1
+        }
+    }
+    if columns.len() > before && before > 0 { columns.sort() }
+}
+
+priv fn Job.sample_columns(job: Job, mut w: Worker, row: u64, from: u32, columns: [u64], mut t_values: Vec<f64>, mut part: Vec<f64>) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    if columns.len() == 0 { return }
+    for sample in from..job.to {
+        for k in 0..columns.len() { t_values[k] = columns[k].to_f64() }
+        job.sample_row(mut w, row, sample, mut t_values, columns.len(), mut part)?
+    }
+}
+
+/// Suma a `sums` la muestra `sample` de los `count` primeros píxeles de `t_values`, que llega con sus columnas.
+priv fn Job.sample_row(job: Job, mut w: Worker, row: u64, sample: u32, mut t_values: Vec<f64>, count: u64, mut sums: Vec<f64>) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    w.work += count * ROW_SAMPLE
+    let y = job.place(row, sample, mut t_values.slice_mut(0, count))
+    job.trace(mut w, y, t_values[0..count], mut sums)?
+}
+
+/// Suma a `sums` lo que hay a la altura `y` en cada una de las posiciones de `at`.
+priv fn Job.sample_line(job: Job, mut w: Worker, y: f64, at: [f64], mut sums: Vec<f64>) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    w.work += at.len() * ROW_SAMPLE
+    job.trace(mut w, y, at, mut sums)?
+}
+
+priv fn Job.trace(job: Job, mut w: Worker, y: f64, at: [f64], mut sums: Vec<f64>) needs { mem.Mem, libm.Libm } fails { error.Error } {
+    let back = job.page_to_pixel_inv
+    // Lo mismo que `Run.transform`.
+    job.c.render_root(mut w, exact.Run { origin: back.apply(geom.Point.new(0.0, y)), dir: back.apply_vector(geom.Point.new(1.0, 0.0)), t: at }, mut sums)?
+}
+
+/// Mueve cada columna de `ts` a su muestra dentro del píxel; devuelve la altura, la misma para toda la fila.
+priv fn Job.place(job: Job, row: u64, sample: u32, mut ts: [f64]) -> f64 {
+    if job.samples == 1 {
+        for k in 0..ts.len() { ts[k] = ts[k] + 0.5 }
+        return row.to_f64() + 0.5
+    }
+    let seed = job.seed
+    let radical = sample.reverse_bits().to_f64() / 4294967296.0
+    for k in 0..ts.len() {
+        let col = ts[k]
+        ts[k] = col + frac(radical + hash_unit(hash_rx(row.to_u32(), col.to_u32(), seed)))
+    }
+    row.to_f64() + frac((sample.to_f64() + 0.5) / job.samples.to_f64() + hash_unit(hash_ry(row.to_u32(), seed)))
+}
+
+priv fn Job.write_row(job: Job, row: u64, sums: Vec<f64>) needs { std.Unsafe } {
+    let n = job.samples.to_f64()
+    let base = row * job.width * 3
+    for i in 0..job.width * 3 {
         let rounded = (sums[i] / n).round()
         let byte: u8 = if rounded >= 255.0 { 255 } else if rounded > 0.0 { rounded.to_u64().to_u8() } else { 0 }
         // Cada fila tiene sus propios bytes y la toma un solo hilo.

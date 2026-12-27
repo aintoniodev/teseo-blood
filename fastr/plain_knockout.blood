@@ -4,6 +4,9 @@
 /// 11.4.6). Un elemento opaco en modo normal tapa lo de debajo sea lo que sea, así que si todos lo son el grupo da lo mismo
 /// sin la marca, y la página puede ir por el camino rápido. Es lo corriente: las marcas de agua y los pies que añade
 /// Acrobat vienen en un grupo así.
+///
+/// Uno translúcido tampoco la necesita si no pisa a ninguno de los que van antes en el grupo: lo que tiene debajo es el fondo
+/// inicial. Es lo de los cuadros de texto de InDesign con unas letras a media tinta. Se mira con las cajas.
 namespace fastr
 
 /// Grupos anidados que se miran por dentro.
@@ -25,21 +28,119 @@ priv fn opaque_image(s: scene.Scene, id: scene.ImageId) -> bool {
 /// Si todo lo que pinta el nodo es opaco. `budget` acota las operaciones que se miran.
 priv fn paints_opaque(s: scene.Scene, id: scene.NodeId, depth: u64, mut budget: u64) -> bool {
     if depth > PLAIN_DEPTH || id.index() >= s.nodes.len() { return false }
+    for op in s.nodes[id.index()].ops { if !opaque_op(s, op, depth, mut budget) { return false } }
+    true
+}
+
+priv fn opaque_op(s: scene.Scene, op: scene.Op, depth: u64, mut budget: u64) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    if !opaque_state(s, op_state(op)) { return false }
+    match op {
+        .Fill { paint, .. } => solid(s, paint)
+        .Stroke { paint, .. } => solid(s, paint)
+        .Glyphs { run, .. } => run.index() < s.runs.len() && solid(s, s.runs[run.index()].paint)
+        .Image { image, .. } => opaque_image(s, image)
+        .Child { node, .. } => paints_opaque(s, node, depth + 1, mut budget)
+        .Shade { .. } => false
+    }
+}
+
+/// Por dónde han pasado los elementos de un grupo, en su espacio.
+priv struct Laid {
+    boxes: Vec<geom.Rect>
+    /// Hay alguno que no se sabe dónde cae.
+    lost: bool
+}
+
+/// Si cada elemento del nodo es opaco o cae donde no ha pintado ninguno de los anteriores. `m` va al espacio del grupo.
+priv fn lies_apart(s: scene.Scene, id: scene.NodeId, m: geom.Matrix, depth: u64, mut budget: u64, mut laid: Laid) -> bool {
+    if depth > PLAIN_DEPTH || id.index() >= s.nodes.len() { return false }
     for op in s.nodes[id.index()].ops {
-        if budget == 0 { return false }
-        budget -= 1
-        if !opaque_state(s, op_state(op)) { return false }
-        let good = match op {
-            .Fill { paint, .. } => solid(s, paint)
-            .Stroke { paint, .. } => solid(s, paint)
-            .Glyphs { run, .. } => run.index() < s.runs.len() && solid(s, s.runs[run.index()].paint)
-            .Image { image, .. } => opaque_image(s, image)
-            .Child { node, .. } => paints_opaque(s, node, depth + 1, mut budget)
-            .Shade { .. } => false
+        if op is .Child { node, to_node, .. } {
+            if node.index() >= s.nodes.len() || to_node.index() >= s.matrices.len() { return false }
+            // Sin grupo propio no es un elemento: lo son los suyos.
+            if s.nodes[node.index()].group is .None && opaque_state(s, op_state(op)) {
+                if !lies_apart(s, node, s.matrices[to_node.index()].then(m), depth + 1, mut budget, mut laid) { return false }
+                continue
+            }
         }
-        if !good { return false }
+        let opaque = opaque_op(s, op, depth, mut budget)
+        let place = op_place(s, op, m, depth, mut budget)
+        if !opaque {
+            let .Some(box) = place else { return false }
+            if laid.lost || !veil(s, op) { return false }
+            if budget < laid.boxes.len() { return false }
+            budget -= laid.boxes.len()
+            for r in laid.boxes.view_of() { if r.x0() < box.x1() && box.x0() < r.x1() && r.y0() < box.y1() && box.y0() < r.y1() { return false } }
+        }
+        if place is .Some(box) { laid.boxes.push(box) } else { laid.lost = true }
     }
     true
+}
+
+/// Un elemento translúcido cuya opacidad no es forma (`/AIS`), de color liso, de imagen o un grupo.
+priv fn veil(s: scene.Scene, op: scene.Op) -> bool {
+    let id = op_state(op)
+    if id.index() >= s.states.len() || s.states[id.index()].alpha_is_shape { return false }
+    match op {
+        .Fill { paint, .. } => solid(s, paint)
+        .Stroke { paint, .. } => solid(s, paint)
+        .Image { .. } => true
+        .Child { .. } => true
+        _ => false
+    }
+}
+
+/// La caja de lo que pinta una operación, sin contar su recorte; `.None` si no se sabe.
+priv fn op_place(s: scene.Scene, op: scene.Op, m: geom.Matrix, depth: u64, mut budget: u64) -> Option<geom.Rect> {
+    if budget == 0 { return .None }
+    budget -= 1
+    match op {
+        .Fill { path, to_node, .. } => path_place(s, path, to_node, 0.0, m)
+        .Stroke { path, to_node, style, .. } => {
+            if style.index() >= s.strokes.len() { return .None }
+            let line = s.strokes[style.index()]
+            // El trazo de ancho cero mide lo que un píxel, y aquí no se sabe cuánto es.
+            if !(line.width > 0.0) { return .None }
+            // Una esquina cuadrada llega a √2 medios anchos y una en punta, a lo que diga su tope.
+            path_place(s, path, to_node, 0.5 * line.width * geom.max(1.5, line.miter_limit), m)
+        }
+        .Image { to_node, .. } => {
+            if to_node.index() >= s.matrices.len() { return .None }
+            .Some(geom.Rect.new(0.0, 0.0, 1.0, 1.0).transform_bbox(s.matrices[to_node.index()].then(m)))
+        }
+        .Child { node, to_node, .. } => {
+            if to_node.index() >= s.matrices.len() { return .None }
+            node_place(s, node, s.matrices[to_node.index()].then(m), depth + 1, mut budget)
+        }
+        _ => .None
+    }
+}
+
+priv fn path_place(s: scene.Scene, path: scene.PathId, to_node: scene.MatrixId, reach: f64, m: geom.Matrix) -> Option<geom.Rect> {
+    if to_node.index() >= s.matrices.len() { return .None }
+    let .Some(data) = s.paths.get(path) else { return .None }
+    let .Some(r) = data.bbox() else { return .None }
+    .Some(geom.Rect.new(r.x0() - reach, r.y0() - reach, r.x1() + reach, r.y1() + reach).transform_bbox(s.matrices[to_node.index()].then(m)))
+}
+
+priv fn node_place(s: scene.Scene, id: scene.NodeId, m: geom.Matrix, depth: u64, mut budget: u64) -> Option<geom.Rect> {
+    if depth > PLAIN_DEPTH || id.index() >= s.nodes.len() { return .None }
+    let node = s.nodes[id.index()]
+    if node.bbox is .Some(r) { return .Some(r.transform_bbox(m)) }
+    let all: Option<geom.Rect> = .None
+    for op in node.ops {
+        let .Some(r) = op_place(s, op, m, depth, mut budget) else { return .None }
+        all = if all is .Some(before) { .Some(before.join(r)) } else { .Some(r) }
+    }
+    all
+}
+
+/// Si el grupo knockout da lo mismo sin serlo.
+priv fn mark_is_idle(s: scene.Scene, id: scene.NodeId, mut budget: u64) -> bool {
+    let laid = Laid { boxes: Vec.new(), lost: false }
+    lies_apart(s, id, geom.Matrix.identity(), 0, mut budget, mut laid)
 }
 
 /// La escena sin la marca en los grupos knockout donde no se nota.
@@ -51,7 +152,7 @@ pub fn without_plain_knockouts(a: mem.Arena, s: scene.Scene) -> scene.Scene from
     for i in 0..s.nodes.len() {
         let node = s.nodes[i]
         if node.group is .Some(g) {
-            if g.knockout && paints_opaque(s, scene.NodeId.of(i.to_u32()), 0, mut budget) {
+            if g.knockout && mark_is_idle(s, scene.NodeId.of(i.to_u32()), mut budget) {
                 any = true
                 nodes.push(scene.Node { group: .Some(scene.Group { knockout: false, ..g }), ..node })
                 continue

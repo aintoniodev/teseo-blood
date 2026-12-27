@@ -2,7 +2,7 @@
 /// celdas que toca; aquí cada eje se resuelve una vez y una fila que cae en la misma fila de muestras que la anterior se
 /// repite. Al ampliar, casi todos los píxeles tienen el color de una sola muestra.
 ///
-/// Los bytes son los mismos: un píxel del borde de la imagen, o con un color que queda en un empate al medio, se pide a
+/// Los bytes son los mismos (salvo un nivel, muy de vez en cuando, en lo opaco que se reduce y luego se mezcla): un píxel del borde de la imagen, o con un color que queda en un empate al medio, se pide a
 /// `Picture.sample`.
 namespace fastr
 
@@ -20,15 +20,33 @@ struct AxisSpan { cells: Vec<AxisCell>, touch: Vec<AxisTouch>, lengths: Vec<f64>
 @derive(Copy) struct AxisLine { slope: f64, start: f64, flip: bool }
 
 @inline(always)
-priv fn AxisLine.at(l: AxisLine, x: i32) -> f64 {
+fn AxisLine.at(l: AxisLine, x: i32) -> f64 {
     let p = l.slope * x.to_f64() + l.start
     if l.flip { 1.0 - p } else { p }
 }
 
 /// Píxeles de la zona por debajo de los que no merece la pena preparar los ejes.
 priv const LEAST_AREA: u64 = 64
-/// Celdas por píxel en un eje como mucho: con más, el camino de siempre cambia de método.
-priv const MOST_TOUCHED: u64 = 28
+/// Celdas por píxel a partir de las que `Picture.sample` deja de sumar áreas y mira unos pocos puntos (`MAX_PIECES`).
+priv const MOST_PIECES: u64 = 4096
+/// Celdas por píxel en un eje hasta las que un empate se le pide a `Picture.sample`, que las suma todas otra vez para ese
+/// píxel. Es lo que mide un píxel que toca 28 de color y 28 de máscara con lo que sobra por los bordes: hasta ahí un empate
+/// cuesta poco. Más allá costaría cada columna lo que la fila entera, y se queda la suma por ejes, que da el mismo empate
+/// redondeado en otro orden.
+priv const CLOSE_TIES: u64 = 60
+
+/// Celdas de color y de máscara que puede tocar un píxel en un eje. Depende solo de la imagen y de su matriz, nunca de la
+/// banda: así el camino que se toma no cambia con el número de hilos.
+fn AxisLine.pieces(l: AxisLine, colors: u64, masks: u64) -> u64 {
+    axis_pieces(l.slope.abs(), colors) + if masks == 0 { 0 } else { axis_pieces(l.slope.abs(), masks) }
+}
+
+/// Un tramo de `size` toca las celdas que caben en él y una partida por cada punta.
+priv fn axis_pieces(size: f64, count: u64) -> u64 {
+    let n = count.to_f64()
+    let most = (size * n).ceil() + 1.0
+    if most < n { most.to_u64() } else { count }
+}
 
 /// Los píxeles `lo..hi` frente a `colors` celdas de color y `masks` de máscara (0 si no hay).
 @overflow(wrap)
@@ -131,6 +149,8 @@ struct StraightRow {
     tones: Vec<u64>
     /// Mezcla vertical de cada celda: color por alfa y alfa. Solo donde hace falta.
     mixes: Vec<f64>
+    /// Lo mismo en 32 bits, para `shrink_part`.
+    rough: Vec<f32>
     /// Color y cobertura de cada columna de la zona.
     line: Vec<f32>
     /// Columnas que se piden a `Picture.sample` en cada fila: quedan en un empate.
@@ -144,7 +164,7 @@ fn StraightRow.new() -> StraightRow {
     let levels: [f32; 256] = [0.0f32; 256]
     for i in 0..256u64 { levels[i] = (i.to_f64() / 255.0).to_f32() }
     StraightRow {
-        tones: Vec.new(), mixes: Vec.new(), line: Vec.new()
+        tones: Vec.new(), mixes: Vec.new(), rough: Vec.new(), line: Vec.new()
         ties: Vec.new(), levels, only: MIXED
     }
 }
@@ -154,10 +174,61 @@ fn StraightRow.restart(mut r: StraightRow, columns: u64, cells: u64) {
     if r.tones.len() < cells {
         r.tones = std.Vec.filled(cells, 0u64)
         r.mixes = std.Vec.filled(cells * 4, 0.0)
+        r.rough = std.Vec.filled(cells * 4, 0.0f32)
     }
     if r.line.len() < columns * 4 { r.line = std.Vec.filled(columns * 4, 0.0f32) }
     r.ties.truncate(0)
     r.only = MIXED
+}
+
+/// El alfa propio de la imagen, si lo hay: un byte por píxel o, con `bits`, un bit. `step` es lo que hay de una fila a la
+/// siguiente, en píxeles.
+@derive(Copy) struct OwnMask { data: [u8], step: u64, rows: u64, bits: bool }
+
+fn OwnMask.none() -> OwnMask { OwnMask { data: [], step: 0, rows: 0, bits: false } }
+
+/// La de `m`, que trae todas sus filas.
+fn OwnMask.of(m: scene.ImageAlpha) -> OwnMask from { m } {
+    OwnMask { data: m.data, step: if m.bits { m.stride() * 8 } else { m.width.to_u64() }, rows: m.height.to_u64(), bits: m.bits }
+}
+
+/// El alfa del píxel `at`, contado en pasos de fila.
+@inline(always) @overflow(wrap)
+fn OwnMask.value(m: OwnMask, at: u64) -> u64 {
+    if m.bits { (m.data[at / 8].to_u64() >> (7 - at % 8) & 1) * 255 } else { m.data[at].to_u64() }
+}
+
+/// Si los píxeles `from..to` de una fila valen todos lo mismo.
+@overflow(wrap)
+fn OwnMask.is_even(m: OwnMask, from: u64, to: u64) -> bool {
+    if !m.bits {
+        let line = m.data[from..to]
+        for i in 1..line.len() { if line[i] != line[0] { return false } }
+        return true
+    }
+    let first = m.value(from)
+    let at = from
+    while at < to {
+        let n = std.num.min(to - at, 64)
+        let bits = bits_from(m.data, at) >> (64 - n)
+        if bits != (if first == 0 { 0 } else { std.u64.MAX >> (64 - n) }) { return false }
+        at += n
+    }
+    true
+}
+
+/// Hasta 64 bits de `data` desde el `at`, el primero el más alto. Lo que no haya es cero.
+@inline(always) @overflow(wrap)
+priv fn bits_from(data: [u8], at: u64) -> u64 {
+    let first = at / 8
+    let skip = at % 8
+    if first + 9 <= data.len() {
+        let word = std.bytes.load_u64_le(data, first).swap_bytes()
+        return word << skip | (data[first + 8].to_u64() << skip) >> 8
+    }
+    let word: u64 = 0
+    for k in 0..8u64 { word = word << 8 | if first + k < data.len() { data[first + k].to_u64() } else { 0 } }
+    word << skip
 }
 
 /// De dónde salen las muestras de una fila: la columna `i` del eje horizontal está en `base + i * step`.
@@ -166,33 +237,117 @@ fn StraightRow.restart(mut r: StraightRow, columns: u64, cells: u64) {
 @inline(always) @overflow(wrap)
 priv fn Picture.samples_at(p: Picture, cell: AxisCell, mask_width: u64, turned: bool) -> Samples {
     if turned {
-        return Samples { base: cell.color * 3, step: p.width * 3, mask_base: cell.mask, mask_step: mask_width }
+        return Samples { base: cell.color * p.step, step: p.width * p.step, mask_base: cell.mask, mask_step: mask_width }
     }
-    Samples { base: cell.color * p.width * 3, step: 3, mask_base: cell.mask * mask_width, mask_step: 1 }
+    Samples { base: cell.color * p.width * p.step, step: p.step, mask_base: cell.mask * mask_width, mask_step: 1 }
 }
 
 /// Color y alfa de una celda en un solo número.
 @inline(always) @overflow(wrap)
-priv fn tone_at(rgb: [u8], mask: [u8], s: Samples, cell: AxisCell) -> u64 {
+priv fn tone_at(p: Picture, own: OwnMask, s: Samples, cell: AxisCell) -> u64 {
     let at = s.base + cell.color * s.step
-    let tone = rgb[at..at + 3]
-    let alpha: u64 = if mask.len() == 0 { 255 } else { mask[s.mask_base + cell.mask * s.mask_step].to_u64() }
+    let tone = tone_of(p.rgb, at, p.step)
+    let alpha: u64 = 255
+    if own.data.len() != 0 {
+        let i = s.mask_base + cell.mask * s.mask_step
+        alpha = own.value(i)
+    }
     tone[0].to_u64() | tone[1].to_u64() << 8 | tone[2].to_u64() << 16 | alpha << 24
 }
 
+/// Celdas que se miran juntas por si no se ve ninguna.
+priv const TONE_BLOCK: u64 = 64
+
+/// Si la máscara es cero entre las columnas `one` y `other` en todas las filas de `touch`.
+@overflow(wrap)
+priv fn is_clear(own: OwnMask, one: u64, other: u64, ys: AxisSpan, touch: AxisTouch) -> bool {
+    let lo = std.num.min(one, other)
+    let hi = std.num.max(one, other) + 1
+    let last = std.u64.MAX
+    for k in 0..touch.count {
+        let row = ys.cells[touch.first + k].mask
+        // Varias celdas seguidas pueden caer en la misma fila de la máscara.
+        if row == last { continue }
+        last = row
+        if own.bits {
+            // Un bloque no pasa de 64 columnas de la máscara.
+            if bits_from(own.data, row * own.step + lo) >> (64 - (hi - lo)) != 0 { return false }
+            continue
+        }
+        let line = own.data[row * own.step + lo..row * own.step + hi]
+        let any: u8 = 0
+        for i in 0..line.len() { any |= line[i] }
+        if any != 0 { return false }
+    }
+    true
+}
+
+/// Los tonos de las celdas `cells`, que empiezan en la `from`. Una transparente vale cero, tenga el color que tenga.
+@overflow(wrap)
+priv fn block_tones(mut tones: [u64], p: Picture, own: OwnMask, turned: bool, cells: [AxisCell], from: u64, ys: AxisSpan, touch: AxisTouch) {
+    if own.bits && !turned { return bit_tones(mut tones, p, own, cells, from, ys, touch) }
+    let n = tones.len()
+    let first = p.samples_at(ys.cells[touch.first], own.step, turned)
+    for j in 0..n { tones[j] = seen(tone_at(p, own, first, cells[j])) }
+    for k in 1..touch.count {
+        let s = p.samples_at(ys.cells[touch.first + k], own.step, turned)
+        for j in 0..n { if seen(tone_at(p, own, s, cells[j])) != tones[j] { tones[j] = MIXED + from + j } }
+    }
+}
+
+/// `block_tones` con la máscara a un bit por píxel: las columnas de cada fila se miran juntas.
+@overflow(wrap)
+priv fn bit_tones(mut tones: [u64], p: Picture, own: OwnMask, cells: [AxisCell], from: u64, ys: AxisSpan, touch: AxisTouch) {
+    let n = tones.len()
+    let lo = cells[0].mask
+    let keep = std.u64.MAX << (63 - (cells[n - 1].mask - lo))
+    let one = ys.cells[touch.first]
+    let head = bits_from(own.data, one.mask * own.step + lo) & keep
+    let color = p.rgb[one.color * p.width * p.step..(one.color + 1) * p.width * p.step]
+    for j in 0..n { tones[j] = if head << (cells[j].mask - lo) >> 63 == 0 { 0 } else { solid_tone(color, cells[j].color, p.step) } }
+    let last = head
+    let last_color = one.color
+    for k in 1..touch.count {
+        let cell = ys.cells[touch.first + k]
+        let bits = bits_from(own.data, cell.mask * own.step + lo) & keep
+        // Lo que se repite de la fila anterior ya está mirado.
+        if bits == last && (bits == 0 || cell.color == last_color) { continue }
+        last = bits
+        last_color = cell.color
+        let color = p.rgb[cell.color * p.width * p.step..(cell.color + 1) * p.width * p.step]
+        for j in 0..n {
+            let tone = if bits << (cells[j].mask - lo) >> 63 == 0 { 0 } else { solid_tone(color, cells[j].color, p.step) }
+            if tone != tones[j] { tones[j] = MIXED + from + j }
+        }
+    }
+}
+
+/// El color de la columna `x` de una fila, opaco.
+@inline(always) @overflow(wrap)
+priv fn solid_tone(row: [u8], x: u64, step: u64) -> u64 {
+    let tone = tone_of(row, x * step, step)
+    tone[0].to_u64() | tone[1].to_u64() << 8 | tone[2].to_u64() << 16 | 255u64 << 24
+}
+
+@inline(always)
+priv fn seen(tone: u64) -> u64 { if tone >> 24 == 0 { 0 } else { tone } }
+
 /// Tonos y mezclas de las celdas para un píxel que toca `touch` en vertical.
 @overflow(wrap)
-fn StraightRow.blend_rows(mut r: StraightRow, p: Picture, mask: [u8], mask_width: u64, turned: bool, xs: AxisSpan, ys: AxisSpan, touch: AxisTouch) {
+fn StraightRow.blend_rows(mut r: StraightRow, p: Picture, own: OwnMask, turned: bool, xs: AxisSpan, ys: AxisSpan, touch: AxisTouch) {
     let n = xs.cells.len()
     let cells = xs.cells[0..n]
     let tones = r.tones.slice_mut(0, n)
-    let first = p.samples_at(ys.cells[touch.first], mask_width, turned)
-    for j in 0..n { tones[j] = tone_at(p.rgb, mask, first, cells[j]) }
-    if touch.count > 1 {
-        for k in 1..touch.count {
-            let s = p.samples_at(ys.cells[touch.first + k], mask_width, turned)
-            for j in 0..n { if tone_at(p.rgb, mask, s, cells[j]) != tones[j] { tones[j] = MIXED + j } }
+    let j0: u64 = 0
+    while j0 < n {
+        let j1 = std.num.min(n, j0 + TONE_BLOCK)
+        // Casi todo el texto de un escaneo por capas es transparente: ahí el color da igual.
+        if own.data.len() != 0 && !turned && is_clear(own, cells[j0].mask, cells[j1 - 1].mask, ys, touch) {
+            std.slice.fill(mut tones[j0..j1], 0u64)
+        } else {
+            block_tones(mut tones[j0..j1], p, own, turned, cells[j0..j1], j0, ys, touch)
         }
+        j0 = j1
     }
     // Un píxel toca `xs.most` celdas como mucho: la que está rodeada de tantas de su mismo tono no se mezcla con nada.
     let mixes = r.mixes.slice_mut(0, n * 4)
@@ -205,10 +360,10 @@ fn StraightRow.blend_rows(mut r: StraightRow, p: Picture, mask: [u8], mask_width
             while to < n && tones[to] == t { to += 1 }
             let head = if from == 0 { 0 } else { std.num.min(from + reach, to) }
             let tail = if to == n { n } else { std.num.max(to.saturating_sub(reach), head) }
-            for j in from..head { mix_cell(mut mixes, p, mask, mask_width, turned, cells[j], j, ys, touch) }
-            for j in tail..to { mix_cell(mut mixes, p, mask, mask_width, turned, cells[j], j, ys, touch) }
+            for j in from..head { mix_cell(mut mixes, p, own, turned, cells[j], j, ys, touch) }
+            for j in tail..to { mix_cell(mut mixes, p, own, turned, cells[j], j, ys, touch) }
         } else {
-            mix_cell(mut mixes, p, mask, mask_width, turned, cells[from], from, ys, touch)
+            mix_cell(mut mixes, p, own, turned, cells[from], from, ys, touch)
         }
         from = to
     }
@@ -216,11 +371,11 @@ fn StraightRow.blend_rows(mut r: StraightRow, p: Picture, mask: [u8], mask_width
 
 /// La suma vertical de la celda `j`.
 @inline(always) @overflow(wrap)
-priv fn mix_cell(mut mixes: [f64], p: Picture, mask: [u8], mask_width: u64, turned: bool, cell: AxisCell, j: u64, ys: AxisSpan, touch: AxisTouch) {
+priv fn mix_cell(mut mixes: [f64], p: Picture, own: OwnMask, turned: bool, cell: AxisCell, j: u64, ys: AxisSpan, touch: AxisTouch) {
     let sum = std.simd.f64x4.splat(0.0)
     for k in 0..touch.count {
-        let s = p.samples_at(ys.cells[touch.first + k], mask_width, turned)
-        let v = tone_at(p.rgb, mask, s, cell)
+        let s = p.samples_at(ys.cells[touch.first + k], own.step, turned)
+        let v = tone_at(p, own, s, cell)
         let weight = ys.lengths[touch.from + k] * (v >> 24).to_f64()
         let color: [f64; 4] = [(v & 255).to_f64(), (v >> 8 & 255).to_f64(), (v >> 16 & 255).to_f64(), 1.0]
         sum = sum + std.simd.f64x4.from_array(color) * std.simd.f64x4.splat(weight)
@@ -295,49 +450,62 @@ fn StraightRow.shrink_part(mut r: StraightRow, p: Picture, xs: AxisSpan, ys: Axi
     let one = xs.touch[from]
     let other = xs.touch[to - 1]
     let lo = std.num.min(one.first, other.first)
-    let n = (std.num.max(one.first + one.count, other.first + other.count) - lo) * 3
-    let mixes = r.mixes.slice_mut(0, n + 1)
+    let n = (std.num.max(one.first + one.count, other.first + other.count) - lo) * p.step
+    let mixes = r.rough.slice_mut(0, n + 1)
+    // Pesos relativos: al reducir justo a la mitad son medios, y las sumas en 32 bits, exactas.
     let high = 0.0
+    for k in 0..touch.count { high += ys.lengths[touch.from + k] }
     for k in 0..touch.count {
-        let first = (ys.cells[touch.first + k].color * p.width + xs.cells[0].color + lo) * 3
-        let weight = ys.lengths[touch.from + k]
-        high += weight
-        add_bytes(p.rgb[first..first + n], weight, k == 0, mut mixes[0..n])
+        let first = (ys.cells[touch.first + k].color * p.width + xs.cells[0].color + lo) * p.step
+        add_bytes(p.rgb[first..first + n], (ys.lengths[touch.from + k] / high).to_f32(), k == 0, mut mixes[0..n])
     }
     let line = r.line.slice_mut(0, r.line.len())
+    if p.step == 1 {
+        for x in from..to {
+            let t = xs.touch[x]
+            let wide = 0.0
+            for j in 0..t.count { wide += xs.lengths[t.from + j] }
+            let sum = 0.0f32
+            for j in 0..t.count { sum = sum + mixes[t.first - lo + j] * (xs.lengths[t.from + j] / wide).to_f32() }
+            if near_rough(sum) { r.ties.push(x) }
+            let px: [f32; 4] = [sum / 255.0f32, sum / 255.0f32, sum / 255.0f32, 1.0f32]
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(px), mut line, x * 4)
+        }
+        return
+    }
     for x in from..to {
         let t = xs.touch[x]
-        let sum = std.simd.f64x4.splat(0.0)
         let wide = 0.0
+        for j in 0..t.count { wide += xs.lengths[t.from + j] }
+        let sum = std.simd.f32x4.splat(0.0f32)
         for j in 0..t.count {
-            let length = xs.lengths[t.from + j]
-            wide += length
             // El cuarto valor es de la celda siguiente y no se usa.
-            sum = sum + std.simd.f64x4.load_slice(mixes, (t.first - lo + j) * 3) * std.simd.f64x4.splat(length)
+            sum = sum + std.simd.f32x4.load_slice(mixes, (t.first - lo + j) * 3) * std.simd.f32x4.splat((xs.lengths[t.from + j] / wide).to_f32())
         }
-        let s = std.simd.f64x4.to_array(sum / std.simd.f64x4.splat(wide * high))
-        if near_half(s[0]) || near_half(s[1]) || near_half(s[2]) { r.ties.push(x) }
-        let px: [f32; 4] = [(s[0] / 255.0).to_f32(), (s[1] / 255.0).to_f32(), (s[2] / 255.0).to_f32(), 1.0f32]
-        std.simd.f32x4.store_slice(std.simd.f32x4.from_array(px), mut line, x * 4)
+        let s = std.simd.f32x4.to_array(sum)
+        // Las sumas van en 32 bits: lo que quede cerca de un empate se pide a `Picture.sample`, y el byte sale igual.
+        if near_rough(s[0]) || near_rough(s[1]) || near_rough(s[2]) { r.ties.push(x) }
+        let px: [f32; 4] = [s[0], s[1], s[2], 255.0f32]
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array(px) / std.simd.f32x4.splat(255.0f32), mut line, x * 4)
     }
+}
+
+/// `near_half` con el error de sumar en 32 bits.
+@inline(always)
+priv fn near_rough(mean: f32) -> bool {
+    let away = mean - mean.floor() - 0.5f32
+    away < 0.0004f32 && away > -0.0004f32
 }
 
 /// Suma a `out` los bytes `src` por `weight`; con `fresh`, los pone.
 @overflow(wrap)
-priv fn add_bytes(src: [u8], weight: f64, fresh: bool, mut out: [f64]) {
+priv fn add_bytes(src: [u8], weight: f32, fresh: bool, mut out: [f32]) {
     let n = src.len()
-    let w = std.simd.f64x4.splat(weight)
-    let i: u64 = 0
-    while i + 4 <= n {
-        let b = src[i..i + 4]
-        let v = std.simd.f64x4.from_array([b[0].to_f64(), b[1].to_f64(), b[2].to_f64(), b[3].to_f64()]) * w
-        if !fresh { v = v + std.simd.f64x4.load_slice(out, i) }
-        std.simd.f64x4.store_slice(v, mut out, i)
-        i += 4
-    }
-    while i < n {
-        out[i] = if fresh { src[i].to_f64() * weight } else { out[i] + src[i].to_f64() * weight }
-        i += 1
+    if out.len() != n { return }
+    if fresh {
+        for i in 0..n { out[i] = src[i].to_f32() * weight }
+    } else {
+        for i in 0..n { out[i] = out[i] + src[i].to_f32() * weight }
     }
 }
 
@@ -351,8 +519,8 @@ priv fn composite_sampled(b: Band, mut layer: Layer, p: Picture, col: i32, row: 
 }
 
 /// Compone las columnas enteras `from..to` de `line` sobre la fila `row`.
-@overflow(wrap)
-priv fn composite_line(b: Band, mut layer: Layer, line: [f32], solid: bool, area: raster.Region, row: i32, from: i32, to: i32, ink: Ink, clip: [f32], mask: [f32]) {
+@inline(always) @overflow(wrap)
+fn composite_line(b: Band, mut layer: Layer, line: [f32], solid: bool, area: raster.Region, row: i32, from: i32, to: i32, ink: Ink, clip: [f32], mask: [f32]) {
     if from >= to { return }
     let (p0, p1) = plain_columns(ink, area.x0, area.x1, row)
     let a = imin(imax(p0, from), to)
@@ -396,24 +564,35 @@ fn composite_straight(b: Band, mut layer: Layer, mut columns: Columns, p: Pictur
     let .Some((across, down, turned)) = axis_lines(p.inv) else { return false }
     let mask_width: u64 = 0
     let mask_height: u64 = 0
-    let own: [u8] = []
+    let own = OwnMask.none()
     if p.alpha is .Some(m) {
         mask_width = m.width.to_u64()
         mask_height = m.height.to_u64()
-        if mask_width == 0 || mask_height == 0 || m.data.len() < mask_width * mask_height { return false }
-        own = m.data
+        if mask_width == 0 || mask_height == 0 || !m.is_whole() { return false }
+        own = OwnMask.of(m)
     }
-    if p.rgb.len() < p.width * p.height * 3 { return false }
-    columns.set(across, area.x0, area.x1, if turned { p.height } else { p.width }, if turned { mask_height } else { mask_width })
-    if columns.xs.most > MOST_TOUCHED || columns.xs.cells.len() == 0 { return false }
+    if p.is_short() { return false }
+    let wide = if turned { p.height } else { p.width }
+    let tall = if turned { p.width } else { p.height }
+    let mask_wide = if turned { mask_height } else { mask_width }
+    let mask_tall = if turned { mask_width } else { mask_height }
+    let pieces_x = across.pieces(wide, mask_wide)
+    let pieces_y = down.pieces(tall, mask_tall)
+    if pieces_x > MOST_PIECES || pieces_y > MOST_PIECES || pieces_x * pieces_y > MOST_PIECES { return false }
+    // La máscara a un bit que se reduce la cuenta `InkRow`: en los ejes van solo las celdas de color.
+    let high = down.slope.abs() * mask_tall.to_f64()
+    let inks = own.bits && !turned && across.slope.abs() * mask_wide.to_f64() >= 1.0
+    columns.set(across, area.x0, area.x1, wide, if inks { 0 } else { mask_wide })
+    if columns.xs.cells.len() == 0 { return false }
     // Se saca mientras se pinta: las filas se leen de aquí y se escriben en `columns`.
     let ys = std.mem.replace(mut columns.ys, AxisSpan.new())
-    ys.fill(down, area.y0, area.y1, if turned { p.width } else { p.height }, if turned { mask_width } else { mask_height })
-    let fits = ys.most <= MOST_TOUCHED && ys.cells.len() != 0
+    ys.fill(down, area.y0, area.y1, tall, if inks { 0 } else { mask_tall })
+    let fits = ys.cells.len() != 0
     if fits {
         columns.restart()
+        if inks { columns.ink.index(across, area.x0, columns.xs.whole, p.width, mask_width, high) }
         let size = (across.slope * down.slope).abs() * 255.0
-        paint_straight(b, mut columns, ys, mut layer, p, area, ink, clip, mask, own, mask_width, turned, size, sleep)
+        paint_straight(b, mut columns, ys, mut layer, p, area, ink, clip, mask, own, turned, size, sleep, pieces_x <= CLOSE_TIES && pieces_y <= CLOSE_TIES, if inks { .Some(down) } else { .None })
     }
     columns.ys = ys
     fits
@@ -423,9 +602,9 @@ fn composite_straight(b: Band, mut layer: Layer, mut columns: Columns, p: Pictur
 @overflow(wrap)
 priv fn paint_straight(
     b: Band, mut columns: Columns, ys: AxisSpan, mut layer: Layer, p: Picture, area: raster.Region, ink: Ink, clip: [f32], mask: [f32]
-    own: [u8], mask_width: u64, turned: bool, size: f64, sleep: bool,
+    own: OwnMask, turned: bool, size: f64, sleep: bool, close: bool, counted: Option<AxisLine>,
 ) needs { mem.Mem } {
-    let solid = own.len() == 0
+    let solid = own.data.len() == 0
     let quick = solid && !turned && columns.plain
     let shrinks = solid && !turned && columns.xs.cells.len() >= columns.xs.touch.len()
     let from = area.x0 + columns.xs.whole.0.to_i32()
@@ -449,20 +628,25 @@ priv fn paint_straight(
         layer.wake(line, left, open)
         layer.wake(line, shut, right)
         let touch = ys.touch[y]
-        if touch.count != 1 || columns.row.only != touch.first {
+        if counted is .Some(down) {
+            let one = down.at(row)
+            let other = down.at(row + 1)
+            columns.row.ties.truncate(0)
+            columns.ink.paint(p, own, smaller_of(one, other), larger_of(one, other), columns.xs.whole, columns.row.levels, mut columns.row.line)
+        } else if touch.count != 1 || columns.row.only != touch.first {
             if quick {
                 columns.paint_solid(p, ys, touch, size)
             } else if shrinks {
                 columns.row.ties.truncate(0)
                 columns.row.shrink_part(p, columns.xs, ys, touch, columns.xs.whole.0, columns.xs.whole.1)
             } else {
-                columns.row.blend_rows(p, own, mask_width, turned, columns.xs, ys, touch)
+                columns.row.blend_rows(p, own, turned, columns.xs, ys, touch)
                 columns.row.paint_line(columns.xs, size)
             }
             columns.row.only = if touch.count == 1 { touch.first } else { MIXED }
         }
         // Los empates se deciden fila a fila, como siempre.
-        for k in 0..columns.row.ties.len() {
+        for k in 0..if close { columns.row.ties.len() } else { 0 } {
             let x = columns.row.ties[k]
             let s = p.sample(area.x0 + x.to_i32(), row) ?? ImagePixel { color: [0.0f32; 3], coverage: 0.0f32 }
             let px: [f32; 4] = [s.color[0], s.color[1], s.color[2], s.coverage]

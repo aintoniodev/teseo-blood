@@ -24,6 +24,21 @@ CASOS={"leer":(pdf(FONDO+b"/X ri"+FIN),pdf(FONDO+FIN)),"dibujar":(pdf(FONDO+G+FI
  "al abrir":(pdf(FONDO+FIN,cab=b"%PDF-1.7\nTT"[:9]+b"T\n"),pdf(FONDO+FIN))}
 for n,(a,b) in CASOS.items():
     r=[dib(T,a,h) for h in("1","3","14")]; q=dib(P,b,"3")
-    ok=all(x[0]==0 and x[1]==q[1] and"contenido un" in x[2] for x in r); mal+=not ok
-    print("bien" if ok else "MAL",n,r[0][:2] if ok else (r,q))
+    ok=all(x[0]==0 and x[1]==q[1] and"contenido un" in x[2] and(n=="al abrir" or"saltado" in x[2]) for x in r); mal+=not ok
+    print("bien" if ok else "MAL",n,r[0][2].splitlines()[-1] if ok else (r,q))
+# Sin nada pintado, error y ningún fichero.
+for n,a in(("solo lo que falla",pdf(b"/X ri")),("nada antes del noveno",pdf(b"/X ri "*9+FIN)),("anotación",pdf(b"q Q /X ri"))):
+    r=[dib(T,a,h) for h in("1","3","14")]; ok=all(x[0]==1 and x[1]==["nada"]*2 for x in r); mal+=not ok; print("bien" if ok else "MAL",n,r[0] if ok else r)
+# Un documento con 4 MB de contenido y trece páginas que fallan: la memoria no crece con los traps.
+import re
+def megas(p,b,lado,pags):
+    with tempfile.TemporaryDirectory() as t:
+        open(t+"/a.pdf","wb").write(b); r=subprocess.run(["/usr/bin/time","-l",p,t+"/a.pdf",lado,t+"/s"]+pags,capture_output=True,text=True,timeout=300)
+        return int(re.search(r"(\d+)\s+maximum resident",r.stderr)[1])>>20
+g=pdf(FONDO*60000+b"/X ri "*8+FIN); una,veces=megas(P,g,"300",["1"]),megas(T,g,"300",["1"]+["2"]*3)
+ok=veces<1024; mal+=not ok; print("bien" if ok else "MAL","4 MB de contenido: sana %d MB, con unos 70 traps en cuatro páginas %d MB"%(una,veces))
+H=b" 78.25 w 100 0 m 100 200 l S 3 w "; h=b" 78.25 w 100 0 m 100 200 l n 3 w "
+for l in "1000","4000":
+    b=pdf(FONDO*30+H+FIN); v=megas(T,b,l,["1"]); ok=v<1024; mal+=not ok; print("bien" if ok else "MAL","trap al pintar a %s px: %d MB"%(l,v))
+r=[dib(T,pdf(FONDO*30+H+FIN),x) for x in("1","3","14")]; q=dib(P,pdf(FONDO*30+h+FIN),"3"); ok=all(x[1]==q[1] for x in r); mal+=not ok; print("bien" if ok else "MAL","pintando",r[0] if ok else(r,q))
 print("mal:",mal)

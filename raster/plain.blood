@@ -16,16 +16,20 @@ fn Plain.new() -> Plain { Plain { cells: Vec.new(), touched: Vec.new() } }
 /// Rellena `lines`, relativas a `clip`. `false`, sin tocar nada, si no cabe.
 @overflow(wrap)
 fn Plain.fill(mut p: Plain, lines: [Line], clip: Region, mut out: Coverage) -> bool {
-    let min_x = std.f32.INFINITY
-    let max_x = -std.f32.INFINITY
-    let min_y = std.f32.INFINITY
-    let max_y = -std.f32.INFINITY
+    // Las cuatro coordenadas de cada tramo a la vez: `x0, y0, x1, y1`.
+    let low = std.simd.f32x4.splat(std.f32.INFINITY)
+    let high = std.simd.f32x4.splat(-std.f32.INFINITY)
     for l in lines {
-        min_x = min32(min_x, min32(l.x0, l.x1))
-        max_x = max32(max_x, max32(l.x0, l.x1))
-        min_y = min32(min_y, min32(l.y0, l.y1))
-        max_y = max32(max_y, max32(l.y0, l.y1))
+        let v = std.simd.f32x4.from_array([l.x0, l.y0, l.x1, l.y1])
+        low = std.simd.f32x4.select(v < low, v, low)
+        high = std.simd.f32x4.select(v > high, v, high)
     }
+    let lows = std.simd.f32x4.to_array(low)
+    let highs = std.simd.f32x4.to_array(high)
+    let min_x = min32(lows[0], lows[2])
+    let max_x = max32(highs[0], highs[2])
+    let min_y = min32(lows[1], lows[3])
+    let max_y = max32(highs[1], highs[3])
     let w = clip.width().to_f32()
     let h = clip.height().to_f32()
     let x0 = max32(min32(min_x.floor(), w), 0.0f32)
@@ -43,7 +47,9 @@ fn Plain.fill(mut p: Plain, lines: [Line], clip: Region, mut out: Coverage) -> b
     {
         let cells = p.cells.slice_mut(0, stride * height)
         let touched = p.touched.slice_mut(0, height)
-        for l in lines { plain_line(mut cells, mut touched, stride, height, l, x0, y0) }
+        let rows = y1 - y0
+        let max_col = (stride - 2).to_f32()
+        for l in lines { plain_line(mut cells, mut touched, stride, rows, max_col, l, x0, y0) }
     }
     let left = x0.to_u32()
     let right = clip.width().to_u32()
@@ -55,8 +61,18 @@ fn Plain.fill(mut p: Plain, lines: [Line], clip: Region, mut out: Coverage) -> b
     true
 }
 
+@inline(always)
+priv fn less(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+priv fn more(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Un entero en `f32`, de 0 a 4 millones, como índice: los bits de abajo tras sumarle 2^23. La conversión corriente vigila lo que no
+/// cabe, y en x86 son once instrucciones.
+@inline(always)
+priv fn index_of(whole: f32) -> u64 { ((whole + 8388608.0f32).to_bits() & 0x3fffff).to_u64() }
+
 @inline(always) @overflow(wrap)
-priv fn plain_line(mut cells: [f32], mut touched: [u64], stride: u64, height: u64, line: Line, dx: f32, dy: f32) {
+priv fn plain_line(mut cells: [f32], mut touched: [u64], stride: u64, height: f32, max_col: f32, line: Line, dx: f32, dy: f32) {
     if line.y0 == line.y1 { return }
     let down = line.y0 < line.y1
     let dir: f32 = if down { 1.0f32 } else { -1.0f32 }
@@ -64,47 +80,55 @@ priv fn plain_line(mut cells: [f32], mut touched: [u64], stride: u64, height: u6
     let p0y = (if down { line.y0 } else { line.y1 }) - dy
     let p1x = (if down { line.x1 } else { line.x0 }) - dx
     let p1y = (if down { line.y1 } else { line.y0 }) - dy
-    let first = max32(p0y, 0.0f32).to_u64()
-    let end = p1y.ceil().to_u64()
-    let last = if end < height { end } else { height }
-    let y_in = max32(p0y, first.to_f32())
-    if first + 1 >= last {
+    let y_in = more(p0y, 0.0f32)
+    let first = y_in.floor()
+    let last = less(p1y.ceil(), height)
+    if first + 1.0f32 >= last {
         // Dentro de una fila: lo corriente en las curvas.
-        if first < last && p1y > y_in { plain_span(mut cells[first * stride..(first + 1) * stride], mut touched, first, p0x, p1x, (p1y - y_in) * dir) }
+        if first < last && p1y > y_in {
+            let row = index_of(first)
+            plain_span(mut cells[row * stride..(row + 1) * stride], mut touched[row], max_col, p0x, p1x, (p1y - y_in) * dir)
+        }
         return
     }
     let dxdy = (p1x.to_f64() - p0x.to_f64()) / (p1y.to_f64() - p0y.to_f64())
     let x_in = (p0x.to_f64() + dxdy * (y_in.to_f64() - p0y.to_f64())).to_f32()
-    for row in first..last {
-        let y_out = min32(row.to_f32() + 1.0f32, p1y)
-        if y_out - y_in <= 0.0f32 { continue }
-        let x_out = (p0x.to_f64() + dxdy * (y_out.to_f64() - p0y.to_f64())).to_f32()
-        plain_span(mut cells[row * stride..(row + 1) * stride], mut touched, row, x_in, x_out, (y_out - y_in) * dir)
-        y_in = y_out
-        x_in = x_out
+    let row = index_of(first)
+    let top = first
+    while top < last {
+        top += 1.0f32
+        let y_out = less(top, p1y)
+        if y_out - y_in > 0.0f32 {
+            let x_out = (p0x.to_f64() + dxdy * (y_out.to_f64() - p0y.to_f64())).to_f32()
+            plain_span(mut cells[row * stride..(row + 1) * stride], mut touched[row], max_col, x_in, x_out, (y_out - y_in) * dir)
+            y_in = y_out
+            x_in = x_out
+        }
+        row += 1
     }
 }
 
 @inline(always) @overflow(wrap)
-priv fn plain_span(mut cells: [f32], mut touched: [u64], row: u64, x: f32, xn: f32, d: f32) {
-    let max_col = (cells.len() - 2).to_f32()
-    let a = max32(min32(if x < xn { x } else { xn }, max_col), 0.0f32)
-    let b = max32(min32(if x < xn { xn } else { x }, max_col), 0.0f32)
+priv fn plain_span(mut cells: [f32], mut touched: u64, max_col: f32, x: f32, xn: f32, d: f32) {
+    let a = more(less(less(x, xn), max_col), 0.0f32)
+    let b = more(less(more(x, xn), max_col), 0.0f32)
     let a_floor = a.floor()
-    let ai = a_floor.to_u64()
-    let bi = b.ceil().to_u64()
-    if bi <= ai + 1 {
+    let b_ceil = b.ceil()
+    let ai = index_of(a_floor)
+    if b_ceil <= a_floor + 1.0f32 {
         let mid = 0.5f32 * (a + b) - a_floor
-        cells[ai] = cells[ai] + (d - d * mid)
         cells[ai + 1] = cells[ai + 1] + d * mid
-        touched[row] = touched[row] | (3u64 << ai)
+        cells[ai] = cells[ai] + (d - d * mid)
+        touched |= 3u64 << ai
         return
     }
+    let bi = index_of(b_ceil)
     let s = 1.0f32 / (b - a)
     let af = a - a_floor
     let a0 = 0.5f32 * s * (1.0f32 - af) * (1.0f32 - af)
-    let bf = b - bi.to_f32() + 1.0f32
+    let bf = b - b_ceil + 1.0f32
     let am = 0.5f32 * s * bf * bf
+    cells[bi] = cells[bi] + d * am
     cells[ai] = cells[ai] + d * a0
     if bi == ai + 2 {
         cells[ai + 1] = cells[ai + 1] + d * (1.0f32 - a0 - am)
@@ -113,33 +137,63 @@ priv fn plain_span(mut cells: [f32], mut touched: [u64], row: u64, x: f32, xn: f
         cells[ai + 1] = cells[ai + 1] + d * (a1 - a0)
         let step = d * s
         for cell in ai + 2..bi - 1 { cells[cell] = cells[cell] + step }
-        let a2 = a1 + (bi - ai - 3).to_f32() * s
+        let a2 = a1 + (b_ceil - a_floor - 3.0f32) * s
         cells[bi - 1] = cells[bi - 1] + d * (1.0f32 - a2 - am)
     }
-    cells[bi] = cells[bi] + d * am
-    touched[row] = touched[row] | ((std.u64.MAX >> (63 - (bi - ai))) << ai)
+    touched |= (std.u64.MAX >> (63 - (bi - ai))) << ai
 }
 
+/// Emite una fila y la deja a cero. Dentro de ella los tramos se llevan a mano, sin mirar cada píxel cuál fue el último de `out`: los
+/// que salen son los de `push_alpha`.
 @inline(always) @overflow(wrap)
 priv fn plain_row(mut cells: [f32], touched: u64, x0: u32, right: u32, y: u32, mut out: Coverage) {
     let bits = touched
     let sum: f32 = 0.0f32
-    let prev: u64 = 0
+    let alpha: u16 = 0
+    // El tramo a medias empieza en `from`; 0 es que no hay ninguno, 1 que está lleno y 2 que lleva coberturas.
+    let kind: u32 = 0
+    let from = x0
+    let at = x0
     while bits != 0 {
         let col = bits.trailing_zeros()
         bits &= bits - 1
-        let at_x = x0 + col.to_u32()
-        if at_x >= right {
+        let to = x0 + col.to_u32()
+        if to >= right {
             cells[col] = 0.0f32
             continue
         }
-        if col > prev { out.push_alpha_repeat(y, x0 + prev.to_u32(), (col - prev).to_u32(), alpha_from_sum(sum, false)) }
+        // Un hueco vale lo que el píxel de antes, que ya tiene su tramo.
+        if kind == 2 { for _i in at..to { out.alphas.push(alpha) } }
         sum += cells[col]
         cells[col] = 0.0f32
-        out.push_alpha(y, at_x, alpha_from_sum(sum, false))
-        prev = col + 1
+        alpha = plain_alpha(sum)
+        let now: u32 = if alpha == 0u16 { 0 } else if alpha == FULL_ALPHA { 1 } else { 2 }
+        if now != kind {
+            plain_cut(kind, from, to, y, mut out)
+            kind = now
+            from = to
+        }
+        if now == 2 { out.alphas.push(alpha) }
+        at = to + 1
     }
-    let tail = alpha_from_sum(sum, false)
-    let start = x0 + prev.to_u32()
-    if tail != 0u16 && right > start { out.push_alpha_repeat(y, start, right - start, tail) }
+    if alpha != 0u16 && right > at {
+        if kind == 2 { for _i in at..right { out.alphas.push(alpha) } }
+        at = right
+    }
+    plain_cut(kind, from, at, y, mut out)
+}
+
+/// `alpha_from_sum` con la regla de no cero; el redondeo, con `index_of`.
+@inline(always)
+priv fn plain_alpha(sum: f32) -> u16 {
+    let c = less(sum.abs(), 1.0f32)
+    if c >= 1.0f32 - SNAP { FULL_ALPHA } else if c <= SNAP { 0u16 } else { index_of((c * 65535.0f32 + 0.5f32).floor()).to_u16() }
+}
+
+/// Cierra el tramo `from..to`.
+@inline(always) @overflow(wrap)
+priv fn plain_cut(kind: u32, from: u32, to: u32, y: u32, mut out: Coverage) {
+    if kind == 0 { return }
+    let len = to - from
+    out.spans.push(Span { y, x: from, len, alpha: if kind == 1 { FULL } else { out.alphas.len().to_u32() - len } })
 }

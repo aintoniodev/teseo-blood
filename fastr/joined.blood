@@ -14,8 +14,9 @@ namespace fastr
 /// Eslabones que se miran como mucho entre el recorte de una pieza y el del tramo.
 priv const JOINED_LINKS: u64 = 32
 
-/// Los pasos `from..to` van bajo `clip`, que ya no está en su cadena de recortes.
-@derive(Copy) pub struct Joined { pub from: u32, pub to: u32, pub clip: u32 }
+/// Los pasos `from..to` van bajo `clip`, que ya no está en su cadena de recortes: ahora cuelgan de `base`, la caja que lo rodea, o de
+/// nada si es la página.
+@derive(Copy) pub struct Joined { pub from: u32, pub to: u32, pub clip: u32, pub base: u32 }
 
 /// Los eslabones de `id` que cuelgan de `clip`, del último al primero. `.None` si no cuelga de él.
 priv fn links_under(links: [ClipLink], id: u32, clip: u32) -> Option<Vec<u32>> {
@@ -29,12 +30,26 @@ priv fn links_under(links: [ClipLink], id: u32, clip: u32) -> Option<Vec<u32>> {
     .Some(found)
 }
 
+/// Tramos dentro de tramos que se miran como mucho. Cada uno guarda en cada hilo lo suyo de una banda; más adentro, pieza a pieza.
+priv const JOINED_DEPTH: u64 = 4
+
+/// Los tramos, cada uno delante de los que lleva dentro, y el recorte que tenía cada paso antes de quitarle el común: el que dice hasta
+/// dónde se ve. Sin tramos, vacío.
+pub struct Joins { pub runs: Vec<Joined>, pub seen: Vec<u32> }
+
 /// Busca esos tramos en los pasos y les quita el recorte común.
-pub fn Expander.join(mut e: Expander, s: scene.Scene, view: surface.View) -> Vec<Joined> needs { libm.Libm } {
-    let out: Vec<Joined> = Vec.new()
+pub fn Expander.join(mut e: Expander, s: scene.Scene, view: surface.View) -> Joins needs { libm.Libm } {
+    let out = Joins { runs: Vec.new(), seen: Vec.new() }
+    e.join_in(s, view, (0, e.steps.len()), CLIP_NONE, 0, mut out)
+    out
+}
+
+/// Los de `within`, que es la página o un tramo ya aflojado sobre `outer`. Las piezas de un tramo pueden compartir además otro recorte más
+/// hondo, y por el borde de ese también tienen que verse una sola vez.
+priv fn Expander.join_in(mut e: Expander, s: scene.Scene, view: surface.View, within: (u64, u64), outer: u32, depth: u64, mut out: Joins) needs { libm.Libm } {
     let open: u64 = 0
-    let at: u64 = 0
-    while at < e.steps.len() {
+    let at = within.0
+    while at < within.1 {
         let from = at
         at += 1
         match e.steps[from] {
@@ -42,30 +57,116 @@ pub fn Expander.join(mut e: Expander, s: scene.Scene, view: surface.View) -> Vec
             .GroupEnd(_) => { open -= 1 }
             .PairSwap(_) => {}
             .Draw { op, ctx, clip } => {
-                if open != 0 || clip == CLIP_NONE || clip == CLIP_EMPTY || !(op is .Fill { .. } || op is .Shade { .. }) || e.piece_end(at, clip) is .None { continue }
+                if open != 0 || at == within.1 || clip == outer || clip == CLIP_NONE || clip == CLIP_EMPTY || op is .Child { .. } || e.piece_end(at, clip) is .None { continue }
                 let place = e.contexts[ctx.to_u64()]
+                let curved = e.is_curved(s, clip)
                 // El recorte puede ser la caja de un Form, que no está en el estado de la pieza.
-                if place.in_cell || !covers_page(s, op, surface.View { page_to_pixel: place.node_to_device, ..view }, 0) { continue }
-                while e.piece_end(at, clip) is .Some(end) { at = end }
+                if place.in_cell || !(curved || covers_page(s, op, surface.View { page_to_pixel: place.node_to_device, ..view }, 0)) { continue }
+                while at < within.1 {
+                    let .Some(end) = e.piece_end(at, clip) else { break }
+                    at = end
+                }
                 // Una pieza sola ya se ve una sola vez.
                 if at == from + 1 { continue }
-                let base = e.around_clip(s, clip, view)
-                e.loosened = .None
-                for k in from..at { e.loosen(s, k, clip, base) }
-                e.loosened = .None
-                out.push(Joined { from: from.to_u32(), to: at.to_u32(), clip })
+                if out.seen.is_empty() { for step in e.steps { out.seen.push(if step is .Draw { clip: own, .. } { own } else { CLIP_NONE }) } }
+                let base = e.around_clip(s, clip, view, curved)
+                let loose: std.Map<u32, u32> = std.Map.new()
+                let boxes = e.boxes_of(s, clip)
+                for k in from..at {
+                    if !boxes.is_empty() { e.overfill(s, k, clip, boxes.view_of()) }
+                    e.loosen(s, k, clip, base, mut loose)
+                }
+                out.runs.push(Joined { from: from.to_u32(), to: at.to_u32(), clip, base })
+                if depth + 1 < JOINED_DEPTH { e.join_in(s, view, (from, at), base, depth + 1, mut out) }
             }
         }
+    }
+}
+
+/// Si `clip` o alguno de los que lo contienen no es una caja recta: corta a medias los píxeles de todo su borde.
+priv fn Expander.is_curved(e: Expander, s: scene.Scene, clip: u32) -> bool {
+    let at = clip
+    for _ in 0..JOINED_LINKS {
+        if at.to_u64() >= e.links.len() { return false }
+        let link = e.links[at.to_u64()]
+        if device_edges(link.clip, s) is .None { return true }
+        at = link.parent
+    }
+    false
+}
+
+/// Las cuatro esquinas de un rectángulo puesto en la página, sea cual sea su giro.
+priv fn placed_corners(s: scene.Scene, rc: ResolvedClip) -> Option<[geom.Point; 4]> {
+    let r = match rc.source {
+        .Rect(r) => r
+        .Path(id) => {
+            let .Some(r) = rect_of_path(s, id) else { return .None }
+            r
+        }
+    }
+    let m = rc.to_device
+    .Some([
+        m.apply(geom.Point.new(r.x0(), r.y0())), m.apply(geom.Point.new(r.x1(), r.y0())),
+        m.apply(geom.Point.new(r.x1(), r.y1())), m.apply(geom.Point.new(r.x0(), r.y1())),
+    ])
+}
+
+/// Las esquinas de los recortes de `clip` que son rectángulos.
+priv fn Expander.boxes_of(e: Expander, s: scene.Scene, clip: u32) -> Vec<[geom.Point; 4]> {
+    let out: Vec<[geom.Point; 4]> = Vec.new()
+    let at = clip
+    for _ in 0..JOINED_LINKS {
+        if at.to_u64() >= e.links.len() { break }
+        let link = e.links[at.to_u64()]
+        if placed_corners(s, link.clip) is .Some(q) { out.push(q) }
+        at = link.parent
     }
     out
 }
 
+/// Lo que crece por cada lado, en píxeles, un relleno igual que su recorte: el píxel que corta el borde y otro por el redondeo.
+priv const OVERFILL: f64 = 2.0
+
+/// Si el paso `at` rellena de un color el mismo rectángulo que uno de `boxes`, los recortes que el tramo se quita, como hace el fondo de un
+/// Form con su caja, el relleno llega justo hasta donde llega el recorte: lo que se ve de él es `c`, no `c·c`. Se agranda por
+/// todos los lados, y el borde lo pone solo el recorte. Con trazados cualesquiera, `filled_clip.blood`.
+priv fn Expander.overfill(mut e: Expander, s: scene.Scene, at: u64, clip: u32, boxes: [[geom.Point; 4]]) {
+    let .Draw { op, ctx, clip: own } = e.steps[at] else { return }
+    // Lo de dentro de un grupo del tramo no cuelga de `clip`.
+    if !e.hangs(at, clip) { return }
+    let .Fill { path, to_node, rule, paint, state } = op else { return }
+    if to_node.index() >= s.matrices.len() || paint.index() >= s.paints.len() || state.index() >= s.states.len() { return }
+    if !(s.paints[paint.index()] is .Rgb(_)) || s.states[state.index()].soft_mask is .Some(_) { return }
+    let place = e.contexts[ctx.to_u64()]
+    let .Some(p) = placed_corners(s, ResolvedClip { source: .Path(path), to_device: s.matrices[to_node.index()].then(place.node_to_device), rule }) else { return }
+    let same = false
+    for q in boxes {
+        same = true
+        // Una millonésima de píxel: el ruido de llegar al mismo sitio por dos matrices.
+        for i in 0..4u64 { if !((p[i].x - q[i].x).abs() < 1.0e-6 && (p[i].y - q[i].y).abs() < 1.0e-6) { same = false } }
+        if same { break }
+    }
+    if !same { return }
+    let (ux, uy) = (p[1].x - p[0].x, p[1].y - p[0].y)
+    let (vx, vy) = (p[3].x - p[0].x, p[3].y - p[0].y)
+    // Lo que hay del centro al lado más cercano. Más fino que una centésima de píxel no se ve, y agrandarlo pediría un número enorme.
+    let near = (ux * vy - uy * vx).abs() / geom.max((ux * ux + uy * uy).sqrt(), (vx * vx + vy * vy).sqrt()) / 2.0
+    if !(near > 0.01) { return }
+    let grow = 1.0 + OVERFILL / near
+    let (cx, cy) = ((p[0].x + p[2].x) / 2.0, (p[0].y + p[2].y) / 2.0)
+    let wider = geom.Matrix.new(grow, 0.0, 0.0, grow, cx * (1.0 - grow), cy * (1.0 - grow))
+    let id = e.contexts.len().to_u32()
+    e.contexts.push(Context { node_to_device: place.node_to_device.then(wider), ..place })
+    e.steps[at] = .Draw { op, ctx: id, clip: own }
+}
+
 /// Los píxeles enteros que toca `clip`: el tramo no pinta fuera de ellos, y así cuesta lo que ocupa y no lo que mide la
-/// página. Si los toca todos no hace falta recorte.
-priv fn Expander.around_clip(mut e: Expander, s: scene.Scene, clip: u32, view: surface.View) -> u32 {
+/// página. Si es una caja recta y los toca todos no hace falta recorte; uno torcido puede tocar los cuatro lados y dejar ver en cada banda
+/// una astilla, y a ella se ciñe la caja (`BandState.tight`).
+priv fn Expander.around_clip(mut e: Expander, s: scene.Scene, clip: u32, view: surface.View, curved: bool) -> u32 {
     if clip.to_u64() >= e.links.len() { return CLIP_NONE }
     let box = touched_box(e.links[clip.to_u64()].bounds, view.width.to_f64(), view.height.to_f64())
-    if box.x0 <= 0.0 && box.y0 <= 0.0 && box.x1 >= view.width.to_f64() && box.y1 >= view.height.to_f64() { return CLIP_NONE }
+    if !curved && box.x0 <= 0.0 && box.y0 <= 0.0 && box.x1 >= view.width.to_f64() && box.y1 >= view.height.to_f64() { return CLIP_NONE }
     e.add_link(s, CLIP_NONE, ResolvedClip { source: .Rect(box), to_device: geom.Matrix.identity(), rule: .NonZero })
 }
 
@@ -107,96 +208,158 @@ priv fn Expander.hangs(e: Expander, at: u64, clip: u32) -> bool {
 }
 
 /// Deja al paso `at`, o al grupo que abre, solo los recortes que cuelgan de `clip`, puestos sobre `base`. Lo de dentro de un grupo no
-/// cuelga de él.
-priv fn Expander.loosen(mut e: Expander, s: scene.Scene, at: u64, clip: u32, base: u32) {
+/// cuelga de él. `loose` es en qué quedó cada eslabón: los que comparten uno lo siguen compartiendo.
+priv fn Expander.loosen(mut e: Expander, s: scene.Scene, at: u64, clip: u32, base: u32, mut loose: std.Map<u32, u32>) {
     let own = match e.steps[at] {
         .Draw { clip, .. } => clip
         .GroupStart(id) => e.groups[id.to_u64()].clip
         _ => return
     }
-    let .Some(chain) = links_under(e.links.view_of(), own, clip) else { return }
-    let loose = base
-    // Los pasos seguidos suelen compartir recorte: se reutiliza el del anterior.
-    if at != 0 && e.loosened is .Some((before, now)) && before == own { loose = now }
-    else {
-        while chain.try_pop() is .Some(id) { loose = e.add_link(s, loose, e.links[id.to_u64()].clip) }
-        e.loosened = .Some((own, loose))
+    let now = base
+    if own != clip {
+        if loose.lookup(own) is .Some(known) { now = known }
+        else {
+            let .Some(chain) = links_under(e.links.view_of(), own, clip) else { return }
+            while chain.try_pop() is .Some(id) {
+                if loose.lookup(id) is .Some(known) { now = known; continue }
+                now = e.add_link(s, now, e.links[id.to_u64()].clip)
+                loose.insert(id, now)
+            }
+        }
     }
     match e.steps[at] {
-        .Draw { op, ctx, .. } => { e.steps[at] = .Draw { op, ctx, clip: loose } }
-        .GroupStart(id) => { e.groups[id.to_u64()].clip = loose }
+        .Draw { op, ctx, .. } => { e.steps[at] = .Draw { op, ctx, clip: now } }
+        .GroupStart(id) => { e.groups[id.to_u64()].clip = now }
         _ => {}
     }
 }
 
-/// Unos píxeles seguidos de la banda que el recorte no deja ver del todo.
-@derive(Copy) pub struct Veiled { pub at: u32, pub len: u32 }
+/// Unos píxeles seguidos de la banda que el recorte no deja ver del todo, o, con `shut`, nada.
+@derive(Copy) pub struct Veiled { pub at: u32, pub len: u32, pub shut: bool }
 
-/// Lo de debajo de un tramo, donde su recorte no lo deja ver entero.
-pub struct Kept { pub runs: Vec<Veiled>, pub under: Vec<f32>, pub cover: Vec<f32> }
+/// Cuántos valores seguidos de `v`, desde `at`, son cero o menos.
+@inline @overflow(wrap)
+priv fn zeros_from(v: [f32], at: u64) -> u64 {
+    let i = at
+    let zero = std.simd.f32x8.splat(0.0f32)
+    while i + 8 <= v.len() && (std.simd.f32x8.load_slice(v, i) <= zero).all() { i += 8 }
+    while i < v.len() && v[i] <= 0.0f32 { i += 1 }
+    i - at
+}
 
-pub fn Kept.new() -> Kept { Kept { runs: Vec.new(), under: Vec.new(), cover: Vec.new() } }
+/// Lo de debajo de un tramo, donde su recorte no lo deja ver entero, en el orden de `runs`. `under` y `cover` pueden ser más largos.
+/// Con `unseen` el recorte no deja ver nada en toda la banda: ni se guarda ni hay que pintar el tramo.
+pub struct Kept { pub unseen: bool, pub runs: Vec<Veiled>, pub under: Vec<f32>, pub cover: Vec<f32> }
 
-/// Empieza un tramo: guarda lo que hay pintado donde `clip` no lo deja ver entero.
-pub fn Band.open_joined(b: Band, mut st: BandState, clip: u32) needs { Draw } fails { error.Error } {
+pub fn Kept.new() -> Kept { Kept { unseen: false, runs: Vec.new(), under: Vec.new(), cover: Vec.new() } }
+
+/// Un tramo abierto: hasta qué paso va, y a qué se ceñía el que lo lleva dentro.
+@derive(Copy) pub struct Inside { pub to: u32, pub tight: Option<(u32, raster.Region)> }
+
+/// Si la máscara vale cero en todo `box`. Se para en el primer píxel que no.
+priv fn all_shut(mask: ClipMask, cov: [f32], box: raster.Region, top: i32, width: u64) -> bool {
+    if !(mask is .Mask { .. }) { return false }
+    let (left, right) = (box.x0.to_u64(), box.x1.to_u64())
+    for y in box.y0..box.y1 {
+        let line = (y - top).to_u64() * width
+        if zeros_from(cov[line + left..line + right], 0) != right - left { return false }
+    }
+    true
+}
+
+/// Empieza un tramo: guarda lo que hay pintado donde su recorte no lo deja ver entero. En esta banda el tramo no pinta fuera de los
+/// límites del recorte, que suelen ser menos que su caja: tampoco hay que guardarlo.
+pub fn Band.open_joined(b: Band, mut st: BandState, run: Joined) needs { Draw } fails { error.Error } {
     b.flush_batch(mut st)
     st.multi_broken = true
-    st.kept.runs.truncate(0)
-    st.kept.under.truncate(0)
-    st.kept.cover.truncate(0)
-    let mask = b.clip_mask_plan(mut st, clip)?
-    if !(mask is .Full) {
+    let mask = b.clip_mask_plan(mut st, run.clip)?
+    let depth = st.inside.len()
+    st.inside.push(Inside { to: run.to, tight: st.tight })
+    if st.kept.len() == depth { st.kept.push(Kept.new()) }
+    let kept = std.mem.replace(mut st.kept[depth], Kept.new())
+    kept.runs.truncate(0)
+    let open = mask.bounds(b.area) ?? raster.Region { x0: 0, y0: b.top, x1: 0, y1: b.top }
+    st.tight = if run.base == CLIP_NONE || mask is .Full { .None } else { .Some((run.base, open)) }
+    // Pasa con un trazado repetido y la regla par-impar, que se anula solo, o con una esquina de su caja que el recorte no toca.
+    kept.unseen = open.is_empty() || (mask is .Mask { .. } && all_shut(mask, st.bufs.view(mask.buf()), open, b.top, b.width))
+    if !(mask is .Full) && !kept.unseen {
         let page = st.pop_layer()
         let cov = st.bufs.view(mask.buf())
-        let around = if clip.to_u64() < b.plan.clip_links.len() { b.plan.clip_links[clip.to_u64()].bounds } else { geom.Rect.new(0.0, 0.0, b.width.to_f64(), 1.0e9) }
-        let box = touched_box(around, b.width.to_f64(), (b.top.to_u64() + b.rows).to_f64())
-        let first_row = std.num.max(box.y0.to_i32(), b.top)
+        let box = if run.base == CLIP_NONE { b.area } else { open }
         let (left, right) = (box.x0.to_u64(), box.x1.to_u64())
-        for y in first_row..std.num.max(first_row, box.y1.to_i32()) {
+        // Sin poner a cero: solo se lee lo que se escribe.
+        let most = (right - std.num.min(left, right)) * (box.y1 - box.y0).to_u64()
+        if kept.cover.len() < most {
+            kept.cover = std.Vec.filled(most, 0.0f32)
+            kept.under = std.Vec.filled(most * 4, 0.0f32)
+        }
+        let n: u64 = 0
+        let line: Vec<f32> = std.Vec.filled(right - std.num.min(left, right), 0.0f32)
+        for y in box.y0..box.y1 {
+            mask.read_row(cov, y, b.top, b.width, left, mut line)
             let row = (y - b.top).to_u64()
-            let col = left
-            while col < right {
-                if mask.alpha_at(cov, col.to_i32(), y, b.top, b.width) >= 1.0f32 {
-                    col += 1
-                    continue
-                }
-                let first = col
-                while col < right {
-                    let c = mask.alpha_at(cov, col.to_i32(), y, b.top, b.width)
-                    if c >= 1.0f32 { break }
-                    st.kept.cover.push(c)
-                    col += 1
-                }
-                let start = row * b.width + first
-                page.wake(row, first, col)
-                st.kept.runs.push(Veiled { at: start.to_u32(), len: (col - first).to_u32() })
-                for v in page.rgba[start * 4..(start + col - first) * 4] { st.kept.under.push(v) }
+            let at: u64 = 0
+            loop {
+                at += ones_from(line.view_of(), at)
+                if at >= line.len() { break }
+                let end = at + zeros_from(line.view_of(), at)
+                let shut = end > at
+                if !shut { while end < line.len() && line[end] > 0.0f32 && line[end] < 1.0f32 { end += 1 } }
+                let start = row * b.width + left + at
+                page.wake(row, left + at, left + end)
+                kept.runs.push(Veiled { at: start.to_u32(), len: (end - at).to_u32(), shut })
+                if !shut { let _ = std.slice.copy_from(mut kept.cover[n..n + end - at], line[at..end]) }
+                let _ = std.slice.copy_from(mut kept.under[n * 4..(n + end - at) * 4], page.rgba[start * 4..(start + end - at) * 4])
+                n += end - at
+                at = end
             }
         }
         st.stack.push(move page)
     }
+    st.kept[depth] = kept
     st.drop_clip(mask)
 }
 
-/// Acaba el tramo: lo mezcla con lo que había, una vez por píxel.
+/// Si el recorte del tramo de dentro no deja ver nada en esta banda.
+pub fn BandState.is_unseen(st: BandState) -> bool { st.inside.len() != 0 && st.kept[st.inside.len() - 1].unseen }
+
+/// Acaba el tramo de dentro: lo mezcla con lo que había, una vez por píxel.
 pub fn Band.close_joined(b: Band, mut st: BandState) needs { Draw } fails { error.Error } {
     b.flush_batch(mut st)
     st.multi_broken = true
+    let .Some(ended) = st.inside.try_pop() else { return }
+    st.tight = ended.tight
+    let depth = st.inside.len()
+    let kept = std.mem.replace(mut st.kept[depth], Kept.new())
     let page = st.pop_layer()
     let n: u64 = 0
-    for run in st.kept.runs.view_of() {
+    for run in kept.runs.view_of() {
         // El papel de dentro del tramo puede estar sin poner.
         let first = run.at.to_u64() % b.width
         page.wake(run.at.to_u64() / b.width, first, first + run.len.to_u64())
+        if run.shut {
+            let to = run.at.to_u64() * 4
+            let len = run.len.to_u64()
+            let _ = std.slice.copy_from(mut page.rgba[to..to + len * 4], kept.under[n * 4..(n + len) * 4])
+            n += len
+            continue
+        }
         for k in 0..run.len.to_u64() {
-            let c = st.kept.cover[n]
+            let c = kept.cover[n]
             let to = (run.at.to_u64() + k) * 4
-            for ch in 0..4u64 {
-                let below = st.kept.under[n * 4 + ch]
-                page.rgba[to + ch] = if c <= 0.0f32 { below } else { below + (page.rgba[to + ch] - below) * c }
-            }
+            let below = std.simd.f32x4.load_slice(kept.under.view_of(), n * 4)
+            let mixed = below + (std.simd.f32x4.load_slice(page.rgba.view_of(), to) - below) * std.simd.f32x4.splat(c)
+            std.simd.f32x4.store_slice(mixed, mut page.rgba, to)
             n += 1
         }
     }
     st.stack.push(move page)
+    st.kept[depth] = kept
+}
+
+/// Lo que ocupan los búferes de los tramos.
+fn BandState.kept_bytes(st: BandState) -> u64 {
+    let all: u64 = 0
+    for one in st.kept { all += 4 * (one.under.cap() + one.cover.cap()) }
+    all
 }

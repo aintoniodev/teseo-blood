@@ -64,6 +64,22 @@ pub fn ClipMask.alpha_at(m: ClipMask, cov: [f32], x: i32, row: i32, top: i32, wi
     }
 }
 
+/// `alpha_at` de la fila `row` desde la columna `left`, tantas como caben en `out`.
+@overflow(wrap)
+fn ClipMask.read_row(m: ClipMask, cov: [f32], row: i32, top: i32, width: u64, left: u64, mut out: [f32]) {
+    let .Mask { bounds, .. } = m else {
+        for i in 0..out.len() { out[i] = m.alpha_at(cov, (left + i).to_i32(), row, top, width) }
+        return
+    }
+    let n = out.len()
+    std.slice.fill(mut out[0..n], 0.0f32)
+    let from = std.num.max(bounds.x0.to_u64(), left)
+    let to = std.num.min(bounds.x1.to_u64(), left + n)
+    if row < bounds.y0 || row >= bounds.y1 || from >= to { return }
+    let line = (row - top).to_u64() * width
+    let _ = std.slice.copy_from(mut out[from - left..to - left], cov[line + from..line + to])
+}
+
 /// Cobertura vertical de una fila y columnas sin borde.
 @derive(Copy) pub struct FracRow { pub x0: i32, pub x1: i32, pub cover: f32 }
 
@@ -195,23 +211,39 @@ pub fn append_state_clips(s: scene.Scene, state: scene.State, node_to_device: ge
     valid
 }
 
+priv fn same_tight(a: Option<(u32, raster.Region)>, b: Option<(u32, raster.Region)>) -> bool {
+    let .Some((x, r)) = a else { return false }
+    let .Some((y, q)) = b else { return false }
+    x == y && r == q
+}
+
 /// Máscara del recorte `id` del plan. Quien la recibe la devuelve con `drop_clip`.
 pub fn Band.clip_mask_plan(b: Band, mut st: BandState, id: u32) -> ClipMask needs { libm.Libm } fails { error.Error } {
     if id == CLIP_NONE { return .Full }
     if id == CLIP_EMPTY { return .Empty }
     for k in 0..st.clip_cache.len() {
         let item = st.clip_cache[k]
-        if item.id == id {
+        if item.id == id && (item.tight is .None || same_tight(item.tight, st.tight)) {
             st.bufs.retain(item.mask.buf())
             return item.mask
         }
     }
     let clips: Vec<ResolvedClip> = Vec.new()
     let current = id
+    let used: Option<(u32, raster.Region)> = .None
     while current != CLIP_NONE && current != CLIP_EMPTY {
         if current.to_u64() >= b.plan.clip_links.len() { break }
         let link = b.plan.clip_links[current.to_u64()]
-        clips.push(link.clip)
+        // La caja de un tramo (`joined.blood`), ceñida a lo que su recorte deja ver en esta banda.
+        if st.tight is .Some((base, open)) && base == current {
+            used = st.tight
+            if open.is_empty() {
+                current = CLIP_EMPTY
+                break
+            }
+            let r = geom.Rect.new(open.x0.to_f64(), open.y0.to_f64(), open.x1.to_f64(), open.y1.to_f64())
+            clips.push(ResolvedClip { source: .Rect(r), to_device: geom.Matrix.identity(), rule: .NonZero })
+        } else { clips.push(link.clip) }
         current = link.parent
     }
     let mask: ClipMask = if current == CLIP_EMPTY { .Empty } else { b.compute_clip_mask(mut st, clips.view_of())? }
@@ -220,7 +252,7 @@ pub fn Band.clip_mask_plan(b: Band, mut st: BandState, id: u32) -> ClipMask need
         st.bufs.release(old.mask.buf())
         st.clip_cache.drop_front(1)
     }
-    st.clip_cache.push(CachedClip { id, mask })
+    st.clip_cache.push(CachedClip { id, mask, tight: used })
     st.bufs.retain(mask.buf())
     mask
 }
@@ -324,6 +356,17 @@ pub fn cover_dense(cov: raster.Coverage, area: raster.Region, width: u64, top: i
     if x0 > x1 || y0 > y1 { .None } else { .Some(raster.Region { x0, y0, x1, y1 }) }
 }
 
+/// Los píxeles de la banda que toca un recorte, con uno de más por lado: el rasterizador puede redondear. La banda entera si no se sabe.
+priv fn Band.touched_by(b: Band, rc: ResolvedClip) -> raster.Region {
+    let found: Option<geom.Rect> = match rc.source {
+        .Path(id) => if b.scene.paths.get(id) is .Some(path) { path.bbox() } else { .None }
+        .Rect(r) => .Some(r)
+    }
+    let .Some(box) = found else { return b.area }
+    let r = pixel_box(box.transform_bbox(rc.to_device), b.width.to_u32(), b.height.to_u32())
+    intersect(b.area, raster.Region { x0: r.x0 - 1, y0: r.y0 - 1, x1: r.x1 + 1, y1: r.y1 + 1 })
+}
+
 priv fn Band.compute_clip_mask(b: Band, mut st: BandState, clips: [ResolvedClip]) -> ClipMask needs { libm.Libm } fails { error.Error } {
     if b.frac_rect_mask(clips) is .Some(mask) { return mask }
     let area = b.area
@@ -337,14 +380,24 @@ priv fn Band.compute_clip_mask(b: Band, mut st: BandState, clips: [ResolvedClip]
             area = intersect(area, r)
             continue
         }
+        area = intersect(area, b.touched_by(rc))
+        if area.is_empty() {
+            st.bufs.release(dense)
+            return .Empty
+        }
         b.rasterize_clip(mut st, rc, area)?
         if st.coverage.is_empty() {
             st.bufs.release(dense)
             return .Empty
         }
-        let next = st.bufs.take(b.width * b.rows)
+        // De la máscara solo se lee lo de dentro de sus límites, que no se salen de `area`: basta con limpiar eso.
+        let next = st.bufs.take_dirty(b.width * b.rows)
         // Se saca de la lista para escribir en él mientras se lee el anterior.
         let out = std.mem.replace(mut st.bufs.data[next.to_u64()], Vec.new())
+        for y in area.y0..area.y1 {
+            let line = (y - b.top).to_u64() * b.width
+            std.slice.fill(mut out[line + area.x0.to_u64()..line + area.x1.to_u64()], 0.0f32)
+        }
         let prev: Option<[f32]> = if dense == NO_BUF { .None } else { .Some(st.bufs.view(dense)) }
         let extent = cover_dense(st.coverage, area, b.width, b.top, b.rows, prev, mut out)
         st.bufs.data[next.to_u64()] = out

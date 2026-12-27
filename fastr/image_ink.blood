@@ -1,0 +1,252 @@
+/// Una imagen con la máscara a un bit por píxel, como la tinta de un escaneo por capas, cuando la máscara se reduce. Un
+/// píxel de la página junta varios de la máscara y solo hace falta saber cuántos: la cuenta de lo opaco se lleva acumulada
+/// a lo largo de la fila y se mira en cada borde de píxel o de muestra de color. Cada fila de la máscara se recorre una
+/// vez, aunque la compartan dos de la página.
+///
+/// Los bordes se redondean a una fracción de celda desde el origen de la imagen, no desde el de la banda: el resultado no
+/// depende de cómo se reparta la página, y lo opaco del todo suma justo lo que mide el píxel.
+namespace fastr
+
+/// Lo que cierra un borde: el trozo de fila que va del borde anterior a este, de un solo píxel y una sola muestra de color.
+@derive(Copy) priv struct InkEdge {
+    /// La celda de la máscara dentro de su palabra y, en los `fine` bits bajos, la fracción.
+    spot: u32
+    color: u32
+    pixel: u32
+    /// Uno entre lo que mide el píxel.
+    gain: f32
+}
+
+/// Lo que se guarda de una fila a otra.
+struct InkRow {
+    priv key: Option<ColumnsKey>
+    /// Bits de fracción de una celda.
+    priv fine: u32
+    /// El primero solo abre: no cierra nada.
+    priv edges: Vec<InkEdge>
+    /// El primer borde de cada palabra de la máscara, y al final cuántos hay.
+    priv heads: Vec<u32>
+    /// La primera palabra de la fila que hace falta.
+    priv first: u64
+    /// Lo opaco de cada trozo en la fila `row` de la máscara; fuera de `from..to` es cero.
+    priv areas: Vec<u32>
+    priv row: u64
+    priv from: u64
+    priv to: u64
+    /// Lo mismo, sumadas las filas de un píxel que caen en la misma fila de color.
+    priv sums: Vec<u32>
+    /// Color por área y área de cada píxel, si junta varias muestras.
+    priv mixes: Vec<f32>
+    /// Si cada píxel ve una sola columna de color.
+    priv single: bool
+}
+
+fn InkRow.new() -> InkRow {
+    InkRow { key: .None, fine: 0, edges: Vec.new(), heads: Vec.new(), first: 0, areas: Vec.new(), row: NO_ROW, from: 0, to: 0, sums: Vec.new(), mixes: Vec.new(), single: false }
+}
+
+/// Fracción más fina con la que un píxel de `wide` por `high` celdas cabe en 32 bits.
+priv fn fine_bits(wide: f64, high: f64) -> u32 {
+    // Entre dos bordes redondeados cabe una unidad de más.
+    let bits: u32 = 20
+    while bits > 0 {
+        let unit = (1u64 << bits).to_f64()
+        if (wide * unit + 1.0) * (high * unit + 1.0) < 4294967296.0 { break }
+        bits -= 1
+    }
+    bits
+}
+
+/// Dónde cae `u`, de 0 a 1, en una fila de `cells` celdas, con `fine` bits de fracción.
+@inline(always)
+priv fn ink_place(u: f64, cells: u64, fine: u32) -> u64 { (u * cells.to_f64() * (1u64 << fine).to_f64() + 0.5).to_u64() }
+
+/// Prepara los bordes de los píxeles `whole` de la zona, que empieza en `lo`. `high` es lo que mide un píxel en celdas de la
+/// máscara, en vertical.
+@overflow(wrap)
+fn InkRow.index(mut r: InkRow, line: AxisLine, lo: i32, whole: (u64, u64), colors: u64, masks: u64, high: f64) {
+    let fine = fine_bits(line.slope.abs() * masks.to_f64(), high)
+    // Las filas guardadas son de otra imagen.
+    r.row = NO_ROW
+    let key = ColumnsKey { slope: line.slope.to_bits(), start: line.start.to_bits(), flip: line.flip, lo: lo + whole.0.to_i32(), hi: lo + whole.1.to_i32(), colors, masks }
+    if r.fine == fine && r.key is .Some(old) && old == key { return }
+    r.key = .Some(key)
+    r.fine = fine
+    r.edges.truncate(0)
+    r.heads.truncate(0)
+    r.single = true
+    let n = whole.1 - whole.0
+    let ahead = line.at(lo + 1) > line.at(lo)
+    for i in 0..n {
+        // Siempre en el orden de la máscara, aunque la imagen vaya reflejada.
+        let x = if ahead { whole.0 + i } else { whole.1 - 1 - i }
+        let one = line.at(lo + x.to_i32())
+        let other = line.at(lo + x.to_i32() + 1)
+        let u0 = clamp64(if ahead { one } else { other }, 0.0, 1.0)
+        let u1 = clamp64(if ahead { other } else { one }, 0.0, 1.0)
+        let at = ink_place(u0, masks, fine)
+        let end = ink_place(u1, masks, fine)
+        if i == 0 {
+            r.first = at >> fine >> 6
+            r.edges.push(InkEdge { spot: (at & (64u64 << fine) - 1).to_u32(), color: 0, pixel: 0, gain: 0.0f32 })
+            r.heads.push(0)
+        }
+        let gain = 1.0f32 / std.num.max(end - at, 1).to_f32()
+        let c = cells_in(u0, u1, colors).first
+        let parts: u64 = 0
+        while at < end {
+            let next = if c + 1 >= colors { end } else { std.num.min(ink_place(edge(c + 1, colors), masks, fine), end) }
+            if next > at {
+                while r.heads.len() + r.first <= next >> fine >> 6 { r.heads.push(r.edges.len().to_u32()) }
+                r.edges.push(InkEdge { spot: (next & (64u64 << fine) - 1).to_u32(), color: c.to_u32(), pixel: x.to_u32(), gain })
+                parts += 1
+                at = next
+            }
+            c += 1
+        }
+        if parts != 1 { r.single = false }
+    }
+    let count = r.edges.len()
+    r.heads.push(count.to_u32())
+    if r.areas.len() < count {
+        r.areas = std.Vec.filled(count, 0u32)
+        r.sums = std.Vec.filled(count, 0u32)
+    }
+    if r.mixes.len() < whole.1 * 4 { r.mixes = std.Vec.filled(whole.1 * 4, 0.0f32) }
+}
+
+/// Deja en `areas` lo opaco de la fila `row` de la máscara.
+@overflow(wrap)
+priv fn InkRow.count(mut r: InkRow, own: OwnMask, row: u64) {
+    if r.row == row { return }
+    r.row = row
+    let n = r.edges.len()
+    let edges = r.edges[0..n]
+    let words = r.heads.len() - 1
+    let heads = r.heads[0..words + 1]
+    let areas = r.areas.slice_mut(0, n)
+    std.slice.fill(mut areas[0..n], 0u32)
+    let fine = r.fine
+    let low = (1u32 << fine) - 1
+    let start = row * (own.step / 8) + r.first * 8
+    let from = n
+    let to: u64 = 0
+    // Lo opaco desde la primera palabra hasta la de ahora, y hasta el último borde. Solo importan las diferencias.
+    let total: u32 = 0
+    let last: u32 = 0
+    for w in 0..words {
+        let at = start + w * 8
+        let bits = if at + 8 <= own.data.len() { std.bytes.load_u64_le(own.data, at).swap_bytes() } else { bits_from(own.data, at * 8) }
+        let head = heads[w].to_u64()
+        let tail = heads[w + 1].to_u64()
+        if bits == 0 {
+            if head < tail {
+                areas[head] = total - last
+                last = total
+            }
+            continue
+        }
+        from = std.num.min(from, head)
+        to = std.num.min(tail + 1, n)
+        for i in head..tail {
+            let spot = edges[i].spot
+            let cell = spot >> fine
+            let here = bits << cell
+            let before = (bits >> 1 >> (63 - cell)).popcount().to_u32() << fine
+            let part = if here >> 63 != 0 { spot & low } else { 0 }
+            let sum = total + before + part
+            areas[i] = sum - last
+            last = sum
+        }
+        total += bits.popcount().to_u32() << fine
+    }
+    // El primero no cierra nada.
+    areas[0] = 0
+    r.from = std.num.max(from, 1)
+    r.to = to
+}
+
+/// Suma a `sums` las `areas` por `weight`.
+@overflow(wrap)
+priv fn add_areas(areas: [u32], weight: u32, mut sums: [u32]) {
+    let n = areas.len()
+    if sums.len() != n { return }
+    for i in 0..n { sums[i] = sums[i] + areas[i] * weight }
+}
+
+/// Color y cobertura, en `line`, de los píxeles de una fila que va de `u0` a `u1` en la imagen. Los de fuera de `whole` no se
+/// tocan.
+@overflow(wrap)
+fn InkRow.paint(mut r: InkRow, p: Picture, own: OwnMask, u0: f64, u1: f64, whole: (u64, u64), levels: [f32; 256], mut line: [f32]) {
+    let fine = r.fine
+    let n = r.edges.len()
+    let at = ink_place(clamp64(u0, 0.0, 1.0), own.rows, fine)
+    let end = ink_place(clamp64(u1, 0.0, 1.0), own.rows, fine)
+    std.slice.fill(mut line[whole.0 * 4..whole.1 * 4], 0.0f32)
+    if at >= end || n < 2 { return }
+    let gain = 1.0f32 / (end - at).to_f32()
+    let c = cells_in(u0, u1, p.height).first
+    let mixed = false
+    while at < end {
+        // Las filas de la máscara que caen en la misma fila de color se cuentan juntas.
+        let next = if c + 1 >= p.height { end } else { std.num.min(ink_place(edge(c + 1, p.height), own.rows, fine), end) }
+        let color_row = c
+        c += 1
+        if next <= at { continue }
+        let from = n
+        let to: u64 = 0
+        let alone = r.single && !mixed && next == end
+        for row in at >> fine..(next - 1 >> fine) + 1 {
+            let top = std.num.max(at, row << fine)
+            let bottom = std.num.min(next, (row + 1) << fine)
+            r.count(own, row)
+            if r.from >= r.to { continue }
+            from = std.num.min(from, r.from)
+            to = std.num.max(to, r.to)
+            add_areas(r.areas[r.from..r.to], (bottom - top).to_u32(), mut r.sums[r.from..r.to])
+        }
+        at = next
+        if from >= to { continue }
+        let color = p.rgb[color_row * p.width * p.step..(color_row + 1) * p.width * p.step]
+        let edges = r.edges[from..to]
+        let sums = r.sums.slice_mut(from, to)
+        if alone {
+            for i in 0..edges.len() {
+                let area = sums[i]
+                if area == 0 { continue }
+                sums[i] = 0
+                let e = edges[i]
+                let tone = tone_of(color, e.color.to_u64() * p.step, p.step)
+                let px: [f32; 4] = [levels[tone[0].to_u64()], levels[tone[1].to_u64()], levels[tone[2].to_u64()], ink_cover(area.to_f32() * e.gain * gain)]
+                std.simd.f32x4.store_slice(std.simd.f32x4.from_array(px), mut line, e.pixel.to_u64() * 4)
+            }
+            return
+        }
+        let mixes = r.mixes.slice_mut(0, whole.1 * 4)
+        if !mixed { std.slice.fill(mut mixes[whole.0 * 4..whole.1 * 4], 0.0f32) }
+        mixed = true
+        for i in 0..edges.len() {
+            let area = sums[i]
+            if area == 0 { continue }
+            sums[i] = 0
+            let e = edges[i]
+            let tone = tone_of(color, e.color.to_u64() * p.step, p.step)
+            let px: [f32; 4] = [tone[0].to_f32(), tone[1].to_f32(), tone[2].to_f32(), 1.0f32]
+            let x = e.pixel.to_u64() * 4
+            // En la cuarta va ya la cobertura, y los colores con el mismo peso.
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(mixes, x) + std.simd.f32x4.from_array(px) * std.simd.f32x4.splat(area.to_f32() * e.gain * gain), mut mixes, x)
+        }
+    }
+    if !mixed { return }
+    let mixes = r.mixes[0..whole.1 * 4]
+    for x in whole.0..whole.1 {
+        let cover = mixes[x * 4 + 3]
+        if cover <= 0.0f32 { continue }
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(mixes, x * 4) / std.simd.f32x4.splat(cover * 255.0f32), mut line, x * 4)
+        line[x * 4 + 3] = ink_cover(cover)
+    }
+}
+
+/// La cobertura, que en lo opaco del todo es uno justo.
+@inline(always)
+priv fn ink_cover(cover: f32) -> f32 { if cover > 0.99999f32 { 1.0f32 } else { cover } }

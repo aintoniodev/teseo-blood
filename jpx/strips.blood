@@ -422,17 +422,34 @@ pub fn open(pool: par.Pool, data: [u8], want: Option<(u32, u32)>) -> Windows nee
     open_by(pool, data, want, STRIP, mut work)?
 }
 
-/// Como `open`; suma a `work` las muestras por pasada de bloque de toda la imagen, también las que se leerán después.
-pub fn open_counting(pool: par.Pool, data: [u8], want: Option<(u32, u32)>, mut work: u64) -> Windows needs { std.tasks.Tasks } fails { error.Error } {
-    open_by(pool, data, want, STRIP, mut work)?
+/// Solo si la imagen se puede leer por franjas; no decodifica nada. Suma a `work` las muestras por pasada de bloque de toda la
+/// imagen, también las que se leerán después. Con `.None` queda `open_whole`.
+pub fn open_flowing(data: [u8], want: Option<(u32, u32)>, mut work: u64) -> Option<Windows> fails { error.Error } { flowing(data, want, STRIP, mut work)? }
+
+/// La imagen decodificada de una vez, para la que no va por franjas; `work`, como en `open_flowing`.
+pub fn open_whole(pool: par.Pool, data: [u8], want: Option<(u32, u32)>, mut work: u64) -> Windows needs { std.tasks.Tasks } fails { error.Error } {
+    let image = decode_counting(pool, data, want, mut work)?
+    let read = still(move image)
+    read
 }
+
+/// Bytes por muestra de la franja y de la siguiente: los niveles suman algo más de dos veces la imagen en 32 bits, los bloques
+/// de las dos, otras dos, y las filas ya en 8 bits se copian hasta cuatro veces.
+priv const STRIP_BYTES: u64 = 12
+
+/// Lo que ocupa como mucho `open_flowing` mientras lee una imagen de `size` con `count` componentes, sin las tablas de sus
+/// bloques. Sale de las medidas: es lo mismo con cualquier número de hilos.
+pub fn flowing_bytes(size: (u32, u32), count: u64) -> u64 {
+    std.u64.saturating_mul(size.0.to_u64() * std.num.min<u64>(size.1.to_u64(), 2 * STRIP), count * STRIP_BYTES)
+}
+
+/// Lo que ocupa `open_whole`: cada muestra pasa por 32 bits antes de quedar en su plano.
+pub fn whole_bytes(size: (u32, u32), count: u64) -> u64 { std.u64.saturating_mul(size.0.to_u64() * size.1.to_u64(), count * 4) }
 
 /// `open` con franjas de `tall` filas.
 fn open_by(pool: par.Pool, data: [u8], want: Option<(u32, u32)>, tall: u64, mut work: u64) -> Windows needs { std.tasks.Tasks } fails { error.Error } {
     if flowing(data, want, tall, mut work)? is .Some(r) { return r }
-    let image = decode_counting(pool, data, want, mut work)?
-    let read = still(move image)
-    read
+    open_whole(pool, data, want, mut work)?
 }
 
 priv fn still(move image: Decoded) -> Windows {
@@ -650,6 +667,33 @@ priv fn shown_piece(strands: [Strand], c: u64, mixed: bool, width: u64, from: u6
     plane
 }
 
+/// Lo mismo para los tres componentes mezclados, uno detrás de otro: así cada fila de los tres se trae de memoria una vez.
+@overflow(wrap)
+priv fn mixed_pieces(strands: [Strand], width: u64, from: u64, to: u64, sizes: [Component]) -> Vec<u8> {
+    let plane = width * (to - from)
+    let out: Vec<u8> = std.Vec.filled(plane * 3, 0u8)
+    let reversible = strands[0].top.reversible
+    let ints: Vec<i32> = std.Vec.filled(if reversible { width } else { 0 }, 0)
+    let floats: Vec<f32> = std.Vec.filled(if reversible { 0 } else { width }, 0.0)
+    for y in from..to {
+        let a = y * width
+        let b = a + width
+        for c in 0..3u64 {
+            let at = c * plane + (y - from) * width
+            let half = 1i32 << (sizes[c].depth.to_i32() - 1)
+            let max = (1i32 << sizes[c].depth.to_i32()) - 1
+            if reversible {
+                unmix_ints(mut ints.items.slice_mut(0, width), strands[0].top.ints.view_of()[a..b], strands[1].top.ints.view_of()[a..b], strands[2].top.ints.view_of()[a..b], c)
+                narrow_ints(mut out.items.slice_mut(at, at + width), ints.view_of(), half, max)
+            } else {
+                unmix_floats(mut floats.items.slice_mut(0, width), strands[0].top.floats.view_of()[a..b], strands[1].top.floats.view_of()[a..b], strands[2].top.floats.view_of()[a..b], c)
+                narrow_floats(mut out.items.slice_mut(at, at + width), floats.view_of(), half, max)
+            }
+        }
+    }
+    out
+}
+
 /// La ventana siguiente: sus filas `[from, to)` quedan en `image`, donde cada componente dice en qué fila empieza. `.None`
 /// cuando no hay más.
 pub fn Windows.next(mut read: Windows, pool: par.Pool) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
@@ -676,14 +720,22 @@ priv fn Windows.convert(mut read: Windows, pool: par.Pool, strip: u64) -> Option
     let end = std.num.min<u64>(top + read.tall, read.height)
     let pieces = par.parts(end - top, PIECE)
     let shared = read
-    let shown = par.map(pool, count * pieces) { i =>
+    // Los tres primeros componentes, si van mezclados, salen juntos de cada trozo.
+    let grouped: u64 = if read.mixed { 2 } else { 0 }
+    let shown = par.map(pool, (count - grouped) * pieces) { i =>
         let (from, to) = par.part(end - top, PIECE, i % pieces)
-        let c = i / pieces
-        shown_piece(shared.strands.view_of(), c, shared.mixed && c < 3, width, from, to, shared.size.components[c].depth)
+        let c = i / pieces + grouped
+        if shared.mixed && c == 2 { mixed_pieces(shared.strands.view_of(), width, from, to, shared.size.components.view_of()) } else {
+            shown_piece(shared.strands.view_of(), c, false, width, from, to, shared.size.components[c].depth)
+        }
     }
     let given = read.given
     if read.down is .None {
-        for c in 0..count { read.open_window(c, given, joined(shown.view_of()[c * pieces..(c + 1) * pieces])) }
+        for c in 0..count {
+            let bytes = Vec.with_capacity((end - top) * width)
+            add_shown(shown.view_of(), c, read.mixed, pieces, mut bytes)
+            read.open_window(c, given, move bytes)
+        }
         read.given = end
         return .Some((given, end))
     }
@@ -694,7 +746,7 @@ priv fn Windows.convert(mut read: Windows, pool: par.Pool, strip: u64) -> Option
         let gone = std.num.min<u64>(keep - from, read.waiting[c].to - from)
         let bytes = Vec.with_capacity((end - from - gone) * width)
         bytes.push_bytes(read.waiting[c].bytes.view_of()[gone * width..])
-        for i in 0..pieces { bytes.push_bytes(shown[c * pieces + i].view_of()) }
+        add_shown(shown.view_of(), c, read.mixed, pieces, mut bytes)
         read.waiting[c] = Waiting { bytes, from: from + gone, to: end }
     }
     let ready = if end == read.height { end } else { std.num.max<u64>(end.saturating_sub(TAPS - 1), given) }
@@ -722,6 +774,18 @@ priv fn Windows.shifted(read: Windows, c: u64, from: u64, to: u64) -> Vec<u8> {
     shift_rows<u8>(across, down, width, read.height, from, max, mut out.items.slice_mut(0, out.len()),
         { r, mut line => bytes_line(bytes[(r - first) * width..(r - first + 1) * width], mut line) }, { line, mut to => to_bytes(line, mut to) })
     out
+}
+
+/// Añade a `bytes` los trozos del componente `c` de los que hace `Windows.convert`.
+priv fn add_shown(shown: [Vec<u8>], c: u64, mixed: bool, pieces: u64, mut bytes: Vec<u8>) {
+    for i in 0..pieces {
+        if mixed && c < 3 {
+            let plane = shown[i].len() / 3
+            bytes.push_bytes(shown[i].view_of()[c * plane..(c + 1) * plane])
+        } else {
+            bytes.push_bytes(shown[(if mixed { c - 2 } else { c }) * pieces + i].view_of())
+        }
+    }
 }
 
 priv fn joined(parts: [Vec<u8>]) -> Vec<u8> {

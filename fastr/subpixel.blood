@@ -235,6 +235,10 @@ pub fn render_planned(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, 
     first_failed: [Atomic<u64>]
     /// Piezas en que se reparte.
     items: u64
+    /// Cómo se pintan los trazos y con qué cuenta (`wear.blood`); en la última vuelta, la de cada banda.
+    finish: Finish
+    purse: raster.Purse
+    last: [Atomic<u64>]
 }
 
 /// El trabajo sin nada que repartir: cada uno pone lo suyo.
@@ -252,6 +256,7 @@ priv fn SubJob.new(s: scene.Scene, a: mem.Arena, view: surface.View) -> SubJob f
         out: std.ffi.MutPtr.from_raw<u8>(0)
         first_failed: a.zeroed<Atomic<u64>>(0)
         items: 0
+        finish: .Exact, purse: raster.Purse.none(), last: a.zeroed<Atomic<u64>>(0)
     }
 }
 
@@ -313,6 +318,7 @@ priv fn sub_packed(v: i32) -> u16 { if v < 0 { 0u16 } else if v > 65535 { 65535u
             w.watch = watch_of(job)
             let buf: Vec<u8> = Vec.new()
             while t.next() is .Some(band) { draw_and_copy(job, mut w, mut buf, band) }
+            w.tell_wear(job.purse)
         } else {
             while t.next() is .Some(piece) { prepare_piece(job, t.index, piece) }
         }
@@ -322,7 +328,7 @@ priv fn sub_packed(v: i32) -> u16 { if v < 0 { 0u16 } else if v > 65535 { 65535u
 
 /// Una banda y sus bytes a la imagen, que es de todos los hilos. Las que van detrás de una que ya falló no se dibujan.
 priv fn draw_and_copy(job: SubJob, mut w: SubWorker, mut buf: Vec<u8>, band: u64) needs { Draw } {
-    if band > job.first_failed[0].load(.Relaxed) { return }
+    if band > job.first_failed[0].load(.Relaxed) || job.purse.is_over() { return }
     try {
         let size = draw_band(job, mut w, mut buf, band)?
         if size != 0 {
@@ -367,9 +373,11 @@ priv fn draw_band(job: SubJob, mut w: SubWorker, mut buf: Vec<u8>, band: u64) ->
     let top = band * band_height
     let rows = std.num.min(height.saturating_sub(top), band_height)
     w.reset_region(width, top.to_i32(), rows)
+    w.worn = false
+    let purse = if job.finish == .Last { last_purse(source_fl(job.source), job.last, band) } else { job.purse }
     match job.source {
         .Simple(p) => {
-            let target = SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.node_to_device, over: .None, band }
+            let target = SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.node_to_device, over: .None, band, fl: p.fl, finish: job.finish, purse }
             let ops = job.scene.nodes[job.scene.root.index()].ops
             for index in p.band_ops[p.band_at[band]..p.band_at[band + 1]] {
                 let b = p.boxes[index.to_u64()]
@@ -380,7 +388,7 @@ priv fn draw_band(job: SubJob, mut w: SubWorker, mut buf: Vec<u8>, band: u64) ->
             }
         }
         .Planned(p) => {
-            let target = SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.contexts[0].node_to_device, over: .None, band }
+            let target = SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.contexts[0].node_to_device, over: .None, band, fl: p.fl, finish: job.finish, purse }
             for step in p.band(band) {
                 let .Draw { op, .. } = p.steps[step.to_u64()] else { continue }
                 let hint = p.boxes[step.to_u64()]
@@ -420,13 +428,24 @@ priv fn render_subpixels(shelf: Option<CanvasShelf>, pool: par.Pool, a: mem.Aren
         let failed_at = a.zeroed<Atomic<u64>>(1)
         failed_at[0].store(std.u64.MAX, .Relaxed)
         let ready = SubJob { out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of())), first_failed: failed_at, ..job }
-        if pool.threads() == 1 || band_count == 1 {
-            let w = SubWorker.new()
-            w.watch = watch_of(ready)
-            let buf: Vec<u8> = Vec.new()
-            for band in 0..band_count { draw_and_copy(ready, mut w, mut buf, band) }
-        } else {
-            pool.each(band_count, Jobs.subpixel(), ready)
+        let fl = source_fl(job.source)
+        let finish = first_finish(fl)
+        ready = SubJob { finish, purse: wear_purse(fl, finish), last: a.zeroed<Atomic<u64>>(band_count), ..ready }
+        loop {
+            if pool.threads() == 1 || band_count == 1 {
+                let w = SubWorker.new()
+                w.watch = watch_of(ready)
+                let buf: Vec<u8> = Vec.new()
+                for band in 0..band_count { draw_and_copy(ready, mut w, mut buf, band) }
+                w.tell_wear(ready.purse)
+            } else {
+                pool.each(band_count, Jobs.subpixel(), ready)
+            }
+            if ready.finish == .Last || !ready.purse.is_over() { break }
+            // Se han pasado: todas otra vez, con los trazos aproximados. Lo que haya fallado vuelve a fallar.
+            let next = next_finish(fl, ready.finish)
+            ready = SubJob { finish: next, purse: wear_purse(fl, next), ..ready }
+            failed_at[0].store(std.u64.MAX, .Relaxed)
         }
         let failed = failed_at[0].load(.Relaxed)
         if failed != std.u64.MAX {
@@ -434,8 +453,9 @@ priv fn render_subpixels(shelf: Option<CanvasShelf>, pool: par.Pool, a: mem.Aren
             // Un error no se puede pasar entre hilos: se vuelve a dibujar aquí la primera banda que falló, que da el mismo.
             let w = SubWorker.new()
             let buf: Vec<u8> = Vec.new()
-            let _ = draw_band(ready, mut w, mut buf, failed)?
-            assert false
+            // Con las cuentas de la última vuelta a cero, que si no ya están gastadas.
+            let _ = draw_band(SubJob { last: a.zeroed<Atomic<u64>>(ready.last.len()), ..ready }, mut w, mut buf, failed)?
+            fail .Unsupported("no se pudo pintar una banda")
         }
     }
     surface.Image.new(job.view.width, job.view.height, move rgb)?
@@ -530,8 +550,11 @@ pub fn Strips.draw(p: Strips, mut w: SubWorker, mut s: SubBand, chunk: StreamChu
     w.reserve_batch(p.width * p.band_height)
     std.mem.swap(mut w.band, mut s)
     let failed: Option<error.Error> = .None
+    let purse = stream_purse(chunk.fl)
     try {
-        draw_chunk_ops(mut w, chunk, band, chunk.band_ops[start..end])?
+        draw_chunk_ops(mut w, chunk, band, chunk.band_ops[start..end], purse)?
+        w.tell_wear(purse)
+        if purse.is_over() { fail .Unsupported("los trazos no caben en flujo") }
     } catch { e => { failed = .Some(e) } }
     // El lote se compone al final de cada bloque y no pasa al siguiente: guardarlo por banda costaba decenas de MB.
     w.flush_batch()
@@ -553,8 +576,8 @@ pub fn StreamBands.draw_chunk(mut s: StreamBands, chunk: StreamChunk) needs { Dr
     for slot in 0..s.bands.len() { p.draw(mut s.scratch, mut s.bands[slot], chunk, s.first + slot * s.stride)? }
 }
 
-priv fn draw_chunk_ops(mut w: SubWorker, c: StreamChunk, band: u64, indices: [u32]) needs { Draw } fails { error.Error } {
-    let target = SubTarget { scene: c.scene, glyphs: c.glyphs, node_to_device: c.view.page_to_pixel, over: c.over, band }
+priv fn draw_chunk_ops(mut w: SubWorker, c: StreamChunk, band: u64, indices: [u32], purse: raster.Purse) needs { Draw } fails { error.Error } {
+    let target = SubTarget { scene: c.scene, glyphs: c.glyphs, node_to_device: c.view.page_to_pixel, over: c.over, band, fl: c.fl, purse }
     // Los útiles pasan de un hilo a otro: el reloj empieza con cada bloque, y los pasos se siguen contando.
     w.watch = Watch { steps: w.watch.steps, ..Watch.of(c.fl, c.view.width.to_u64() * c.view.height.to_u64()) }
     for raw in indices {

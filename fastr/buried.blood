@@ -1,0 +1,184 @@
+/// Lo que no cambia ningún píxel de la página no se pinta.
+///
+/// Dos casos que se ven en la escena, sin dibujar nada:
+///
+/// - Lo pintado antes de una pieza opaca, sin recorte ni mezcla, que cubre la página entera. Hay capas de fondo repetidas decenas de
+///   veces, y cada una puede ser un mosaico caro. `hidden.blood` hace lo mismo entre las que van bajo un mismo recorte.
+/// - Una máscara de luminosidad toda blanca: vale 1 en toda la página, y la pieza queda igual sin ella.
+namespace fastr
+
+/// La página desde la última pieza que la tapa entera.
+fn without_buried(r: Request) -> Request from { r } needs { mem.Mem, libm.Libm } {
+    let s = r.scene
+    if s.root.index() >= s.nodes.len() { return r }
+    let root = s.nodes[s.root.index()]
+    if root.group is .Some(g) { if g.knockout { return r } }
+    let ops = root.ops
+    let looks = Looks.new()
+    for k in 1..ops.len() {
+        let at = ops.len() - k
+        if buries_page(s, ops[at], r.view, mut looks) { return with_root_ops(r, s.states, ops[at..ops.len()]) }
+    }
+    r
+}
+
+priv fn with_root_ops(r: Request, states: [scene.State], ops: [scene.Op]) -> Request from { r, states, ops } needs { mem.Mem } {
+    let s = r.scene
+    let nodes: Vec<scene.Node> = Vec.with_capacity(s.nodes.len())
+    for i in 0..s.nodes.len() {
+        let node = s.nodes[i]
+        nodes.push(if i == s.root.index() { scene.Node { ops, ..node } } else { node })
+    }
+    Request { scene: scene.Scene { nodes: r.a.keep(move nodes), states, ..s }, ..r }
+}
+
+/// Las piezas de la raíz, sin las máscaras que valen 1 en toda la página. Los estados se comparten con otros nodos, donde la máscara cae en
+/// otro sitio: los nuevos se añaden detrás.
+fn without_clear_masks(r: Request) -> Request from { r } needs { mem.Mem, libm.Libm } {
+    let s = r.scene
+    if s.root.index() >= s.nodes.len() { return r }
+    let ops = s.nodes[s.root.index()].ops
+    let states = s.states.to_vec()
+    // El estado que sustituye a cada uno; él mismo si no cambia, y uno imposible mientras no se sabe.
+    let swap: Vec<u32> = std.Vec.filled(s.states.len(), std.u32.MAX)
+    let any = false
+    for op in ops {
+        let i = op_state(op).index()
+        if i >= swap.len() || swap[i] != std.u32.MAX { continue }
+        swap[i] = i.to_u32()
+        let .Some(mask) = s.states[i].soft_mask else { continue }
+        if !is_mask_clear(s, mask, r.view) { continue }
+        swap[i] = states.len().to_u32()
+        states.push(scene.State { soft_mask: .None, ..s.states[i] })
+        any = true
+    }
+    if !any { return r }
+    let out: Vec<scene.Op> = Vec.with_capacity(ops.len())
+    for op in ops {
+        let i = op_state(op).index()
+        out.push(if i < swap.len() { in_state(op, scene.StateId.of(swap[i])) } else { op })
+    }
+    with_root_ops(r, r.a.keep(move states), r.a.keep(move out))
+}
+
+priv fn in_state(op: scene.Op, state: scene.StateId) -> scene.Op {
+    match op {
+        .Fill { path, to_node, rule, paint, .. } => .Fill { path, to_node, rule, paint, state }
+        .Stroke { path, to_node, style, paint, .. } => .Stroke { path, to_node, style, paint, state }
+        .Shade { shading, to_node, .. } => .Shade { shading, to_node, state }
+        .Image { image, to_node, .. } => .Image { image, to_node, state }
+        .Glyphs { run, .. } => .Glyphs { run, state }
+        .Child { node, to_node, .. } => .Child { node, to_node, state }
+    }
+}
+
+/// Si la máscara es de luminosidad, sin función, y lo último que pinta es un blanco que cubre la página.
+priv fn is_mask_clear(s: scene.Scene, mask: scene.SoftMask, view: surface.View) -> bool {
+    if mask.params is .Some(_) || mask.node.index() >= s.nodes.len() { return false }
+    let node = s.nodes[mask.node.index()]
+    if node.ops.len() == 0 { return false }
+    if node.group is .Some(g) { if g.knockout { return false } }
+    let to_pixel = mask.to_node.then(view.page_to_pixel)
+    if node.bbox is .Some(box) { if !view.is_inside(box, to_pixel) { return false } }
+    let last = node.ops[node.ops.len() - 1]
+    let .Some(color) = page_fill(s, last, surface.View { page_to_pixel: to_pixel, ..view }) else { return false }
+    color[0] == 1.0f32 && color[1] == 1.0f32 && color[2] == 1.0f32
+}
+
+/// Si `op` no tiene recorte y deja la página entera opaca.
+priv fn buries_page(s: scene.Scene, op: scene.Op, view: surface.View, mut looks: Looks) -> bool needs { libm.Libm } {
+    let own = op_state(op)
+    if own.index() >= s.states.len() || !is_bare_state(s.states[own.index()]) { return false }
+    if op is .Fill { path, to_node, paint, .. } {
+        if paint.index() < s.paints.len() && to_node.index() < s.matrices.len() {
+            if s.paints[paint.index()] is .Tiling(id) {
+                let to_pixel = s.matrices[to_node.index()].then(view.page_to_pixel)
+                let .Some(rect) = paper.path_rect(s, path, to_pixel) else { return false }
+                return view.is_filled_by(rect) && is_tile_opaque(s, id, view.page_to_pixel, mut looks)
+            }
+        }
+    }
+    covers_page(s, op, view, 0, mut looks)
+}
+
+/// Sin recorte, máscara, mezcla ni transparencia.
+priv fn is_bare_state(st: scene.State) -> bool { st.clip is .None && st.blend == .Normal && st.soft_mask is .None && st.fill_alpha == 1.0f32 }
+
+/// Si el mosaico no deja ver nada de lo de debajo: algo opaco llena la celda, y cada píxel cae entero dentro de alguna.
+priv fn is_tile_opaque(s: scene.Scene, id: scene.TilingId, node_to_pixel: geom.Matrix, mut looks: Looks) -> bool needs { libm.Libm } {
+    if id.index() >= s.tilings.len() { return false }
+    let tiling = s.tilings[id.index()]
+    let box = tiling.bbox
+    let to_pixel = tiling.to_node.then(node_to_pixel)
+    // Las que `tiling_snap.blood` pone en píxeles enteros tampoco tienen costura.
+    if !has_no_seams(tiling, to_pixel) && !snaps(s, tiling, to_pixel) { return false }
+    if tiling.cell.index() >= s.nodes.len() { return false }
+    let cell = s.nodes[tiling.cell.index()]
+    if cell.group is .Some(g) { if g.knockout { return false } }
+    if cell.bbox is .Some(own) { if !box_holds(own, box) { return false } }
+    let found = false
+    for op in cell.ops {
+        if !looks.take() { return false }
+        let own = op_state(op)
+        // Con otra mezcla encima, lo opaco sigue opaco, pero no se quiere depender de ello.
+        if own.index() >= s.states.len() || s.states[own.index()].blend != .Normal { return false }
+        found = found || is_bare_state(s.states[own.index()]) && fills_box(s, op, box)
+    }
+    found
+}
+
+/// Lo que se tienen que pisar dos celdas seguidas, en píxeles: uno para que el que cae en el borde de una esté entero en la otra, y otro
+/// por lo que las mueve `tiling_snap.blood`.
+priv const SEAM_OVERLAP: f64 = 2.0
+/// Lo que se aparta de un número entero de píxeles un borde que cae justo entre dos.
+priv const SEAM_SLACK: f64 = 1e-6
+
+/// Si entre celda y celda no queda ningún píxel a medias: o se pisan bastante, o se tocan justo entre dos píxeles. Dos celdas que solo se
+/// tocan suavizan cada una su mitad del borde, y entre las dos dejan ver lo de debajo.
+priv fn has_no_seams(tiling: scene.Tiling, to_pixel: geom.Matrix) -> bool {
+    let .Some(back) = to_pixel.invert() else { return false }
+    let box = tiling.bbox
+    let across = seam_kind(tiling.x_step.abs(), box.width(), back.a.abs() + back.c.abs())
+    let down = seam_kind(tiling.y_step.abs(), box.height(), back.b.abs() + back.d.abs())
+    if across is .None || down is .None { return false }
+    if !(across ?? true) && !(down ?? true) { return true }
+    // Alguna solo se toca.
+    let m = to_pixel
+    if !matrix_axis_aligned(m) || m.b != 0.0 { return false }
+    (!(across ?? true) || is_whole(m.a * tiling.x_step) && is_whole(m.a * box.x0() + m.e)) && (!(down ?? true) || is_whole(m.d * tiling.y_step) && is_whole(m.d * box.y0() + m.f))
+}
+
+/// Con celdas de `size` cada `step`, y un píxel que ocupa `pixel`: `.None` si dejan hueco o se pisan poco, y si no, si solo se tocan.
+priv fn seam_kind(step: f64, size: f64, pixel: f64) -> Option<bool> {
+    if !(step > 0.0 && pixel > 0.0) { return .None }
+    if size - step >= SEAM_OVERLAP * pixel { return .Some(false) }
+    if size == step { .Some(true) } else { .None }
+}
+
+priv fn is_whole(x: f64) -> bool { (x - x.round()).abs() <= SEAM_SLACK }
+
+priv fn box_holds(outer: geom.Rect, inner: geom.Rect) -> bool { outer.x0() <= inner.x0() && outer.y0() <= inner.y0() && outer.x1() >= inner.x1() && outer.y1() >= inner.y1() }
+
+/// Si `op` pinta entera la caja `box` de su nodo: un rectángulo liso sin girar o un degradado axial que sigue por los dos lados.
+priv fn fills_box(s: scene.Scene, op: scene.Op, box: geom.Rect) -> bool needs { libm.Libm } {
+    match op {
+        .Fill { path, to_node, paint, .. } => {
+            if paint.index() >= s.paints.len() || to_node.index() >= s.matrices.len() { return false }
+            if !(s.paints[paint.index()] is .Rgb(_)) { return false }
+            let m = s.matrices[to_node.index()]
+            if m.b != 0.0 || m.c != 0.0 { return false }
+            let .Some(rect) = rect_of_path(s, path) else { return false }
+            box_holds(rect.transform_bbox(m), box)
+        }
+        .Shade { shading, to_node, .. } => {
+            if shading.index() >= s.shadings.len() || to_node.index() >= s.matrices.len() { return false }
+            let shade = s.shadings[shading.index()]
+            if shade.bbox is .Some(_) { return false }
+            let .Axial { coords, extend, domain, function } = shade.kind else { return false }
+            if !extend[0] || !extend[1] || (coords[0] == coords[2] && coords[1] == coords[3]) { return false }
+            // Donde la función falla no se pinta.
+            !(s.matrices[to_node.index()].invert() is .None) && function[0].is_sure([[geom.min(domain[0], domain[1]), geom.max(domain[0], domain[1])]])
+        }
+        _ => false
+    }
+}

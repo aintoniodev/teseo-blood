@@ -29,6 +29,9 @@ priv const SMOOTH_TURN: f64 = 0.12
 /// la suya, a unos 200 bytes por tramo.
 priv const MAX_CURVE_SEGMENTS: u64 = 131072
 
+/// Cuántas veces más se puede apartar el contorno de un trazo aproximado: dos décimas de píxel, que apenas se ven.
+const ROUGHNESS: f64 = 10.0
+
 /// Factor de opacidad con el que hay que pintar el contorno que devuelve `stroke`.
 @derive(Copy, Eq, Show) pub struct Tone { pub alpha: f32 }
 
@@ -60,12 +63,14 @@ struct Flat {
     priv stack: Vec<Curve>
     /// Trazo fino de muchas curvas: tolerancias `LETTER_*`.
     priv letter: bool
+    /// Trazo aproximado (`Stroker.rough`): tolerancias `ROUGHNESS` veces mayores.
+    rough: bool
     /// La curva empieza, o acaba, donde el trazo dobla o termina.
     priv bends_first: bool
     priv bends_last: bool
 }
 
-fn Flat.new() -> Flat { Flat { points: Vec.new(), tangents: Vec.new(), lengths: Vec.new(), stack: Vec.new(), letter: false, bends_first: true, bends_last: true } }
+fn Flat.new() -> Flat { Flat { points: Vec.new(), tangents: Vec.new(), lengths: Vec.new(), stack: Vec.new(), letter: false, rough: false, bends_first: true, bends_last: true } }
 
 fn Flat.clear(mut f: Flat) {
     f.points.truncate(0)
@@ -86,12 +91,22 @@ struct Build {
     whole: bool
     /// Sin las tolerancias `LETTER_*`.
     fine: bool
+    /// Con guiones hace falta la longitud exacta de cada curva, pero no sus tramos si la banda no los ve: los seguidos van en uno
+    /// (`Build.fold`). `sums` dice cuáles, y cuánto llevaba el subtrazado al acabarlos, sumado tramo a tramo como si estuvieran todos.
+    sums: Vec<Sum>
+    /// Lo que suma el subtrazado hasta el tramo `summed`.
+    priv total: f64
+    priv summed: u64
+    meter: raster.Meter
     /// Donde se buscan los subtrazados repetidos (`repeat.blood`).
     priv table: Vec<u64>
 }
 
+/// Lo que llevaba el subtrazado al acabar el tramo `piece`.
+@derive(Copy) struct Sum { piece: u64, total: f64 }
+
 fn Build.new() -> Build {
-    Build { pieces: Vec.new(), subpaths: Vec.new(), line_buf: Vec.new(), flat: Flat.new(), half: 0.0, scale: 0.0, whole: false, fine: false, table: Vec.new() }
+    Build { pieces: Vec.new(), subpaths: Vec.new(), line_buf: Vec.new(), flat: Flat.new(), half: 0.0, scale: 0.0, whole: false, fine: false, sums: Vec.new(), total: 0.0, summed: 0, meter: raster.Meter.none(), table: Vec.new() }
 }
 
 /// El subtrazado que se está leyendo: sus tramos empiezan en `from`.
@@ -102,6 +117,8 @@ pub struct Stroker {
     /// Aplana siempre con la tolerancia fina, también las letras: en un dibujo aproximado las celdas de muchos tramos dan un
     /// promedio que cambia con el troceo.
     pub fine: bool
+    /// Para la página que pide demasiado: contornos con menos puntos, y los guiones de menos de un píxel, como un tono (`fastr/wear.blood`).
+    pub rough: bool
     priv build: Build
     /// Los subtrazados ya en el dispositivo, para los trazos de ancho cero.
     priv device: Build
@@ -111,7 +128,7 @@ pub struct Stroker {
 }
 
 pub fn Stroker.new() -> Stroker {
-    Stroker { fine: false, build: Build.new(), device: Build.new(), shapes: Shapes.new(), dash: DashScratch.new(), pattern: Pattern.new() }
+    Stroker { fine: false, rough: false, build: Build.new(), device: Build.new(), shapes: Shapes.new(), dash: DashScratch.new(), pattern: Pattern.new() }
 }
 
 /// Traza `path` con `style` y añade a `out` (que antes se vacía) los tramos del contorno del trazo, ya transformados y
@@ -125,26 +142,32 @@ pub fn stroke(path: scene.PathRef, style: scene.StrokeStyle, to_device: geom.Mat
 
 /// Como `stroke`, con la memoria de `s`.
 pub fn Stroker.stroke(mut s: Stroker, path: scene.PathRef, style: scene.StrokeStyle, to_device: geom.Matrix, clip: raster.Region, mut out: Vec<raster.Line>) -> Tone needs { libm.Libm } fails { error.Error } {
+    s.stroke_within(path, style, to_device, clip, raster.Purse.none(), mut out)?
+}
+
+/// `stroke`, mientras quede en `purse`; si se acaba, el contorno está a medias.
+pub fn Stroker.stroke_within(mut s: Stroker, path: scene.PathRef, style: scene.StrokeStyle, to_device: geom.Matrix, clip: raster.Region, purse: raster.Purse, mut out: Vec<raster.Line>) -> Tone needs { libm.Libm } fails { error.Error } {
     out.truncate(0)
     let dashed = s.pattern.build(style)?
     s.shapes.walk.clear()
     if clip.is_empty() { return Tone { alpha: 1.0f32 } }
     let max_scale = matrix_max_scale(to_device)
     if style.width == 0.0 {
-        return s.hairline(path, style, dashed, to_device, clip, mut out)?
+        return s.hairline(path, style, dashed, to_device, clip, purse, mut out)?
     }
     let r = style.width * 0.5
     let local_margin = r * geom.max(style.miter_limit.abs(), 2.0) + STROKE_TOLERANCE / geom.max(max_scale, std.f64.MIN_POSITIVE) + 1e-9
     // Con guiones cuenta el largo exacto de cada curva: no se abrevia ninguna.
     s.build.fine = s.fine
-    s.build.run(path, r, max_scale, to_device, clip, local_margin, !dashed)
+    s.build.flat.rough = s.rough
+    s.build.run(path, r, max_scale, to_device, clip, local_margin, !dashed, purse)
     if dashed { s.build.drop_repeated() }
     // Un trazo diminuto no pasa por la acumulación, que es quien los usa.
     if raster.accum_pays(path, to_device) { s.shapes.walk.start(r, to_device, max_scale) }
-    let frame = Frame { style, to_device, clip, r, max_scale, dash_scale: max_scale }
+    let frame = Frame { style, to_device, clip, r, max_scale, dash_scale: max_scale, rough: s.rough }
     let subpaths = s.build.subpaths.view_of()
     let pieces = s.build.pieces.view_of()
-    draw_subpaths(frame, subpaths, pieces, dashed, s.pattern, mut s.shapes, mut s.dash, mut out)?
+    draw_subpaths(frame, subpaths, pieces, s.build.sums.view_of(), dashed, s.pattern, purse, mut s.shapes, mut s.dash, mut out)?
 }
 
 /// Lo macizo del último trazo, para `Rasterizer.fill_stroke`.
@@ -173,7 +196,7 @@ priv fn piece_to_device(piece: Piece, m: geom.Matrix) -> Option<Piece> needs { l
 
 /// Trazo de ancho cero: un píxel de dispositivo en cualquier dirección (ISO 32000-1, 8.4.3.2). El contorno se
 /// construye ya en el dispositivo, con radio medio píxel, y los guiones siguen medidos en el espacio de usuario.
-priv fn Stroker.hairline(mut s: Stroker, path: scene.PathRef, style: scene.StrokeStyle, dashed: bool, to_device: geom.Matrix, clip: raster.Region, mut out: Vec<raster.Line>) -> Tone needs { libm.Libm } fails { error.Error } {
+priv fn Stroker.hairline(mut s: Stroker, path: scene.PathRef, style: scene.StrokeStyle, dashed: bool, to_device: geom.Matrix, clip: raster.Region, purse: raster.Purse, mut out: Vec<raster.Line>) -> Tone needs { libm.Libm } fails { error.Error } {
     let max_scale = matrix_max_scale(to_device)
     if !max_scale.is_finite() || max_scale <= 0.0 { return Tone { alpha: 1.0f32 } }
     let miter = if style.miter_limit.is_finite() {
@@ -191,23 +214,29 @@ priv fn Stroker.hairline(mut s: Stroker, path: scene.PathRef, style: scene.Strok
     }
     let margin = STROKE_TOLERANCE / max_scale + 1e-9
     let half = 0.5 / max_scale
-    s.build.run(path, half, max_scale, to_device, wide, margin, false)
+    s.build.run(path, half, max_scale, to_device, wide, margin, false, purse)
     if dashed { s.build.drop_repeated() }
     s.device.subpaths.truncate(0)
     s.device.pieces.truncate(0)
+    s.device.sums.truncate(0)
+    let sum: u64 = 0
     let subpaths = s.build.subpaths.view_of()
     let pieces = s.build.pieces.view_of()
     for sub in subpaths {
         let from = s.device.pieces.len()
         for i in sub.from..sub.to {
             if piece_to_device(pieces[i], to_device) is .Some(p) { s.device.pieces.push(p) }
+            if sum < s.build.sums.len() && s.build.sums[sum].piece == i {
+                s.device.sums.push(Sum { piece: s.device.pieces.len() - 1, ..s.build.sums[sum] })
+                sum += 1
+            }
         }
         s.device.subpaths.push(Subpath { start: to_device.apply(sub.start), from, to: s.device.pieces.len(), closed: sub.closed, drawn: sub.drawn })
     }
-    let frame = Frame { style, to_device: geom.Matrix.identity(), clip, r: 0.5, max_scale: 1.0, dash_scale: max_scale }
+    let frame = Frame { style, to_device: geom.Matrix.identity(), clip, r: 0.5, max_scale: 1.0, dash_scale: max_scale, rough: s.rough }
     let device_subpaths = s.device.subpaths.view_of()
     let device_pieces = s.device.pieces.view_of()
-    draw_subpaths(frame, device_subpaths, device_pieces, dashed, s.pattern, mut s.shapes, mut s.dash, mut out)?
+    draw_subpaths(frame, device_subpaths, device_pieces, s.device.sums.view_of(), dashed, s.pattern, purse, mut s.shapes, mut s.dash, mut out)?
 }
 
 /// `a == b` de dos puntos en Rust.
@@ -258,6 +287,43 @@ fn cubic_leaf_length(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Po
     length
 }
 
+/// La longitud de una cúbica cualquiera, siempre con los mismos puntos: todas las bandas tienen que poner los guiones en el mismo sitio.
+priv fn cubic_length(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point) -> f64 needs { libm.Libm } {
+    let a = p0
+    let b = c1
+    let c = c2
+    let length: f64 = 0.0
+    for left in 0..LENGTH_PARTS {
+        // Se separa la primera de las partes que quedan.
+        let t = 1.0 / (LENGTH_PARTS - left).to_f64()
+        let ab = part_way(a, b, t)
+        let bc = part_way(b, c, t)
+        let cd = part_way(c, p3, t)
+        let abc = part_way(ab, bc, t)
+        let bcd = part_way(bc, cd, t)
+        let end = part_way(abc, bcd, t)
+        length += cubic_leaf_length(a, ab, abc, end)
+        a = end
+        b = bcd
+        c = cd
+    }
+    length
+}
+
+/// Partes en que se mide.
+priv const LENGTH_PARTS: u64 = 8
+
+@inline(always)
+priv fn part_way(a: geom.Point, b: geom.Point, t: f64) -> geom.Point { geom.Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+/// Reparte `length` entre los tramos, en proporción a lo que miden.
+priv fn Flat.measure(mut f: Flat, length: f64) {
+    let sum: f64 = 0.0
+    for l in f.lengths { sum += l }
+    if !(sum > 0.0) || !sum.is_finite() || !length.is_finite() { return }
+    for i in 0..f.lengths.len() { f.lengths[i] = f.lengths[i] * (length / sum) }
+}
+
 @inline
 priv fn point_segment_distance_sq(p: geom.Point, a: geom.Point, b: geom.Point) -> f64 {
     let ex = b.x - a.x
@@ -302,12 +368,13 @@ priv fn midpoint(a: geom.Point, b: geom.Point) -> geom.Point { geom.Point { x: (
 /// acaba o dobla. Con `smooth`, los tramos de dentro giran lo que admite la flecha del borde, que es mucho más. No vale
 /// con guiones, que acaban en cualquier sitio.
 @overflow(wrap)
-fn stroke_cubic_points(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point, half_width: f64, max_scale: f64, smooth: bool, mut f: Flat) needs { libm.Libm } {
+fn stroke_cubic_points(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.Point, half_width: f64, max_scale: f64, smooth: bool, strip: Strip, mut f: Flat) needs { libm.Libm } {
     f.clear()
-    let tol_path = STROKE_TOLERANCE / geom.max(max_scale, std.f64.MIN_POSITIVE)
+    let tolerance = if f.rough { STROKE_TOLERANCE * ROUGHNESS } else { STROKE_TOLERANCE }
+    let tol_path = tolerance / geom.max(max_scale, std.f64.MIN_POSITIVE)
     let tol_sq = tol_path * tol_path
     let radius = half_width * max_scale
-    let max_turn = if radius > 0.0 && radius.is_finite() { geom.min(2.0 * STROKE_TOLERANCE / radius, 0.5) } else { MAX_CURVE_TURN }
+    let max_turn = if radius > 0.0 && radius.is_finite() { geom.min(2.0 * tolerance / radius, 0.5) } else { MAX_CURVE_TURN }
     let turn_tan = libm.Libm.tan(max_turn)
     let fine = (if f.letter { LETTER_AXIS } else { INNER_AXIS }) / geom.max(max_scale, std.f64.MIN_POSITIVE)
     let fine_sq = fine * fine
@@ -336,7 +403,11 @@ fn stroke_cubic_points(p0: geom.Point, c1: geom.Point, c2: geom.Point, p3: geom.
         let small_turn = away <= tol_sq && turns_at_most(e0, e1, e2, turn_tan)
             || loose && !c.first && !c.last && away <= fine_sq && turns_at_most(e0, e1, e2, inner_tan)
         let can_split = c.depth < 48 && leaves + top < MAX_CURVE_SEGMENTS
-        if small_turn || !can_split {
+        // Un trozo fuera de las filas que se dibujan se queda en su cuerda (`rows.blood`), también dentro de una curva que sí las toca. En las
+        // letras no: cada punto se corrige con la flecha de sus dos tramos.
+        // `depth` 2: antes de partirse dos veces puede girar demasiado.
+        let hidden = !small_turn && c.depth >= 2 && strip.misses(a0, a1, a2, a3, c.first || c.last)
+        if small_turn || hidden || !can_split {
             leaves += 1
             if !same(a3, last) {
                 if f.letter {
@@ -381,6 +452,24 @@ priv fn new_piece(a: geom.Point, b: geom.Point, curve_next: bool) -> Option<Piec
     .Some(Piece { a, b, dir, start_dir: dir, end_dir: dir, len, curve_next })
 }
 
+/// Mete `piece` en el último tramo, que empezó en `since`. Los dos quedan enteros fuera de las filas, y por el mismo lado: la cuerda de los dos,
+/// también. Falso si la cuerda se queda en un punto.
+priv fn Build.fold(mut b: Build, since: geom.Point, piece: Piece, to_device: geom.Matrix) -> bool needs { libm.Libm } {
+    if same(to_device.apply(since), to_device.apply(piece.b)) { return false }
+    let .Some(chord) = new_piece(since, piece.b, true) else { return false }
+    let last = b.pieces.len() - 1
+    let before = b.pieces[last]
+    while b.summed <= last {
+        b.total += b.pieces[b.summed].len
+        b.summed += 1
+    }
+    b.total += piece.len
+    b.pieces[last] = Piece { start_dir: before.start_dir, end_dir: piece.end_dir, len: before.len + piece.len, ..chord }
+    if b.sums.len() != 0 && b.sums[b.sums.len() - 1].piece == last { b.sums.truncate(b.sums.len() - 1) }
+    b.sums.push(Sum { piece: last, total: b.total })
+    true
+}
+
 priv fn Build.materialize_lines(mut b: Build, mut act: Active) needs { libm.Libm } {
     if !act.line_mode { return }
     if b.scale > 0.0 { thin(mut b.line_buf, b.half, b.scale) }
@@ -399,6 +488,7 @@ priv fn Build.materialize_lines(mut b: Build, mut act: Active) needs { libm.Libm
 /// Cierra el subtrazado activo: se guarda si su caja ensanchada puede llegar a la región.
 priv fn Build.push_subpath(mut b: Build, mut act: Active, closed: bool, to_device: geom.Matrix, clip: raster.Region, margin: f64) needs { libm.Libm } {
     act.open = false
+    b.toil(C_EDGE, b.line_buf.len())
     let min_x = geom.min(act.start.x, act.current.x)
     let max_x = geom.max(act.start.x, act.current.x)
     let min_y = geom.min(act.start.y, act.current.y)
@@ -431,6 +521,7 @@ priv fn Build.push_subpath(mut b: Build, mut act: Active, closed: bool, to_devic
         b.subpaths.push(Subpath { start: act.start, from: act.from, to: b.pieces.len(), closed, drawn: act.drawn })
     } else {
         b.pieces.truncate(act.from)
+        while b.sums.len() != 0 && b.sums[b.sums.len() - 1].piece >= act.from { b.sums.truncate(b.sums.len() - 1) }
     }
 }
 
@@ -441,6 +532,8 @@ priv fn Build.open(mut b: Build, mut act: Active, start: geom.Point) {
     act.start = start
     act.current = start
     act.from = b.pieces.len()
+    b.total = 0.0
+    b.summed = act.from
     act.line_mode = true
     act.drawn = false
 }
@@ -456,9 +549,10 @@ priv fn goes_on(a: Option<geom.Point>, b: Option<geom.Point>) -> bool {
 }
 
 /// Reduce `path` a subtrazados de tramos rectos.
-fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64, to_device: geom.Matrix, clip: raster.Region, margin: f64, cull: bool) needs { libm.Libm } {
+fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64, to_device: geom.Matrix, clip: raster.Region, margin: f64, cull: bool, purse: raster.Purse) needs { libm.Libm } {
     b.pieces.truncate(0)
     b.subpaths.truncate(0)
+    b.sums.truncate(0)
     b.line_buf.truncate(0)
     b.half = half_width
     b.scale = if cull && !b.whole { max_scale } else { 0.0 }
@@ -470,8 +564,11 @@ fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64,
     let letter = cull && !b.whole && !b.fine && path.verbs.len() >= LETTER_VERBS && radius <= LETTER_RADIUS && raster.accum_pays(path, to_device)
     // Hacia dónde acaba la curva anterior, si lo que se lee la sigue.
     let heading: Option<geom.Point> = .None
+    b.toil(C_VERB, path.verbs.len())
+    let folds = !cull && !b.whole && !b.flat.rough
     let segments = path.segments()
     while segments.next() is .Some(segment) {
+        if b.meter.share(purse) { return }
         let came = heading
         heading = .None
         match segment {
@@ -514,7 +611,9 @@ fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64,
                     b.flat.bends_last = !goes_on(heading, follows)
                 }
                 b.flat.letter = letter
-                cubic_points(from, c1, c2, p, cull, Rows { to_device, clip, margin }, half_width, max_scale, mut b.flat)
+                cubic_points(from, c1, c2, p, cull || b.flat.rough, Rows { to_device, clip, margin }, half_width, max_scale, mut b.flat)
+                if b.flat.rough && !cull { b.flat.measure(cubic_length(from, c1, c2, p)) }
+                b.toil(C_FLAT, b.flat.points.len())
                 let first = b.pieces.len()
                 let has_previous = false
                 let previous = origin
@@ -523,6 +622,10 @@ fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64,
                     previous = d
                 }
                 let last_point = from
+                let strip = if folds { Rows { to_device, clip, margin }.strip(half_width) } else { Strip.all() }
+                // De qué lado queda la tirada que se está juntando, y dónde empezó.
+                let away: i32 = 0
+                let since = from
                 for i in 0..b.flat.points.len() {
                     let q = b.flat.points[i]
                     let tangent = b.flat.tangents[i]
@@ -533,8 +636,14 @@ fn Build.run(mut b: Build, path: scene.PathRef, half_width: f64, max_scale: f64,
                             let piece = made
                             if has_previous { piece.start_dir = previous }
                             piece.end_dir = tangent
-                            if length.is_finite() && length >= piece.len { piece.len = length }
-                            b.pieces.push(piece)
+                            if length.is_finite() && (length >= piece.len || b.flat.rough && length > 0.0) { piece.len = length }
+                            let side = if folds { strip.side(piece.a, q, i == 0 || i + 1 == b.flat.points.len()) } else { 0 }
+                            if side != 0 && side == away && b.fold(since, piece, to_device) {
+                            } else {
+                                away = side
+                                since = piece.a
+                                b.pieces.push(piece)
+                            }
                             act.current = q
                         }
                     }

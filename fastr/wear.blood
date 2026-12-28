@@ -1,0 +1,156 @@
+/// El trabajo de los trazos, contado mientras se pintan.
+///
+/// La cuenta de `toll.blood` se hace antes de pintar, y de un trazo solo sabe los puntos. Lo que cuesta depende de cuántos bordes se
+/// cruzan en cada fila, y dos trazos con los mismos puntos pueden pedir cien veces más uno que otro. Aquí se cuenta lo que se hace, en
+/// instrucciones: el contorno (`faststroke/toil.blood`) y su cobertura (`raster/toil.blood`).
+///
+/// La cuenta es una para toda la página y la llevan entre todos los hilos. Suma siempre lo mismo, los que sean: una banda que se pinta a
+/// trozos repite los contornos en cada uno, y quien la pinta entera los cuenta como si también los repitiera.
+///
+/// Una página que se pasa se vuelve a pintar entera con los trazos aproximados, que cuestan diez veces menos: donde se amontonan los bordes la
+/// cobertura es un promedio, sin mirar cómo se cruzan. No falta ninguno, y se avisa. Solo si ni así cabe se dejan trazos sin pintar, los
+/// últimos de cada banda.
+namespace fastr
+
+/// Lo que pueden pedir los trazos de una página, en instrucciones: unos 14 s de un hilo. No crece con la imagen ni con el fichero, porque es
+/// lo que se está dispuesto a esperar. Lo que cuesta de verdad menos de 200 G nunca llega aquí, y con lo que sigue nada pasa de 300 G.
+priv const PAGE_WEAR: u64 = 215000000000
+/// La parte que pueden gastar los aproximados: 36 G. El ovillo más caro de los vistos, que justo pide más de 1200 G, pide así 33.
+priv const ROUGH_SHARE: u64 = 6
+/// La que se reparten las bandas cuando ni así caben: 10 G.
+priv const LAST_SHARE: u64 = 21
+/// La que se arriesga en flujo.
+priv const STREAM_SHARE: u64 = 5
+/// Por cada trazo de una banda, además de lo que se cuenta: buscar qué se ve de él y limpiar la cobertura.
+const STROKE_WEAR: u64 = 2200
+/// Por cada píxel cubierto del todo: van seguidos, y no hay cobertura que leer.
+const FULL_WEAR: u64 = 20
+/// Por cada píxel pintado, y en las páginas de piezas sueltas.
+const PIXEL_WEAR: u64 = 170
+
+/// Cómo se pintan los trazos en cada vuelta: justos, aproximados, y aproximados con un tope para cada banda.
+@derive(Copy, Eq) enum Finish { Exact, Rough, Last }
+
+/// Lo que pueden gastar en trazos todas las bandas. Con el tope que ponen las pruebas a `toll.blood`, lo mismo en instrucciones.
+priv fn wear_limit(fl: inflate.Flate) -> u64 needs { std.Unsafe } {
+    let own = fl.ink_limit(inflate.TOLL_LIMIT)
+    if own == inflate.TOLL_LIMIT { PAGE_WEAR } else { own.saturating_mul(16) }
+}
+
+/// La cuenta de una vuelta. En la última cada una de las `items` bandas o trozos tiene la suya, en `cells`.
+fn wear_purse(fl: inflate.Flate, finish: Finish) -> raster.Purse from {} needs { std.Unsafe } {
+    match finish {
+        .Exact => page_purse(fl, inflate.WORN, wear_limit(fl))
+        .Rough => page_purse(fl, inflate.ROUGH, wear_limit(fl) / ROUGH_SHARE)
+        .Last => raster.Purse.none()
+    }
+}
+
+/// La de una página que se pinta según se lee. Lo ya pintado no se puede rehacer: si se pasa, se tira y va por el camino general, que empieza de
+/// cero. Por eso solo se arriesga un quinto.
+fn stream_purse(fl: inflate.Flate) -> raster.Purse from {} needs { std.Unsafe } { page_purse(fl, inflate.WORN, wear_limit(fl) / STREAM_SHARE) }
+
+priv fn page_purse(fl: inflate.Flate, cell: u64, limit: u64) -> raster.Purse from {} needs { std.Unsafe } {
+    let .Some(cells) = fl.wear_cells() else { return raster.Purse.none() }
+    raster.Purse.of(cells, cell, limit)
+}
+
+/// Lo que le queda a la página en la cuenta. También la gasta `shrink`, que sabe lo que va a costar antes de pintar: si no le cabe, no entra.
+fn wear_left(fl: inflate.Flate) -> f64 needs { std.Unsafe } {
+    if fl.wear_cells() is .Some(cells) { wear_limit(fl).saturating_sub(cells[inflate.WORN].load(.Relaxed)).to_f64() } else { std.f64.MAX }
+}
+
+fn spend_wear(fl: inflate.Flate, spent: u64) needs { std.Unsafe } { if fl.wear_cells() is .Some(cells) { let _ = cells[inflate.WORN].fetch_add(spent, .Relaxed) } }
+
+/// La de la banda o trozo `item` en la última vuelta, en su celda de `cells`.
+fn last_purse(fl: inflate.Flate, cells: [Atomic<u64>], item: u64) -> raster.Purse from { cells } needs { std.Unsafe } { raster.Purse.of(cells, item, wear_limit(fl) / LAST_SHARE / cells.len()) }
+
+/// Lo que puede gastar en cada vuelta cada uno de los `count` periodos de mosaico que se guardan (`tiling_dense.blood`): entre todos, lo mismo
+/// que las bandas en la última. Se sabe antes de pintar ninguno.
+fn period_wear(fl: inflate.Flate, count: u64) -> u64 needs { std.Unsafe } { wear_limit(fl) / LAST_SHARE / std.num.max(count, 1) }
+
+/// Con qué se empieza una vuelta de la página: si ya hubo que pintar algo suyo aproximado, lo demás también.
+fn first_finish(fl: inflate.Flate) -> Finish needs { std.Unsafe } { if wear_purse(fl, .Exact).is_over() { .Rough } else { .Exact } }
+
+/// La vuelta que sigue a una que se ha pasado, y se avisa.
+fn next_finish(fl: inflate.Flate, finish: Finish) -> Finish needs { std.Unsafe } {
+    fl.cut()
+    if finish == .Exact { if wear_purse(fl, .Exact).is_over() { .Rough } else { .Exact } } else { .Last }
+}
+
+/// Un trazo ya hecho, por si el paso siguiente es el mismo. Los números, por sus bits.
+@derive(Copy, Eq) pub struct LastStroke { path: u32, style: u32, m: [u64; 6], area: [i32; 4], ink: [u32; 3], over: bool, depth: u64, alpha: u32 }
+
+priv fn bits_of(m: geom.Matrix) -> [u64; 6] { [m.a.to_bits(), m.b.to_bits(), m.c.to_bits(), m.d.to_bits(), m.e.to_bits(), m.f.to_bits()] }
+
+fn LastStroke.of(path: scene.PathId, style: scene.StrokeId, m: geom.Matrix, area: raster.Region, over: Option<[f32; 3]>, depth: u64) -> LastStroke {
+    let ink: [u32; 3] = if over is .Some(c) { [c[0].to_bits(), c[1].to_bits(), c[2].to_bits()] } else { [0u32, 0u32, 0u32] }
+    LastStroke { path: path.id, style: style.id, m: bits_of(m), area: [area.x0, area.y0, area.x1, area.y1], ink, over: over is .Some(_), depth, alpha: 0u32 }
+}
+
+/// Si `before` cubre lo mismo.
+fn LastStroke.is_again(s: LastStroke, before: LastStroke) -> bool { s == LastStroke { alpha: s.alpha, ..before } }
+
+/// En cuántos trozos de los de `uneven.blood` cae la caja `hint`, si la banda va partida y se está pintando entera.
+priv fn Band.touched(b: Band, hint: Option<raster.Region>) -> u64 {
+    let .Some(h) = hint else { return b.pieces }
+    if b.pieces == 1 { return 1 }
+    let low = imax(h.y0 - b.top, 0).to_u64() / PIECE_ROWS
+    let high = (imin(h.y1 - b.top, b.rows.to_i32()) - 1).to_u64() / PIECE_ROWS
+    if high >= low { high - low + 1 } else { 1 }
+}
+
+/// Deja en `st.coverage` el trazo de `data`, y dice con qué opacidad se pinta. `.None` si la banda ya no puede con él. `alone`: el trazo es un
+/// paso de la página y solo se quieren las filas de `b.wanted`; si no, está en una celda o en una máscara y cada trozo lo pinta entero.
+fn Band.cover_stroke(b: Band, mut st: BandState, data: scene.PathRef, style: scene.StrokeStyle, m: geom.Matrix, area: raster.Region, alone: bool, hint: Option<raster.Region>, over: Option<[f32; 3]>) -> Option<f32>
+    needs { Draw } fails { error.Error }
+{
+    if st.worn { return .None }
+    let times = if alone { 1 } else { b.pieces }
+    let repeats = if alone { b.touched(hint) } else { 1 }
+    st.stroker.rough = b.finish != .Exact
+    st.stroker.count(times, repeats)
+    st.rasterizer.count(times, repeats)
+    st.rasterizer.charge(STROKE_WEAR)
+    st.rasterizer.cut_rows(if b.split { raster.RowCuts { every: PIECE_ROWS.to_u32(), first: imax(area.y0 - b.top, 0).to_u32() } } else { raster.RowCuts.none() })
+    let tone = st.stroker.stroke_within(data, style, m, area, b.purse, mut st.lines)?
+    let rows = if alone { b.wanted } else { raster.RowSpan.all() }
+    if b.plan.swift { st.rasterize_loose(false, area) } else if b.finish != .Exact { st.rasterize_rough(area, rows, b.purse) } else { st.rasterize_stroke(data, m, area, rows, b.purse, over) }
+    // Lo que venga detrás no se cuenta: de un relleno se guarda la cobertura, y quién la hace depende de los hilos.
+    st.rasterizer.count(0, 1)
+    if b.finish == .Last {
+        // El que la agota no se pinta: puede estar a medias.
+        st.tell_wear(b.purse)
+        st.worn = b.purse.is_over()
+        if st.worn { return .None }
+    }
+    .Some(tone.alpha)
+}
+
+/// Cuenta los píxeles de `cov` que se van a pintar: los de las filas `rows` de la región.
+fn painted_wear(cov: raster.Coverage, rows: raster.RowSpan) -> u64 {
+    let n: u64 = 0
+    for s in cov.spans() { if s.y >= rows.from && s.y < rows.to { n += s.len.to_u64() * (if s.is_full() { FULL_WEAR } else { PIXEL_WEAR }) } }
+    n
+}
+
+/// Lo que cuesta pintar `st.coverage`, aunque sea la del trazo anterior.
+fn Band.charge_paint(b: Band, mut st: BandState, top: i32, alone: bool) {
+    let from = imax(top, 0).to_u32()
+    let rows = if alone { raster.RowSpan { from: b.wanted.from.saturating_sub(from), to: b.wanted.to.saturating_sub(from) } } else { raster.RowSpan.all() }
+    st.rasterizer.count(if alone { 1 } else { b.pieces }, 1)
+    st.rasterizer.charge(painted_wear(st.coverage, rows))
+    st.rasterizer.count(0, 1)
+}
+
+/// Suma lo que quede por sumar.
+fn BandState.tell_wear(mut st: BandState, p: raster.Purse) {
+    st.rasterizer.tell(p)
+    st.stroker.tell(p)
+}
+
+/// Lo mismo en las páginas de piezas sueltas (`subpixel_band.blood`), que no parten bandas.
+fn SubWorker.tell_wear(mut w: SubWorker, p: raster.Purse) {
+    w.rasterizer.tell(p)
+    w.stroker.tell(p)
+}

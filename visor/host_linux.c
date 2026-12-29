@@ -1,6 +1,7 @@
 /* La ventana de `teseo-visor` en Linux, con GTK 4. Hace lo mismo que `host.m` en macOS, y solo traduce: abrir la
  * ventana, pasar teclas, rueda, pellizco, ratón, tamaño, escala y archivos soltados, enseñar el diálogo de abrir y
- * copiar los píxeles. Qué hace cada cosa lo decide Blood (`app.blood`).
+ * copiar los píxeles. Qué hace cada cosa lo decide Blood (`app.blood`). La barra de botones, el índice y los avisos
+ * están en `botones.h`.
  *
  * GTK manda en el hilo principal y pone cada evento en una cola; el visor corre su bucle en otro hilo. */
 #include <glib-unix.h>
@@ -18,7 +19,7 @@
 uint64_t teseo_visor_run(uint64_t argc, uint64_t argv, uint64_t host);
 
 /* Los mismos números que `key_of` y `App.take`. */
-enum { EV_RESIZE = 1, EV_KEY, EV_MODIFIERS, EV_WHEEL, EV_CURSOR, EV_PINCH, EV_DROP, EV_CLOSE, EV_REDRAW, EV_WAKE };
+enum { EV_RESIZE = 1, EV_KEY, EV_MODIFIERS, EV_WHEEL, EV_CURSOR, EV_PINCH, EV_DROP, EV_CLOSE, EV_REDRAW, EV_WAKE, EV_COMMAND, EV_BUTTON };
 enum {
     KEY_ESCAPE = 1, KEY_ENTER, KEY_BACKSPACE, KEY_DOWN, KEY_UP, KEY_LEFT, KEY_RIGHT, KEY_PAGE_DOWN, KEY_PAGE_UP,
     KEY_SPACE, KEY_HOME, KEY_END, KEY_CHARACTER, KEY_OTHER
@@ -148,6 +149,8 @@ static uint64_t modifiers_of(GdkModifierType state) {
     return m;
 }
 
+#include "botones.h"
+
 static gboolean on_key(GtkEventControllerKey *keys, guint keyval, guint code, GdkModifierType state, gpointer data) {
     (void)keys, (void)code, (void)data;
     TvEvent e = {.kind = EV_KEY, .modifiers = modifiers_of(state)};
@@ -155,7 +158,10 @@ static gboolean on_key(GtkEventControllerKey *keys, guint keyval, guint code, Gd
     gunichar c = gdk_keyval_to_unicode(keyval);
     if (c >= 0x20 && c != 0x7F) character[g_unichar_to_utf8(c, character)] = 0;
     switch (keyval) {
-    case GDK_KEY_Escape: e.key = KEY_ESCAPE; break;
+    case GDK_KEY_Escape:
+        e.key = KEY_ESCAPE;
+        ui_escape();
+        break;
     case GDK_KEY_Return: case GDK_KEY_KP_Enter: e.key = KEY_ENTER; break;
     case GDK_KEY_BackSpace: e.key = KEY_BACKSPACE; break;
     case GDK_KEY_Down: case GDK_KEY_KP_Down: e.key = KEY_DOWN; break;
@@ -204,7 +210,37 @@ static gboolean on_scroll(GtkEventControllerScroll *wheel, double dx, double dy,
 }
 static void on_motion(GtkEventControllerMotion *motion, double x, double y, gpointer data) {
     (void)motion, (void)data;
+    cursor_x = x;
+    cursor_y = y;
     push_plain(EV_CURSOR, x, y, 0);
+}
+
+/* Los botones, sin gesto de GTK: el de clic se anula al arrastrar y aquí arrastrar es seleccionar. La posición es la
+ * del último movimiento. */
+static gboolean on_button(GtkEventControllerLegacy *mouse, GdkEvent *event, gpointer data) {
+    (void)mouse, (void)data;
+    static guint32 last_time;
+    static double last_x, last_y;
+    static int clicks;
+    GdkEventType type = gdk_event_get_event_type(event);
+    if (type != GDK_BUTTON_PRESS && type != GDK_BUTTON_RELEASE) return FALSE;
+    if (gdk_button_event_get_button(event) != GDK_BUTTON_PRIMARY) return FALSE;
+    TvEvent e = {.kind = EV_BUTTON, .a = cursor_x, .b = cursor_y};
+    e.modifiers = modifiers_of(gdk_event_get_modifier_state(event));
+    if (type == GDK_BUTTON_PRESS) {
+        int pause = 400;
+        g_object_get(gtk_widget_get_settings(view), "gtk-double-click-time", &pause, NULL);
+        guint32 now = gdk_event_get_time(event);
+        gboolean again = now - last_time < (guint32)pause && fabs(cursor_x - last_x) < 5 && fabs(cursor_y - last_y) < 5;
+        clicks = again ? clicks % 3 + 1 : 1;
+        last_time = now;
+        last_x = cursor_x;
+        last_y = cursor_y;
+        e.key = (uint64_t)clicks;
+        gtk_widget_grab_focus(view);
+    }
+    push_event(e, NULL, NULL);
+    return FALSE;
 }
 static double pinch_last;
 static void on_pinch_begin(GtkGesture *gesture, GdkEventSequence *sequence, gpointer data) {
@@ -323,7 +359,7 @@ static uint64_t host_pick_file(uint64_t out, uint64_t capacity, uint64_t unused)
 }
 
 /* `Host`: las funciones que llama Blood. */
-static struct { uint64_t next_event, present, pick_file, wake, open, load_place, save_place; } host_table;
+static struct { uint64_t next_event, present, pick_file, wake, open, load_place, save_place, tell; } host_table;
 static int program_argc;
 static char **program_argv;
 static GMutex start_lock;
@@ -368,7 +404,7 @@ static int open_window(void) {
     const char *desktop = g_getenv("XDG_CURRENT_DESKTOP");
     if (desktop && strstr(desktop, "Hyprland")) gtk_window_set_decorated(window, FALSE);
     view = g_object_new(tv_view_get_type(), NULL);
-    gtk_window_set_child(window, view);
+    gtk_window_set_child(window, ui_build());
 
     GtkEventController *keys = gtk_event_controller_key_new();
     input = gtk_im_multicontext_new();
@@ -387,6 +423,9 @@ static int open_window(void) {
     GtkEventController *motion = gtk_event_controller_motion_new();
     g_signal_connect(motion, "motion", G_CALLBACK(on_motion), NULL);
     gtk_widget_add_controller(view, motion);
+    GtkEventController *mouse = gtk_event_controller_legacy_new();
+    g_signal_connect(mouse, "event", G_CALLBACK(on_button), NULL);
+    gtk_widget_add_controller(view, mouse);
     GtkGesture *pinch = gtk_gesture_zoom_new();
     g_signal_connect(pinch, "begin", G_CALLBACK(on_pinch_begin), NULL);
     g_signal_connect(pinch, "scale-changed", G_CALLBACK(on_pinch), NULL);
@@ -417,6 +456,7 @@ int main(int argc, char **argv) {
     host_table.open = (uint64_t)(uintptr_t)host_open;
     host_table.load_place = (uint64_t)(uintptr_t)host_load_place;
     host_table.save_place = (uint64_t)(uintptr_t)host_save_place;
+    host_table.tell = (uint64_t)(uintptr_t)host_tell;
     /* El programa corre en su hilo, con 64 MiB de pila; el principal espera por si pide ventana. */
     pthread_attr_t attr;
     pthread_attr_init(&attr);

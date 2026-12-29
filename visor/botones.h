@@ -18,7 +18,7 @@ _Static_assert(sizeof state == STATE_WORDS * 8, "el estado son diez palabras");
 static double cursor_x, cursor_y;
 static char *document_path;
 static GtkWidget *bar, *bar_box, *page_entry, *page_total, *zoom_label;
-static GtkWidget *index_button, *back_button, *fit_button, *night_button, *search_button, *full_button, *print_button;
+static GtkWidget *index_button, *back_button, *fit_button, *night_button, *search_button, *full_button;
 static GtkWidget *copy_button, *go_button, *close_button, *page_box, *zoom_box, *found_box, *everything;
 static GtkWidget *names[24];
 static int name_count;
@@ -247,7 +247,7 @@ static void show_state(void) {
     gtk_label_set_text(GTK_LABEL(page_total), state.count ? text : "");
     g_snprintf(text, sizeof text, "%" G_GUINT64_FORMAT " %%", (guint64)state.zoom);
     gtk_label_set_text(GTK_LABEL(zoom_label), text);
-    GtkWidget *const pages[] = {page_box, zoom_box, fit_button, search_button, night_button, print_button};
+    GtkWidget *const pages[] = {page_box, zoom_box, fit_button, search_button, night_button};
     for (size_t i = 0; i < G_N_ELEMENTS(pages); i++) gtk_widget_set_sensitive(pages[i], ready);
     gtk_widget_set_sensitive(back_button, ready && state.back != 0);
     gtk_widget_set_sensitive(copy_button, ready && state.chosen != 0);
@@ -505,7 +505,6 @@ static GtkWidget *ui_build(void) {
     group = add_group();
     search_button = add_button(group, "edit-find-symbolic", "Buscar", "Buscar una palabra (Ctrl+F)", G_CALLBACK(on_order), DO_SEARCH);
     copy_button = add_button(group, "edit-copy-symbolic", "Copiar", "Marca texto con el ratón y pulsa aquí (Ctrl+C)", G_CALLBACK(on_order), DO_COPY);
-    print_button = add_button(group, "document-print-symbolic", "Imprimir", "Imprimir (Ctrl+P)", G_CALLBACK(print_document), 0);
     close_button = add_button(group, "window-close-symbolic", "Cerrar", "Cerrar el libro. Se guarda por dónde vas", G_CALLBACK(ask_close), 0);
     /* Donde hay barra de título, ya trae el suyo. */
     gtk_widget_set_visible(close_button, !gtk_window_get_decorated(window));

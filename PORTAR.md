@@ -318,8 +318,8 @@ de error. Blood 0.0.19; `export PATH="$HOME/.blood/bin:$PATH"`.
   `builder.BlockFeed` para el directo, y la cola común es `builder/pipeline.blood`. La raíz da además `dots.Heap`, `directo.Jobs` y `flujo.Jobs`. El trazado abierto entre bloques es `builder.OpenPath`. `comparar/flujo.py` lo compara.
   Quien interpreta un bloque también lo mide y lo reparte en bandas (`fastr.Measurer`, en `fastr/measure.blood`: ahí y no en `flujo` porque lo llama `directo`); la entrega solo completa
   lo que depende del trazado abierto. `fastr/tables.blood` reparte entre los sombreados de la página las tablas calculadas de antemano. `--solo medidas` y `--solo tablas` los comparan.
-- **Visor** (`visor`): `visor/build.sh SALIDA` deja `teseo-visor`; `VISOR_LTO=off` para probar deprisa. La ventana es `visor/host.m` (AppKit); en Linux solo hay modo
-  sin ventana. `comparar/visor.py` compara guiones, capturas (`--shot`) y bancos, y se niega a correr nada que abra una ventana. `host_test.sh SALIDA` prueba los
+- **Visor** (`visor`): `visor/build.sh SALIDA` deja `teseo-visor`; `VISOR_LTO=off` para probar deprisa. La ventana es `visor/host.m` (AppKit) o, en Linux,
+  `visor/host_linux.c` (GTK 4.14 o más; sin GTK solo hay modo sin ventana). `visor/paginas.h` guarda por dónde iba cada documento, que Rust no hace. `comparar/visor.py` compara guiones, capturas (`--shot`) y bancos, y se niega a correr nada que abra una ventana. `host_test.sh SALIDA` prueba los
   gestos de AppKit y `trap_test.sh SALIDA PDF`, que un trap se quede en su azulejo.
 - **El programa**: `teseo/build.sh SALIDA` deja `teseo` y `teseo-verify`. `comparar/cli.py [--todo] SALIDA CARPETA_RELEASE_DE_RUST` los compara; `--trampa`
   prueba que una página que revienta no tumba a las demás.
@@ -378,7 +378,7 @@ A propósito, por acercarse más al PDF. `comparar` da diferencias en estos caso
   rectangulares puede agotar la arena; sin probar.
 - `shrink`: `perf_paths_clips` gasta 1,10 G instrucciones contra 0,79 de Rust, sin mirar por qué. Los flujos de 16 MB o más se inflan en serie.
   La guarda que conserva la arena si un guion, color o fuente pasa al bloque siguiente se dedujo leyendo: ninguna prueba falla sin ella.
-- Visor: sin probar con teclado, ratón, trackpad, menús ni arrastre de verdad; las teclas no se comparan con Rust, porque `app.rs` va atado a `winit`. En Linux, sin probar.
+- Visor: en macOS, sin probar con teclado, ratón, trackpad, menús ni arrastre de verdad; las teclas no se comparan con Rust, porque `app.rs` va atado a `winit`. En Linux solo falta probar el pellizco; `host.m` no se ha compilado desde que guarda el sitio de cada documento.
   El banco entero de un documento pequeño gasta 55 G instrucciones contra 36 G de Rust, sin mirar por qué. Fallo de Rust que Blood repite: un rectángulo que empieza
   a la derecha del lienzo en la última fila aborta (`hud.rs:87`); sale con `--shot` de una página rota, `--size 200x150 --sf 3`.
 - Pliego: con un argumento que no es UTF-8, o `-h` hacia una tubería rota, los dos salen con 101, pero el texto del fallo no es el de Rust. En Linux, sin probar.

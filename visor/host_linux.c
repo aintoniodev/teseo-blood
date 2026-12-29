@@ -101,6 +101,7 @@ static uint64_t host_next_event(uint64_t out, uint64_t wait, uint64_t unused) {
 
 static GtkWindow *window;
 static GtkWidget *view;
+static void ask_close(void);
 static GtkIMContext *input;
 static GdkTexture *shown;
 
@@ -391,6 +392,8 @@ static void on_scale(GObject *surface, GParamSpec *spec, gpointer data) {
 
 static int open_window(void) {
     g_set_prgname("teseo-visor");
+    /* Los diálogos de GTK, en el idioma de los botones. */
+    g_setenv("LANGUAGE", "es", TRUE);
     /* Los píxeles ya vienen hechos: pintar con la GPU solo añade memoria. */
     g_setenv("GSK_RENDERER", "cairo", FALSE);
     if (!gtk_init_check()) {
@@ -399,7 +402,17 @@ static int open_window(void) {
     }
     window = GTK_WINDOW(gtk_window_new());
     gtk_window_set_title(window, "Teseo");
-    gtk_window_set_default_size(window, 1000, 800);
+    /* Que quepa entera, con sitio para las barras del escritorio. */
+    int width = 1200, height = 800;
+    GdkMonitor *monitor = g_list_model_get_item(gdk_display_get_monitors(gdk_display_get_default()), 0);
+    if (monitor) {
+        GdkRectangle screen;
+        gdk_monitor_get_geometry(monitor, &screen);
+        width = MAX(MIN(width, screen.width - 60), 400);
+        height = MAX(MIN(height, screen.height - 130), 300);
+        g_object_unref(monitor);
+    }
+    gtk_window_set_default_size(window, width, height);
     /* En Hyprland la barra de título la pone el compositor. */
     const char *desktop = g_getenv("XDG_CURRENT_DESKTOP");
     if (desktop && strstr(desktop, "Hyprland")) gtk_window_set_decorated(window, FALSE);

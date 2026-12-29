@@ -5,21 +5,23 @@
 /* Los mismos números que `DO_*` y `TELL_*` en `app.blood`. */
 enum {
     DO_OPEN = 1, DO_PREVIOUS, DO_NEXT, DO_PAGE, DO_ZOOM_IN, DO_ZOOM_OUT, DO_FIT_WIDTH, DO_FIT_PAGE, DO_NIGHT, DO_SEARCH,
-    DO_FOUND_NEXT, DO_FOUND_PREVIOUS, DO_PLACE, DO_BACK
+    DO_FOUND_NEXT, DO_FOUND_PREVIOUS, DO_PLACE, DO_BACK, DO_COPY
 };
 enum { TELL_STATE = 1, TELL_DOCUMENT, TELL_TITLE, TELL_OUTLINE, TELL_ERROR, TELL_COPY, TELL_URL, TELL_POINTER };
 enum { STATUS_EMPTY, STATUS_LOADING, STATUS_FAILED, STATUS_READY };
-enum { STATE_WORDS = 9, BAR_SECONDS = 3 };
+enum { STATE_WORDS = 10, BAR_SECONDS = 3, BAR_HEIGHT = 62 };
 
 /* En el orden en que lo manda `App.report`. */
-static struct { uint64_t status, page, count, zoom, fit, night, search, going, back; } state;
-_Static_assert(sizeof state == STATE_WORDS * 8, "el estado son nueve palabras");
+static struct { uint64_t status, page, count, zoom, fit, night, search, going, back, chosen; } state;
+_Static_assert(sizeof state == STATE_WORDS * 8, "el estado son diez palabras");
 
 static double cursor_x, cursor_y;
 static char *document_path;
 static GtkWidget *bar, *bar_box, *page_entry, *page_total, *zoom_label;
 static GtkWidget *index_button, *back_button, *fit_button, *night_button, *search_button, *full_button, *print_button;
-static GtkWidget *found_previous, *found_next;
+static GtkWidget *copy_button, *go_button, *close_button, *page_box, *zoom_box, *found_box, *everything;
+static GtkWidget *names[24];
+static int name_count;
 static GtkWidget *index_panel, *index_title, *index_list, *index_scroll;
 static GtkWidget *card, *card_title, *card_text;
 static guint bar_timer;
@@ -34,6 +36,7 @@ static gboolean writing_page(void) {
     return focus && gtk_widget_is_ancestor(focus, page_entry);
 }
 
+/* Con la ventana normal la barra está siempre a la vista; a pantalla completa sale al mover el ratón. */
 static gboolean hide_bar(gpointer data) {
     (void)data;
     if (over_bar || writing_page()) return G_SOURCE_CONTINUE;
@@ -42,10 +45,10 @@ static gboolean hide_bar(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 static void show_bar(void) {
-    if (state.status != STATUS_READY) return;
     gtk_revealer_set_reveal_child(GTK_REVEALER(bar), TRUE);
     if (bar_timer) g_source_remove(bar_timer);
-    bar_timer = g_timeout_add_seconds(BAR_SECONDS, hide_bar, NULL);
+    bar_timer = 0;
+    if (gtk_window_is_fullscreen(window)) bar_timer = g_timeout_add_seconds(BAR_SECONDS, hide_bar, NULL);
 }
 /* Al aparecer algo bajo un ratón quieto GTK repite el movimiento: solo cuenta si cambia de sitio. */
 static void on_near(GtkEventControllerMotion *motion, double x, double y, gpointer data) {
@@ -154,7 +157,6 @@ static void set_document(const char *path) {
     g_free(name);
     fill_index((char[]){""});
     show_index(FALSE);
-    gtk_widget_set_sensitive(print_button, path != NULL);
 }
 
 static void tell_user(const char *what, const char *why) {
@@ -193,6 +195,12 @@ static void on_launched(GObject *launcher, GAsyncResult *result, gpointer data) 
     g_clear_error(&error);
 }
 
+static void rename_button(GtkWidget *button, const char *icon, const char *name) {
+    GtkWidget *box = gtk_button_get_child(GTK_BUTTON(button));
+    gtk_image_set_from_icon_name(GTK_IMAGE(gtk_widget_get_first_child(box)), icon);
+    gtk_label_set_text(GTK_LABEL(gtk_widget_get_last_child(box)), name);
+}
+
 static void toggle_full(void) {
     if (gtk_window_is_fullscreen(window)) gtk_window_unfullscreen(window);
     else gtk_window_fullscreen(window);
@@ -200,7 +208,9 @@ static void toggle_full(void) {
 static void on_full(GObject *object, GParamSpec *spec, gpointer data) {
     (void)object, (void)spec, (void)data;
     gboolean full = gtk_window_is_fullscreen(window);
-    gtk_button_set_icon_name(GTK_BUTTON(full_button), full ? "view-restore-symbolic" : "view-fullscreen-symbolic");
+    rename_button(full_button, full ? "view-restore-symbolic" : "view-fullscreen-symbolic", full ? "Ventana normal" : "Pantalla completa");
+    gtk_widget_set_margin_top(everything, full ? 0 : BAR_HEIGHT);
+    show_bar();
 }
 
 /* Escape cierra lo último que se abrió. Buscar y elegir página los cierra Blood, que también recibe la tecla. */
@@ -230,26 +240,36 @@ static void show_state(void) {
     gboolean ready = state.status == STATUS_READY;
     if (!writing_page()) {
         g_snprintf(text, sizeof text, "%" G_GUINT64_FORMAT, (guint64)state.page);
+        if (state.count == 0) text[0] = 0;
         gtk_editable_set_text(GTK_EDITABLE(page_entry), text);
     }
     g_snprintf(text, sizeof text, "de %" G_GUINT64_FORMAT, (guint64)state.count);
-    gtk_label_set_text(GTK_LABEL(page_total), text);
+    gtk_label_set_text(GTK_LABEL(page_total), state.count ? text : "");
     g_snprintf(text, sizeof text, "%" G_GUINT64_FORMAT " %%", (guint64)state.zoom);
     gtk_label_set_text(GTK_LABEL(zoom_label), text);
-    gtk_widget_set_visible(back_button, state.back != 0);
-    gtk_widget_set_visible(found_previous, state.search != 0);
-    gtk_widget_set_visible(found_next, state.search != 0);
+    GtkWidget *const pages[] = {page_box, zoom_box, fit_button, search_button, night_button, print_button};
+    for (size_t i = 0; i < G_N_ELEMENTS(pages); i++) gtk_widget_set_sensitive(pages[i], ready);
+    gtk_widget_set_sensitive(back_button, ready && state.back != 0);
+    gtk_widget_set_sensitive(copy_button, ready && state.chosen != 0);
+    gtk_widget_set_visible(found_box, state.search != 0);
     set_on(search_button, state.search != 0);
     set_on(night_button, state.night != 0);
-    set_on(fit_button, state.fit == 2);
+    rename_button(night_button, state.night ? "weather-clear-symbolic" : "weather-clear-night-symbolic", state.night ? "Día" : "Noche");
+    /* El botón dice lo que hará. */
+    rename_button(fit_button, "zoom-fit-best-symbolic", state.fit == 2 ? "Todo el ancho" : "Página entera");
     gtk_widget_set_tooltip_text(fit_button, state.fit == 2 ? "Ajustar al ancho (Ctrl+0)" : "Ver la página entera (Ctrl+9)");
     gtk_widget_set_visible(card, state.status == STATUS_EMPTY || state.status == STATUS_FAILED);
     if (state.status == STATUS_EMPTY) {
         gtk_label_set_text(GTK_LABEL(card_title), "Abre un PDF");
         gtk_label_set_text(GTK_LABEL(card_text), "Pulsa el botón o arrastra aquí el archivo.");
     }
-    if (!ready) gtk_revealer_set_reveal_child(GTK_REVEALER(bar), FALSE);
     if (gtk_widget_get_visible(index_panel)) mark_index(FALSE);
+}
+
+static gboolean on_copy_seen(gpointer data) {
+    (void)data;
+    rename_button(copy_button, "edit-copy-symbolic", "Copiar");
+    return G_SOURCE_REMOVE;
 }
 
 typedef struct { uint64_t kind, word; char *bytes; } Told;
@@ -278,7 +298,11 @@ static gboolean on_told(gpointer data) {
         gtk_label_set_text(GTK_LABEL(card_title), "No se puede abrir este PDF");
         gtk_label_set_text(GTK_LABEL(card_text), told->bytes);
         break;
-    case TELL_COPY: gdk_clipboard_set_text(gtk_widget_get_clipboard(view), told->bytes); break;
+    case TELL_COPY:
+        gdk_clipboard_set_text(gtk_widget_get_clipboard(view), told->bytes);
+        rename_button(copy_button, "object-select-symbolic", "¡Copiado!");
+        g_timeout_add(1500, on_copy_seen, NULL);
+        break;
     case TELL_URL: {
         GtkUriLauncher *launcher = gtk_uri_launcher_new(told->bytes);
         gtk_uri_launcher_launch(launcher, window, NULL, on_launched, NULL);
@@ -331,30 +355,86 @@ static gboolean on_page_key(GtkEventControllerKey *keys, guint keyval, guint cod
     return TRUE;
 }
 
-/* Los botones no se llevan el foco: las teclas siguen siendo del visor. */
-static GtkWidget *add_button(const char *icon, const char *tip, GCallback clicked, gsize what) {
-    GtkWidget *button = gtk_button_new_from_icon_name(icon);
+/* Icono con el nombre debajo. Los botones no se llevan el foco: las teclas siguen siendo del visor. */
+static GtkWidget *add_button(GtkWidget *to, const char *icon, const char *name, const char *tip, GCallback clicked, gsize what) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+    GtkWidget *label = gtk_label_new(name);
+    gtk_box_append(GTK_BOX(box), gtk_image_new_from_icon_name(icon));
+    gtk_box_append(GTK_BOX(box), label);
+    if (name_count < (int)G_N_ELEMENTS(names)) names[name_count++] = label;
+    GtkWidget *button = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(button), box);
     gtk_widget_set_tooltip_text(button, tip);
     gtk_accessible_update_property(GTK_ACCESSIBLE(button), GTK_ACCESSIBLE_PROPERTY_LABEL, tip, -1);
     gtk_widget_set_focusable(button, FALSE);
     gtk_widget_add_css_class(button, "flat");
     g_signal_connect(button, "clicked", clicked, GSIZE_TO_POINTER(what));
-    gtk_box_append(GTK_BOX(bar_box), button);
+    gtk_box_append(GTK_BOX(to), button);
     return button;
+}
+static GtkWidget *add_group(void) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+    gtk_box_append(GTK_BOX(bar_box), box);
+    return box;
 }
 static void add_line(void) {
     gtk_box_append(GTK_BOX(bar_box), gtk_separator_new(GTK_ORIENTATION_VERTICAL));
 }
+static GtkWidget *add_found(const char *text, const char *tip, gsize what) {
+    GtkWidget *button = gtk_button_new_with_label(text);
+    gtk_widget_set_tooltip_text(button, tip);
+    gtk_widget_set_focusable(button, FALSE);
+    g_signal_connect(button, "clicked", G_CALLBACK(on_order), GSIZE_TO_POINTER(what));
+    gtk_box_append(GTK_BOX(found_box), button);
+    return button;
+}
+
+/* Si los nombres no caben, se quedan los iconos: mejor eso que botones fuera de la ventana. */
+static gboolean fit_names(gpointer data) {
+    (void)data;
+    static int needed;
+    int width = gtk_widget_get_width(GTK_WIDGET(window)), natural;
+    if (gtk_widget_get_visible(names[0])) {
+        gtk_widget_measure(bar_box, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &natural, NULL, NULL);
+        needed = natural;
+    }
+    gboolean room = width >= needed;
+    if (width > 0 && room != gtk_widget_get_visible(names[0])) {
+        if (room) gtk_widget_remove_css_class(bar_box, "narrow");
+        else gtk_widget_add_css_class(bar_box, "narrow");
+        for (int i = 0; i < name_count; i++) gtk_widget_set_visible(names[i], room);
+    }
+    return G_SOURCE_REMOVE;
+}
+static void on_width(GtkAdjustment *across, gpointer data) {
+    (void)across, (void)data;
+    g_idle_add(fit_names, NULL);
+}
+
+/* El botón de confirmar solo sale mientras se escribe la página. */
+static void on_focus_moved(GObject *object, GParamSpec *spec, gpointer data) {
+    (void)object, (void)spec, (void)data;
+    gtk_widget_set_visible(go_button, writing_page());
+}
+static void on_go(GtkButton *button, gpointer data) {
+    (void)button;
+    on_page(GTK_ENTRY(page_entry), data);
+}
 
 static const char ui_css[] =
-    ".teseo-bar { background: rgba(38,38,42,.96); color: #f2f2f2; border-radius: 12px; padding: 5px;"
-    "  margin: 0 8px 14px 8px; box-shadow: 0 2px 10px rgba(0,0,0,.45); }"
-    ".teseo-bar button { min-width: 32px; min-height: 32px; padding: 0; border-radius: 8px; color: #f2f2f2; }"
+    ".teseo-bar { background: #26262a; color: #f2f2f2; }"
+    ".teseo-bar > box { padding: 4px 6px; }"
+    ".teseo-bar button { min-width: 44px; min-height: 44px; padding: 3px 5px; border-radius: 8px; color: #f2f2f2; }"
+    ".teseo-bar .narrow button { min-width: 30px; padding: 3px; }"
+    ".teseo-bar button label { font-size: 12px; font-weight: normal; }"
     ".teseo-bar button:hover { background: rgba(255,255,255,.14); }"
     ".teseo-bar button:disabled { opacity: .35; }"
     ".teseo-bar button.on { background: #3584e4; }"
-    ".teseo-bar separator { margin: 6px 5px; background: rgba(255,255,255,.18); }"
-    ".teseo-bar entry { min-height: 28px; background: rgba(255,255,255,.12); color: #f2f2f2; }"
+    ".teseo-bar button.go { background: #3584e4; min-width: 30px; min-height: 28px; }"
+    ".teseo-bar separator { margin: 8px 4px; background: rgba(255,255,255,.18); }"
+    ".teseo-bar entry { min-height: 30px; background: rgba(255,255,255,.12); color: #f2f2f2; }"
+    ".teseo-found button { min-height: 24px; padding: 0 10px; font-size: 12px; }"
     ".teseo-index { background: #26262a; color: #f2f2f2; }"
     ".teseo-index list { background: transparent; }"
     ".teseo-index row { padding: 7px 10px; border-radius: 6px; margin: 0 6px; }"
@@ -374,55 +454,88 @@ static GtkWidget *ui_build(void) {
                                                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
 
-    bar_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-    gtk_widget_add_css_class(bar_box, "teseo-bar");
-    index_button = add_button("view-list-symbolic", "Índice (F9)", G_CALLBACK(on_index_button), 0);
-    back_button = add_button("edit-undo-symbolic", "Volver adonde estabas (Alt+Izquierda)", G_CALLBACK(on_order), DO_BACK);
+    bar_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+    gtk_widget_set_halign(bar_box, GTK_ALIGN_CENTER);
+    GtkWidget *group = add_group();
+    add_button(group, "document-open-symbolic", "Abrir", "Abrir otro PDF (Ctrl+O)", G_CALLBACK(on_order), DO_OPEN);
+    index_button = add_button(group, "view-list-symbolic", "Índice", "Ver los capítulos (F9)", G_CALLBACK(on_index_button), 0);
+    back_button = add_button(group, "edit-undo-symbolic", "Volver", "Volver adonde estabas antes de saltar (Alt+Izquierda)", G_CALLBACK(on_order), DO_BACK);
     add_line();
-    add_button("go-up-symbolic", "Página anterior", G_CALLBACK(on_order), DO_PREVIOUS);
+
+    page_box = add_group();
+    add_button(page_box, "go-up-symbolic", "Anterior", "Página anterior", G_CALLBACK(on_order), DO_PREVIOUS);
     page_entry = gtk_entry_new();
     gtk_editable_set_width_chars(GTK_EDITABLE(page_entry), 4);
     gtk_editable_set_max_width_chars(GTK_EDITABLE(page_entry), 4);
     gtk_editable_set_alignment(GTK_EDITABLE(page_entry), 1);
     gtk_entry_set_input_purpose(GTK_ENTRY(page_entry), GTK_INPUT_PURPOSE_DIGITS);
-    gtk_widget_set_tooltip_text(page_entry, "Ir a la página (Ctrl+G)");
+    gtk_widget_set_tooltip_text(page_entry, "Escribe el número de página al que quieres ir");
     gtk_widget_set_valign(page_entry, GTK_ALIGN_CENTER);
     g_signal_connect(page_entry, "activate", G_CALLBACK(on_page), NULL);
     GtkEventController *page_keys = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(page_keys, GTK_PHASE_CAPTURE);
     g_signal_connect(page_keys, "key-pressed", G_CALLBACK(on_page_key), NULL);
     gtk_widget_add_controller(page_entry, page_keys);
-    gtk_box_append(GTK_BOX(bar_box), page_entry);
+    gtk_box_append(GTK_BOX(page_box), page_entry);
+    go_button = gtk_button_new_with_label("Ir");
+    gtk_widget_add_css_class(go_button, "go");
+    gtk_widget_set_focusable(go_button, FALSE);
+    gtk_widget_set_valign(go_button, GTK_ALIGN_CENTER);
+    gtk_widget_set_visible(go_button, FALSE);
+    g_signal_connect(go_button, "clicked", G_CALLBACK(on_go), NULL);
+    gtk_box_append(GTK_BOX(page_box), go_button);
     page_total = gtk_label_new("");
     gtk_widget_set_margin_start(page_total, 4);
-    gtk_box_append(GTK_BOX(bar_box), page_total);
-    add_button("go-down-symbolic", "Página siguiente", G_CALLBACK(on_order), DO_NEXT);
+    gtk_box_append(GTK_BOX(page_box), page_total);
+    add_button(page_box, "go-down-symbolic", "Siguiente", "Página siguiente", G_CALLBACK(on_order), DO_NEXT);
     add_line();
-    add_button("zoom-out-symbolic", "Más pequeño (Ctrl+−)", G_CALLBACK(on_order), DO_ZOOM_OUT);
+
+    zoom_box = add_group();
+    add_button(zoom_box, "zoom-out-symbolic", "Alejar", "Letra más pequeña (Ctrl+−)", G_CALLBACK(on_order), DO_ZOOM_OUT);
     zoom_label = gtk_label_new("");
     gtk_label_set_width_chars(GTK_LABEL(zoom_label), 5);
-    gtk_box_append(GTK_BOX(bar_box), zoom_label);
-    add_button("zoom-in-symbolic", "Más grande (Ctrl++)", G_CALLBACK(on_order), DO_ZOOM_IN);
-    fit_button = add_button("zoom-fit-best-symbolic", "", G_CALLBACK(on_fit), 0);
+    gtk_box_append(GTK_BOX(zoom_box), zoom_label);
+    add_button(zoom_box, "zoom-in-symbolic", "Acercar", "Letra más grande (Ctrl++)", G_CALLBACK(on_order), DO_ZOOM_IN);
+    group = add_group();
+    fit_button = add_button(group, "zoom-fit-best-symbolic", "Página entera", "", G_CALLBACK(on_fit), 0);
+    full_button = add_button(group, "view-fullscreen-symbolic", "Pantalla completa", "Pantalla completa (F11)", G_CALLBACK(toggle_full), 0);
+    night_button = add_button(group, "weather-clear-night-symbolic", "Noche", "Colores para leer a oscuras (Ctrl+N)", G_CALLBACK(on_order), DO_NIGHT);
     add_line();
-    search_button = add_button("edit-find-symbolic", "Buscar (Ctrl+F)", G_CALLBACK(on_order), DO_SEARCH);
-    found_previous = add_button("go-previous-symbolic", "Resultado anterior (Mayús+Intro)", G_CALLBACK(on_order), DO_FOUND_PREVIOUS);
-    found_next = add_button("go-next-symbolic", "Resultado siguiente (Intro)", G_CALLBACK(on_order), DO_FOUND_NEXT);
-    night_button = add_button("weather-clear-night-symbolic", "Modo noche (Ctrl+N)", G_CALLBACK(on_order), DO_NIGHT);
-    full_button = add_button("view-fullscreen-symbolic", "Pantalla completa (F11)", G_CALLBACK(toggle_full), 0);
-    add_line();
-    print_button = add_button("document-print-symbolic", "Imprimir (Ctrl+P)", G_CALLBACK(print_document), 0);
-    add_button("document-open-symbolic", "Abrir otro PDF (Ctrl+O)", G_CALLBACK(on_order), DO_OPEN);
 
+    group = add_group();
+    search_button = add_button(group, "edit-find-symbolic", "Buscar", "Buscar una palabra (Ctrl+F)", G_CALLBACK(on_order), DO_SEARCH);
+    copy_button = add_button(group, "edit-copy-symbolic", "Copiar", "Marca texto con el ratón y pulsa aquí (Ctrl+C)", G_CALLBACK(on_order), DO_COPY);
+    print_button = add_button(group, "document-print-symbolic", "Imprimir", "Imprimir (Ctrl+P)", G_CALLBACK(print_document), 0);
+    close_button = add_button(group, "window-close-symbolic", "Cerrar", "Cerrar el libro. Se guarda por dónde vas", G_CALLBACK(ask_close), 0);
+    /* Donde hay barra de título, ya trae el suyo. */
+    gtk_widget_set_visible(close_button, !gtk_window_get_decorated(window));
+
+    GtkWidget *across = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(across), GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(across), bar_box);
+    gtk_widget_add_css_class(across, "teseo-bar");
+    gtk_widget_set_size_request(across, -1, BAR_HEIGHT);
+    g_signal_connect(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(across)), "changed", G_CALLBACK(on_width), NULL);
     bar = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(bar), GTK_REVEALER_TRANSITION_TYPE_CROSSFADE);
-    gtk_revealer_set_child(GTK_REVEALER(bar), bar_box);
-    gtk_widget_set_halign(bar, GTK_ALIGN_CENTER);
-    gtk_widget_set_valign(bar, GTK_ALIGN_END);
+    gtk_revealer_set_child(GTK_REVEALER(bar), across);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(bar), TRUE);
+    gtk_widget_set_valign(bar, GTK_ALIGN_START);
     GtkEventController *inside = gtk_event_controller_motion_new();
     g_signal_connect(inside, "enter", G_CALLBACK(on_bar_enter), NULL);
     g_signal_connect(inside, "leave", G_CALLBACK(on_bar_leave), NULL);
     gtk_widget_add_controller(bar, inside);
+
+    /* Encima de la franja de búsqueda que dibuja el visor. */
+    found_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_add_css_class(found_box, "teseo-found");
+    gtk_widget_set_halign(found_box, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(found_box, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(found_box, 3);
+    add_found("◀ Anterior", "Resultado anterior (Mayús+Intro)", DO_FOUND_PREVIOUS);
+    add_found("Siguiente ▶", "Resultado siguiente (Intro)", DO_FOUND_NEXT);
+    add_found("✕ Dejar de buscar", "Escape", DO_SEARCH);
+    gtk_widget_set_visible(found_box, FALSE);
 
     card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(card, "teseo-card");
@@ -448,12 +561,7 @@ static GtkWidget *ui_build(void) {
     gtk_widget_set_hexpand(pages, TRUE);
     gtk_overlay_set_child(GTK_OVERLAY(pages), view);
     gtk_overlay_add_overlay(GTK_OVERLAY(pages), card);
-    gtk_overlay_add_overlay(GTK_OVERLAY(pages), bar);
-    GtkEventController *near = gtk_event_controller_motion_new();
-    gtk_event_controller_set_propagation_phase(near, GTK_PHASE_CAPTURE);
-    g_signal_connect(near, "motion", G_CALLBACK(on_near), NULL);
-    gtk_widget_add_controller(pages, near);
-
+    gtk_overlay_add_overlay(GTK_OVERLAY(pages), found_box);
     index_title = gtk_label_new("");
     gtk_widget_add_css_class(index_title, "book");
     gtk_label_set_xalign(GTK_LABEL(index_title), 0);
@@ -475,11 +583,22 @@ static GtkWidget *ui_build(void) {
     gtk_box_append(GTK_BOX(all), index_panel);
     gtk_box_append(GTK_BOX(all), pages);
 
+    everything = all;
+    gtk_widget_set_margin_top(all, BAR_HEIGHT);
+    GtkWidget *top = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(top), all);
+    gtk_overlay_add_overlay(GTK_OVERLAY(top), bar);
+    GtkEventController *near = gtk_event_controller_motion_new();
+    gtk_event_controller_set_propagation_phase(near, GTK_PHASE_CAPTURE);
+    g_signal_connect(near, "motion", G_CALLBACK(on_near), NULL);
+    gtk_widget_add_controller(top, near);
+
     GtkEventController *shortcuts = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(shortcuts, GTK_PHASE_CAPTURE);
     g_signal_connect(shortcuts, "key-pressed", G_CALLBACK(on_shortcut), NULL);
     gtk_widget_add_controller(GTK_WIDGET(window), shortcuts);
+    g_signal_connect(window, "notify::focus-widget", G_CALLBACK(on_focus_moved), NULL);
     g_signal_connect(window, "notify::fullscreened", G_CALLBACK(on_full), NULL);
     set_document(NULL);
-    return all;
+    return top;
 }

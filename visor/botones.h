@@ -1,6 +1,6 @@
 /* Lo que la ventana de Linux enseña encima de las páginas: la barra de botones, el índice, los avisos y el título.
  * No decide nada del visor: manda órdenes (`EV_COMMAND`) y pinta el estado que Blood le cuenta (`host_tell`). Solo
- * pantalla completa, imprimir, copiar y abrir enlaces se hacen aquí, porque son del sistema. */
+ * pantalla completa, copiar y abrir enlaces se hacen aquí, porque son del sistema. */
 
 /* Los mismos números que `DO_*` y `TELL_*` en `app.blood`. */
 enum {
@@ -16,7 +16,6 @@ static struct { uint64_t status, page, count, zoom, fit, night, search, going, b
 _Static_assert(sizeof state == STATE_WORDS * 8, "el estado son diez palabras");
 
 static double cursor_x, cursor_y;
-static char *document_path;
 static GtkWidget *bar, *bar_box, *page_entry, *page_total, *zoom_label;
 static GtkWidget *index_button, *back_button, *fit_button, *night_button, *search_button, *full_button;
 static GtkWidget *copy_button, *go_button, *close_button, *page_box, *zoom_box, *found_box, *everything;
@@ -149,8 +148,6 @@ static void set_title(const char *title) {
 }
 
 static void set_document(const char *path) {
-    g_free(document_path);
-    document_path = path ? g_strdup(path) : NULL;
     char *name = path ? g_filename_display_basename(path) : NULL;
     if (name && g_str_has_suffix(name, ".pdf")) name[strlen(name) - 4] = 0;
     set_title(name);
@@ -163,26 +160,6 @@ static void tell_user(const char *what, const char *why) {
     GtkAlertDialog *dialog = gtk_alert_dialog_new("%s", what);
     if (why) gtk_alert_dialog_set_detail(dialog, why);
     gtk_alert_dialog_show(dialog, window);
-    g_object_unref(dialog);
-}
-
-static void on_printed(GObject *dialog, GAsyncResult *result, gpointer data) {
-    (void)data;
-    GError *error = NULL;
-    if (!gtk_print_dialog_print_file_finish(GTK_PRINT_DIALOG(dialog), result, &error) &&
-        !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED) &&
-        !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_CANCELLED))
-        tell_user("No se ha podido imprimir", error ? error->message : NULL);
-    g_clear_error(&error);
-}
-/* Va el archivo tal cual: la impresora recibe el PDF, no una imagen de la pantalla. */
-static void print_document(void) {
-    if (!document_path) return;
-    GtkPrintDialog *dialog = gtk_print_dialog_new();
-    GFile *file = g_file_new_for_path(document_path);
-    gtk_print_dialog_set_title(dialog, "Imprimir");
-    gtk_print_dialog_print_file(dialog, window, NULL, file, NULL, on_printed, NULL);
-    g_object_unref(file);
     g_object_unref(dialog);
 }
 
@@ -222,10 +199,9 @@ static void ui_escape(void) {
 
 /* Las teclas de la ventana, estén donde esté el foco. */
 static gboolean on_shortcut(GtkEventControllerKey *keys, guint keyval, guint code, GdkModifierType mods, gpointer data) {
-    (void)keys, (void)code, (void)data;
+    (void)keys, (void)code, (void)mods, (void)data;
     if (keyval == GDK_KEY_F11) toggle_full();
     else if (keyval == GDK_KEY_F9) show_index(!gtk_widget_get_visible(index_panel));
-    else if ((keyval == GDK_KEY_p || keyval == GDK_KEY_P) && mods & GDK_CONTROL_MASK) print_document();
     else return FALSE;
     return TRUE;
 }

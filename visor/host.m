@@ -12,8 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "paginas.h"
-
 uint64_t teseo_visor_run(uint64_t argc, uint64_t argv, uint64_t host);
 
 /* Los mismos números que `key_of` y `App.take`. */
@@ -288,9 +286,7 @@ static uint64_t host_pick_file(uint64_t out, uint64_t capacity, uint64_t unused)
 
 /* `Host`: las funciones que llama Blood. */
 typedef struct {
-    uint64_t next_event, present, pick_file, wake, open, load_place, save_place;
-    /* Los botones y avisos de `host_linux.c`: aquí aún no hay. */
-    uint64_t tell;
+    uint64_t next_event, present, pick_file, wake, open;
 } TvHost;
 
 static int program_argc;
@@ -397,8 +393,6 @@ int main(int argc, char **argv) {
     host_table.pick_file = (uint64_t)(uintptr_t)host_pick_file;
     host_table.wake = (uint64_t)(uintptr_t)host_wake;
     host_table.open = (uint64_t)(uintptr_t)host_open;
-    host_table.load_place = (uint64_t)(uintptr_t)host_load_place;
-    host_table.save_place = (uint64_t)(uintptr_t)host_save_place;
     /* El programa corre en su hilo, con 64 MiB de pila; el principal espera por si pide ventana. */
     pthread_attr_t attr;
     pthread_attr_init(&attr);

@@ -58,6 +58,9 @@ priv const MOVE_CHUNK: u64 = 16384
     under: [u8]
     /// La malla que, donde está, no deja ver el fondo (`MeshProgram.cover`), o `NO_MESH`.
     cover: u64
+    /// Los usos de mallas del programa, que pueden ser miles con una sola, y lo que se mira al recorrer uno: él y sus recortes, de media.
+    uses: u64
+    each: f64
 }
 
 @derive(Copy) priv enum MeshJob { Move(MoveJob), Boxes(BoxesJob), Squares(SquaresJob), Tiles(TileJob) }
@@ -190,13 +193,16 @@ priv fn PreparedMesh.draw_on(m: PreparedMesh, backdrop: Option<[f32; 3]>, under:
     let flags: [u64] = m.a.zeroed(tiles * m.side)
     let count = m.sample_count()
     let ready = MeshProgram { simple: program.is_simple(), ..program }
-    // La mitad de lo que le queda a la página para dibujarla con sus pliegues alisados; la otra, por si no llega.
-    let most = toll_limit(m.fl, width * height).saturating_sub(m.fl.inked()) / 2
+    // Todo lo que le queda a la página, para dibujarla con sus pliegues alisados. Si no llega, `spare` más para dejarla sin alisar, que
+    // cuesta como una quinta parte: 75 G hasta un millón de píxeles.
+    let ns = PER_NS.to_u64()
+    let most = page_limit(m.fl, width * height).saturating_sub(m.fl.inked().saturating_mul(ns))
+    let spare = toll_limit(m.fl, width * height).saturating_mul(ns) / 8 * 3
     let job = TileJob {
         program: ready, geoms: m.geoms, width, height, side: m.side, tiles_x
         xs: refine_offsets(m.a, count, 0), ys: refine_offsets(m.a, count, 1)
         flags, flags_at: std.ffi.MutPtr.from_raw<u64>(mem.address(m.a, flags)), rgb: mem.address(m.a, rgb.view_of()), a: m.a, again: false, plain: false, till: Till.open(m.a, most), quads: m.quads && ready.takes_quads()
-        under, cover
+        under, cover, uses: program.root_ops().len(), each: MESH_LOOK.to_f64() * (1.0 + program.clips.len().to_f64() / std.num.max(program.ops.len(), 1).to_f64())
     }
     m.pool.each(tiles, Jobs.mesh(), MeshJob.Tiles(job))
     let refined: u64 = 0
@@ -205,22 +211,33 @@ priv fn PreparedMesh.draw_on(m: PreparedMesh, backdrop: Option<[f32; 3]>, under:
         let more = TileJob { xs: refine_offsets(m.a, 64, 0), ys: refine_offsets(m.a, 64, 1), again: true, ..job }
         m.pool.each(tiles, Jobs.mesh(), MeshJob.Tiles(more))
     }
-    m.fl.ink(m.fl.inked().saturating_add(job.till.spent()))
+    // Al pasarse, cuánto de más depende de los hilos.
+    m.fl.ink(m.fl.inked().saturating_add(std.num.min(job.till.spent(), most) / ns))
     if job.till.is_over() {
         // Sin alisar: ninguna celda falta, pero los pliegues y los bordes de la malla salen a escalones.
-        let plain = TileJob { plain: true, till: Till.open(m.a, most), ..job }
+        let plain = TileJob { plain: true, till: Till.open(m.a, spare), ..job }
         m.pool.each(tiles, Jobs.mesh(), MeshJob.Tiles(plain))
-        m.fl.ink(m.fl.inked().saturating_add(plain.till.spent()))
+        m.fl.ink(m.fl.inked().saturating_add(std.num.min(plain.till.spent(), spare) / ns))
         if plain.till.is_over() { fail m.fl.exhausted() }
         m.fl.coarsen()
     }
     surface.Image.new(m.width, m.height, move rgb)?
 }
 
-/// Una esquina, una muestra refinada y un píxel que quizá esté en un pliegue, en ns.
-priv const CORNER_COST: u64 = 8
-priv const POINT_COST_IN_MESH: u64 = 10
-priv const FOLD_COST: u64 = 20
+/// En instrucciones. Cada malla en cada esquina, la cubra o no: ponerla en blanco, pasarla a celdas y mirar si salta. Y en cada muestra, ponerla
+/// en blanco.
+priv const MESH_CORNER: u64 = 36
+priv const MESH_CLEAR: u64 = 3
+/// Una esquina o una muestra que va sola: el programa, mirar cada uso de una malla y cada recorte, y componer la que se ve, que descodifica sus vértices.
+priv const MESH_ALONE: u64 = 285
+priv const MESH_LOOK: u64 = 27
+priv const MESH_SHOWN: u64 = 300
+/// Cuatro a la vez: por malla, y por uso.
+priv const MESH_QUAD: u64 = 800
+priv const MESH_QUAD_USE: u64 = 80
+/// Un píxel que quizá esté en un pliegue, y cada malla que se mira en él.
+priv const MESH_FOLD: u64 = 300
+priv const MESH_FOLD_LOOK: u64 = 8
 
 /// Memoria de un hilo para las teselas.
 priv struct TileScratch {
@@ -293,11 +310,11 @@ priv fn rounded_byte(x: f64) -> u8 {
 
 /// Visibilidad y color de las esquinas de una tesela, sus píxeles lisos y, en `marks`, los que piden refinado.
 priv fn TileJob.base_tile(j: TileJob, mut purse: Purse, tile: MeshTile, mut marks: [u64; 64], mut s: TileScratch) needs { par.Threads, std.Unsafe } {
-    purse.mine += tile.w * tile.h * j.geoms.len() * CORNER_COST
     let corners = MeshTile { x0: tile.x0, y0: tile.y0, w: tile.w + 1, h: tile.h + 1 }
     let n = corners.w * corners.h
     clear_to(mut s.vis, n * j.geoms.len(), 0u32)
     for g in 0..j.geoms.len() {
+        if !purse.spare(n * MESH_CORNER) { return }
         let e = j.geoms[g]
         if e.clean {
             quilt_corners(mut purse, e.quilt, e.points, corners, mut s.quilt, mut s.vis[g * n..(g + 1) * n])
@@ -307,7 +324,7 @@ priv fn TileJob.base_tile(j: TileJob, mut purse: Purse, tile: MeshTile, mut mark
     }
     if s.colors.len() < 3 * n { s.colors = std.Vec.filled(3 * n, 0.0f32) }
     let quads = j.quads && j.program.masks_cover(tile.x0.to_f64(), tile.y0.to_f64(), (tile.x0 + tile.w).to_f64(), (tile.y0 + tile.h).to_f64())
-    for row in 0..corners.h { j.corner_row(corners, row, n, quads, mut s) }
+    for row in 0..corners.h { j.corner_row(mut purse, corners, row, n, quads, mut s) }
     j.pack_cells(n, mut s)
     for lr in 0..tile.h {
         let jumps = if j.plain { 0 } else { j.fold_row(mut purse, tile, lr, n, mut s) }
@@ -316,9 +333,23 @@ priv fn TileJob.base_tile(j: TileJob, mut purse: Purse, tile: MeshTile, mut mark
     }
 }
 
+/// Lo que cuesta de más, en instrucciones de las que habrían cabido mientras, mirar una malla cualquiera de una muestra cuando son miles: lo de
+/// cada una está en otra página de memoria y ya no cabe en las cachés del procesador.
+@inline
+priv fn TileJob.far_look(j: TileJob) -> u64 { std.num.min(j.geoms.len() / 128, 256) }
+
+/// Apunta una muestra que ha ido sola, con lo que dice `s` que se ha hecho en ella, y dice si se puede seguir.
+@inline
+priv fn TileJob.pay_alone(j: TileJob, mut purse: Purse, mut s: SampleScratch) -> bool needs { par.Threads, std.Unsafe } {
+    purse.mine += (std.mem.replace(mut s.looked, 0).to_f64() * j.each).to_u64()
+    purse.mine += std.mem.replace(mut s.colored, 0) * MESH_SHOWN
+    purse.mine += j.geoms.len() * j.far_look()
+    purse.spare(1 * MESH_ALONE)
+}
+
 /// El color de una fila de esquinas, de cuatro en cuatro si se puede.
 @inline(never) @overflow(wrap)
-priv fn TileJob.corner_row(j: TileJob, corners: MeshTile, row: u64, n: u64, quads: bool, mut s: TileScratch) {
+priv fn TileJob.corner_row(j: TileJob, mut purse: Purse, corners: MeshTile, row: u64, n: u64, quads: bool, mut s: TileScratch) needs { par.Threads, std.Unsafe } {
     let y = (corners.y0 + row).to_f64()
     let col: u64 = 0
     while col < corners.w {
@@ -333,6 +364,7 @@ priv fn TileJob.corner_row(j: TileJob, corners: MeshTile, row: u64, n: u64, quad
                     s.colors[n + index + i] = out[4 + i]
                     s.colors[2 * n + index + i] = out[8 + i]
                 }
+                if !purse.spare(j.geoms.len() * MESH_QUAD + j.uses * MESH_QUAD_USE) { return }
                 col += 4
                 continue
             }
@@ -345,6 +377,7 @@ priv fn TileJob.corner_row(j: TileJob, corners: MeshTile, row: u64, n: u64, quad
             let q = MeshSample { vis: s.vis.view_of(), stride: n, index: at, at: p }
             let c = if j.shows(q) { j.program_at(corners.x0 + col, corners.y0 + row).eval(q, mut s.sample) } else { j.program.eval(q, mut s.sample) }
             for ch in 0..3u64 { s.colors[ch * n + at] = c[ch] }
+            if !j.pay_alone(mut purse, mut s.sample) { return }
             col += 1
         }
     }
@@ -495,7 +528,7 @@ priv fn TileJob.fold_row(j: TileJob, mut purse: Purse, tile: MeshTile, lr: u64, 
         let lc = doubt.trailing_zeros()
         doubt &= doubt - 1
         // Mirar uno puede ser recorrer la malla entera.
-        if lc >= tile.w || !purse.spare(FOLD_COST) { break }
+        if lc >= tile.w || !purse.spare(1 * MESH_FOLD) { break }
         if j.is_fold(tile, lc, lr, n, mut s, mut purse.mine) { folds |= 1u64 << lc }
     }
     folds
@@ -505,7 +538,10 @@ priv fn TileJob.is_fold(j: TileJob, tile: MeshTile, lc: u64, lr: u64, n: u64, mu
     let i = lr * (tile.w + 1) + lc
     let k = i + tile.w + 1
     let bare = false
+    let far = j.far_look()
     for g in 0..j.geoms.len() {
+        cost += 1 * MESH_FOLD_LOOK
+        cost += far
         let at = g * n
         let c = if is_narrow(j.geoms[g].blocks) {
             corners4([s.cells[at + i].to_u64(), s.cells[at + i + 1].to_u64(), s.cells[at + k].to_u64(), s.cells[at + k + 1].to_u64()], 16)
@@ -517,6 +553,8 @@ priv fn TileJob.is_fold(j: TileJob, tile: MeshTile, lc: u64, lr: u64, n: u64, mu
     }
     if !bare { return false }
     for g in j.geoms {
+        cost += 1 * MESH_FOLD_LOOK
+        cost += far
         let near = if g.clean { g.quilt.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.quilt, mut cost) } else { g.blocks.touches_pixel(g.points, tile.x0 + lc, tile.y0 + lr, mut s.stack, mut cost) }
         if near { return true }
     }
@@ -529,11 +567,11 @@ priv fn TileJob.refine_tile(j: TileJob, mut purse: Purse, tile: MeshTile, flags:
     for word in flags { marked += word.popcount() }
     if marked == 0 { return }
     let n = j.xs.len()
-    purse.mine += marked * n * j.geoms.len() * POINT_COST_IN_MESH
     let stride = marked * n
     clear_to(mut s.samples, stride * j.geoms.len(), 0u32)
     let job = RefineJob { tile, flags, xs: j.xs, ys: j.ys }
     for g in 0..j.geoms.len() {
+        if !purse.spare(stride * MESH_CLEAR) { return }
         let e = j.geoms[g]
         if e.clean {
             quilt_samples(mut purse, e.quilt, e.points, job, mut s.refine, mut s.quilt, mut s.samples[g * stride..(g + 1) * stride])
@@ -564,6 +602,7 @@ priv fn TileJob.refine_tile(j: TileJob, mut purse: Purse, tile: MeshTile, flags:
                     if j.program.eval_quad(q, mut four) {
                         // Ya vienen entre 0 y 1; se suman en el mismo orden que de una en una.
                         for ch in 0..3u64 { for i in 0..4u64 { sums[ch] += four[ch * 4 + i].to_f64() * 255.0 } }
+                        if !purse.spare(j.geoms.len() * MESH_QUAD + j.uses * MESH_QUAD_USE) { return }
                         index += 4
                         k += 4
                         continue
@@ -572,6 +611,7 @@ priv fn TileJob.refine_tile(j: TileJob, mut purse: Purse, tile: MeshTile, flags:
                 let at = geom.Point { x: x + j.xs[k].to_f64(), y: y + j.ys[k].to_f64() }
                 let q = MeshSample { vis: s.samples.view_of(), stride, index, at }
                 let c = if j.shows(q) { j.program_at(tile.x0 + lc, tile.y0 + lr).eval(q, mut s.sample) } else { j.program.eval(q, mut s.sample) }
+                if !j.pay_alone(mut purse, mut s.sample) { return }
                 index += 1
                 k += 1
                 for ch in 0..3u64 { sums[ch] += unit(c[ch]).to_f64() * 255.0 }

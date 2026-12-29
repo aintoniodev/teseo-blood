@@ -231,6 +231,10 @@ priv fn sub_level(x: f32) -> u8 {
 
 /// Lo que un hilo conserva de banda a banda.
 pub struct SubWorker {
+    /// Como en `BandState`.
+    metered: bool
+    worn: raster.Meter
+    laid: raster.Meter
     pub watch: Watch
     pub band: SubBand
     accumulator: Accumulator
@@ -239,11 +243,10 @@ pub struct SubWorker {
     trail_at: Vec<i32>
     /// Los rectángulos de la banda que se está pintando.
     priv rects: Vec<RectF>
-    priv lines: Vec<raster.Line>
+    lines: Vec<raster.Line>
     rasterizer: raster.Rasterizer
     stroker: faststroke.Stroker
-    worn: bool
-    priv coverage: raster.Coverage
+    coverage: raster.Coverage
     priv glyph_cache: GlyphCache
     /// Cobertura del lote por píxel de la banda.
     batch_cov: Vec<[f32; 16]>
@@ -252,6 +255,8 @@ pub struct SubWorker {
     /// Píxeles con cobertura en el lote y, por píxel, si ya está apuntado.
     batch_touched: Vec<u32>
     batch_marked: Vec<bool>
+    /// Lo que tapan las piezas de encima, en las bandas donde se amontonan (`piled.blood`).
+    pile: Pile
 }
 
 pub fn SubWorker.new() -> SubWorker {
@@ -265,7 +270,6 @@ pub fn SubWorker.new() -> SubWorker {
         lines: Vec.new()
         rasterizer: raster.Rasterizer.new()
         stroker: faststroke.Stroker.new()
-        worn: false
         coverage: raster.Coverage.new()
         glyph_cache: GlyphCache.new()
         batch_cov: Vec.new()
@@ -273,6 +277,8 @@ pub fn SubWorker.new() -> SubWorker {
         batching: false
         batch_touched: Vec.new()
         batch_marked: Vec.new()
+        pile: Pile.new()
+        metered: false, worn: raster.Meter.none(), laid: raster.Meter.none()
     }
 }
 
@@ -401,12 +407,13 @@ pub fn general_stroke_fits(data: scene.PathRef) -> bool {
     /// Cómo se pintan los trazos (`wear.blood`).
     finish: Finish = .Exact
     purse: raster.Purse
+    laid: raster.Purse = raster.Purse.none()
 }
 
 /// Un trazado que se dibuja en lugar del que la escena tiene en `id`.
 @derive(Copy) pub struct PathOverride { pub id: scene.PathId, pub path: scene.PathRef }
 
-priv fn target_path(t: SubTarget, id: scene.PathId) -> Option<scene.PathRef> from { t } {
+fn target_path(t: SubTarget, id: scene.PathId) -> Option<scene.PathRef> from { t } {
     if t.over is .Some(o) {
         if o.id == id { return .Some(o.path) }
     }
@@ -419,6 +426,7 @@ pub fn SubWorker.draw_op(mut w: SubWorker, t: SubTarget, op: scene.Op, hint: ras
     needs { Draw } fails { error.Error }
 {
     w.watch.step()?
+    w.spend(SUB_STEP_WORK)
     match op {
         .Fill { path, to_node, rule, paint, .. } => {
             let color = sub_paint_color(t.scene, paint)
@@ -429,6 +437,7 @@ pub fn SubWorker.draw_op(mut w: SubWorker, t: SubTarget, op: scene.Op, hint: ras
             let .Some(data) = found else { fail .Invalid("trazado inexistente") }
             let color = sub_paint_color(t.scene, paint)
             if fast is .Some(grid) {
+                w.spend(sub_box_work(intersect(w.band_region(), hint)))
                 w.draw_rect_stroke(grid, t.band, color)
                 return
             }
@@ -437,25 +446,34 @@ pub fn SubWorker.draw_op(mut w: SubWorker, t: SubTarget, op: scene.Op, hint: ras
             if style.index() >= t.scene.strokes.len() { fail .Invalid("estilo de trazo inexistente") }
             let m = t.scene.matrices[to_node.index()].then(t.node_to_device)
             // El tono de los guiones más finos que el píxel multiplica la cobertura.
-            if w.worn { return }
-            w.stroker.rough = t.finish != .Exact
-            w.stroker.count(1, 1)
-            w.rasterizer.count(1, 1)
-            w.rasterizer.charge(STROKE_WEAR)
-            let tone = w.stroker.stroke_within(data, t.scene.strokes[style.index()], m, area, t.purse, mut w.lines)?
-            if t.finish != .Exact { w.rasterizer.fill_rough(w.lines.view_of(), area, raster.RowSpan.all(), t.purse, mut w.coverage) } else { w.rasterizer.fill_stroke(data, m, w.lines.view_of(), w.stroker.core(), area, raster.RowSpan.all(), t.purse, mut w.coverage) }
-            w.rasterizer.charge(painted_wear(w.coverage, raster.RowSpan.all()))
-            w.rasterizer.count(0, 1)
-            if t.finish == .Last {
-                w.tell_wear(t.purse)
-                w.worn = t.purse.is_over()
-                if w.worn { return }
-            }
-            w.draw_coverage(area, color, tone.alpha)
+            let tone = w.cover_stroke(t, data, t.scene.strokes[style.index()], m, area)?
+            w.draw_coverage(area, color, tone)
         }
         .Glyphs { run, .. } => w.draw_glyphs(t, run, hint)?
         _ => fail .Invalid("operación inesperada en subpíxeles")
     }
+}
+
+/// Deja en `w.coverage` lo que cubre el trazo en `area`, y dice con qué opacidad.
+fn SubWorker.cover_stroke(mut w: SubWorker, t: SubTarget, data: scene.PathRef, style: scene.StrokeStyle, m: geom.Matrix, area: raster.Region) -> f32
+    needs { Draw } fails { error.Error }
+{
+    let rough = t.finish == .Rough
+    if rough { w.tell_wear(t.purse) }
+    let spare = t.purse.spare()
+    let purse = if rough { t.purse.endless() } else { t.purse }
+    w.set_laid_aside()
+    w.stroker.rough = rough
+    w.stroker.spare = spare
+    w.stroker.count(1, 1)
+    w.rasterizer.count(1, 1)
+    w.rasterizer.charge(STROKE_WEAR)
+    let tone = w.stroker.stroke_within(data, style, m, area, purse, mut w.lines)?
+    if rough { w.rasterizer.fill_within_spare(w.lines.view_of(), area, raster.RowSpan.all(), spare, purse, mut w.coverage) } else { w.rasterizer.fill_stroke(data, m, w.lines.view_of(), w.stroker.core(), area, raster.RowSpan.all(), t.purse, mut w.coverage) }
+    w.rasterizer.charge(painted_wear(w.coverage, raster.RowSpan.all()))
+    w.rasterizer.count(0, 1)
+    w.set_worn_aside()
+    tone.alpha
 }
 
 fn SubWorker.band_region(w: SubWorker) -> raster.Region {
@@ -468,21 +486,27 @@ priv fn SubWorker.draw_fill(
     let m = t.scene.matrices[to_node.index()].then(t.node_to_device)
     let area = intersect(w.band_region(), hint)
     if area.is_empty() { return }
+    w.spend(SUB_FILL_WORK)
     if rule == .NonZero {
         let m4 = m.then(geom.Matrix.scale(4.0, 4.0))
         if polygon_small_grid(data, m4, rule) is .Some(grid) {
+            w.spend(SUB_SMALL_WORK)
             w.draw_small_grid(grid, color)
             return
         }
         if area.width() <= 4 && area.height() <= 4 {
             if polygon_subgrid(data, m4, rule) is .Some(grid) {
+                let toil = grid.toil
+                // En flujo no se cuenta lo pequeño, salvo que sus lados sean muchos.
+                if w.metered { w.spend(toil) } else if data.points.len() > SPECK_SIDES { w.rasterizer.charge(toil) }
                 w.draw_subgrid(grid, color)
                 return
             }
         }
     }
-    raster.flatten(data, m, area, mut w.lines)
-    w.rasterizer.fill(w.lines.view_of(), even_odd(rule), area, mut w.coverage)
+    w.rasterizer.charge_walk(raster.flatten_within(data, m, area, false, mut w.lines))
+    w.rasterizer.fill_within(w.lines.view_of(), even_odd(rule), area, t.laid, mut w.coverage)
+    if w.metered { w.spend(sub_work(w.coverage)) }
     w.draw_coverage(area, color, 1.0f32)
 }
 
@@ -532,6 +556,15 @@ priv fn SubWorker.draw_subgrid(mut w: SubWorker, grid: SubGrid, color: [f32; 3])
             w.add_batch_ready(px, py, sub_y * 4 + (sx & 3i32).to_u64(), cov)
         }
     }
+}
+
+/// Pinta el trazo `i` de la banda si su cobertura ya está hecha (`piled.blood`).
+fn SubWorker.draw_kept(mut w: SubWorker, s: scene.Scene, one: BandPiece, i: u64) -> bool {
+    let .Stroke { paint, .. } = one.op else { return false }
+    let .Some(tone) = w.pile.take(i, mut w.coverage) else { return false }
+    let area = intersect(w.band_region(), one.hint)
+    w.draw_coverage(area, sub_paint_color(s, paint), tone)
+    true
 }
 
 /// Compone píxel a píxel la cobertura que acaba de dejar el rasterizador, relativa a `area`. El lote abierto se compone
@@ -740,12 +773,15 @@ priv fn SubWorker.draw_label_piece(mut w: SubWorker, piece: LabelPiece, r: geom.
     let py1 = std.num.min(dyb.ceil().to_i64().wrapping_sub(1), area.y1.to_i64() - 1).to_i32()
     let density = piece.area_em / ((piece.max_x - piece.min_x) * (piece.max_y - piece.min_y))
     w.ensure_batch_color(color)
+    w.spend(imax(py1 - py0 + 1, 0).to_u64() * imax(px1 - px0 + 1, 0).to_u64() * SUB_SPECK_WORK)
     for py in py0..py1 + 1 {
         for px in px0..px1 + 1 { w.composite_rect(px, py, dxl, dxr, dyt, dyb, density, color) }
     }
 }
 
 priv fn SubWorker.draw_tiny_glyphs(mut w: SubWorker, tables: GlyphTables, items: [scene.RunGlyph], r: geom.Matrix, area: raster.Region, color: [f32; 3]) {
+    w.spend(items.len() * SPECK_WORK)
+    let touched: u64 = 0
     let sx = r.a.abs()
     let sy = r.d.abs()
     w.ensure_batch_color(color)
@@ -781,12 +817,14 @@ priv fn SubWorker.draw_tiny_glyphs(mut w: SubWorker, tables: GlyphTables, items:
                 let px1 = std.num.min(dxr.ceil().to_i64().wrapping_sub(1), area.x1.to_i64() - 1).to_i32()
                 if px0 > px1 { continue }
                 let density = area_em / cell_area
+                touched += (py1 - py0 + 1).to_u64() * (px1 - px0 + 1).to_u64()
                 for py in py0..py1 + 1 {
                     for px in px0..px1 + 1 { w.composite_rect(px, py, dxl, dxr, dyt, dyb, density, color) }
                 }
             }
         }
     }
+    w.spend(touched * SUB_SPECK_WORK)
 }
 
 /// La caja de píxeles de un glifo sin tope de alto: `pixel_box(.., width, u32::MAX)`.
@@ -826,6 +864,7 @@ priv fn SubWorker.draw_one_glyph(
     }
     if w.lines.len() == 0 { return }
     w.rasterizer.fill(w.lines.view_of(), false, quad, mut w.coverage)
+    if w.metered { w.spend(LETTER_WORK + quarter_work(w.coverage)) }
     w.flush_batch()
     w.band.composite_subcoverage(color, quad, w.coverage)
 }

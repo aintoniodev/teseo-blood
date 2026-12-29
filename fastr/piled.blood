@@ -1,0 +1,550 @@
+/// Páginas con cientos de miles de trazos sueltos, largos y opacos, unos encima de otros.
+///
+/// En cada píxel solo se ven los últimos. Una banda donde lo que piden sus trazos no es poco los recorre primero del último al primero, llevando
+/// por píxel cuánto deja pasar lo que ya tiene encima, y los que caen enteros donde no pasa nada no se pintan. Saber si uno cae ahí cuesta mirar
+/// un bit por píxel, y pintarlo, quinientas instrucciones. Lo demás se pinta en su orden, como siempre.
+///
+/// Se decide una vez por banda y con lo que hay en ella: da igual cuántos hilos haya. Si ni así caben, se quedan sin pintar los de más abajo,
+/// que son los que menos se ven, y se avisa.
+namespace fastr
+
+/// Lo que se le supone a un trazo en una banda, en instrucciones: él, cada píxel de sus bordes y cada uno de dentro. Es solo para saber si la
+/// página cabe; lo que gasta de verdad lo cuenta `wear.blood`. Medido con 120 páginas de rectas, quebradas y curvas de 20 y 900 puntos, de 0,05 a
+/// 12 de ancho, con guiones y sin ellos, a 500, 1000 y 1600 px.
+priv const PILE_STROKE: f64 = 8000.0
+priv const PILE_PIXEL: f64 = 430.0
+priv const PILE_CORE: f64 = 40.0
+/// Píxeles de borde por cada uno que avanza.
+priv const PILE_EDGE: f64 = 2.0
+/// Cada guion, y cada par de puntas redondas por píxel de ancho.
+priv const PILE_DASH: f64 = 3000.0
+priv const PILE_ROUND: f64 = 22000.0
+/// Cada curva, sea larga o corta, y lo mismo por cada píxel de ancho.
+priv const PILE_CURVE: f64 = 200000.0
+priv const PILE_CURVE_WIDE: f64 = 400000.0
+/// Periodo, en píxeles, por debajo del cual los guiones son un tono.
+priv const PILE_FINE: f64 = 0.0625
+/// Lo que deja pasar un píxel que ya se da por tapado: un dieciseisavo de nivel de los 255.
+priv const SHUT: f32 = 0.000244140625f32
+/// Puntos de los trazos que se miran así: su coste es el de sus píxeles, porque casi no se cruzan consigo mismos.
+priv const PILE_POINTS: u64 = 64
+/// Lo que puede asomar un trazo a un píxel sin que cuente: el redondeo de sus bordes.
+priv const PEEK: f64 = 0.000244140625
+/// Trozos de una curva, como mucho.
+priv const MOST_CHORDS: f64 = 32.0
+
+struct Pile {
+    /// Por píxel de la banda, lo que deja pasar.
+    clear: Vec<f32>
+    /// Un bit por píxel tapado; cada fila empieza palabra.
+    shut: Vec<u64>
+    stride: u64 = 0
+    /// Los que faltan por tapar.
+    open: u64 = 0
+    /// Por pieza de la banda, si se pinta.
+    drawn: Vec<bool>
+    /// Las coberturas ya hechas, seguidas, y de qué pieza es cada una: van de la última pieza a la primera. Lo que ocupan lo limita lo que pueden
+    /// costar entre todas.
+    spans: Vec<raster.Span>
+    alphas: Vec<u16>
+    kept: Vec<PileCover>
+}
+
+/// Dónde acaba la cobertura de una pieza: empieza donde la anterior.
+@derive(Copy) priv struct PileCover { piece: u64, spans: u64, alphas: u64, tone: f32 }
+
+fn Pile.new() -> Pile { Pile { clear: Vec.new(), shut: Vec.new(), drawn: Vec.new(), spans: Vec.new(), alphas: Vec.new(), kept: Vec.new() } }
+
+/// Guarda la cobertura de la pieza `i`.
+priv fn Pile.keep(mut p: Pile, i: u64, cov: raster.Coverage, tone: f32) {
+    for one_part in cov.spans() { p.spans.push(one_part) }
+    for one_part in cov.alphas() { p.alphas.push(one_part) }
+    p.kept.push(PileCover { piece: i, spans: p.spans.len(), alphas: p.alphas.len(), tone })
+}
+
+/// Deja en `cov` la cobertura de la pieza `i` si es la última de las guardadas, que se olvida, y dice con qué opacidad se pinta.
+fn Pile.take(mut p: Pile, i: u64, mut cov: raster.Coverage) -> Option<f32> {
+    let n = p.kept.len()
+    if n == 0 || p.kept[n - 1].piece != i { return .None }
+    let one = p.kept[n - 1]
+    let from: (u64, u64) = if n > 1 { (p.kept[n - 2].spans, p.kept[n - 2].alphas) } else { (0, 0) }
+    cov.clear()
+    for one_part in p.spans.view_of()[from.0..one.spans] { cov.spans.push(one_part) }
+    for one_part in p.alphas.view_of()[from.1..one.alphas] { cov.alphas.push(one_part) }
+    p.spans.truncate(from.0)
+    p.alphas.truncate(from.1)
+    p.kept.truncate(n - 1)
+    .Some(one.tone)
+}
+
+@inline
+fn Pile.shows(p: Pile, i: u64) -> bool { p.drawn[i] }
+
+priv fn Pile.start(mut p: Pile, width: u64, rows: u64, count: u64) {
+    p.stride = (width + 63) / 64
+    p.open = width * rows
+    p.clear.truncate(0)
+    p.shut.truncate(0)
+    p.drawn.truncate(0)
+    p.spans.truncate(0)
+    p.alphas.truncate(0)
+    p.kept.truncate(0)
+    for _ in 0..width * rows { p.clear.push(1.0f32) }
+    for _ in 0..p.stride * rows { p.shut.push(0u64) }
+    for _ in 0..count { p.drawn.push(true) }
+}
+
+/// Si están tapados los píxeles `x0..x1` de la fila `row`.
+@inline @overflow(wrap)
+priv fn Pile.is_shut(p: Pile, row: u64, x0: u64, x1: u64) -> bool {
+    if x0 >= x1 { return true }
+    let base = row * p.stride
+    let first = x0 / 64
+    let last = (x1 - 1) / 64
+    let head = std.u64.MAX << (x0 % 64).to_u32()
+    let tail = std.u64.MAX >> (63 - (x1 - 1) % 64).to_u32()
+    if first == last {
+        let mask = head & tail
+        return p.shut[base + first] & mask == mask
+    }
+    if p.shut[base + first] & head != head || p.shut[base + last] & tail != tail { return false }
+    for k in first + 1..last { if p.shut[base + k] != std.u64.MAX { return false } }
+    true
+}
+
+/// Pone encima la cobertura `cov` de `area`. Dice si algún píxel suyo se ve.
+@overflow(wrap)
+priv fn Pile.cover(mut p: Pile, cov: raster.Coverage, area: raster.Region, top: i32, width: u64, tone: f32) -> bool {
+    let alphas = cov.alphas()
+    let seen = false
+    for span in cov.spans() {
+        let row = (area.y0 + span.y.to_i32() - top).to_u64()
+        let from = area.x0.to_u64() + span.x.to_u64()
+        let to = std.num.min(from + span.len.to_u64(), width)
+        if p.is_shut(row, from, to) { continue }
+        for x in from..to {
+            let at = row * width + x
+            let left = p.clear[at]
+            if left == 0.0f32 { continue }
+            let c = (if span.alpha == raster.FULL { 1.0f32 } else { alphas[(span.alpha + (x - from).to_u32()).to_u64()].to_f32() / 65535.0f32 }) * tone
+            if !(c > 0.0f32) { continue }
+            seen = true
+            let after = left * (1.0f32 - c)
+            if after < SHUT {
+                p.clear[at] = 0.0f32
+                let word = row * p.stride + x / 64
+                p.shut[word] = p.shut[word] | 1u64 << (x % 64).to_u32()
+                p.open -= 1
+            } else { p.clear[at] = after }
+        }
+    }
+    seen
+}
+
+/// La banda en la que se mira, y lo que llega un trazo a cada lado de su eje y más allá de sus puntas, en píxeles.
+@derive(Copy) priv struct PileReach { width: f64, top: f64, rows: f64, side: f64, ends: f64 }
+
+/// Si el tramo de `a` a `b`, con lo que llega a los lados y pasadas las puntas, cae entero en lo tapado. Fila a fila, entre sus dos bordes, que
+/// son rectas, y sin salir de su caja.
+@overflow(wrap)
+priv fn Pile.hides(p: Pile, a: geom.Point, b: geom.Point, r: PileReach) -> bool {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let long = (dx * dx + dy * dy).sqrt()
+    if !(long < 1.0e7) { return false }
+    let ux: f64 = if long > 1.0e-9 { dx / long } else { 1.0 }
+    let uy: f64 = if long > 1.0e-9 { dy / long } else { 0.0 }
+    let ends = if long > 1.0e-9 { r.ends } else { geom.max(r.ends, r.side) }
+    // La caja del rectángulo inclinado.
+    let (px, py) = (uy.abs() * r.side, ux.abs() * r.side)
+    let (ex, ey) = (ux.abs() * ends, uy.abs() * ends)
+    let x0 = geom.min(a.x, b.x) - px - ex
+    let x1 = geom.max(a.x, b.x) + px + ex
+    let y0 = geom.max(geom.min(a.y, b.y) - py - ey - r.top + PEEK, 0.0)
+    let y1 = geom.min(geom.max(a.y, b.y) + py + ey - r.top - PEEK, r.rows)
+    if y0 >= y1 || x1 <= 0.0 || x0 >= r.width { return true }
+    let low = geom.max(x0 + PEEK, 0.0)
+    let high = geom.min(x1 - PEEK, r.width)
+    let first = y0.to_u64()
+    let end = y1.ceil().to_u64()
+    if uy.abs() < 1.0e-6 {
+        for row in first..end { if !p.is_shut(row, low.to_u64(), high.ceil().to_u64()) { return false } }
+        return true
+    }
+    let slope = ux / uy
+    let half = r.side / uy.abs() - PEEK
+    for row in first..end {
+        // Dentro de la fila, lo que el tramo tiene de alto.
+        let u = a.x + (geom.max(row.to_f64(), y0) + r.top - a.y) * slope
+        let v = a.x + (geom.min(row.to_f64() + 1.0, y1) + r.top - a.y) * slope
+        let left = geom.max((if u < v { u } else { v }) - half, low)
+        let right = geom.min((if u < v { v } else { u }) + half, high)
+        if left < right && !p.is_shut(row, left.to_u64(), right.ceil().to_u64()) {
+            // En las puntas también lo cortan los otros dos lados.
+            if ux.abs() < 1.0e-6 { return false }
+            let high_y = geom.max(row.to_f64(), y0) + r.top - a.y
+            let low_y = geom.min(row.to_f64() + 1.0, y1) + r.top - a.y
+            let near = if ux > 0.0 { -ends } else { long + ends }
+            let far = if ux > 0.0 { long + ends } else { -ends }
+            let from = geom.max(left, a.x + geom.min((near - high_y * uy) / ux, (near - low_y * uy) / ux) + PEEK)
+            let to = geom.min(right, a.x + geom.max((far - high_y * uy) / ux, (far - low_y * uy) / ux) - PEEK)
+            if from < to && !p.is_shut(row, from.to_u64(), to.ceil().to_u64()) { return false }
+        }
+    }
+    true
+}
+
+/// Si el trazo de `data` cae entero en lo tapado. Con guiones es aún menos. Una curva va por cuerdas, y lo que se separa de ellas se suma a su
+/// ancho.
+priv fn Pile.hides_stroke(p: Pile, data: scene.PathRef, m: geom.Matrix, r: PileReach) -> bool {
+    let first = geom.Point.new(0.0, 0.0)
+    let last = first
+    let segments = data.segments()
+    while segments.next() is .Some(one) {
+        match one {
+            .Move(q) => {
+                first = m.apply(q)
+                last = first
+            }
+            .Line(q) => {
+                let to = m.apply(q)
+                if !p.hides(last, to, r) { return false }
+                last = to
+            }
+            .Cubic(a, b, c) => {
+                let (u, v, to) = (m.apply(a), m.apply(b), m.apply(c))
+                let bend = geom.max((last.x - 2.0 * u.x + v.x).abs() + (last.y - 2.0 * u.y + v.y).abs(), (u.x - 2.0 * v.x + to.x).abs() + (u.y - 2.0 * v.y + to.y).abs())
+                // Entre cuerda y curva hay como mucho un octavo de la derivada segunda por el paso al cuadrado: se busca un cuarto de píxel.
+                let n = geom.min(geom.max((bend * 3.0).sqrt().ceil(), 1.0), MOST_CHORDS)
+                if !n.is_finite() { return false }
+                let off = 0.75 * bend / (n * n)
+                let wide = PileReach { side: r.side + off, ends: r.ends + off, ..r }
+                let before = last
+                for i in 1..n.to_u64() + 1 {
+                    let t = i.to_f64() / n
+                    let s = 1.0 - t
+                    let (k0, k1, k2, k3) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t)
+                    let now = geom.Point.new(k0 * last.x + k1 * u.x + k2 * v.x + k3 * to.x, k0 * last.y + k1 * u.y + k2 * v.y + k3 * to.y)
+                    if !p.hides(before, now, wide) { return false }
+                    before = now
+                }
+                last = to
+            }
+            .Close => {
+                if !p.hides(last, first, r) { return false }
+                last = first
+            }
+        }
+    }
+    true
+}
+
+/// Hasta dónde llega el trazo de `data` con el estilo `look`, en la banda `band`.
+priv fn reach_of(data: scene.PathRef, look: scene.StrokeStyle, m: geom.Matrix, width: u64, band: raster.Region) -> PileReach {
+    // Lo que más estira la matriz: la media de lo que hace con sus dos partes, la que gira y la que refleja.
+    let all = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d
+    let twice = 2.0 * (m.a * m.d - m.b * m.c).abs()
+    let side = if look.width == 0.0 { 0.5 } else { look.width.abs() * 0.25 * ((all + twice).sqrt() + (all - twice).abs().sqrt()) }
+    // Una unión en punta sale por la prolongación de sus dos lados; las demás, como mucho medio ancho.
+    let ends = if data.points.len() <= 2 && look.cap == .Butt { 0.0 } else if data.points.len() > 2 && look.join == .Miter { side * geom.max(look.miter_limit.abs(), 1.0) } else { side }
+    PileReach { width: width.to_f64(), top: band.y0.to_f64(), rows: band.height().to_f64(), side, ends }
+}
+
+/// Lo que piden los trazos de una página, contado antes de pintar ninguno. Solo dice si compensa mirar, y cuánto se puede gastar en ello cada
+/// banda: quitar, no se quita nada hasta que la página se ha pasado de verdad.
+@derive(Copy) struct PileAsk {
+    /// Por banda, en instrucciones.
+    asks: [Atomic<u64>]
+    total: f64
+    /// Lo gastado en mirar cada banda, o cada trozo de una.
+    spent: [Atomic<u64>]
+}
+
+/// Con lo que pide cada banda ya en `asks`. Si es menos de `least`, no se mira ninguna.
+fn PileAsk.of(asks: [Atomic<u64>], spent: [Atomic<u64>], least: f64) -> Option<PileAsk> from { asks, spent } {
+    let total: u64 = 0
+    for i in 0..asks.len() { total = total.saturating_add(asks[i].load(.Relaxed)) }
+    if total.to_f64() < least { .None } else { .Some(PileAsk { asks, total: total.to_f64(), spent }) }
+}
+
+/// Lo que le toca a la banda `band` de los `page` que hay para todas, según lo que pide.
+priv fn PileAsk.room(p: PileAsk, band: u64, page: f64) -> f64 { page * geom.min(p.asks[band].load(.Relaxed).to_f64() / geom.max(p.total, 1.0), 1.0) }
+
+/// Lo que se le supone al trazo de `data`, de caja `box`, por cada fila de píxeles suya que tiene una banda. Aparte va `PILE_STROKE`.
+fn row_ask(look: scene.StrokeStyle, data: scene.PathRef, m: geom.Matrix, box: raster.Region) -> f64 {
+    if box.is_empty() { return 0.0 }
+    let points = data.points.len()
+    let turns = geom.max((points.to_f64() - 1.0) * 0.5, 1.0)
+    // Cada curva trae tres puntos.
+    let curves = points.saturating_sub(data.verbs.len()).to_f64() * 0.5
+    let share = 1.0 / box.height().to_f64()
+    let wide = box.width().to_f64() * share * turns
+    let long = (wide * wide + turns * turns).sqrt()
+    let scale = m.determinant().abs().sqrt()
+    let thick = look.width.abs() * scale
+    let core = geom.max(thick - 1.0, 0.0) * long
+    // Una punta cuadrada son dos lados más, y lo que tiene de ancho.
+    let ends = match look.cap {
+        .Round => PILE_ROUND * geom.max(thick, 0.6)
+        .Square => (PILE_PIXEL * PILE_EDGE + PILE_CORE * thick) * thick
+        .Butt => 0.0
+    }
+    let most = box.width().to_f64() * turns
+    let cost = PILE_PIXEL * geom.min(PILE_EDGE * (wide + turns), most) + PILE_CORE * geom.min(core, most) + share * (ends + curves * (PILE_CURVE + PILE_CURVE_WIDE * thick))
+    let period: f64 = 0.0
+    for v in look.dash { period += v }
+    let step = period * scale
+    if step > PILE_FINE { cost += (PILE_DASH + ends) * geom.max(look.dash.len().to_f64() * 0.5, 1.0) * long / step }
+    if cost < 1.0e13 { cost } else { 1.0e13 }
+}
+
+/// Lo de toda la banda `band`, si pide `each` por fila.
+fn band_ask(each: f64, box: raster.Region, band: raster.Region) -> u64 {
+    let part = intersect(band, box)
+    if part.is_empty() { 0 } else { (PILE_STROKE + each * part.height().to_f64()).to_u64() }
+}
+
+/// Lo que piden los trazos de la banda `band` de `job`.
+fn sub_asks(job: SubJob, band: u64, view: geom.Matrix, area: raster.Region) -> u64 {
+    let asked: u64 = 0
+    for i in 0..band_pieces(job, band) {
+        let .Some(one) = band_piece(job, band, i) else { continue }
+        let .Stroke { path, to_node, style, .. } = one.op else { continue }
+        if !(one.grid is .None) || style.index() >= job.scene.strokes.len() { continue }
+        let .Some(data) = job.scene.paths.get(path) else { continue }
+        asked = asked.saturating_add(band_ask(row_ask(job.scene.strokes[style.index()], data, job.scene.matrices[to_node.index()].then(view), one.hint), one.hint, area))
+    }
+    asked
+}
+
+/// Mira qué piezas de la banda se ven, si en la página se amontonan los trazos; si no, `false`, y se pintan todas.
+fn SubWorker.pile_up(mut w: SubWorker, job: SubJob, t: SubTarget, count: u64) -> bool needs { Draw } fails { error.Error } {
+    let .Some(ask) = job.piled else { return false }
+    let whole = wear_limit(t.fl).to_f64()
+    if ask.asks[t.band].load(.Relaxed).to_f64() < whole * PILE_FROM * w.band.rows.to_f64() / job.view.height.to_f64() { return false }
+    // En la primera vuelta se paga de la cuenta de la página, como cualquiera, y no falta nada. En la otra ya se ha visto que no cabe: cada banda
+    // tiene su parte, y se cobra aparte.
+    let room: Option<f64> = if t.finish == .Rough { .Some(ask.room(t.band, whole * PILE_AGAIN)) } else { .None }
+    let own = t
+    if room is .Some(_) {
+        w.tell_wear(t.purse)
+        ask.spent[t.band].store(0, .Relaxed)
+        own = SubTarget { purse: raster.Purse.of(ask.spent, t.band, wear_limit(t.fl) / ROUGH_SHARE / ask.asks.len()), ..t }
+    }
+    let band = w.band_region()
+    w.pile.start(w.band.width, w.band.rows, count)
+    let short = false
+    for k in 0..count {
+        let i = count - 1 - k
+        if w.pile.open == 0 {
+            w.pile.drawn[i] = false
+            continue
+        }
+        w.watch.step()?
+        let .Some(one) = band_piece(job, t.band, i) else { continue }
+        let area = intersect(band, one.hint)
+        if area.is_empty() { continue }
+        let .Stroke { path, to_node, style, .. } = one.op else { continue }
+        if !(one.grid is .None) || style.index() >= t.scene.strokes.len() { continue }
+        let .Some(data) = target_path(t, path) else { continue }
+        if data.points.len() > PILE_POINTS { continue }
+        let look = t.scene.strokes[style.index()]
+        let m = t.scene.matrices[to_node.index()].then(t.node_to_device)
+        let reach = reach_of(data, look, m, w.band.width, band)
+        if w.pile.hides_stroke(data, m, reach) {
+            w.pile.drawn[i] = false
+            continue
+        }
+        if room is .Some(most) {
+            if ask.spent[t.band].load(.Relaxed).to_f64() > most {
+                w.pile.drawn[i] = false
+                short = true
+                continue
+            }
+        }
+        let tone = w.cover_stroke(own, data, look, m, area)?
+        if room is .Some(_) { w.tell_wear(own.purse) }
+        if w.pile.cover(w.coverage, area, band.y0, w.band.width, tone) { w.pile.keep(i, w.coverage, tone) } else { w.pile.drawn[i] = false }
+    }
+    if room is .Some(most) {
+        // Lo que se pasa el último no lo pagan los demás trazos.
+        w.worn.put(geom.min(ask.spent[t.band].load(.Relaxed).to_f64(), most).to_u64())
+    }
+    if short { t.fl.cut() }
+    true
+}
+
+/// Eslabones de un recorte que se miran.
+priv const PILE_LINKS: u64 = 64
+
+/// Si el recorte `clip` deja ver `band` entera: él y los que tiene encima son cajas rectas que la contienen.
+priv fn Plan.lets_all(p: Plan, s: scene.Scene, clip: u32, band: raster.Region) -> bool {
+    let at = clip
+    for _ in 0..PILE_LINKS {
+        if at == CLIP_NONE { return true }
+        if at.to_u64() >= p.clip_links.len() { return false }
+        let link = p.clip_links[at.to_u64()]
+        let m = link.clip.to_device
+        if !(m.b == 0.0 && m.c == 0.0 || m.a == 0.0 && m.d == 0.0) { return false }
+        let own = match link.clip.source {
+            .Rect(r) => r
+            .Path(id) => {
+                let .Some(r) = rect_of_path(s, id) else { return false }
+                r
+            }
+        }
+        let r = own.transform_bbox(m)
+        // Lo que se redondea al llevarla al dispositivo no recorta nada.
+        if !(r.x0 <= band.x0.to_f64() + PEEK && r.y0 <= band.y0.to_f64() + PEEK && r.x1 >= band.x1.to_f64() - PEEK && r.y1 >= band.y1.to_f64() - PEEK) { return false }
+        at = link.parent
+    }
+    false
+}
+
+/// Pasos de un plan que se cuentan de una vez.
+priv const ASK_CHUNK: u64 = 4096
+
+/// La cuenta de un plan. Primero lo que pide por fila cada paso, que es lo mismo en todas sus bandas, y luego cada banda. Lo que no es un trazo, -1.
+@derive(Copy) struct AskJob { s: scene.Scene, p: Plan, rows: std.ffi.MutPtr<f64>, seen: [f64], asks: [Atomic<u64>], bands: bool }
+
+fn AskJob.count(j: AskJob) -> u64 { if j.bands { j.p.band_count } else { (j.p.steps.len() + ASK_CHUNK - 1) / ASK_CHUNK } }
+
+fn AskJob.ask(j: AskJob, item: u64) needs { std.Unsafe } {
+    if j.bands {
+        let from = item * j.p.band_height
+        let area = raster.Region { x0: 0, y0: from.to_i32(), x1: j.p.width.to_i32(), y1: std.num.min(from + j.p.band_height, j.p.height.to_u64()).to_i32() }
+        let asked: u64 = 0
+        for step in j.p.band(item) {
+            let each = j.seen[step.to_u64()]
+            if each >= 0.0 { asked = asked.saturating_add(band_ask(each, j.p.boxes[step.to_u64()], area)) }
+        }
+        j.asks[item].store(asked, .Relaxed)
+        return
+    }
+    let from = item * ASK_CHUNK
+    for i in from..std.num.min(from + ASK_CHUNK, j.p.steps.len()) { j.rows.write_at(i, step_ask(j.s, j.p, i)) }
+}
+
+priv fn step_ask(s: scene.Scene, p: Plan, i: u64) -> f64 {
+    let .Draw { op, ctx, .. } = p.steps[i] else { return -1.0 }
+    let .Stroke { path, to_node, style, .. } = op else { return -1.0 }
+    if style.index() >= s.strokes.len() { return -1.0 }
+    let .Some(data) = s.paths.get(path) else { return -1.0 }
+    row_ask(s.strokes[style.index()], data, s.matrices[to_node.index()].then(p.contexts[ctx.to_u64()].node_to_device), p.boxes[i])
+}
+
+/// Si es posible que una página con `count` piezas entre todas las bandas pida `least`.
+fn may_pile(count: u64, width: u64, rows: u64, least: f64) -> bool { count.to_f64() * (PILE_STROKE + PILE_PIXEL * PILE_EDGE * (width + rows).to_f64()) >= least }
+
+/// Lo que piden los trazos de un plan. Aquí lo que se ve se hace dos veces, así que solo se mira cuando la página no cabe o le falta poco.
+fn plan_piled(pool: par.Pool, a: mem.Arena, s: scene.Scene, p: Plan, items: u64, over: bool) -> Option<PileAsk> from {} needs { par.Par, mem.Mem, Jobs, std.Unsafe } {
+    // Si ya se ha visto que la página no cabe, da igual lo que se suponga.
+    let least = if over { 1.0 } else { wear_limit(p.fl).to_f64() * PILE_NEAR }
+    if !(p.blame is .None) || !may_pile(p.band_steps.len(), p.width.to_u64(), p.band_height, least) { return .None }
+    let asks = a.zeroed<Atomic<u64>>(p.band_count)
+    let rows = a.keep(std.Vec.filled(p.steps.len(), -1.0f64))
+    let first = AskJob { s, p, rows: std.ffi.MutPtr.from_raw<f64>(mem.address(a, rows)), seen: rows, asks, bands: false }
+    for job in [first, AskJob { bands: true, ..first }] {
+        if pool.threads() == 1 { for item in 0..job.count() { job.ask(item) } } else { pool.each(job.count(), Jobs.boxes(), PlanJob.Asks(job)) }
+    }
+    PileAsk.of(asks, a.zeroed<Atomic<u64>>(items), least)
+}
+
+/// Lo mismo en el camino general, para los trazos que no van en un grupo. Solo tapan los opacos, lisos y sin recorte; tapado puede estar
+/// cualquiera. Lo que se ve se vuelve a hacer al pintarlo, y por eso puede costar la mitad.
+///
+/// Se mira la banda entera aunque se pinte a trozos: lo que se deja de pintar no puede depender de quién la pinta.
+fn Band.pile_up(b: Band, mut st: BandState, steps: [u32]) -> bool needs { Draw } fails { error.Error } {
+    let .Some(ask) = b.piled else { return false }
+    let whole = wear_limit(b.plan.fl).to_f64()
+    if ask.asks[b.index].load(.Relaxed).to_f64() < whole * PILE_FROM * b.rows.to_f64() / b.plan.height.to_f64() { return false }
+    let band = b.area
+    // En la primera vuelta no se corta nada: mirar no puede costar más que esto, y lo que ya no se mira se pinta.
+    let fits = b.finish == .Exact
+    let room = ask.room(b.index, if fits { geom.min(ask.total, whole) * PILE_LOOK } else { whole * PILE_AGAIN * 0.5 })
+    let cell = ask.spent[b.item..b.item + 1]
+    cell[0].store(0, .Relaxed)
+    let own = raster.Purse.of(cell, 0, std.u64.MAX)
+    st.tell_wear(b.purse)
+    // Mirar va por su cuenta.
+    let metered = std.mem.replace(mut st.metered, false)
+    st.rasterizer.count(0, 1)
+    st.pile.start(b.width, b.rows, steps.len())
+    let short = false
+    let looked: u64 = 0
+    let depth: u64 = 0
+    // El último recorte mirado, y si deja ver la banda entera.
+    let open_clip: (u32, bool) = (CLIP_NONE, true)
+    for k in 0..steps.len() {
+        let i = steps.len() - 1 - k
+        let step = steps[i].to_u64()
+        let (op, ctx, clip) = match b.plan.steps[step] {
+            .GroupEnd(_) => {
+                depth += 1
+                continue
+            }
+            .GroupStart(_) => {
+                depth = depth.saturating_sub(1)
+                continue
+            }
+            .PairSwap(_) => continue
+            .Draw { op, ctx, clip } => (op, ctx, clip)
+        }
+        if st.pile.open == 0 {
+            st.pile.drawn[i] = false
+            continue
+        }
+        st.watch.step()?
+        let area = intersect(band, b.plan.boxes[step])
+        if area.is_empty() { continue }
+        let .Stroke { path, to_node, style, paint, state } = op else { continue }
+        if style.index() >= b.scene.strokes.len() || state.index() >= b.scene.states.len() || !(b.plan.find_stroke(steps[i]) is .None) { continue }
+        let .Some(data) = b.scene.paths.get(path) else { continue }
+        if data.points.len() > PILE_POINTS || b.scene.matrices[to_node.index()].invert() is .None { continue }
+        let look = b.scene.strokes[style.index()]
+        let m = b.scene.matrices[to_node.index()].then(b.plan.contexts[ctx.to_u64()].node_to_device)
+        if st.pile.hides_stroke(data, m, reach_of(data, look, m, b.width, band)) {
+            st.pile.drawn[i] = false
+            // Los millones que no se pintan también cuestan. Los que sí, ya se cuentan al pintarlos.
+            let work = HIDDEN_WORK + area.height().to_u64() * HIDDEN_ROW_WORK
+            looked += work
+            if metered { st.laid.put(work) }
+            if metered && fits {
+                if st.laid.share(b.laid) || b.plan.meter().is_over(b.purse) { break }
+            }
+            // En la segunda vuelta mirar tampoco puede costar más que lo que se le da: los de debajo se pintan mientras quede con qué.
+            if !fits && looked.to_f64() > room { break }
+            continue
+        }
+        if cell[0].load(.Relaxed).to_f64() > room {
+            // Los que quedan solo se comparan con lo que ya está tapado.
+            if fits { continue }
+            // Un grupo se queda como está: lo que lleva dentro puede contar de otra manera.
+            if depth == 0 {
+                st.pile.drawn[i] = false
+                short = true
+            }
+            continue
+        }
+        let how = b.scene.states[state.index()]
+        let own_clip = b.plan.seen_clip(step, clip)
+        if own_clip != open_clip.0 { open_clip = (own_clip, b.plan.lets_all(b.scene, own_clip, band)) }
+        let plain = depth == 0 && open_clip.1 && how.blend == .Normal && how.stroke_alpha == 1.0f32 && how.soft_mask is .None
+        if !plain || !(b.scene.paints[paint.index()] is .Rgb(_)) { continue }
+        st.stroker.rough = false
+        st.stroker.count(1, 1)
+        st.rasterizer.count(1, 1)
+        st.rasterizer.charge(STROKE_WEAR)
+        let tone = st.stroker.stroke_within(data, look, m, area, raster.Purse.none(), mut st.lines)?
+        st.rasterizer.fill_stroke(data, m, st.lines.view_of(), st.stroker.core(), area, raster.RowSpan.all(), raster.Purse.none(), mut st.coverage)
+        st.rasterizer.charge(painted_wear(st.coverage, raster.RowSpan.all()))
+        st.tell_wear(own)
+        if !st.pile.cover(st.coverage, area, band.y0, b.width, tone.alpha) { st.pile.drawn[i] = false }
+    }
+    st.stroker.count(0, 1)
+    st.last_stroke = .None
+    st.metered = metered
+    st.rasterizer.count(if metered { 1 } else { 0 }, 1)
+    if short { b.plan.fl.cut() }
+    true
+}

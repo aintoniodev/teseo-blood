@@ -28,6 +28,8 @@ priv const SUB_CHUNK: u64 = 512
     priv node_to_device: geom.Matrix
     /// De dónde sale el lienzo (`Tools.canvas`).
     pub canvas: Option<CanvasShelf> = .None
+    /// Como `Plan.metered`.
+    metered: bool = false
 }
 
 /// Los estados opacos y sin recorte, las pinturas lisas y el nodo raíz sin grupo ni caja.
@@ -95,7 +97,7 @@ pub fn try_prepare(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View) -
         ..SubJob.new(s, a, view)
     }
     share(t.pool, job, count)
-    if !flat_fits(t.fl, view, boxes) { return .None }
+    let metered = !flat_fits(t.fl, s, view, boxes)
     let band_height = SIMPLE_BAND_HEIGHT
     let band_count = (view.height.to_u64() + band_height - 1) / band_height
     let at = Layout { count: band_count, height: band_height, view_width: view.width, view_height: view.height }
@@ -103,6 +105,7 @@ pub fn try_prepare(t: Tools, a: mem.Arena, s: scene.Scene, view: surface.View) -
     let bands = route_boxes(a, boxes, band_count, band_height)
     .Some(SimplePlan {
         fl: t.fl
+        metered
         boxes
         band_at: bands.at
         band_ops: bands.ops
@@ -218,7 +221,7 @@ pub fn render_planned(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, 
 /// De dónde salen los pasos de cada banda.
 @derive(Copy) priv enum SubSource { Nothing, Simple(SimplePlan), Planned(Plan) }
 
-@derive(Copy) priv enum SubKind { Boxes, Strokes, Bands }
+@derive(Copy) priv enum SubKind { Boxes, Strokes, Asks, Bands }
 
 /// Lo que comparten los hilos: cada reparto usa sus campos.
 @derive(Copy) priv struct SubJob {
@@ -235,10 +238,14 @@ pub fn render_planned(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, 
     first_failed: [Atomic<u64>]
     /// Piezas en que se reparte.
     items: u64
-    /// Cómo se pintan los trazos y con qué cuenta (`wear.blood`); en la última vuelta, la de cada banda.
+    /// Cómo se pintan los trazos y con qué cuenta (`wear.blood`); en los aproximados, la de cada banda.
     finish: Finish
     purse: raster.Purse
-    last: [Atomic<u64>]
+    shares: [Atomic<u64>]
+    piled: Option<PileAsk>
+    /// La cuenta de todo lo demás (`spend.blood`).
+    meter: PageMeter
+    laid: [Atomic<u64>]
 }
 
 /// El trabajo sin nada que repartir: cada uno pone lo suyo.
@@ -256,7 +263,8 @@ priv fn SubJob.new(s: scene.Scene, a: mem.Arena, view: surface.View) -> SubJob f
         out: std.ffi.MutPtr.from_raw<u8>(0)
         first_failed: a.zeroed<Atomic<u64>>(0)
         items: 0
-        finish: .Exact, purse: raster.Purse.none(), last: a.zeroed<Atomic<u64>>(0)
+        finish: .Exact, purse: raster.Purse.none(), shares: a.zeroed<Atomic<u64>>(0), piled: .None
+        meter: PageMeter.of(inflate.Flate.none(), 1, false), laid: a.zeroed<Atomic<u64>>(0)
     }
 }
 
@@ -302,6 +310,14 @@ priv fn prepare_piece(job: SubJob, worker: u64, piece: u64) needs { Draw } {
             }
             job.strokes.write_at(piece, StrokePiece { declined, grids: grids.view(a) })
         }
+        // Aquí `piece` es la banda.
+        .Asks => {
+            let (.Some(t), .Some(ask)) = (target_of(job, piece, job.purse), job.piled) else { return }
+            let rows = band_rows(job.source)
+            let top = (piece * rows).to_i32()
+            let area = raster.Region { x0: 0, y0: top, x1: job.view.width.to_i32(), y1: imin(top + rows.to_i32(), job.view.height.to_i32()) }
+            ask.asks[piece].store(sub_asks(job, piece, t.node_to_device, area), .Relaxed)
+        }
         .Bands => {}
     }
 }
@@ -328,7 +344,7 @@ priv fn sub_packed(v: i32) -> u16 { if v < 0 { 0u16 } else if v > 65535 { 65535u
 
 /// Una banda y sus bytes a la imagen, que es de todos los hilos. Las que van detrás de una que ya falló no se dibujan.
 priv fn draw_and_copy(job: SubJob, mut w: SubWorker, mut buf: Vec<u8>, band: u64) needs { Draw } {
-    if band > job.first_failed[0].load(.Relaxed) || job.purse.is_over() { return }
+    if band > job.first_failed[0].load(.Relaxed) || job.finish == .Exact && job.meter.is_over(job.purse) { return }
     try {
         let size = draw_band(job, mut w, mut buf, band)?
         if size != 0 {
@@ -363,6 +379,14 @@ priv fn source_fl(source: SubSource) -> inflate.Flate {
     }
 }
 
+priv fn is_metered(source: SubSource) -> bool {
+    match source {
+        .Simple(p) => p.metered
+        .Planned(p) => p.metered
+        .Nothing => false
+    }
+}
+
 priv fn watch_of(job: SubJob) -> Watch needs { std.Unsafe } { Watch.of(source_fl(job.source), job.view.width.to_u64() * job.view.height.to_u64()) }
 
 /// Dibuja la banda `band` y deja sus píxeles al principio de `buf`; devuelve cuántos bytes son.
@@ -373,36 +397,78 @@ priv fn draw_band(job: SubJob, mut w: SubWorker, mut buf: Vec<u8>, band: u64) ->
     let top = band * band_height
     let rows = std.num.min(height.saturating_sub(top), band_height)
     w.reset_region(width, top.to_i32(), rows)
-    w.worn = false
-    let purse = if job.finish == .Last { last_purse(source_fl(job.source), job.last, band) } else { job.purse }
-    match job.source {
-        .Simple(p) => {
-            let target = SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.node_to_device, over: .None, band, fl: p.fl, finish: job.finish, purse }
-            let ops = job.scene.nodes[job.scene.root.index()].ops
-            for index in p.band_ops[p.band_at[band]..p.band_at[band + 1]] {
-                let b = p.boxes[index.to_u64()]
-                let hint = raster.Region { x0: b[0].to_i32(), y0: b[1].to_i32(), x1: b[2].to_i32(), y1: b[3].to_i32() }
-                if hint.is_empty() { continue }
-                let op = ops[index.to_u64()]
-                w.draw_op(target, op, hint, if op is .Stroke { .. } { find_grid(p.strokes, index) } else { .None })?
+    let purse = if job.finish == .Rough { rough_purse(source_fl(job.source), job.shares, band, job.meter.on) } else { job.purse }
+    let laid = if job.finish == .Rough { job.meter.share(job.laid, band) } else { job.meter.purse() }
+    w.metered = job.meter.on
+    w.rasterizer.count(if w.metered { 1 } else { 0 }, 1)
+    if target_of(job, band, purse) is .Some(found) {
+        let target = SubTarget { laid, ..found }
+        let spent = false
+        let count = band_pieces(job, band)
+        let piled = w.pile_up(job, target, count)?
+        for i in 0..count {
+            if piled && !w.pile.shows(i) { continue }
+            let .Some(one) = band_piece(job, band, i) else { continue }
+            spent = spent || w.is_spent(job.meter, job.finish, purse, laid)
+            if spent {
+                // Lo de la primera vuelta se va a tirar.
+                if job.finish == .Exact { break }
+                if !(one.op is .Stroke { .. }) { continue }
             }
+            if piled { if w.draw_kept(job.scene, one, i) { continue } }
+            w.draw_op(target, one.op, one.hint, one.grid)?
         }
-        .Planned(p) => {
-            let target = SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.contexts[0].node_to_device, over: .None, band, fl: p.fl, finish: job.finish, purse }
-            for step in p.band(band) {
-                let .Draw { op, .. } = p.steps[step.to_u64()] else { continue }
-                let hint = p.boxes[step.to_u64()]
-                if hint.is_empty() { continue }
-                w.draw_op(target, op, hint, if op is .Stroke { .. } { p.find_stroke(step) } else { .None })?
-            }
-        }
-        .Nothing => {}
     }
     w.flush_batch()
+    w.set_laid_aside()
+    if w.metered { w.laid.tell(laid) }
+    // Lo de una banda no lo paga la siguiente.
+    if job.finish == .Rough { w.tell_wear(purse) }
     let size = width * rows * 3
     if buf.len() < size { buf = std.Vec.filled(size, 0u8) }
     w.band.finish(mut buf[0..size])
     size
+}
+
+/// Una pieza de una banda, con su caja y su rejilla si es un trazo que la tiene.
+@derive(Copy) struct BandPiece { op: scene.Op, hint: raster.Region, grid: Option<RectStroke> }
+
+priv fn target_of(job: SubJob, band: u64, purse: raster.Purse) -> Option<SubTarget> from { job, purse } {
+    match job.source {
+        .Simple(p) => .Some(SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.node_to_device, over: .None, band, fl: p.fl, finish: job.finish, purse })
+        .Planned(p) => .Some(SubTarget { scene: job.scene, glyphs: p.glyphs, node_to_device: p.contexts[0].node_to_device, over: .None, band, fl: p.fl, finish: job.finish, purse })
+        .Nothing => .None
+    }
+}
+
+priv fn band_pieces(job: SubJob, band: u64) -> u64 {
+    match job.source {
+        .Simple(p) => p.band_at[band + 1] - p.band_at[band]
+        .Planned(p) => p.band(band).len()
+        .Nothing => 0
+    }
+}
+
+/// La pieza `i` de la banda, en su orden; `.None` si no se ve.
+fn band_piece(job: SubJob, band: u64, i: u64) -> Option<BandPiece> from { job } {
+    match job.source {
+        .Simple(p) => {
+            let index = p.band_ops[p.band_at[band] + i]
+            let b = p.boxes[index.to_u64()]
+            let hint = raster.Region { x0: b[0].to_i32(), y0: b[1].to_i32(), x1: b[2].to_i32(), y1: b[3].to_i32() }
+            if hint.is_empty() { return .None }
+            let op = job.scene.nodes[job.scene.root.index()].ops[index.to_u64()]
+            .Some(BandPiece { op, hint, grid: if op is .Stroke { .. } { find_grid(p.strokes, index) } else { .None } })
+        }
+        .Planned(p) => {
+            let step = p.band(band)[i]
+            let .Draw { op, .. } = p.steps[step.to_u64()] else { return .None }
+            let hint = p.boxes[step.to_u64()]
+            if hint.is_empty() { return .None }
+            .Some(BandPiece { op, hint, grid: if op is .Stroke { .. } { p.find_stroke(step) } else { .None } })
+        }
+        .Nothing => .None
+    }
 }
 
 /// La rejilla de la operación `index`, en una lista ordenada por `step`.
@@ -418,6 +484,18 @@ priv fn find_grid(list: [RectStroke], index: u32) -> Option<RectStroke> {
     .None
 }
 
+/// Lo que piden los trazos de la página, si es bastante para mirar cuáles se ven.
+priv fn sub_piled(pool: par.Pool, a: mem.Arena, job: SubJob, band_count: u64, over: bool) -> Option<PileAsk> from {} needs { Render } {
+    let least = if over { 1.0 } else { wear_limit(source_fl(job.source)).to_f64() * PILE_FROM }
+    let count: u64 = 0
+    for band in 0..band_count { count += band_pieces(job, band) }
+    if !may_pile(count, job.view.width.to_u64(), band_rows(job.source), least) { return .None }
+    let asks = a.zeroed<Atomic<u64>>(band_count)
+    let asking = SubJob { kind: .Asks, piled: .Some(PileAsk { asks, total: 0.0, spent: asks }), ..job }
+    if pool.threads() == 1 { for band in 0..band_count { prepare_piece(asking, 0, band) } } else { pool.each(band_count, Jobs.subpixel(), asking) }
+    PileAsk.of(asks, a.zeroed<Atomic<u64>>(band_count), least)
+}
+
 /// Dibuja todas las bandas del plan, cada hilo con su acumulador.
 priv fn render_subpixels(shelf: Option<CanvasShelf>, pool: par.Pool, a: mem.Arena, job: SubJob, band_count: u64) -> surface.Image needs { Render } fails { error.Error } {
     let width = job.view.width.to_u64()
@@ -429,8 +507,8 @@ priv fn render_subpixels(shelf: Option<CanvasShelf>, pool: par.Pool, a: mem.Aren
         failed_at[0].store(std.u64.MAX, .Relaxed)
         let ready = SubJob { out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of())), first_failed: failed_at, ..job }
         let fl = source_fl(job.source)
-        let finish = first_finish(fl)
-        ready = SubJob { finish, purse: wear_purse(fl, finish), last: a.zeroed<Atomic<u64>>(band_count), ..ready }
+        ready = SubJob { finish: first_finish(fl), purse: wear_purse(fl), shares: a.zeroed<Atomic<u64>>(band_count), ..ready }
+        ready = SubJob { piled: sub_piled(pool, a, ready, band_count, false), meter: PageMeter.of(fl, width * job.view.height.to_u64(), is_metered(job.source)), laid: a.zeroed<Atomic<u64>>(band_count), ..ready }
         loop {
             if pool.threads() == 1 || band_count == 1 {
                 let w = SubWorker.new()
@@ -441,10 +519,10 @@ priv fn render_subpixels(shelf: Option<CanvasShelf>, pool: par.Pool, a: mem.Aren
             } else {
                 pool.each(band_count, Jobs.subpixel(), ready)
             }
-            if ready.finish == .Last || !ready.purse.is_over() { break }
+            if !wears_out(ready.meter, ready.finish, ready.purse) { break }
             // Se han pasado: todas otra vez, con los trazos aproximados. Lo que haya fallado vuelve a fallar.
-            let next = next_finish(fl, ready.finish)
-            ready = SubJob { finish: next, purse: wear_purse(fl, next), ..ready }
+            let piled = if ready.piled is .None { sub_piled(pool, a, ready, band_count, true) } else { ready.piled }
+            ready = SubJob { finish: .Rough, piled, ..ready }
             failed_at[0].store(std.u64.MAX, .Relaxed)
         }
         let failed = failed_at[0].load(.Relaxed)
@@ -454,7 +532,7 @@ priv fn render_subpixels(shelf: Option<CanvasShelf>, pool: par.Pool, a: mem.Aren
             let w = SubWorker.new()
             let buf: Vec<u8> = Vec.new()
             // Con las cuentas de la última vuelta a cero, que si no ya están gastadas.
-            let _ = draw_band(SubJob { last: a.zeroed<Atomic<u64>>(ready.last.len()), ..ready }, mut w, mut buf, failed)?
+            let _ = draw_band(SubJob { shares: a.zeroed<Atomic<u64>>(ready.shares.len()), laid: a.zeroed<Atomic<u64>>(ready.laid.len()), ..ready }, mut w, mut buf, failed)?
             fail .Unsupported("no se pudo pintar una banda")
         }
     }

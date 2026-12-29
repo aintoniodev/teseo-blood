@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Cortes y coste de los trazos, contra otra versión.
 
-    topes.py REFERENCIA NUEVO [--lados 1000,400] [--hilos 1,3] [--solo texto] [--pdf CARPETA]... [--guarda F.json]
+    topes.py REFERENCIA NUEVO [--lados 1000,400] [--hilos 1,3] [--solo texto] [--pdf CARPETA]... [--guarda F.json] [--montones | --franjas | --mezclas]
 
 Hace los PDF de FAMILIAS (sintéticos, con semilla fija), les suma los de las carpetas que se le den y dibuja cada uno con los dos programas.
 Es un fallo que NUEVO corte lo que a REFERENCIA le cuesta menos de 200 G instrucciones, o que gaste más de 300 G. Sale con 1 si hay alguno.
 También que falte tinta: un 5 %, o medio nivel en los `tapa_`. Lo que REFERENCIA corta o no acaba no dice nada de lo que cuesta entero, y solo se le mira el gasto.
 """
-import sys, os, re, math, random, zlib, json, tempfile, subprocess as sp
+import sys, os, re, math, random, signal, zlib, json, tempfile, subprocess as sp
 from concurrent.futures import ThreadPoolExecutor
 
 LIBRE, TOPE, PLAZO = 200e9, 300e9, int(os.environ.get("PLAZO", 100))
@@ -75,6 +75,19 @@ def revision(carpeta):
     pon('rev_mascara', '/m gs .1 .2 .7 rg 0 0 1000 1000 re f', mas=[
         flujo('/Type/XObject/Subtype/Form/BBox[0 0 1000 1000]/Group<</S/Transparency/CS/DeviceGray>>', '1 G .3 w ' + azar(r, 12000) + ' S'), '<</SMask<</S/Luminosity/G 5 0 R>>>>'])
     pon('rev_tenues', '1000 w [.001 .001] 0 d 0 0 1 RG ' + '0 250 m 500 250 l S ' * 2000, 500)
+    # Los que la última vuelta dejaba en blanco: enredos enormes, y uno con trazos corrientes detrás.
+    pon('rev_fina_200000', '.2 w ' + quebrada(r, 200000) + ' S')
+    pon('rev_curvas_10000', '.4 w ' + curvas(r, 10000) + ' S')
+    pon('rev_mezcla', '.9 .9 .6 rg 0 0 1000 1000 re f 0 0 1 RG .3 w %s S 1 0 0 RG .2 w %s S 0 .6 0 RG 9 w 100 100 m 900 900 l S 0 g 300 300 100 100 re f' % (quebrada(r, 60000), quebrada(r, 90000)))
+    pon('rev_puntos', '.5 w 1 J [0 .8] 0 d ' + quebrada(r, 8000) + ' S')
+    # Los que cortaba `toll.blood` a mitad de precio.
+    tono = lambda: '%.2f %.2f %.2f rg ' % (r.random(), r.random(), r.random())
+    rombo = 'q 500 -200 m 1200 500 l 500 1200 l -200 500 l h W n '
+    pon('rev_rectangulos', rombo + ''.join(tono() + '%.1f %.1f %.1f %.1f re f ' % (r.uniform(0, 500), r.uniform(0, 500), r.uniform(200, 500), r.uniform(200, 500)) for _ in range(30000)) + 'Q')
+    pon('rev_triangulos', ''.join(tono() + linea([(r.uniform(0, 1000), r.uniform(0, 1000)) for _ in range(3)]) + ' f ' for _ in range(20000)))
+    pon('rev_astillas', ''.join('q %.2f 0 m 200 %.2f l 200 %.2f l h W n /S sh Q ' % (i % 200, 190 + i % 10, 190.1 + i % 10) for i in range(8000)), 200, '/Shading<</S 5 0 R>>', [
+        '<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 100 90]/Extend[true true]/Function<</FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[0 1 1]/N 1>>>>'])
+    pon('rev_zigzag', rombo + ''.join(tono() + linea([(50 + 15 * k, 900 if k % 2 else 100) for k in range(60)]) + ' f ' for _ in range(20000)) + 'Q')
     # Lo que se comía el fondo: aquí la tinta tiene que ser la misma.
     pon('tapa_funcion', '0 .6 0 rg 0 0 100 100 re f /S sh', 100, '/Shading<</S 5 0 R>>', ['<</ShadingType 1/ColorSpace/DeviceRGB/Domain[0 100 0 100]/Function 7 0 R>>', 'null',
         flujo('/FunctionType 4/Domain[0 100 0 100]/Range[0 1 0 1 0 1]', '{pop 50 lt {1 0 0}{0 1 sub sqrt 0 0} ifelse}')])
@@ -94,9 +107,18 @@ def familias(carpeta):
     escribe(carpeta + '/enorme_quebrada.pdf', '1 w ' + quebrada(r, 60000) + ' S')
     escribe(carpeta + '/enorme_curvas.pdf', '2 w [4 3] 0 d ' + curvas(r, 8000) + ' S')
 
+def corre(orden, plazo, hilos):
+    # En su propio grupo: matar solo `time` deja el programa suelto, comiendo memoria.
+    p = sp.Popen(orden, stdout=sp.PIPE, stderr=sp.PIPE, text=True, errors='replace', start_new_session=True, env={**os.environ, 'TESEO_THREADS': str(hilos)})
+    try: o, e = p.communicate(timeout=plazo); return sp.CompletedProcess(orden, p.returncode, o, e)
+    finally:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError): pass
+        p.wait()
+
 def mide(programa, pdf, lado, hilos):
     with tempfile.TemporaryDirectory() as d:
-        try: p = sp.run(['/usr/bin/time', '-l', programa, pdf, str(lado), d + '/x', '1'], capture_output=True, text=True, errors='replace', timeout=PLAZO, env={**os.environ, 'TESEO_THREADS': str(hilos)})
+        try: p = corre(['/usr/bin/time', '-l', programa, pdf, str(lado), d + '/x', '1'], PLAZO, hilos)
         except sp.TimeoutExpired: return None
         g, m = re.search(r'(\d+)\s+instructions', p.stderr), re.search(r'(\d+)\s+peak', p.stderr)
         tinta = None
@@ -105,16 +127,95 @@ def mide(programa, pdf, lado, hilos):
             tinta = 255 - sum(b[::3]) / max(len(b[::3]), 1)
         return dict(g=int(g[1]) if g else 0, mb=int(m[1]) / 1e6 if m else 0, corte='demasiado' in p.stderr, mal=p.returncode != 0, tinta=tinta)
 
+def monton(ruta, clase, n, largo, distinto, ancho=1, mas='', semilla=5):
+    """Muchos trazos sueltos y opacos, cada uno con su `S`."""
+    r = random.Random(semilla); u = r.random; partes = ['%g w %s' % (ancho, mas)]
+    for i in range(n):
+        if distinto: partes.append('%.1f %.1f %.1f RG' % (u(), u(), u()))
+        x, y, a = 1000 * u(), 1000 * u(), 6.2832 * u(); dx, dy = largo * math.cos(a) / 2, largo * math.sin(a) / 2
+        if clase == 'recta': partes.append('%.1f %.1f m %.1f %.1f l S' % (x - dx, y - dy, x + dx, y + dy))
+        elif clase == 'diagonal': partes.append('0 %d m %d %d l S' % (i % 900, largo, largo + i % 900))
+        elif clase == 'igual': partes.append('0 0 m %d %d l S' % (largo, largo))
+        else:
+            p = [(x + largo * (u() - .5), y + largo * (u() - .5)) for _ in range(4)]
+            partes.append(('%.1f %.1f m ' + ('%.1f %.1f %.1f %.1f %.1f %.1f c S' if clase == 'curva' else '%.1f %.1f l ' * 3 + 'S')) % tuple(v for q in p for v in q))
+    escribe(ruta, '\n'.join(partes))
+
+def montones(d):
+    """La familia de `piled.blood`: clase x cantidad x largo x color igual o distinto, y las formas de trazo que cambian lo que tapa cada uno."""
+    for clase in ('recta', 'quebrada', 'curva'):
+        for n in (100000, 300000, 1000000):
+            for largo in (20, 100, 900):
+                for distinto in (0, 1): monton('%s/monton_%s_%d_%d_%s.pdf' % (d, clase, n, largo, 'colores' if distinto else 'negro'), clase, n, largo, distinto)
+    for n in (150000, 300000, 1000000):
+        for distinto in (0, 1): monton('%s/monton_diagonal_%d_%s.pdf' % (d, n, 'colores' if distinto else 'negro'), 'diagonal', n, 900, distinto, 2)
+        monton('%s/monton_igual_%d.pdf' % (d, n), 'igual', n, 900, 0, 2)
+    for nombre, ancho, mas in (('pelo', 0, ''), ('finisimo', .05, ''), ('fino', .3, ''), ('gordo', 12, '1 J 1 j'), ('guion', 1, '[7 5] 0 d'), ('girado', 1, '.7 .3 -.3 .7 200 0 cm'), ('aplastado', 2, '1 0 0 .2 0 300 cm')):
+        for clase in ('recta', 'quebrada'): monton('%s/monton_%s_%s.pdf' % (d, clase, nombre), clase, 200000, 900, 1, ancho, mas)
+
+def franjas(d):
+    """Todo el contenido en una, dos o cinco bandas de 16 píxeles (a 1000 px), que se llevan la cuenta entera: lo que cuesta poco no se corta aunque el resto esté vacío."""
+    estilos = {'linea': '1 w', 'fina': '.05 w', 'guion': '.3 w [1 3] 0 d', 'punto': '1 w 1 J [0 4] 0 d', 'curva': '1 w'}
+    for bandas in (1, 2, 5):
+        for n in (100, 1000, 3000, 10000):
+            for clase, estilo in estilos.items():
+                r = random.Random('%d %d' % (bandas, n)); u = r.random; alto = 16 * bandas - 3; partes = ['.9 .9 .6 rg 0 400 1000 200 re f', estilo]
+                for i in range(n):
+                    a, b, x, z = 503 - alto * u(), 503 - alto * u(), 20 + 60 * u(), 900 + 80 * u()
+                    partes.append('%.1f %.1f %.1f RG ' % (u(), u(), u()) + ('%.1f %.1f m %.1f %.1f %.1f %.1f %.1f %.1f c S' % (x, a, 1000 * u(), 503 - alto * u(), 1000 * u(), 503 - alto * u(), z, b) if clase == 'curva' else '%.1f %.1f m %.1f %.1f l S' % (x, a, z, b if i % 2 else a)))
+                escribe('%s/franja_%d_%s_%d.pdf' % (d, bandas, clase, n), '\n'.join(partes))
+
+def mezclas(d, cuantas=240):
+    """Páginas al azar que mezclan rellenos, trazos, guiones con las tres puntas y recortes, sueltos o dentro de una máscara, un Multiply o un grupo, por
+    toda la página o en una franja. Lo que se supone que cuestan se equivoca para los dos lados: ninguna puede cortarse si cabe."""
+    for k in range(cuantas):
+        r = random.Random('mezcla %d' % k); u = r.random
+        alto = r.choice((1000, 1000, 1000, 40, 12)); bajo = r.uniform(0, 1000 - alto)
+        punto = lambda: (1000 * u(), bajo + alto * u())
+        color = lambda: '%.1f %.1f %.1f ' % (u(), u(), u())
+        def figura(lados, tam):
+            x, y = punto(); return linea([(x + tam * (u() - .5), y + min(tam, alto) * (u() - .5)) for _ in range(lados)]) + ' '
+        def pieza(clase, n):
+            partes = []
+            if clase == 'relleno':
+                tam = r.choice((5, 60, 500)); lados = r.choice((3, 4, 12))
+                for _ in range(n if tam < 100 else n // 3 + 1): partes.append(color() + 'rg ' + figura(lados, tam) + r.choice(('f', 'f*')))
+            elif clase == 'recorte':
+                for _ in range(n // 20 + 1): partes.append('q ' + figura(r.choice((4, 9)), 600) + 'W n ' + color() + 'rg ' + figura(5, 900) + 'f ' + color() + 'RG ' + figura(6, 900) + 'S Q')
+            else:
+                ancho = r.choice((.3, 1, 1, 5, 15)); largo = r.choice((20, 300, 1000)); lados = r.choice((2, 2, 4, 16))
+                partes.append('q %g w %d J %d j' % (ancho, r.randrange(3), r.randrange(3)))
+                if clase == 'guion': partes.append('[%g %g] 0 d' % (r.choice((1, 6, 20)), r.choice((2, 7))))
+                uno = r.choice((True, False))
+                for _ in range(n): partes.append(('' if uno else color() + 'RG ') + figura(lados, largo) + 'S')
+                partes.append('Q')
+            return '\n'.join(partes) + '\n'
+        def tanda():
+            return ''.join(pieza(r.choice(('relleno', 'trazo', 'trazo', 'guion', 'guion', 'recorte')), int(10 ** r.uniform(1.5, 3.9))) for _ in range(r.randrange(1, 4)))
+        junto = r.choice(('suelto', 'mascara', 'multiply', 'alfa', 'grupo', 'forms')); datos = tanda(); caja = '/Type/XObject/Subtype/Form/BBox[0 0 1000 1000]'
+        gris = caja + '/Group<</S/Transparency/CS/DeviceGray>>'; nada = '<<>>'; fondo = '.9 .9 .6 rg 0 0 1000 1000 re f\n'
+        if junto == 'suelto': escribe('%s/mezcla_%03d_suelto.pdf' % (d, k), datos)
+        elif junto == 'mascara':
+            escribe('%s/mezcla_%03d_mascara.pdf' % (d, k), fondo + '/m gs .1 .2 .7 rg 0 0 1000 1000 re f\n' + pieza('relleno', 30),
+                    mas=(flujo(gris, '1 g 1 G ' + datos), '<</SMask<</S/Luminosity/G 5 0 R>>>>'))
+        elif junto in ('multiply', 'alfa'):
+            escribe('%s/mezcla_%03d_%s.pdf' % (d, k, junto), fondo + '/m gs\n' + datos, mas=(nada, '<</BM/Multiply>>' if junto == 'multiply' else '<</CA .5/ca .5>>'))
+        else:
+            escribe('%s/mezcla_%03d_%s.pdf' % (d, k, junto), fondo + pieza('relleno', 50) + ('/m gs ' if junto == 'grupo' else '') + '/F Do\n' + pieza('trazo', 50), recursos='/XObject<</F 5 0 R>>',
+                    mas=(flujo(caja + ('/Group<</S/Transparency/I %s/K %s>>' % (r.choice(('true', 'false')), r.choice(('true', 'false', 'false'))) if junto == 'grupo' else ''), datos), '<</ca .6>>'))
+
 def main():
-    a = sys.argv[1:]; opcion = {'--lados': '1000', '--hilos': '3', '--solo': '', '--guarda': ''}; carpetas, libres = [], []
+    a = sys.argv[1:]; opcion = {'--lados': '1000', '--hilos': '3', '--solo': '', '--guarda': ''}; carpetas, libres, hace = [], [], familias
     while a:
         x = a.pop(0)
         if x == '--pdf': carpetas.append(a.pop(0))
+        elif x in ('--montones', '--franjas', '--mezclas'): hace = {'--montones': montones, '--franjas': franjas, '--mezclas': mezclas}[x]
         elif x in opcion: opcion[x] = a.pop(0)
         else: libres.append(x)
     referencia, nuevo = libres
     with tempfile.TemporaryDirectory() as d:
-        familias(d)
+        # Los montones son grandes, y las franjas y las mezclas muchas: van aparte.
+        hace(d)
         pdfs = [os.path.join(c, f) for c in [d] + carpetas for f in sorted(os.listdir(c)) if f.endswith('.pdf') and opcion['--solo'] in f]
         tareas = [(f, int(l), int(h)) for f in pdfs for l in opcion['--lados'].split(',') for h in opcion['--hilos'].split(',')]
         with ThreadPoolExecutor(3) as e:
@@ -126,11 +227,12 @@ def main():
                 entera = v and not v['corte'] and not v['mal']
                 falta = entera and n and v['tinta'] and n['tinta'] is not None and n['tinta'] < v['tinta'] * .95
                 falta = falta or os.path.basename(t[0]).startswith('tapa_') and entera and n and abs(n['tinta'] - v['tinta']) > .5
-                mal = n is None or n['mal'] or n['g'] > TOPE or bool(entera and v['g'] < LIBRE and (n['corte'] or falta))
+                blanca = v and n and v['tinta'] and not n['tinta']
+                mal = n is None or n['mal'] or blanca or n['g'] > TOPE or bool(entera and v['g'] < LIBRE and (n['corte'] or falta))
                 malos += mal
                 todo.append((os.path.basename(t[0]), t[1], t[2], v, n))
                 dice = lambda r: ' >plazo' if r is None else '%7.2f G %4.0f MB%s%s' % (r['g'] / 1e9, r['mb'], ' CORTE' if r['corte'] else '', ' ERROR' if r['mal'] else '')
-                print('%-28s %5d px %d h | %s | %s%s%s' % (*todo[-1][:3], dice(v) if referencia != '-' else '', dice(n), ' FALTA TINTA' if falta else '', '  <-- MAL' if mal else ''), flush=True)
+                print('%-28s %5d px %d h | %s | %s%s%s' % (*todo[-1][:3], dice(v) if referencia != '-' else '', dice(n), ' EN BLANCO' if blanca else ' FALTA TINTA' if falta else '', '  <-- MAL' if mal else ''), flush=True)
         if opcion['--guarda']: json.dump(todo, open(opcion['--guarda'], 'w'))
         print('%d dibujos, %d mal' % (len(todo), malos))
         return malos != 0

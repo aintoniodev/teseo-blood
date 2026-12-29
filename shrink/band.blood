@@ -268,6 +268,8 @@ struct General {
     hollow: bool
     /// Si los recortes de `rows` ya no son los del último guardado.
     moved: bool
+    /// Lo que ha costado desde la última vez, en instrucciones.
+    toil: u64 = 0
 }
 
 @inline
@@ -480,7 +482,9 @@ fn General.part(mut g: General, shape: Spans) {
         rows.push(Row { end: g.rows[r].end, clip: g.rows[r].clip.clone(), paint: g.rows[r].paint.clone() })
     }
     g.rows = move rows
+    for r in g.rows { g.toil += TOIL_CLONE + TOIL_MOVE * (r.clip.len() + r.paint.len()) }
     for s in 0..g.saved.len() {
+        g.toil += TOIL_KEEP * g.rows.len()
         let clips: Vec<Vec<Span>> = Vec.with_capacity(g.rows.len())
         k = 0
         for r in 0..g.saved[s].clips.len() {
@@ -518,8 +522,10 @@ fn General.clip(mut g: General, shape: Spans, mut pixels: Pixels) {
         end = g.rows[i].end
         if g.rows[i].clip.len() == 0 { continue }
         intersect(g.rows[i].clip.view_of(), shape.row(from), mut g.scratch)
+        g.toil += TOIL_ROW + TOIL_SPAN * (g.rows[i].clip.len() + shape.row(from).len() + g.scratch.len())
         // Con un recorte guardado, lo que sale puede volver a pintarse.
         if g.saved.len() == 0 {
+            g.toil += TOIL_MOVE * g.rows[i].paint.len()
             subtract(g.rows[i].clip.view_of(), g.scratch.view_of(), mut g.removed)
             for row in from..end { flush(mut pixels, row, g.rows[i].paint, g.removed.view_of()) }
             trim(mut g.rows[i].paint, g.scratch.view_of())
@@ -536,6 +542,7 @@ fn General.fill(mut g: General, shape: Spans, color: [f32; 3], alpha: f32) {
         end = g.rows[i].end
         if g.rows[i].clip.len() == 0 { continue }
         intersect(g.rows[i].clip.view_of(), shape.row(from), mut g.scratch)
+        g.toil += TOIL_ROW + TOIL_SPAN * (g.rows[i].clip.len() + shape.row(from).len() + g.scratch.len())
         // Sin recortes guardados, lo de fuera del recorte ya está acumulado: si el relleno cubre todo lo vivo, sobran
         // los tramos.
         if alpha >= 1.0 && g.saved.len() == 0 && same_spans(g.scratch.view_of(), g.rows[i].clip.view_of()) {
@@ -545,6 +552,7 @@ fn General.fill(mut g: General, shape: Spans, color: [f32; 3], alpha: f32) {
         }
         for k in 0..g.scratch.len() {
             let piece = g.scratch[k]
+            g.toil += TOIL_MEND + TOIL_MOVE * g.rows[i].paint.len()
             paint_over(mut g.rows[i].paint, piece.a, piece.b, color, alpha)
         }
     }
@@ -559,6 +567,7 @@ priv fn General.is_spent(g: General) -> bool {
 
 fn General.save(mut g: General, mark: u32) {
     g.settle()
+    g.toil += TOIL_KEEP * g.rows.len()
     let clips: Vec<Vec<Span>> = Vec.with_capacity(g.rows.len())
     for i in 0..g.rows.len() {
         let one: Vec<Span> = Vec.with_capacity(g.rows[i].clip.len())
@@ -583,6 +592,7 @@ fn General.restore(mut g: General, mark: u32) {
     g.moved = false
     let last = g.saved.len() - 1
     let n = std.num.min(g.rows.len(), g.saved[last].clips.len())
+    g.toil += TOIL_ROW * n
     for i in 0..n { assign(mut g.rows[i].clip, g.saved[last].clips[i].view_of()) }
 }
 
@@ -616,7 +626,36 @@ fn General.finish(g: General, mut pixels: Pixels) {
     edges: [Edge]
     /// Lo que cuenta cada subfila de la página, en cuartos de píxel. Vacío: lo mismo todas.
     tall: [f32]
+    /// Lo que puede costar cada banda, en instrucciones: al pasarse deja de pintar. Vacío, lo que haga falta. Lo que ha costado cada una queda en
+    /// su sitio de `cut`, detrás del primero, y lo de todas en el último. Se reparte entre las `halves` veces que se dibuja cada una.
+    most: [u64]
+    halves: u64
+    cut: [std.sync.Atomic<u64>]
+    /// Lo que pueden costar entre todas; 0, si no hay que mirarlo.
+    whole: u64 = 0
 }
+
+/// Cada cuánto dice una banda lo que lleva: un milisegundo.
+priv const TELL_EACH: u64 = 16_000_000
+
+/// Lo que cuesta un paso en una banda, en instrucciones, por lo que de verdad se hace en ella: el paso, mirar un lado de su figura, un corte con
+/// una subfila, y ordenarlo. Lo que tapa todo lo vivo solo se mira.
+priv const TOIL_STEP: u64 = 96
+priv const TOIL_LOOK: u64 = 14
+priv const TOIL_CROSS: u64 = 96
+priv const TOIL_SORT: u64 = 13
+/// En un grupo de subfilas: cortarlo con la figura, y cada tramo de los dos; pintar un tramo, y cada color de la fila, que se busca y se corre;
+/// y copiarlo entero, al partirlo o al guardar el recorte.
+priv const TOIL_ROW: u64 = 43
+priv const TOIL_SPAN: u64 = 11
+priv const TOIL_MEND: u64 = 170
+priv const TOIL_MOVE: u64 = 1
+priv const TOIL_CLONE: u64 = 370
+/// Copiar solo su recorte.
+priv const TOIL_KEEP: u64 = 130
+
+/// Los lados que hay que mirar de una figura.
+fn sides_of(shape: Shape) -> u64 { if shape is .Polygon(p) { p.len.to_u64() } else { 4 } }
 
 struct Band {
     area: raster.Region
@@ -753,15 +792,23 @@ priv fn Band.fill_uniform(mut b: Band, d: Drawing, shape: Shape, color: [f32; 3]
 
 @inline
 priv fn Band.fill(mut b: Band, d: Drawing, shape: Shape, color: [f32; 3], alpha: f32) needs { libm.Libm } {
-    if b.rowwise { if b.general.is_spent() { return } }
+    // Casi todos los rellenos caen fuera de la banda.
+    if b.rowwise { if b.general.is_spent() || misses_rows(shape, b.area) { return } }
     else if b.fill_uniform(d, shape, color, alpha) { return }
     b.compute(d, shape)
     b.widen()
     b.general.fill(b.spans, color, alpha)
 }
 
+/// Si ya no queda nada vivo.
+priv fn Band.is_spent(b: Band) -> bool { if b.rowwise { b.general.is_spent() } else if b.split { b.multi.len() == 0 } else { b.simple.is_empty() } }
+
 /// Tramos guardados, para el tope de memoria.
 priv fn Band.pieces(b: Band) -> u64 { if b.rowwise { b.general.pieces() } else if b.split { b.multi.len() } else { 0 } }
+
+/// Subfilas cruzadas hasta ahora, y lados mirados desde la última vez.
+priv fn Band.crossed(b: Band) -> u64 { b.work.crossed + b.spans.crossed }
+priv fn Band.looks(mut b: Band) -> u64 { std.mem.replace(mut b.work.looked, 0) + std.mem.replace(mut b.spans.looked, 0) }
 
 fn Band.finish(mut b: Band, mut out: [u8]) {
     if b.rowwise {
@@ -811,7 +858,17 @@ fn new_band(top: u64, width: u64, bytes: u64, paper: [f32; 3], tall: [f32]) -> B
 /// Dibuja la banda que empieza en la fila `top` en `out`; falso si se pasa de memoria.
 fn draw(d: Drawing, top: u64, width: u64, mut out: [u8], paper: [f32; 3]) -> bool needs { libm.Libm } {
     let band = new_band(top, width, out.len(), paper, d.tall)
+    let toil: u64 = 0
+    let most = if d.most.len() != 0 { d.most[top / BAND_ROWS] / d.halves } else { std.u64.MAX }
+    let told: u64 = 0
     for index in 0..d.steps.len() {
+        let before = band.crossed()
+        if toil > most { break }
+        if d.whole != 0 && toil - told > TELL_EACH {
+            // Entre todas ya no caben: esto se va a tirar.
+            if d.cut[d.cut.len() - 1].fetch_add(toil - told, .Relaxed) > d.whole { return true }
+            told = toil
+        }
         match d.steps[index] {
             .Save(mark) => {
                 band.widen()
@@ -824,8 +881,12 @@ fn draw(d: Drawing, top: u64, width: u64, mut out: [u8], paper: [f32; 3]) -> boo
             .Clip(shape) => band.clip(d, d.shapes[shape.to_u64()])
             .Fill { shape, color, alpha } => band.fill(d, d.shapes[shape.to_u64()], color, alpha)
         }
+        let again = band.crossed() - before
+        toil += TOIL_STEP + TOIL_LOOK * band.looks() + TOIL_CROSS * again + TOIL_SORT * std.mem.replace(mut band.spans.sorted, 0) + std.mem.replace(mut band.general.toil, 0)
         if index % 1024 == 0 && band.pieces() > MAX_PIECES { return false }
     }
+    if d.whole != 0 { let _ = d.cut[d.cut.len() - 1].fetch_add(toil - told, .Relaxed) }
+    if d.cut.len() > 2 { let _ = d.cut[1 + top / BAND_ROWS].fetch_add(toil, .Relaxed) }
     band.finish(mut out)
     true
 }

@@ -249,10 +249,14 @@ priv const OWN_STACK_NODES: u64 = 16
     out: std.ffi.MutPtr<u8>
     next: [Atomic<u64>]
     first_failed: [Atomic<u64>]
-    /// Cómo se pintan los trazos y con qué cuenta (`wear.blood`); en la última vuelta, la de cada banda o trozo.
+    /// Cómo se pintan los trazos y con qué cuenta (`wear.blood`); en los aproximados, la de cada banda o trozo.
     finish: Finish
     purse: raster.Purse
-    last: [Atomic<u64>]
+    rough: [Atomic<u64>]
+    /// Lo mismo para lo que no son trazos (`spend.blood`).
+    laid: raster.Purse
+    shared: [Atomic<u64>]
+    piled: Option<PileAsk>
     /// Los trozos de una página desigual (`uneven.blood`), o vacío: las bandas, por orden.
     pieces: [Piece]
     /// Si las bandas se pintan enteras aunque haya trozos, y cuántos tiene cada una.
@@ -260,6 +264,18 @@ priv const OWN_STACK_NODES: u64 = 16
     shares: [u8]
     /// El lienzo no viene en blanco: cada banda lo pone en blanco antes de pintar.
     stale: bool
+}
+
+/// La vuelta aproximada, cuando la primera se ha pasado: todas las bandas otra vez. Lo que haya fallado vuelve a fallar.
+priv fn second_round(pool: par.Pool, job: BandJob, items: u64, workers: u64) -> BandJob from { job } needs { Render } {
+    let a = job.a
+    let next = a.one(Plan { periods: job.plan.periods.again(a), ..job.plan })
+    let piled = if job.piled is .None { plan_piled(pool, a, job.scene, job.plan, items, true) } else { job.piled }
+    job.next[0].store(0, .Relaxed)
+    job.first_failed[0].store(std.u64.MAX, .Relaxed)
+    let again = BandJob { plan: next[0], finish: .Rough, whole: false, stale: true, piled, ..job }
+    run_round(pool, again, workers)
+    again
 }
 
 /// Dibuja todas las bandas del plan sobre `under`, la página ya pintada en `f32` con alfa, o sobre nada si está vacía.
@@ -272,7 +288,7 @@ pub fn render_bands(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, un
         let shares: Vec<u8> = std.Vec.filled(if pieces.len() != 0 { plan.band_count } else { 0 }, 0u8)
         for p in pieces { shares[p.band] += 1 }
         let finish = first_finish(plan.fl)
-        let job = BandJob {
+        let first = BandJob {
             scene: s
             plan
             a
@@ -280,12 +296,14 @@ pub fn render_bands(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, un
             out: std.ffi.MutPtr.from_raw<u8>(mem.address(a, rgb.view_of()))
             next: a.zeroed<Atomic<u64>>(1)
             first_failed: a.zeroed<Atomic<u64>>(1)
-            finish, purse: wear_purse(plan.fl, finish), last: a.zeroed<Atomic<u64>>(items)
+            finish, purse: wear_purse(plan.fl), rough: a.zeroed<Atomic<u64>>(items)
+            laid: plan.meter().purse(), shared: a.zeroed<Atomic<u64>>(items)
+            piled: plan_piled(pool, a, s, plan, items, false)
             pieces
-            whole: pool.threads() == 1, shares: a.keep(move shares)
+            whole: pool.threads() == 1 && finish == .Exact, shares: a.keep(move shares)
             stale
         }
-        job.first_failed[0].store(std.u64.MAX, .Relaxed)
+        first.first_failed[0].store(std.u64.MAX, .Relaxed)
         let threads = std.num.max(std.num.min(pool.threads(), plan.turns()), 1)
         // Sin pasos en ninguna franja no merece la pena arrancar hilos.
         let empty = under.len() == 0 && plan.page is .None && plan.band_steps.len() == 0
@@ -294,15 +312,8 @@ pub fn render_bands(pool: par.Pool, a: mem.Arena, s: scene.Scene, plan: Plan, un
         // despertado. Así una página pequeña nunca tarda mucho más que en un solo hilo y no hay que elegir. Con muchos
         // niveles posibles se queda mirando: la pila grande la tienen los hilos del pool.
         // Partir las bandas hace los contornos en cada trozo, y con un hilo no ahorra nada: se pintan enteras, contando lo mismo.
-        loop {
-            run_round(pool, job, workers)
-            if job.finish == .Last || !job.purse.is_over() { break }
-            // Lo que haya fallado vuelve a fallar.
-            let next = next_finish(plan.fl, job.finish)
-            job = BandJob { finish: next, purse: wear_purse(plan.fl, next), whole: false, stale: true, ..job }
-            job.next[0].store(0, .Relaxed)
-            job.first_failed[0].store(std.u64.MAX, .Relaxed)
-        }
+        run_round(pool, first, workers)
+        let job = if wears_out(plan.meter(), first.finish, first.purse) { second_round(pool, first, items, workers) } else { first }
         let failed = job.first_failed[0].load(.Relaxed)
         if failed != std.u64.MAX {
             plan.fl.still()?
@@ -369,21 +380,28 @@ priv fn draw_bands(job: BandJob, worker: u64) needs { Draw } {
         }
         if !in_pieces { item = index }
         // Entre todos ya se han pasado: nada de esto se va a usar.
-        if job.purse.is_over() { break }
+        if job.finish == .Exact && job.plan.meter().is_over(job.purse) { break }
         if index > job.first_failed[0].load(.Relaxed) { continue }
         // Las coberturas guardadas de una banda son de un solo hilo.
-        let covers: Option<raster.CoverShelves> = if wanted.from == 0 && wanted.to == std.u32.MAX { job.plan.covers } else { .None }
+        let covers: Option<raster.CoverShelves> = if wanted.from == 0 && wanted.to == std.u32.MAX && !job.plan.metered { job.plan.covers } else { .None }
         // El del hilo espera aparte: sirve para los trozos de banda, también en otra página.
         let own: Vec<raster.CoverageCache> = []
         if covers is .Some(c) { own.push(std.mem.replace(mut st.cover_cache, c.take(index))) }
+        let purse = if job.finish == .Rough { rough_purse(job.plan.fl, job.rough, item, job.plan.metered) } else { job.purse }
+        let laid = if job.finish == .Rough { job.plan.meter().share(job.shared, item) } else { job.laid }
+        // Lo que otra banda haya dejado guardado depende de los hilos, y ahorraría.
+        if job.plan.metered { st.cover_cache = raster.CoverageCache.new(0x9E37_79B9_7F4A_7C15) }
+        let paid = Band { finish: job.finish, purse, laid, ..Band.new(job.scene, job.plan, a, index) }
         try {
             let shares: u64 = if job.shares.len() != 0 { job.shares[index].to_u64() } else { 1 }
-            let purse = if job.finish == .Last { last_purse(job.plan.fl, job.last, item) } else { job.purse }
             // Cada trozo tiene sus propios bytes y lo toma un solo hilo.
-            let band = Band { wanted, finish: job.finish, purse, split: shares > 1, pieces: if in_pieces { 1 } else { shares }, ..Band.new(job.scene, job.plan, a, index) }
+            let band = Band { wanted, piled: job.piled, item, split: shares > 1, pieces: if in_pieces { 1 } else { shares }, ..paid }
             if job.stale { band.whiten_rows(job.out) }
             band.run(mut st, job.under, job.out, band_byte(job.plan, index))?
         } catch { _ => lower(job.first_failed, index) }
+        if job.plan.metered { paid.stop_spending(mut st) }
+        // Lo de una banda no lo paga la siguiente.
+        if job.finish == .Rough { st.tell_wear(purse) }
         if covers is .Some(c) { if own.try_pop() is .Some(mine) { c.give(index, std.mem.replace(mut st.cover_cache, move mine)) } }
     }
     st.tell_wear(job.purse)

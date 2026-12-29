@@ -11,7 +11,7 @@ pub fn Band.new(s: scene.Scene, plan: Plan, a: mem.Arena, index: u64) -> Band {
     Band {
         scene: s, plan, a, width: plan.width.to_u64(), height: plan.height.to_u64(), index, top, rows
         area: raster.Region { x0: 0, y0: top, x1: plan.width.to_i32(), y1: top + rows.to_i32() }
-        wanted: raster.RowSpan.all(), purse: raster.Purse.none()
+        wanted: raster.RowSpan.all(), purse: raster.Purse.none(), laid: raster.Purse.none()
     }
 }
 
@@ -35,6 +35,8 @@ pub fn Band.push_group(b: Band, mut st: BandState, gp: GroupPlan) {
     // El grupo se compone sobre `rect`, y si no es aislado empieza por copiarlo.
     let depth = st.stack.len()
     if depth != 0 { st.stack[depth - 1].wake_area(rect) }
+    st.spend(GROUP_WORK)
+    st.spend_over(rect, if gp.isolated { LAYER_WORK } else { OPEN_WORK })
     let layer = st.spare()
     if gp.isolated {
         layer.init_isolated(rect)
@@ -66,11 +68,6 @@ priv fn Band.composite_pop(b: Band, mut st: BandState, gp: GroupPlan, clip: Clip
                 hidden = true
             } else {
                 mask = .Values(b.mask_values(mut st, m.state, m.node_to_device, gp.in_cell, gp.depth.to_u64(), child.rect)?)
-                // Como en `Band.mask_mul`.
-                if st.worn {
-                    st.bufs.release(mask.buf())
-                    hidden = true
-                }
             }
         }
     }
@@ -79,11 +76,9 @@ priv fn Band.composite_pop(b: Band, mut st: BandState, gp: GroupPlan, clip: Clip
         let ink = Ink { alpha: gp.alpha, blend: gp.blend, clip, mask }
         let clip_cov = st.bufs.view(clip.buf())
         let values = st.bufs.view(mask.buf())
-        if gp.isolated {
-            composite_isolated(b, mut parent, child, ink, clip_cov, values)
-        } else {
-            composite_non_isolated(b, mut parent, child, ink, clip_cov, values)
-        }
+        let lit = if gp.isolated { composite_isolated(b, mut parent, child, ink, clip_cov, values) } else { composite_non_isolated(b, mut parent, child, ink, clip_cov, values) }
+        st.spend_over(child.rect, SCAN_WORK)
+        st.spend(lit * (LIT_WORK + (if gp.isolated { 0 } else { OPEN_LIT_WORK }) + mixing_work(gp.blend, 1.0f32, mask)))
         st.stack.push(move parent)
         st.bufs.release(mask.buf())
     }
@@ -91,10 +86,12 @@ priv fn Band.composite_pop(b: Band, mut st: BandState, gp: GroupPlan, clip: Clip
     st.drop_clip(clip)
 }
 
-priv fn composite_isolated(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) {
+/// Compone el grupo y dice cuántos píxeles ha mezclado.
+priv fn composite_isolated(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) -> u64 {
     if ink.blend == .Normal && !parent.track_own { return isolated_over(b, mut parent, child, ink, clip, mask) }
     let r = child.rect
     let index: u64 = 0
+    let lit: u64 = 0
     for row in r.y0..r.y1 {
         for col in r.x0..r.x1 {
             let at = index * 4
@@ -106,15 +103,18 @@ priv fn composite_isolated(b: Band, mut parent: Layer, child: Layer, ink: Ink, c
             if clip_a <= 0.0f32 { continue }
             let cs: [f32; 3] = [unit(p[0] / ca), unit(p[1] / ca), unit(p[2] / ca)]
             let alpha = ca * ink.alpha * ink.mask.at(mask, col, row) * clip_a
+            lit += 1
             if alpha > 0.0f32 { parent.composite(col, row, cs, alpha, ink.blend) }
         }
     }
+    lit
 }
 
-priv fn composite_non_isolated(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) {
+priv fn composite_non_isolated(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) -> u64 {
     let r = child.rect
     if ink.blend == .Normal { return non_isolated_over(b, mut parent, child, ink, clip, mask) }
     let index: u64 = 0
+    let lit: u64 = 0
     for row in r.y0..r.y1 {
         for col in r.x0..r.x1 {
             let at = index
@@ -137,9 +137,11 @@ priv fn composite_non_isolated(b: Band, mut parent: Layer, child: Layer, ink: In
                 c[ch] = cn + (cn - c0) * coeff
             }
             let alpha = ag * ink.alpha * ink.mask.at(mask, col, row) * w
+            lit += 1
             if alpha > 0.0f32 { parent.composite(col, row, c, alpha, ink.blend) }
         }
     }
+    lit
 }
 
 /// Dibuja un nodo sin plan: el contenido de una celda o de una máscara.
@@ -158,6 +160,7 @@ pub fn Band.render_node(
     let own = clips.len()
     for i in 0..node.ops.len() {
         clips.truncate(own)
+        if b.is_spent(mut st) { return }
         let before = Standing { depth: 0, held: [] }
         if b.plan.blame is .Some(blame) {
             if blame.has(id.index(), i) { continue }
@@ -305,6 +308,21 @@ priv fn Band.run_step(b: Band, mut st: BandState, step: u32, part: Option<u64>) 
     }
 }
 
+/// Si `step` es otra vez el trazo de `before`, sin nada en medio: `draw_stroke` tampoco lo repasa cuando la banda no tiene con qué.
+priv fn Band.is_repeated(b: Band, step: u32, before: Option<u32>) -> bool {
+    let .Some(last) = before else { return false }
+    let .Draw { op, ctx, clip } = b.plan.steps[step.to_u64()] else { return false }
+    let .Draw { op: held, ctx: held_ctx, clip: held_clip } = b.plan.steps[last.to_u64()] else { return false }
+    op == held && ctx == held_ctx && clip == held_clip && b.plan.boxes[step.to_u64()] == b.plan.boxes[last.to_u64()]
+}
+
+/// Un trazo suelto y sin máscara no falta aunque la banda haya gastado lo suyo: aproximado cuesta poco (`wear.blood`).
+priv fn Band.is_plain_stroke(b: Band, st: BandState, op: scene.Op) -> bool {
+    let .Stroke { state, paint, .. } = op else { return false }
+    let how = b.scene.states[state.index()]
+    st.stack.len() == 1 && how.soft_mask is .None && how.blend == .Normal && b.scene.paints[paint.index()] is .Rgb(_)
+}
+
 /// Dibuja una banda sobre `under`, la página de debajo si la hay, y escribe sus bytes RGB en `out`, a partir de `at`. La imagen
 /// llega en blanco.
 pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8>, at: u64) needs { Draw } fails { error.Error } {
@@ -320,6 +338,7 @@ pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8
         return
     }
     st.reset()
+    st.start_spending(b)
     let root = st.spare()
     // Con algo debajo, la banda entera llega a la imagen.
     if under.len() != 0 || b.plan.page is .Some(_) { root.init_isolated(b.area) } else { root.init_marked(b.area) }
@@ -336,6 +355,11 @@ pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8
     let mosaics = b.plan.mosaics
     let part: u64 = 0
     let inside_part = false
+    let piled = b.pile_up(mut st, steps)?
+    // En la segunda vuelta, cuando la banda ha gastado lo suyo: los grupos que ya no se abren.
+    let spent = false
+    let closed: u64 = 0
+    let stroked: Option<u32> = .None
     for step in steps {
         if inside_part && step >= mosaics[part].to {
             b.end_mosaic(mut st, mosaics[part])?
@@ -345,7 +369,10 @@ pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8
         st.noting = at_step < quads
         at_step += 1
         while st.inside.len() != 0 && step >= st.inside[st.inside.len() - 1].to { b.close_joined(mut st)? }
-        while next < joined.len() {
+        spent = spent || b.is_spent(mut st)
+        // Lo de esta vuelta se va a tirar.
+        if spent && b.finish == .Exact { return }
+        while next < joined.len() && !spent {
             if step < joined[next].to {
                 // Dentro de uno que no se ve tampoco se abre ninguno.
                 if step < joined[next].from || st.is_unseen() { break }
@@ -354,13 +381,31 @@ pub fn Band.run(b: Band, mut st: BandState, under: [f32], out: std.ffi.MutPtr<u8
             next += 1
         }
         if st.is_unseen() { continue }
-        if !inside_part && mosaics.len() != 0 {
+        if spent {
+            match b.plan.steps[step.to_u64()] {
+                .Draw { op, .. } => {
+                    if closed != 0 || !b.is_plain_stroke(st, op) || b.is_broke(mut st) || b.purse.is_over() && b.is_repeated(step, stroked) { continue }
+                    stroked = .Some(step)
+                }
+                .GroupStart(_) => {
+                    closed += 1
+                    continue
+                }
+                .PairSwap(_) => if closed != 0 { continue }
+                .GroupEnd(_) => if closed != 0 {
+                    closed -= 1
+                    continue
+                }
+            }
+        }
+        if !spent && !inside_part && mosaics.len() != 0 {
             while part < mosaics.len() && step >= mosaics[part].to { part += 1 }
             if part < mosaics.len() && step >= mosaics[part].from {
                 b.open_mosaic(mut st)
                 inside_part = true
             }
         }
+        if piled && !st.pile.shows(at_step - 1) { continue }
         let before = if b.plan.blame is .Some(_) { st.standing() } else { Standing { depth: 0, held: [] } }
         let part_of: Option<u64> = if inside_part { .Some(part) } else { .None }
         let done = try b.run_step(mut st, step, part_of)

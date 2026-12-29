@@ -7,10 +7,59 @@ namespace fastr
 
 /// Eslabones que se miran desde la pieza hacia arriba. Los demás solo quitarían más.
 priv const SEEN_LINKS: u64 = 8
-/// Tramos de contorno por banda que se miran en una página. Pasados, se cobra la caja.
-priv const SEEN_WORK: u64 = 4194304
+/// Tramos de contorno por banda que se miran en una página: unos 40 millones de instrucciones, y solo en las que por lo alto no caben
+/// seguro. Es una parte mínima de lo que se quiere saber si se gasta; pasados, se cobra la caja.
+priv const SEEN_WORK: u64 = 262144
 /// Por píxel de la caja, hacer la máscara: limpiarla y juntarla con la anterior.
 const VEIL_COST: f64 = 0.5
+
+/// Puntos desde los que los lados de un trazado pesan más que sus píxeles.
+priv const MANY_SIDES: u64 = 256
+/// Por fila de píxeles que recorre un lado al hacer la máscara de un recorte. Medido con peines de 1200 a 3600 lados, en instrucciones y a
+/// dieciséis por ns.
+priv const MASK_SIDE_COST: f64 = 23.8
+/// Las máscaras que guarda cada banda.
+priv const KEPT_MASKS: u64 = 8
+
+/// Las filas que recorren entre todos los lados de un trazado de muchos, dentro de la página; de los demás, 0. De una curva, las de sus puntos.
+fn long_sides(s: scene.Scene, path: scene.PathId, m: geom.Matrix, tall: f64) -> f64 {
+    let .Some(data) = s.paths.get(path) else { return 0.0 }
+    if data.points.len() < MANY_SIDES { return 0.0 }
+    let sum: f64 = 0.0
+    let last: f64 = -1.0
+    for p in data.points {
+        let y = geom.min(geom.max(m.apply(p).y, 0.0), tall)
+        if last >= 0.0 { sum += (y - last).abs() }
+        last = y
+    }
+    sum
+}
+
+/// Lo que cuestan las máscaras de recortes de muchos lados: por eslabón, lo suyo y lo de los que tiene encima, que se rehacen con él.
+struct Combed { costs: Vec<f64>, last: [u32; 8], next: u64 }
+
+fn Combed.of(p: Plan, s: scene.Scene) -> Combed {
+    let costs: Vec<f64> = Vec.new()
+    let any = false
+    for link in p.clip_links { if link.clip.source is .Path(id) { if s.paths.get(id) is .Some(data) { any = any || data.points.len() >= MANY_SIDES } } }
+    if any {
+        for i in 0..p.clip_links.len() {
+            let link = p.clip_links[i]
+            let own = if link.clip.source is .Path(id) { MASK_SIDE_COST * long_sides(s, id, link.clip.to_device, p.height.to_f64()) } else { 0.0 }
+            costs.push(own + (if link.parent.to_u64() < i { costs[link.parent.to_u64()] } else { 0.0 }))
+        }
+    }
+    Combed { costs, last: [CLIP_NONE; 8], next: 0 }
+}
+
+/// Lo de la máscara `clip` para una pieza que ocupa esa parte del alto de la página, si no es de las que siguen hechas.
+fn Combed.mask(mut c: Combed, clip: u32, share: f64) -> f64 {
+    if clip.to_u64() >= c.costs.len() || c.costs[clip.to_u64()] == 0.0 { return 0.0 }
+    for id in c.last { if id == clip { return 0.0 } }
+    c.last[c.next] = clip
+    c.next = (c.next + 1) % KEPT_MASKS
+    c.costs[clip.to_u64()] * share
+}
 
 /// Lo ancho del contorno en cada banda, y el trabajo que queda.
 struct Sighting {
@@ -23,9 +72,23 @@ struct Sighting {
     clip: u32 = CLIP_NONE
     box: raster.Region = raster.Region { x0: 0, y0: 0, x1: 0, y1: 0 }
     area: f64 = 0.0
+    /// Las filas de `box` que cruzan los bordes del contorno que se mira.
+    crossed: f64 = 0.0
+    /// Las que caen donde el recorte de la pieza, el de `clip`, no deja ver nada; se miran si `veiled`.
+    hidden: f64 = 0.0
+    veiled: bool = false
+    /// De unas y de otras, la parte que va inclinada.
+    leaning: f64 = 0.0
+    hidden_leaning: f64 = 0.0
+    /// Unos cuantos de sus tramos, uno de cada `every`, para ver cuánto se cruzan.
+    picks: Vec<[f64; 4]>
+    seen: u64 = 0
+    /// El doble de lo que encierra, con signo.
+    twice: f64 = 0.0
+    every: u64 = 1
 }
 
-fn Sighting.new() -> Sighting { Sighting { left: [], right: [], seen_left: [], seen_right: [] } }
+fn Sighting.new() -> Sighting { Sighting { left: [], right: [], seen_left: [], seen_right: [], picks: [] } }
 
 /// Junta el segmento a las bandas de `box` por las que pasa.
 priv fn Sighting.edge(mut g: Sighting, box: raster.Region, p: geom.Point, q: geom.Point) -> bool {
@@ -49,6 +112,10 @@ priv fn Sighting.edge(mut g: Sighting, box: raster.Region, p: geom.Point, q: geo
         let v = if b.y > a.y { a.x + (end - a.y) * slope } else { b.x }
         g.left[i] = geom.min(g.left[i], geom.min(u, v))
         g.right[i] = geom.max(g.right[i], geom.max(u, v))
+        if g.veiled && (geom.max(u, v) < g.seen_left[i] - 1.0 || geom.min(u, v) > g.seen_right[i] + 1.0) {
+            g.hidden += end - start
+            g.hidden_leaning += (end - start) * geom.min(slope.abs(), 1.0)
+        }
     }
     true
 }
@@ -61,27 +128,110 @@ priv fn Sighting.outline(mut g: Sighting, box: raster.Region, path: scene.PathRe
     while segments.next() is .Some(one) {
         match one {
             .Move(p) => {
+                g.cross(box, last, first)
                 if !g.edge(box, last, first) { return false }
                 first = m.apply(p)
                 last = first
             }
             .Line(p) => {
                 let to = m.apply(p)
+                g.cross(box, last, to)
                 if !g.edge(box, last, to) { return false }
                 last = to
             }
             .Cubic(a, b, c) => {
                 let (u, v, to) = (m.apply(a), m.apply(b), m.apply(c))
+                g.cross(box, last, u)
+                g.cross(box, u, v)
+                g.cross(box, v, to)
+                // Sus seis segmentos dan más filas que ella: no se le quita nada.
+                let veiled = g.veiled
+                g.veiled = false
                 if !(g.edge(box, last, u) && g.edge(box, last, v) && g.edge(box, last, to) && g.edge(box, u, v) && g.edge(box, u, to) && g.edge(box, v, to)) { return false }
+                g.veiled = veiled
                 last = to
             }
             .Close => {
+                g.cross(box, last, first)
                 if !g.edge(box, last, first) { return false }
                 last = first
             }
         }
     }
+    g.cross(box, last, first)
     g.edge(box, last, first)
+}
+
+priv fn Sighting.cross(mut g: Sighting, box: raster.Region, p: geom.Point, q: geom.Point) {
+    let seen = geom.min(geom.max(p.y, q.y), box.y1.to_f64()) - geom.max(geom.min(p.y, q.y), box.y0.to_f64())
+    // Un tramo casi tumbado también toca su fila.
+    g.twice += p.x * q.y - q.x * p.y
+    if seen < 0.0 { return }
+    g.crossed += seen + 1.0
+    g.leaning += 1.0 + seen * geom.min((q.x - p.x).abs() / geom.max((q.y - p.y).abs(), 1.0e-9), 1.0)
+    if g.seen % g.every == 0 { g.picks.push([p.x, p.y, q.x, q.y]) }
+    g.seen += 1
+}
+
+/// Tramos que se comparan de cada contorno, y la parte de las parejas que se cruzan entre tramos puestos al azar.
+priv const PICKS: u64 = 16
+priv const RANDOM_MEET: f64 = 0.23
+
+/// Cuánto se cruzan los tramos mirados: 1, como al azar.
+priv fn Sighting.knots(g: Sighting) -> f64 {
+    let n = g.picks.len()
+    if n < 4 { return 0.0 }
+    let met: f64 = 0.0
+    let most: f64 = 0.0
+    for i in 0..n {
+        let own: f64 = 0.0
+        for j in 0..n { if i != j && meet(g.picks[i], g.picks[j]) { own += 1.0 } }
+        met += own
+        most = geom.max(most, own)
+    }
+    // Sin el que más cruza: suele ser el que cierra, y él solo no hace un enredo.
+    geom.min((met * 0.5 - most) / (((n - 1) * (n - 2) / 2).to_f64() * RANDOM_MEET), 1.0)
+}
+
+priv fn meet(a: [f64; 4], b: [f64; 4]) -> bool { side_of(a, b[0], b[1]) * side_of(a, b[2], b[3]) < 0.0 && side_of(b, a[0], a[1]) * side_of(b, a[2], a[3]) < 0.0 }
+
+priv fn side_of(l: [f64; 4], x: f64, y: f64) -> f64 { (l[2] - l[0]) * (y - l[1]) - (l[3] - l[1]) * (x - l[0]) }
+
+/// Lo que ocupa como mucho el relleno de `path` en `box`, las filas que cruzan sus bordes por donde se ve con el recorte `clip`, cuánto se cruzan ellos (`knots`)
+/// y cuántas de esas filas son de bordes inclinados. `.None` si ya se ha mirado demasiado.
+fn Sighting.filled(mut g: Sighting, path: scene.PathRef, m: geom.Matrix, clip: u32, box: raster.Region) -> Option<(f64, f64, f64, f64)> {
+    if box.is_empty() || box.y0 < 0 { return .None }
+    let bands = (box.y1.to_u64() + BAND_HEIGHT - 1) / BAND_HEIGHT - box.y0.to_u64() / BAND_HEIGHT
+    if g.work < bands { return .None }
+    g.work -= bands
+    g.picks.truncate(0)
+    g.seen = 0
+    g.twice = 0.0
+    g.every = path.point_count() / PICKS + 1
+    g.left.truncate(0)
+    g.right.truncate(0)
+    for _ in 0..bands {
+        g.left.push(1.0e10)
+        g.right.push(-1.0e10)
+    }
+    g.crossed = 0.0
+    g.hidden = 0.0
+    g.leaning = 0.0
+    g.hidden_leaning = 0.0
+    // `shown` ha dejado por dónde se ve.
+    g.veiled = clip != CLIP_NONE && g.clip == clip && g.box == box && g.seen_left.len() == bands
+    if !g.outline(box, path, m) { return .None }
+    let all: f64 = 0.0
+    let base = box.y0.to_u64() / BAND_HEIGHT
+    for i in 0..bands {
+        let top = std.num.max((base + i) * BAND_HEIGHT, box.y0.to_u64())
+        let bottom = std.num.min((base + i + 1) * BAND_HEIGHT, box.y1.to_u64())
+        all += geom.max(geom.min(g.right[i] + 1.0, box.x1.to_f64()) - geom.max(g.left[i] - 1.0, box.x0.to_f64()), 0.0) * (bottom - top).to_f64()
+    }
+    let knots = g.knots()
+    // Lo de fuera de la caja sobra, y por eso nunca más que la otra cuenta. Con cruces, lo que encierra con signo se queda corto.
+    if knots == 0.0 { all = geom.min(all, g.twice.abs() * 0.5 + g.crossed) }
+    .Some((all, geom.max(g.crossed - g.hidden, 0.0), knots, geom.max(g.leaning - g.hidden_leaning, 0.0)))
 }
 
 /// Los píxeles de `box` que se pintan bajo `clip`: como mucho, los de `box`.
@@ -90,6 +240,7 @@ fn Sighting.shown(mut g: Sighting, links: [ClipLink], s: scene.Scene, clip: u32,
     let whole = area_of(box)
     if clip.to_u64() >= links.len() || box.y0 < 0 { return whole }
     if clip == g.clip && box == g.box { return g.area }
+    g.veiled = false
     let bands = (box.y1.to_u64() + BAND_HEIGHT - 1) / BAND_HEIGHT - box.y0.to_u64() / BAND_HEIGHT
     g.seen_left.truncate(0)
     g.seen_right.truncate(0)

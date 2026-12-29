@@ -68,6 +68,21 @@ priv fn recognize_in(pool: par.Pool, s: scene.Scene, ops: [scene.Op], view: surf
 /// Lo que cuesta dibujarlo, en instrucciones.
 pub fn Shrink.spent(s: Shrink) -> u64 { s.program.spent.to_u64() }
 
+/// Lo que ha costado de verdad, ya dibujado. Unas pocas máscaras, que no dicen cuánto llevan, lo de sus bandas.
+pub fn Shrink.toil(s: Shrink) -> u64 {
+    let cells = s.program.cut.view_of()
+    if s.program.most != 0 { return cells[cells.len() - 1].load(.Relaxed) }
+    let sum: u64 = 0
+    for i in 1..cells.len() - 1 { sum += cells[i].load(.Relaxed) }
+    sum
+}
+
+/// Si al dibujarlo alguna banda se ha quedado a medias por lo que costaba.
+pub fn Shrink.is_cut(s: Shrink) -> bool {
+    let cells = s.program.cut.view_of()
+    cells[0].load(.Relaxed) != 0
+}
+
 /// Dibuja la página. `.None` si la memoria de tramos se pasaría del tope y hay que seguir por el camino general.
 pub fn Shrink.render(s: Shrink, pool: par.Pool) -> Option<surface.Image> needs { Render } {
     let none: Vec<u8> = []
@@ -97,9 +112,11 @@ priv fn draw_over(d: Drawing, top: u64, width: u64, mut out: [u8], under: [u8]) 
         return draw(d, top, width, mut out, [color[0].to_f32() / 255.0, color[1].to_f32() / 255.0, color[2].to_f32() / 255.0])
     }
     let black: Vec<u8> = std.Vec.filled(out.len(), 0u8)
-    if !draw(d, top, width, mut out, [1.0; 3]) { return false }
+    // Dos veces, cada una con la mitad.
+    let half = Drawing { halves: 2, ..d }
+    if !draw(half, top, width, mut out, [1.0; 3]) { return false }
     let n = black.len()
-    if !draw(d, top, width, mut black.slice_mut(0, n), [0.0; 3]) { return false }
+    if !draw(half, top, width, mut black.slice_mut(0, n), [0.0; 3]) { return false }
     for i in 0..std.num.min(out.len(), under.len()) {
         let own = black[i].to_f32()
         let value = own + under[i].to_f32() * (out[i].to_f32() - own) / 255.0
@@ -112,10 +129,22 @@ priv fn draw_over(d: Drawing, top: u64, width: u64, mut out: [u8], under: [u8]) 
     drawing: Drawing
     width: u64
     height: u64
+    /// Las bandas que se dibujan, si no son todas.
+    only: [u32]
     under: [u8]
     overflow: [std.sync.Atomic<u64>]
     out: [std.sync.Mutex<Vec<Vec<u8>>>]
 }
+
+/// Las bandas que se han pasado de lo suyo.
+priv fn Drawing.unfinished(d: Drawing, among: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in among { if d.cut[1 + i.to_u64()].load(.Relaxed) > d.most[i.to_u64()] { out.push(i) } }
+    out
+}
+
+/// Vueltas que se dan, como mucho, a las bandas que no acaban con lo suyo.
+priv const MOST_TURNS: u64 = 4
 
 /// Las filas de una banda, o nada si se pasa del tope.
 priv fn band_pixels(job: BandJob, index: u64) -> Vec<u8> needs { libm.Libm } {
@@ -137,7 +166,8 @@ priv fn band_pixels(job: BandJob, index: u64) -> Vec<u8> needs { libm.Libm } {
     provide { std.Unsafe } { provide { par.Threads, libm.Libm } {
         let t = par.Task.of(arg)
         let job = t.context<BandJob>()
-        while t.next() is .Some(index) {
+        while t.next() is .Some(turn) {
+            let index = if job.only.len() == 0 { turn } else { job.only[turn].to_u64() }
             if job.overflow[0].load(.Relaxed) != 0 { continue }
             let rows = band_pixels(job, index)
             let held: Vec<Vec<u8>> = []
@@ -146,6 +176,37 @@ priv fn band_pixels(job: BandJob, index: u64) -> Vec<u8> needs { libm.Libm } {
         }
     } }
     1
+}
+
+/// La primera vuelta se ha pasado de verdad de lo que podía: se tira, y esta reparte lo que queda entre las bandas según lo que pide cada una.
+priv fn second_round(pool: par.Pool, job: BandJob, asks: [u64]) needs { Render } {
+    let d = job.drawing
+    let left = (d.whole.to_f64() * CHAIN_AGAIN).to_u64()
+    let spent = d.whole
+    let short = every_band(asks.len())
+    for i in short { d.cut[1 + i.to_u64()].store(0, .Relaxed) }
+    // Lo que les sobra a las demás es para las que se han quedado cortas. Lo gastado en vano también se cuenta.
+    for _ in 0..MOST_TURNS {
+        if short.len() == 0 { break }
+        let rooms = share_out(asks, short.view_of(), left)
+        // La que no llegaría más lejos se queda como está.
+        let again: Vec<u32> = []
+        let stuck: Vec<u32> = []
+        for i in short { if rooms[i.to_u64()] > d.cut[1 + i.to_u64()].load(.Relaxed) { again.push(i) } else { stuck.push(i) } }
+        if again.len() == 0 { break }
+        for i in again { d.cut[1 + i.to_u64()].store(0, .Relaxed) }
+        let last = Drawing { most: rooms.view_of(), whole: 0, ..d }
+        pool.each(again.len(), Jobs.bands(), BandJob { drawing: last, only: again.view_of(), ..job })
+        for i in again {
+            let own = d.cut[1 + i.to_u64()].load(.Relaxed)
+            left = left.saturating_sub(own)
+            spent += own
+        }
+        short = last.unfinished(again.view_of())
+        for i in stuck { short.push(i) }
+    }
+    d.cut[d.cut.len() - 1].store(spent, .Relaxed)
+    if short.len() != 0 { d.cut[0].store(1, .Relaxed) }
 }
 
 fn render_program(pool: par.Pool, paths: scene.PathStore, program: Program, width: u32, height: u32, under: [u8]) -> Option<surface.Image> needs { Render } {
@@ -162,14 +223,20 @@ fn render_program(pool: par.Pool, paths: scene.PathStore, program: Program, widt
             let none: Vec<Vec<u8>> = []
             cells.push_linear(std.sync.Mutex.new(move none))
         }
-        let drawing = Drawing { paths, steps: program.steps.view_of(), shapes: program.shapes.view_of(), edges: program.edges.view_of(), tall: program.tall.view_of() }
-        pool.each(bands, Jobs.bands(), BandJob { drawing, width: w, height: h, under, overflow: overflow.view_of(), out: cells.view_of() })
+        let drawing = Drawing { paths, steps: program.steps.view_of(), shapes: program.shapes.view_of(), edges: program.edges.view_of(), tall: program.tall.view_of(), most: [], halves: 1, cut: program.cut.view_of(), whole: program.most }
+        let job = BandJob { drawing, width: w, height: h, only: [], under, overflow: overflow.view_of(), out: cells.view_of() }
+        pool.each(bands, Jobs.bands(), job)
+        if program.most != 0 && drawing.cut[drawing.cut.len() - 1].load(.Relaxed) > program.most { second_round(pool, job, program.asks.view_of()) }
         for m in move cells {
             let slot = std.sync.Mutex.into_inner(move m)
             if slot.try_pop() is .Some(rows) { rgb.push_bytes(rows.view_of()) }
         }
         let flag = overflow.view_of()
-        if flag[0].load(.Relaxed) != 0 { return .None }
+        if flag[0].load(.Relaxed) != 0 {
+            // Lo que se llevaba depende de los hilos.
+            drawing.cut[drawing.cut.len() - 1].store(0, .Relaxed)
+            return .None
+        }
     }
     image_of(width, height, move rgb)
 }

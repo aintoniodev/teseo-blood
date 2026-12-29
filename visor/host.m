@@ -289,6 +289,8 @@ static uint64_t host_pick_file(uint64_t out, uint64_t capacity, uint64_t unused)
 /* `Host`: las funciones que llama Blood. */
 typedef struct {
     uint64_t next_event, present, pick_file, wake, open, load_place, save_place;
+    /* Los botones y avisos de `host_linux.c`: aquí aún no hay. */
+    uint64_t tell;
 } TvHost;
 
 static int program_argc;

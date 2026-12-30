@@ -37,6 +37,10 @@ pub fn cmap_cap() -> filters.Cap { filters.Cap.truncated(MOST_BYTES + 1) }
     priv identity: bool
     /// CMap predefinido del que parte, si lo hay.
     priv predefined: Option<Predefined>
+    /// El CMap del fichero del que parte (`/UseCMap`), como tramo de uno; vacío si no hay.
+    priv base: [CMap]
+    /// El CID de los códigos sin letra, por tramos (`notdefrange`), ordenados como los demás.
+    priv undefined: [CidRange]
     pub vertical: bool
 }
 
@@ -57,18 +61,19 @@ priv struct Building {
     spaces: Vec<CodeSpace>
     ranges: Vec<CidRange>
     singles: Vec<Single>
+    undefined: Vec<CidRange>
     /// De código suelto (longitud y valor) a su sitio en `singles`.
     seen: std.BTreeMap<u64, u64>
     identity: bool
     predefined: Option<Predefined>
-    vertical: bool
+    vertical: Option<bool>
     /// Dónde está el nombre del `usecmap` que no conocemos: si el CMap no dice nada más, no se puede leer.
     unknown: Option<(u64, u64)>
 }
 
 priv fn Building.new() -> Building {
-    Building { spaces: Vec.new(), ranges: Vec.new(), singles: Vec.new(), seen: std.BTreeMap.new(), identity: false,
-        predefined: .None, vertical: false, unknown: .None }
+    Building { spaces: Vec.new(), ranges: Vec.new(), singles: Vec.new(), undefined: Vec.new(), seen: std.BTreeMap.new(), identity: false,
+        predefined: .None, vertical: .None, unknown: .None }
 }
 
 priv fn identity_space() -> CodeSpace { CodeSpace { len: 2, low: [0; 4], high: [0xff; 4] } }
@@ -79,7 +84,7 @@ priv fn whole(a: mem.Arena, identity: bool, predefined: Option<Predefined>, vert
     let spaces: Vec<CodeSpace> = Vec.new()
     if space { spaces.push(identity_space()) }
     CMap { spaces: a.keep(move spaces), ranges: a.keep(Vec<CidRange>.new()), singles: a.keep(Vec<Single>.new()), identity,
-        predefined, vertical }
+        predefined, base: a.keep(Vec<CMap>.new()), undefined: a.keep(Vec<CidRange>.new()), vertical }
 }
 
 pub fn CMap.identity(a: mem.Arena, vertical: bool) -> CMap from {} needs { mem.Mem } {
@@ -92,16 +97,11 @@ pub fn CMap.predefined(a: mem.Arena, name: [u8]) -> Option<CMap> from {} needs {
     .Some(whole(a, false, .Some(found.map), found.vertical, false))
 }
 
-pub fn CMap.is_predefined(m: CMap) -> bool { m.predefined is .Some(_) }
-
-pub fn CMap.has_japan1_cids(m: CMap) -> bool {
-    let .Some(p) = m.predefined else { return false }
-    p.is_japanese()
-}
+pub fn CMap.is_predefined(m: CMap) -> bool { m.predefined_below() is .Some(_) }
 
 /// El carácter que el CMap predefinido da al código.
 pub fn CMap.predefined_unicode(m: CMap, shared: Shared, code: [u8]) -> Option<u32> needs { mem.Mem } {
-    let .Some(p) = m.predefined else { return .None }
+    let .Some(p) = m.predefined_below() else { return .None }
     p.unicode(shared.tables, code)
 }
 
@@ -210,7 +210,7 @@ priv fn Building.define(mut m: Building, data: [u8], mut items: Vec<Item>) {
     if n >= 2 && items[n - 2].kind == ITEM_NAME && items[n - 1].kind == ITEM_NUMBER
         && data[items[n - 2].from..items[n - 2].to] == b"WMode"
     {
-        m.vertical = items[n - 1].number == 1
+        m.vertical = .Some(items[n - 1].number == 1)
     }
     items.truncate(0)
 }
@@ -223,11 +223,11 @@ priv fn Building.use_cmap(mut m: Building, data: [u8], mut items: Vec<Item>) {
     let name = data[last.from..last.to]
     if name == b"Identity-H" || name == b"Identity-V" {
         m.identity = true
-        m.vertical = name[name.len() - 1] == 'V'
+        m.vertical = .Some(name[name.len() - 1] == 'V')
         m.spaces.push(identity_space())
     } else if Predefined.by_name(name) is .Some(found) {
         m.predefined = .Some(found.map)
-        m.vertical = found.vertical
+        m.vertical = .Some(found.vertical)
     } else {
         m.unknown = .Some((last.from, last.to))
     }
@@ -279,6 +279,22 @@ priv fn Building.add_ranges(mut m: Building, mut items: Vec<Item>, width: u64) f
     items.truncate(0)
 }
 
+/// Los tramos de códigos sin letra: todos los de uno llevan al mismo CID.
+priv fn Building.add_undefined(mut m: Building, mut items: Vec<Item>, width: u64) fails { error.Error } {
+    let at: u64 = 0
+    while at + width <= items.len() {
+        let low = items[at]
+        let high = if width == 3 { items[at + 1] } else { low }
+        let number = items[at + width - 1]
+        if low.kind != ITEM_CODE || high.kind != ITEM_CODE || number.kind != ITEM_NUMBER { at += 1; continue }
+        at += width
+        if low.len > 4 || high.len > 4 || number.number < 0 || number.number > 0xffff_ffff { continue }
+        if m.undefined.len() >= MAX_RANGES { fail .Invalid("CMap demasiado grande") }
+        m.undefined.push(CidRange { len: low.len, low: code_value(low.code, low.len), high: code_value(high.code, high.len), cid: number.number.to_u32() })
+    }
+    items.truncate(0)
+}
+
 priv fn Building.read(mut map: Building, data: [u8]) fails { error.Error } {
     let items: Vec<Item> = Vec.new()
     let pos: u64 = 0
@@ -295,9 +311,14 @@ priv fn Building.read(mut map: Building, data: [u8]) fails { error.Error } {
             map.add_ranges(mut items, 3)?
         } else if word == b"endcidchar" {
             map.add_ranges(mut items, 2)?
+        } else if word == b"endnotdefrange" {
+            map.add_undefined(mut items, 3)?
+        } else if word == b"endnotdefchar" {
+            map.add_undefined(mut items, 2)?
         } else if word == b"usecmap" {
             map.use_cmap(data, mut items)
-        } else if word == b"begincodespacerange" || word == b"begincidrange" || word == b"begincidchar" {
+        } else if word == b"begincodespacerange" || word == b"begincidrange" || word == b"begincidchar"
+            || word == b"beginnotdefrange" || word == b"beginnotdefchar" {
             items.truncate(0)
         } else if word == b"def" {
             map.define(data, mut items)
@@ -309,20 +330,28 @@ priv fn Building.read(mut map: Building, data: [u8]) fails { error.Error } {
 }
 
 pub fn CMap.parse(a: mem.Arena, data: [u8]) -> CMap from {} needs { mem.Mem } fails { error.Error } {
+    CMap.parse_over(a, data, a.keep(Vec<CMap>.new()))?
+}
+
+/// Con el CMap del que parte (el `/UseCMap` de su diccionario), como tramo de uno, o vacío.
+pub fn CMap.parse_over(a: mem.Arena, data: [u8], base: [CMap]) -> CMap from {} needs { mem.Mem } fails { error.Error } {
     if data.len() > MOST_BYTES { fail .Invalid("CMap demasiado grande") }
     let map = Building.new()
     map.read(data)?
-    let Building { spaces, ranges, singles, seen, identity, predefined, vertical, unknown } = move map
-    if unknown is .Some(name) && ranges.len() + singles.len() == 0 && !identity && predefined is .None {
+    let Building { spaces, ranges, singles, undefined, seen, identity, predefined, vertical, unknown } = move map
+    if unknown is .Some(name) && ranges.len() + singles.len() == 0 && !identity && predefined is .None && base.len() == 0 {
         let shown = std.text.from_utf8_lossy(data[name.0..name.1])
         fail .Unsupported("usecmap /$shown")
     }
-    if spaces.len() == 0 && predefined is .None { spaces.push(identity_space()) }
+    if base.len() > 0 { for s in base[0].spaces { if spaces.len() < 256 { spaces.push(s) } } }
+    if spaces.len() == 0 && predefined is .None && (base.len() == 0 || base[0].predefined_below() is .None) { spaces.push(identity_space()) }
     // Ordenados para buscar en tiempo logarítmico.
     ranges.sort_by_key({ r => (r.len, r.low) })
     singles.sort_by_key({ s => (s.len, s.code) })
+    undefined.sort_by_key({ r => (r.len, r.low) })
+    let below = vertical.unwrap_or(base.len() > 0 && base[0].vertical)
     CMap { spaces: a.keep(move spaces), ranges: a.keep(move ranges), singles: a.keep(move singles), identity, predefined,
-        vertical }
+        base: a.hold(base).get(), undefined: a.keep(move undefined), vertical: below }
 }
 
 priv fn fits(s: CodeSpace, bytes: [u8]) -> bool {
@@ -343,18 +372,42 @@ priv fn CMap.listed(m: CMap, len: u64, code: u32) -> Option<u32> {
 }
 
 priv fn CMap.in_range(m: CMap, len: u64, code: u32) -> Option<u32> {
-    let ranges = m.ranges
-    let low: u64 = 0
-    let high = ranges.len()
-    while low < high {
-        let mid = low + (high - low) / 2
-        if ranges[mid].len < len || ranges[mid].len == len && ranges[mid].low <= code { low = mid + 1 } else { high = mid }
-    }
-    if low == 0 { return .None }
-    let range = ranges[low - 1]
-    if !(range.len == len && code <= range.high) { return .None }
+    let .Some(range) = range_of(m.ranges, len, code) else { return .None }
     let cid = range.cid.to_u64() + (code - range.low).to_u64()
     .Some(if cid > 0xffff_ffff { std.u32.MAX } else { cid.to_u32() })
+}
+
+/// El CMap predefinido del que parte, él o los que tiene debajo.
+priv fn CMap.predefined_below(m: CMap) -> Option<Predefined> {
+    let at = m
+    loop {
+        if at.predefined is .Some(p) { return .Some(p) }
+        if at.base.len() == 0 { return .None }
+        at = at.base[0]
+    }
+}
+
+/// El CID de un código: lo que diga él y, si no lo dice, aquel del que parte. Los que están sin letra toman el de su tramo
+/// (ISO 32000-1, 9.7.6.2) y, sin él, el 0.
+priv fn CMap.cid(m: CMap, shared: Shared, part: [u8], code: u32) -> u32 needs { mem.Mem } {
+    let len = part.len()
+    let at = m
+    let plain: u32 = 0
+    loop {
+        if at.listed(len, code) is .Some(c) { return c }
+        if at.in_range(len, code) is .Some(c) { return c }
+        if at.identity { return code }
+        if at.predefined is .Some(map) { plain = map.cid(shared.tables, part); break }
+        if at.base.len() == 0 { break }
+        at = at.base[0]
+    }
+    if plain != 0 { return plain }
+    at = m
+    loop {
+        if range_of(at.undefined, len, code) is .Some(r) { return r.cid }
+        if at.base.len() == 0 { return 0 }
+        at = at.base[0]
+    }
 }
 
 /// Lee el siguiente código de la cadena: su valor, su longitud y su CID. `bytes` no puede estar vacío.
@@ -374,24 +427,13 @@ pub fn CMap.next(m: CMap, shared: Shared, bytes: [u8]) -> Code needs { mem.Mem }
         // Un código fuera de todo espacio consume lo que el más corto, o lo que diga el CMap predefinido.
         for s in m.spaces { if shortest == 0 || s.len < shortest { shortest = s.len } }
         if shortest == 0 { shortest = 1 }
-        len = match m.predefined {
-            .Some(p) => p.len(bytes)
+        len = match m.predefined_below() {
+            .Some(p) => p.code_len(shared.tables, bytes)
             .None => shortest
         }
     }
     len = std.num.min<u64>(len, bytes.len())
     let part = bytes[0..len]
     let code = bytes_value(part)
-    let cid: u32 = 0
-    if m.listed(len, code) is .Some(c) {
-        cid = c
-    } else if m.in_range(len, code) is .Some(c) {
-        cid = c
-    } else if m.predefined is .Some(map) {
-        // `u32.MAX`: CID sin calcular, que toma la anchura por defecto.
-        cid = map.cid(shared.tables, part).unwrap_or(std.u32.MAX)
-    } else if m.identity {
-        cid = code
-    }
-    Code { code, len, cid }
+    Code { code, len, cid: m.cid(shared, part, code) }
 }

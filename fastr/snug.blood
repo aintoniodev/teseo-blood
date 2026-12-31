@@ -1,0 +1,258 @@
+/// Grupos pegados: varios seguidos que no se pisan y comparten píxeles por el borde.
+///
+/// Cada uno suaviza su lado y tapa del píxel la parte `a` y `b`. Compuestos uno a uno dejan asomar `(1 - a)·(1 - b)` del fondo, más que
+/// lo que queda sin cubrir, `1 - a - b`: una raya clara por la junta. Como no se pisan, aquí van a una capa donde se suman, y esa capa se
+/// compone una vez. Es lo que hace `mosaic.blood` con las imágenes partidas.
+///
+/// La `/BBox` de un grupo que solo contiene lo que ya cabe en ella no recorta nada; en el mismo borde que su dibujo, contaba la cobertura
+/// dos veces. Se deja un poco más ancha.
+namespace fastr
+
+/// Lo que pueden pisarse dos grupos y seguir contando como pegados, y lo que pueden separarse y compartir píxel.
+priv const SNUG_SLACK: f64 = 0.02
+priv const SNUG_GAP: f64 = 1.0
+/// Operaciones que se miran en la página, parejas incluidas, y niveles.
+priv const SNUG_BUDGET: u64 = 1048576
+priv const SNUG_DEPTH: u64 = 32
+priv const SNUG_LINKS: u64 = 32
+
+/// Un grupo del tramo: su caja en el marco del primero y su contenido sin contar la `/BBox`.
+@derive(Copy) priv struct Snug { rect: geom.Rect, loose: bool }
+
+priv struct Seams {
+    nodes: Vec<scene.Node>
+    matrices: Vec<geom.Matrix>
+    seen: Vec<bool>
+    plain: scene.StateId
+    budget: u64
+    found: bool
+}
+
+/// La caja de los recortes de `id`; `.None` si no hay o no se sabe.
+priv fn clip_box(s: scene.Scene, id: Option<scene.ClipId>, m: geom.Matrix) -> Option<geom.Rect> {
+    let at = id
+    let all: Option<geom.Rect> = .None
+    for _ in 0..SNUG_LINKS {
+        let .Some(link) = at else { break }
+        if link.index() >= s.clips.len() { break }
+        let c = s.clips[link.index()]
+        if s.paths.get(c.path) is .Some(d) {
+            if d.bbox() is .Some(own) { all = narrowed(all, .Some(own.transform_bbox(c.to_node.then(m)))) }
+        }
+        at = c.parent
+    }
+    all
+}
+
+priv fn narrowed(a: Option<geom.Rect>, b: Option<geom.Rect>) -> Option<geom.Rect> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    let (x0, y0) = (geom.max(x.x0(), y.x0()), geom.max(x.y0(), y.y0()))
+    .Some(geom.Rect.new(x0, y0, geom.max(x0, geom.min(x.x1(), y.x1())), geom.max(y0, geom.min(x.y1(), y.y1()))))
+}
+
+/// La caja de lo que dibuja `op`, con sus recortes; `.None` si no se sabe.
+priv fn Seams.place(mut f: Seams, s: scene.Scene, op: scene.Op, m: geom.Matrix, depth: u64) -> Option<geom.Rect> {
+    if f.budget == 0 || depth > SNUG_DEPTH { return .None }
+    f.budget -= 1
+    let state = op_state(op)
+    if state.index() >= s.states.len() { return .None }
+    let shape = if op is .Child { node, to_node, .. } {
+        if node.index() >= s.nodes.len() || to_node.index() >= s.matrices.len() { return .None }
+        let inner = s.matrices[to_node.index()].then(m)
+        let own: Option<geom.Rect> = if s.nodes[node.index()].bbox is .Some(r) { .Some(r.transform_bbox(inner)) } else { .None }
+        narrowed(f.content(s, node, inner, depth + 1), own)
+    } else {
+        let left: u64 = 1
+        op_place(s, op, m, depth, mut left)
+    }
+    narrowed(shape, clip_box(s, s.states[state.index()].clip, m))
+}
+
+/// La de todo lo que lleva el nodo, sin su `/BBox`.
+priv fn Seams.content(mut f: Seams, s: scene.Scene, id: scene.NodeId, m: geom.Matrix, depth: u64) -> Option<geom.Rect> {
+    let all: Option<geom.Rect> = .None
+    for op in s.nodes[id.index()].ops {
+        let .Some(r) = f.place(s, op, m, depth) else { return .None }
+        all = if all is .Some(before) { .Some(before.join(r)) } else { .Some(r) }
+    }
+    all
+}
+
+/// `op` como pieza de un tramo, si es un grupo que se puede poner en una capa aparte. `back` va del espacio del nodo al marco.
+priv fn Seams.piece(mut f: Seams, s: scene.Scene, op: scene.Op, back: geom.Matrix) -> Option<Snug> {
+    let .Child { node, to_node, state } = op else { return .None }
+    if node.index() >= s.nodes.len() || state.index() >= s.states.len() || to_node.index() >= s.matrices.len() { return .None }
+    let .Some(g) = s.nodes[node.index()].group else { return .None }
+    let how = s.states[state.index()]
+    if how.blend != .Normal || g.knockout { return .None }
+    let m = s.matrices[to_node.index()].then(back)
+    if !matrix_axis_aligned(m) { return .None }
+    let inside = f.content(s, node, m, 0)
+    let own: Option<geom.Rect> = if s.nodes[node.index()].bbox is .Some(r) { .Some(r.transform_bbox(m)) } else { .None }
+    let .Some(rect) = narrowed(narrowed(inside, own), clip_box(s, how.clip, back)) else { return .None }
+    if !(rect.width() > 0.0 && rect.height() > 0.0 && rect.width().is_finite() && rect.height().is_finite()) { return .None }
+    if !g.isolated {
+        // Aparte no vería el fondo.
+        if f.budget < s.nodes.len() { return .None }
+        let visited: Vec<bool> = std.Vec.filled(s.nodes.len(), false)
+        f.budget -= s.nodes.len()
+        if mixes(s, node.index(), mut visited, 0) { return .None }
+    }
+    let loose = false
+    if inside is .Some(r) { if own is .Some(b) {
+        let (x, y) = (1e-6 * b.width(), 1e-6 * b.height())
+        loose = r.x0() >= b.x0() - x && r.x1() <= b.x1() + x && r.y0() >= b.y0() - y && r.y1() <= b.y1() + y
+    } }
+    .Some(Snug { rect, loose })
+}
+
+/// Lo que se separan dos tramos de un eje; negativo si se pisan.
+priv fn apart(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 { geom.max(a0, b0) - geom.min(a1, b1) }
+
+/// Si en `edge`, una coordenada del marco, hay un borde de píxel. `scale` son los píxeles de una unidad en ese eje y `shift` dónde cae el
+/// cero; con el marco girado no hay.
+priv fn on_pixel(edge: f64, scale: f64, shift: f64) -> bool {
+    let at = edge * scale + shift
+    (at - at.round()).abs() < 1e-3
+}
+
+/// Busca los tramos del nodo `id`, puesto en la página con `to_device`, y de los que lleva dentro.
+priv fn Seams.look(mut f: Seams, a: mem.Arena, s: scene.Scene, id: u64, to_device: geom.Matrix, depth: u64) needs { mem.Mem } {
+    if depth > SNUG_DEPTH || f.seen[id] || f.budget == 0 { return }
+    f.seen[id] = true
+    let node = s.nodes[id]
+    for op in node.ops {
+        if op is .Child { node: inner, to_node, .. } {
+            if inner.index() < s.nodes.len() && to_node.index() < s.matrices.len() { f.look(a, s, inner.index(), s.matrices[to_node.index()].then(to_device), depth + 1) }
+        }
+    }
+    if node.group is .Some(g) { if g.knockout { return } }
+    let ops: Vec<scene.Op> = []
+    let changed = false
+    let at: u64 = 0
+    while at < node.ops.len() {
+        let end = f.stretch(a, s, node.ops, at, to_device, mut ops)
+        if end == at {
+            ops.push(node.ops[at])
+            at += 1
+        } else {
+            changed = true
+            at = end
+        }
+    }
+    if !changed { return }
+    f.found = true
+    f.nodes[id] = scene.Node { ops: a.keep(move ops), ..node }
+}
+
+/// El tramo que empieza en `from`: si tiene alguna junta lo pone en `out` como un solo grupo y dice dónde acaba; si no, `from`.
+priv fn Seams.stretch(mut f: Seams, a: mem.Arena, s: scene.Scene, ops: [scene.Op], from: u64, to_device: geom.Matrix, mut out: Vec<scene.Op>) -> u64 needs { mem.Mem } {
+    let .Child { to_node: first, .. } = ops[from] else { return from }
+    if from + 1 >= ops.len() || !(ops[from + 1] is .Child { .. }) || first.index() >= s.matrices.len() { return from }
+    let frame = s.matrices[first.index()]
+    let .Some(back) = frame.invert() else { return from }
+    let on_page = frame.then(to_device)
+    let across = (on_page.a * on_page.a + on_page.b * on_page.b).sqrt()
+    let down = (on_page.c * on_page.c + on_page.d * on_page.d).sqrt()
+    if !(across > 0.0 && down > 0.0 && across.is_finite() && down.is_finite()) { return from }
+    let straight = on_page.b == 0.0 && on_page.c == 0.0
+    let run: Vec<Snug> = []
+    let seam = false
+    let last: u64 = 0
+    for i in from..ops.len() {
+        if f.budget < run.len() { break }
+        f.budget -= run.len()
+        let .Some(one) = f.piece(s, ops[i], back) else { break }
+        let fits = true
+        let touches = false
+        for other in run {
+            let (r, q) = (one.rect, other.rect)
+            let x = apart(r.x0(), r.x1(), q.x0(), q.x1())
+            let y = apart(r.y0(), r.y1(), q.y0(), q.y1())
+            if x * across < -SNUG_SLACK && y * down < -SNUG_SLACK { fits = false; break }
+            let edge_x = if r.x0() > q.x0() { r.x0() } else { q.x0() }
+            let edge_y = if r.y0() > q.y0() { r.y0() } else { q.y0() }
+            if x.abs() * across < SNUG_GAP && y < 0.0 && !(straight && on_pixel(edge_x, on_page.a, on_page.e)) { touches = true }
+            if y.abs() * down < SNUG_GAP && x < 0.0 && !(straight && on_pixel(edge_y, on_page.d, on_page.f)) { touches = true }
+        }
+        if !fits { break }
+        run.push(one)
+        if touches {
+            seam = true
+            last = run.len()
+        }
+    }
+    if !seam { return from }
+    let inside: Vec<scene.Op> = []
+    let all = run[0].rect
+    for i in 0..last {
+        all = all.join(run[i].rect)
+        inside.push(f.loosened(s, ops[from + i], run[i], to_device))
+    }
+    let (x, y) = (2.0 / across, 2.0 / down)
+    let around = geom.Rect.new(all.x0() - x, all.y0() - y, all.x1() + x, all.y1() + y).transform_bbox(frame)
+    let id = scene.NodeId.of(f.nodes.len().to_u32())
+    f.nodes.push(scene.Node { bbox: .Some(around), group: .Some(scene.Group { isolated: true, knockout: false, snug: true }), ops: a.keep(move inside) })
+    f.matrices.push(geom.Matrix.identity())
+    out.push(.Child { node: id, to_node: scene.MatrixId.of((f.matrices.len() - 1).to_u32()), state: f.plain })
+    from + last
+}
+
+/// `op` con la `/BBox` de su grupo dos píxeles más ancha, si no recortaba nada.
+priv fn Seams.loosened(mut f: Seams, s: scene.Scene, op: scene.Op, one: Snug, to_device: geom.Matrix) -> scene.Op {
+    let .Child { node, to_node, state } = op else { return op }
+    let .Some(r) = s.nodes[node.index()].bbox else { return op }
+    if !one.loose { return op }
+    let m = s.matrices[to_node.index()].then(to_device)
+    let across = (m.a * m.a + m.b * m.b).sqrt()
+    let down = (m.c * m.c + m.d * m.d).sqrt()
+    if !(across > 0.0 && down > 0.0) { return op }
+    let (x, y) = (2.0 / across, 2.0 / down)
+    let id = scene.NodeId.of(f.nodes.len().to_u32())
+    let wider = scene.Node { bbox: .Some(geom.Rect.new(r.x0() - x, r.y0() - y, r.x1() + x, r.y1() + y)), ops: s.nodes[node.index()].ops, group: s.nodes[node.index()].group }
+    f.nodes.push(wider)
+    .Child { node: id, to_node, state }
+}
+
+/// La escena con esos tramos en un grupo propio.
+fn with_snug_groups(a: mem.Arena, s: scene.Scene, view: surface.View) -> scene.Scene from { s } needs { mem.Mem } {
+    let groups: u64 = 0
+    for node in s.nodes { if node.group is .Some(_) { groups += 1 } }
+    if groups == 0 || s.root.index() >= s.nodes.len() { return s }
+    let nodes: Vec<scene.Node> = Vec.with_capacity(s.nodes.len())
+    for node in s.nodes { nodes.push(node.clone()) }
+    let matrices: Vec<geom.Matrix> = Vec.with_capacity(s.matrices.len())
+    for m in s.matrices { matrices.push(m) }
+    let f = Seams { nodes, matrices, seen: std.Vec.filled(s.nodes.len(), false), plain: scene.StateId.of(s.states.len().to_u32()), budget: SNUG_BUDGET, found: false }
+    f.look(a, s, s.root.index(), view.page_to_pixel, 0)
+    if !f.found { return s }
+    let states: Vec<scene.State> = Vec.with_capacity(s.states.len() + 1)
+    for x in s.states { states.push(x.clone()) }
+    states.push(scene.State.new())
+    let Seams { nodes: kept, matrices: placed, .. } = move f
+    scene.Scene { nodes: a.keep(move kept), matrices: a.keep(move placed), states: a.keep(move states), ..s }
+}
+
+/// Suma `child` a `parent`, los dos aislados: donde no llega a taparlo todo, los colores ya van por su parte.
+fn add_group(b: Band, mut parent: Layer, child: Layer, ink: Ink, clip: [f32], mask: [f32]) -> u64 {
+    let r = intersect(child.rect, parent.rect)
+    let lit: u64 = 0
+    for row in r.y0..r.y1 {
+        for col in r.x0..r.x1 {
+            let from = child.index_of(col, row) * 4
+            let own = unit(child.rgba[from + 3])
+            if own <= 0.0f32 { continue }
+            let part = ink.alpha * ink.mask.at(mask, col, row) * ink.clip.alpha_at(clip, col, row, b.top, b.width)
+            if part <= 0.0f32 { continue }
+            lit += 1
+            let to = parent.index_of(col, row) * 4
+            // Partes que no se pisan no suman más opacidad que la mayor de ellas. Lo que se pasa es redondeo, o un dibujo repetido en el borde.
+            let room = std.f32.max(ink.alpha - parent.rgba[to + 3], 0.0f32)
+            let adds = own * part
+            let share = if adds > room { part * room / adds } else { part }
+            for c in 0..4u64 { parent.rgba[to + c] += child.rgba[from + c] * share }
+        }
+    }
+    lit
+}

@@ -252,11 +252,14 @@ Aquí Blood se aparta de Rust a propósito; ningún arreglo mira el fichero.
 | Un JPEG de dos componentes (`DeviceN` de dos tintas) no se dibujaba | Se decodifica como los demás, sin transformación de color, que solo existe para tres y cuatro | `jpeg/jpeg.blood` |
 | `/Separation /All` se pintaba siempre en gris neutro | Usa su espacio alternativo, como cualquier otra tinta y como hacen MuPDF, PDFium, Poppler y PDFKit. La norma (8.6.6.4) habla de aplicar el tinte a todas las tintas del dispositivo y no dice qué hacer en una pantalla. Si el alternativo no se puede leer, gris neutro | `color/color.blood` |
 
-## Límites conocidos de union135
+## Límites conocidos de union136
 
 Solo vistos en PDF hechos a mano:
 
 - El contador de trabajo no ve los recortes de menos de 256 puntos (`long_sides`, `fastr/toll_clip.blood`). Con miles de ellos solo corta la red de tiempo de CPU, así que el corte puede cambiar con los hilos.
-- Algunas mallas de más de 900 G de instrucciones se cortan, con aviso.
+- Algunas mallas de más de 900 G de instrucciones y las páginas de más de cinco millones de pasos se cortan, con aviso.
 - Motas de menos de 1/16 de píxel repetidas en el mismo punto suman su tinta, y dónde cae el corte de un bloque puede cambiar su tono.
-- El texto translúcido que se pisa solo se junta (`/TK`) con las fuentes del fichero, no con la serie de la letra incluida.
+- Un montón de más de 4.096 letras de distinta pintura que se pisan se compone letra a letra, sin `/TK` (`builder/letters.blood`).
+- Un mosaico amontonado dentro de un grupo `/K` translúcido sale en blanco, con aviso.
+- Dos Forms sin grupo que se tocan a media altura de píxel pueden dejar ver la junta.
+- Contenidos de más de 512 MB: error.
